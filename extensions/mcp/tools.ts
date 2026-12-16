@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -58,14 +57,13 @@ import {
   createMcpFeatureSettingsStore,
   type FeatureId,
   type McpFeatureSettingsStore,
-  type SettingsState,
 } from './settings.ts';
-import type { McpAuthManager, McpCredential, LoginFlowSnapshot } from './auth.ts';
+import type { McpAuthManager, LoginFlowSnapshot } from './auth.ts';
 import { ALLOWED_DIRECT_MODELS, SUBSCRIPTION_LABELS, autoResolvedModelForTier, eligibleModelsForTier, formatQuotaDisplay, toStructuredQuotaRows } from './tools-quota.ts';
 import type { DecodedUsageInfo } from './tools-quota.ts';
 import { buildStandaloneToolDefinitions } from './tool-definitions.ts';
 export { MCP_TOOL_DEFINITIONS, parseMcpNativeYoutubeEnv } from './tool-definitions.ts';
-import type { McpToolDefinition } from './tool-definitions.ts';
+import { bestEffort } from '../../src/best-effort.ts';
 import { MAX_INLINE_MCP_IMAGE_BYTES, createAttachmentByteBudget, loadLocalOrInlineDocumentParts, loadLocalOrInlineDocumentPartsAsync, loadLocalOrInlineImageParts, loadLocalOrInlineImagePartsAsync, loadReferenceImagesAsync, preflightGeneratedImageOutputPath, saveGeneratedImageFile, saveGeneratedMediaFile, validateDocumentEntryList, validateImageEntryList } from './media-attachments.ts';
 export { preflightGeneratedImageOutputPath, saveGeneratedImageFile, saveGeneratedMediaFile } from './media-attachments.ts';
 import type { ValidatedImageCache } from './media-attachments.ts';
@@ -284,6 +282,20 @@ const defaultDecodeSubscriptionTyped =
 const DEFAULT_TIMEOUT_MS = 180_000;
 const STREAM_PREFIX_BYTES = 2048;
 
+// 输入：任意文本或标量值；输出：安全字符串；预期：避免把对象直接模板化为 [object Object]。
+function formatUnknownText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  if (value instanceof Error) return value.message;
+  return '';
+}
+
+// 输入：任意错误；输出：可读错误消息；预期：优先使用 message 字段，否则退回安全标量文本。
+function formatErrorMessage(err: unknown): string {
+  const view = err as { message?: unknown } | null;
+  return formatUnknownText(view?.message) || formatUnknownText(err) || 'Unknown error';
+}
+
 
 
 // 输入：字符串；输出：完整码点前缀与尾随半代理对；预期：不把代理对拆开。
@@ -311,7 +323,7 @@ function formatFriendlyMcpError(err: unknown, loginCommand: string = 'npx mcp-ge
   const view = err as { code?: unknown; message?: unknown; publicMessage?: unknown } | null;
   const code: string = typeof view?.code === 'string' ? view.code : '';
   if (code === 'MCP_AUTH_REQUIRED') {
-    return `[MCP_AUTH_REQUIRED] ${view?.message}`;
+    return `[MCP_AUTH_REQUIRED] ${formatUnknownText(view?.message)}`;
   }
   if (
     code === 'NATIVE_PERMISSION_OR_AUTH' ||
@@ -333,7 +345,7 @@ function formatFriendlyMcpError(err: unknown, loginCommand: string = 'npx mcp-ge
   const msg: string =
     (typeof view?.publicMessage === 'string' && view.publicMessage) ||
     (typeof view?.message === 'string' && view.message) ||
-    String(err || 'Unknown error');
+    formatUnknownText(err) || 'Unknown error';
   const base = code && !msg.includes(code) ? `[${code}] ${msg}` : msg;
   return upstreamMessage ? `${base} (upstream: ${upstreamMessage})` : base;
 }
@@ -371,10 +383,10 @@ export function createMcpToolHandlers({
   loginCommand = 'npx mcp-gemini-app login',
   openTurn = defaultOpenDirectTurn as unknown as PassThroughFunction,
   uploadImages,
-  downloadGeneratedImage = defaultDownloadGeneratedImage as PassThroughFunction,
-  downloadGeneratedMusic = defaultDownloadGeneratedMusic as PassThroughFunction,
-  downloadGeneratedVideo = defaultDownloadGeneratedVideo as PassThroughFunction,
-  pollVideoTurn = defaultPollVideoTurn as PassThroughFunction,
+  downloadGeneratedImage = defaultDownloadGeneratedImage,
+  downloadGeneratedMusic = defaultDownloadGeneratedMusic,
+  downloadGeneratedVideo = defaultDownloadGeneratedVideo,
+  pollVideoTurn = defaultPollVideoTurn,
   videoPollIntervalMs,
   defaultOutputDir = path.join(os.tmpdir(), 'gemini-app-images'),
   defaultMusicOutputDir = path.join(os.tmpdir(), 'gemini-app-music'),
@@ -388,7 +400,7 @@ export function createMcpToolHandlers({
   enableYoutube = false,
   featureSettings,
 }: McpToolHandlersDeps = {} as McpToolHandlersDeps) {
-  const youtubeEnabled = enableYoutube === true;
+  const youtubeEnabled = enableYoutube;
   const usageFetch = fetchGoogleUsageInfo || defaultFetchGoogleUsageInfoTyped;
   const subFetch: ((accessToken: string, options: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined }) => Promise<{ payload: Uint8Array }>) | null =
     fetchGoogleSubscription || (fetchGoogleUsageInfo ? null : defaultFetchGoogleSubscriptionTyped);
@@ -398,9 +410,7 @@ export function createMcpToolHandlers({
   const toolsChangedListeners = new Set<() => void>();
   const emitToolsChanged = () => {
     for (const listener of toolsChangedListeners) {
-      try {
-        listener();
-      } catch {}
+      bestEffort(() => { listener(); });
     }
   };
   const settingsStore = featureSettings ?? createMcpFeatureSettingsStore({
@@ -454,7 +464,7 @@ export function createMcpToolHandlers({
     const cred = await authManager.getValidCredential({ signal });
     const confirmedTier = cred.subscriptionRpc === 'GetUserStatus' ? cred.subscriptionTier : 'unknown';
     const configuredDefault =
-      !modelExplicit && typeof settingsStore?.readState === 'function'
+      !modelExplicit && typeof settingsStore.readState === 'function'
         ? settingsStore.readState().defaultModel
         : DEFAULT_WORKER_MODEL_AUTO;
     const baseModel =
@@ -491,12 +501,14 @@ export function createMcpToolHandlers({
       !effectivePayload.response_format &&
       !hasTools;
     let publishedToCallback = false;
+    const hasPublishedToCallback = (): boolean => publishedToCallback;
 
     const invoke = async (accessToken: string, { recoveryCode, recoveryReason }: { recoveryCode?: string | undefined; recoveryReason?: unknown } = {}): Promise<DirectNativeResult> => {
       const attemptTimeout = remainingTimeoutMs();
       let textBuffer = '';
       let pendingSurrogate = '';
       let committed = false;
+      const isCommitted = (): boolean => committed;
       let publishedBytes = 0;
 
       const emitReady = (delta: string) => {
@@ -511,10 +523,11 @@ export function createMcpToolHandlers({
       };
 
       const onDelta = wantStream
-        ? (event: ToolsDirectDelta) => {
+        ? (event: unknown) => {
             if (!event || typeof event !== 'object') return;
-            if (event.reset) {
-              if (!committed) {
+            const delta = event as ToolsDirectDelta;
+            if (delta.reset) {
+              if (!isCommitted()) {
                 textBuffer = '';
                 pendingSurrogate = '';
                 return;
@@ -524,11 +537,11 @@ export function createMcpToolHandlers({
                 { code: 'NON_MONOTONIC_NATIVE_RESPONSE' },
               );
             }
-            if (typeof event.content === 'string' && event.content.length > 0) {
-              if (committed) {
-                emitReady(event.content);
+            if (typeof delta.content === 'string' && delta.content.length > 0) {
+              if (isCommitted()) {
+                emitReady(delta.content);
               } else {
-                textBuffer += event.content;
+                textBuffer += delta.content;
                 const { ready } = splitCompleteCodePoints(textBuffer);
                 if (Buffer.byteLength(ready, 'utf8') >= STREAM_PREFIX_BYTES) {
                   committed = true;
@@ -542,7 +555,7 @@ export function createMcpToolHandlers({
         : () => {};
 
       const provider = new NativeDirectProvider(
-        { getValidAccessToken: async () => accessToken },
+        { getValidAccessToken: () => Promise.resolve(accessToken) },
         {
           openTurn,
           ...(uploadImages ? { uploadImages } : {}),
@@ -569,21 +582,21 @@ export function createMcpToolHandlers({
         signal,
         timeoutMs: attemptTimeout,
       });
-      const content = typeof turnResult?.content === 'string' ? turnResult.content : '';
-      const toolCalls = Array.isArray(turnResult?.calls) ? turnResult.calls : [];
-      const incomplete = Boolean(turnResult?.incomplete);
+      const content = typeof turnResult.content === 'string' ? turnResult.content : '';
+      const toolCalls = Array.isArray(turnResult.calls) ? turnResult.calls : [];
+      const incomplete = Boolean(turnResult.incomplete);
       if (wantStream && !incomplete) {
         if (textBuffer.length > 0) {
           committed = true;
           const toFlush = textBuffer;
           textBuffer = '';
           emitReady(toFlush);
-        } else if (!committed && !publishedToCallback && content.length > 0) {
+        } else if (!isCommitted() && !hasPublishedToCallback() && content.length > 0) {
           committed = true;
           emitReady(content);
         }
         if (pendingSurrogate) {
-          onTextDelta?.('\uFFFD');
+          onTextDelta('\uFFFD');
           publishedBytes += Buffer.byteLength('\uFFFD', 'utf8');
           publishedToCallback = true;
           pendingSurrogate = '';
@@ -592,13 +605,13 @@ export function createMcpToolHandlers({
       return {
         content,
         toolCalls,
-        model: turnResult?.model || (effectiveModel as string),
-        annotations: Array.isArray(turnResult?.annotations) ? turnResult.annotations : [],
-        ...(turnResult?.nativeYoutube ? { nativeYoutube: turnResult.nativeYoutube } : {}),
-        usage: turnResult?.usage ?? null,
+        model: turnResult.model || (effectiveModel as string),
+        annotations: Array.isArray(turnResult.annotations) ? turnResult.annotations : [],
+        ...(turnResult.nativeYoutube ? { nativeYoutube: turnResult.nativeYoutube } : {}),
+        usage: turnResult.usage ?? null,
         incomplete,
-        incompleteReason: turnResult?.outputError?.code || turnResult?.incompleteDetails?.reason || null,
-        streamed: publishedToCallback,
+        incompleteReason: turnResult.outputError?.code || turnResult.incompleteDetails?.reason || null,
+        streamed: hasPublishedToCallback(),
       };
     };
 
@@ -608,7 +621,7 @@ export function createMcpToolHandlers({
         return await invoke(accessToken);
       } catch (err) {
         const errView = err as { code?: unknown; toolProtocolReason?: unknown; nativeEvidence?: { toolProtocolReason?: unknown } | null } | null;
-        const kind = canRecoverProtocol && !publishedToCallback && !signal?.aborted
+        const kind = canRecoverProtocol && !hasPublishedToCallback() && !signal?.aborted
           ? automaticRecoveryKind(err, effectiveModel as string, { allowAutoModel: effectiveModel === 'gemini-auto' })
           : null;
         if (kind === 'structured_output' || kind === 'tool_protocol') {
@@ -626,7 +639,7 @@ export function createMcpToolHandlers({
     } catch (err) {
       const errCode = (err as { code?: unknown } | null)?.code;
       if (
-        !publishedToCallback &&
+        !hasPublishedToCallback() &&
         (errCode === 'NATIVE_PERMISSION_OR_AUTH' ||
           errCode === 'NATIVE_AUTH_REJECTED' ||
           errCode === 'NATIVE_PERMISSION_REJECTED') &&
@@ -637,7 +650,7 @@ export function createMcpToolHandlers({
         const refreshed = await authManager.getValidCredential({
           signal,
           forceRefresh: true,
-          ...(cred.accountEpoch !== undefined ? { expectedAccountEpoch: cred.accountEpoch } : {}),
+          expectedAccountEpoch: cred.accountEpoch,
         });
         return await invokeWithRecovery(refreshed.access);
       }
@@ -661,12 +674,12 @@ export function createMcpToolHandlers({
       loadDocuments: () => [],
     });
     let imageCache: ValidatedImageCache | undefined;
-    if (args?.images !== undefined || args?.documents !== undefined) {
-      const imgList = validateImageEntryList(args?.images);
-      const docList = validateDocumentEntryList(args?.documents);
+    if (args.images !== undefined || args.documents !== undefined) {
+      const imgList = validateImageEntryList(args.images);
+      const docList = validateDocumentEntryList(args.documents);
       if ((imgList?.length ?? 0) + (docList?.length ?? 0) > MAX_MCP_TOOL_IMAGES) {
         throw Object.assign(
-          new Error(`Too many attachments (max ${MAX_MCP_TOOL_IMAGES} combined images and PDF documents)`),
+          new Error(`Too many attachments (max ${String(MAX_MCP_TOOL_IMAGES)} combined images and PDF documents)`),
           { code: 'IMAGE_COUNT_EXCEEDED' },
         );
       }
@@ -687,7 +700,7 @@ export function createMcpToolHandlers({
       }
     }
     if (responseFormat) payload.response_format = responseFormat;
-    const modelExplicit = args?.model !== undefined;
+    const modelExplicit = args.model !== undefined;
     return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit });
   }
 
@@ -720,7 +733,7 @@ export function createMcpToolHandlers({
     if (result.incomplete) {
       return {
         isError: true,
-        content: [{ type: 'text', text: `[INCOMPLETE${result.incompleteReason ? `: ${result.incompleteReason}` : ''}] ${text}` }],
+        content: [{ type: 'text', text: `[INCOMPLETE${result.incompleteReason ? `: ${formatUnknownText(result.incompleteReason)}` : ''}] ${text}` }],
         _meta: { model: result.model, incomplete: true, ...(result.usage ? { usage: result.usage } : {}) },
       };
     }
@@ -740,7 +753,7 @@ export function createMcpToolHandlers({
     if (result.incomplete) {
       return {
         isError: true,
-        content: [{ type: 'text', text: `[INCOMPLETE${result.incompleteReason ? `: ${result.incompleteReason}` : ''}] ${text}` }],
+        content: [{ type: 'text', text: `[INCOMPLETE${result.incompleteReason ? `: ${formatUnknownText(result.incompleteReason)}` : ''}] ${text}` }],
         _meta: { model: result.model, incomplete: true, citations: result.annotations.length },
       };
     }
@@ -760,7 +773,7 @@ export function createMcpToolHandlers({
     if (result.incomplete) {
       return {
         isError: true,
-        content: [{ type: 'text', text: `[INCOMPLETE${result.incompleteReason ? `: ${result.incompleteReason}` : ''}] ${text}` }],
+        content: [{ type: 'text', text: `[INCOMPLETE${result.incompleteReason ? `: ${formatUnknownText(result.incompleteReason)}` : ''}] ${text}` }],
         _meta: { model: result.model, incomplete: true },
       };
     }
@@ -831,12 +844,11 @@ export function createMcpToolHandlers({
       if (!subFetch) return { subscriptionInfo: null, subAuthRejected: false };
       try {
         const res = await subFetch(accessToken, { signal, timeoutMs: quotaTimeoutMs });
-        if (res?.payload) {
-          try {
-            return { subscriptionInfo: decodeSubscription(res.payload), subAuthRejected: false };
-          } catch {}
+        try {
+          return { subscriptionInfo: decodeSubscription(res.payload), subAuthRejected: false };
+        } catch {
+          return { subscriptionInfo: null, subAuthRejected: false };
         }
-        return { subscriptionInfo: null, subAuthRejected: false };
       } catch (err) {
         if (signal?.aborted) throw err;
         return { subscriptionInfo: null, subAuthRejected: (err as { code?: unknown } | null)?.code === 'SUBSCRIPTION_AUTH_REJECTED' };
@@ -882,7 +894,9 @@ export function createMcpToolHandlers({
     }
     const liveTier = quota.subscriptionInfo?.tier;
     if (typeof liveTier === 'string' && liveTier && liveTier !== 'unknown') {
-      authManager.recordVerifiedSubscription?.(liveTier, { expectedAccountEpoch: cred.accountEpoch });
+      if (typeof authManager.recordVerifiedSubscription === 'function') {
+        authManager.recordVerifiedSubscription(liveTier, { expectedAccountEpoch: cred.accountEpoch });
+      }
     }
     return { ...quota, accountEpoch: cred.accountEpoch };
   }
@@ -890,7 +904,7 @@ export function createMcpToolHandlers({
   function buildAccountStructuredState({
     quota = null,
     quotaError = null,
-    quotaErrorEpoch = undefined,
+    quotaErrorEpoch,
     notice = null,
     noticeKind = 'info',
     errorMessage = null,
@@ -983,11 +997,11 @@ export function createMcpToolHandlers({
     }
     const effectiveTimeout = reqTimeoutMs ?? timeoutMs;
     const deadlineAt = Date.now() + effectiveTimeout;
-    const loadedImages = await loadReferenceImagesAsync(args?.images, MAX_IMAGE_GEN_REFERENCE_IMAGES);
+    const loadedImages = await loadReferenceImagesAsync(args.images, MAX_IMAGE_GEN_REFERENCE_IMAGES);
     const cred = await authManager.getValidCredential({ signal });
     const confirmedTier = cred.subscriptionRpc === 'GetUserStatus' ? cred.subscriptionTier : 'unknown';
     const defaultModel = confirmedTier === 'free' ? 'gemini-auto' : 'nano-banana';
-    const requestedModel = typeof args?.model === 'string' && args.model.trim() ? args.model.trim() : defaultModel;
+    const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : defaultModel;
     const normalized = normalizeGeminiGenerateImageArgs(
       { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
       {
@@ -1048,7 +1062,7 @@ export function createMcpToolHandlers({
   }
 
   async function handleGeminiGenerateImage(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<McpToolResult> {
-    if (typeof args?.output_path === 'string' && args.output_path.trim()) {
+    if (typeof args.output_path === 'string' && args.output_path.trim()) {
       preflightGeneratedImageOutputPath(args.output_path.trim());
     }
     const generated = await runGeminiGenerateImage(args, { signal, timeoutMs: reqTimeoutMs });
@@ -1074,7 +1088,7 @@ export function createMcpToolHandlers({
     }
     const lines = [
       `Generated image saved to: ${savedPath}`,
-      `Dimensions: ${generated.width}x${generated.height} (${generated.mimeType}, ${generated.data.length} bytes)`,
+      `Dimensions: ${String(generated.width)}x${String(generated.height)} (${generated.mimeType}, ${String(generated.data.length)} bytes)`,
       ...(generated.attribution ? [`Model: ${generated.attribution}`] : []),
     ];
     const content: McpContentItem[] = [{ type: 'text', text: lines.join('\n') }];
@@ -1167,10 +1181,10 @@ export function createMcpToolHandlers({
   }
 
   async function handleGeminiGenerateMusic(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<McpToolResult> {
-    const preflightOut = typeof args?.output_path === 'string' && args.output_path.trim()
+    const preflightOut = typeof args.output_path === 'string' && args.output_path.trim()
       ? preflightGeneratedImageOutputPath(args.output_path.trim())
       : null;
-    const preflightCover = typeof args?.cover_output_path === 'string' && args.cover_output_path.trim()
+    const preflightCover = typeof args.cover_output_path === 'string' && args.cover_output_path.trim()
       ? preflightGeneratedImageOutputPath(args.cover_output_path.trim())
       : null;
     if (preflightOut && preflightCover && preflightOut === preflightCover) {
@@ -1202,7 +1216,7 @@ export function createMcpToolHandlers({
     }
     let savedCoverPath = null;
     let coverWarning = null;
-    if (generated.cover && (generated.coverOutputPath || args?.include_cover === true)) {
+    if (generated.cover && (generated.coverOutputPath || args.include_cover === true)) {
       try {
         savedCoverPath = await saveGeneratedMediaFile(
           generated.cover.data,
@@ -1213,14 +1227,14 @@ export function createMcpToolHandlers({
         );
       } catch (coverSaveErr) {
         // Supplemental cover save failure must never discard or obscure the saved primary track.
-        coverWarning = `Failed to save optional cover art: ${(coverSaveErr as { message?: unknown } | null)?.message || coverSaveErr}`;
+        coverWarning = `Failed to save optional cover art: ${formatErrorMessage(coverSaveErr)}`;
       }
     }
     const durSec = generated.durationMs ? `${(generated.durationMs / 1000).toFixed(1)}s` : null;
     const lines = [
       `Generated music track saved to: ${savedPath}`,
-      `Track: ${generated.filename} (${generated.mimeType}, ${generated.data.length} bytes${durSec ? `, ${durSec}` : ''})`,
-      ...(savedCoverPath ? [`Cover art saved to: ${savedCoverPath} (${generated.cover?.width}x${generated.cover?.height})`] : []),
+      `Track: ${generated.filename} (${generated.mimeType}, ${String(generated.data.length)} bytes${durSec ? `, ${durSec}` : ''})`,
+      ...(savedCoverPath ? [`Cover art saved to: ${savedCoverPath} (${String(generated.cover?.width)}x${String(generated.cover?.height)})`] : []),
       ...(coverWarning ? [`Warning: ${coverWarning}`] : []),
       ...(generated.attribution ? [`Model: ${generated.attribution}`] : []),
     ];
@@ -1258,7 +1272,7 @@ export function createMcpToolHandlers({
     }
     const effectiveTimeoutMs = reqTimeoutMs ?? Math.max(timeoutMs, DEFAULT_VIDEO_GEN_TIMEOUT_MS);
     const deadlineAt = Date.now() + effectiveTimeoutMs;
-    const loadedImages = await loadReferenceImagesAsync(args?.images, MAX_VIDEO_GEN_REFERENCE_IMAGES);
+    const loadedImages = await loadReferenceImagesAsync(args.images, MAX_VIDEO_GEN_REFERENCE_IMAGES);
     const cred = await authManager.getValidCredential({ signal });
     const normalized = normalizeGeminiGenerateVideoArgs(
       { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
@@ -1327,10 +1341,10 @@ export function createMcpToolHandlers({
   }
 
   async function handleGeminiGenerateVideo(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<McpToolResult> {
-    const preflightOut = typeof args?.output_path === 'string' && args.output_path.trim()
+    const preflightOut = typeof args.output_path === 'string' && args.output_path.trim()
       ? preflightGeneratedImageOutputPath(args.output_path.trim())
       : null;
-    const preflightThumb = typeof args?.thumbnail_output_path === 'string' && args.thumbnail_output_path.trim()
+    const preflightThumb = typeof args.thumbnail_output_path === 'string' && args.thumbnail_output_path.trim()
       ? preflightGeneratedImageOutputPath(args.thumbnail_output_path.trim())
       : null;
     if (preflightOut && preflightThumb && preflightOut === preflightThumb) {
@@ -1363,7 +1377,7 @@ export function createMcpToolHandlers({
     }
     let savedThumbnailPath = null;
     let thumbnailWarning = null;
-    if (generated.thumbnail && (generated.thumbnailOutputPath || args?.include_thumbnail === true)) {
+    if (generated.thumbnail && (generated.thumbnailOutputPath || args.include_thumbnail === true)) {
       try {
         savedThumbnailPath = await saveGeneratedMediaFile(
           generated.thumbnail.data,
@@ -1373,15 +1387,15 @@ export function createMcpToolHandlers({
           { filenamePrefix: 'gemini-video-thumb', mediaLabel: 'thumbnail', saveErrorCode: 'IMAGE_SAVE_FAILED' },
         );
       } catch (thumbSaveErr) {
-        thumbnailWarning = `Failed to save optional thumbnail: ${(thumbSaveErr as { message?: unknown } | null)?.message || thumbSaveErr}`;
+        thumbnailWarning = `Failed to save optional thumbnail: ${formatErrorMessage(thumbSaveErr)}`;
       }
     }
     const durSec = generated.durationMs ? `${(generated.durationMs / 1000).toFixed(1)}s` : null;
-    const dims = generated.width && generated.height ? `${generated.width}x${generated.height}` : null;
+    const dims = generated.width && generated.height ? `${String(generated.width)}x${String(generated.height)}` : null;
     const lines = [
       `Generated video saved to: ${savedPath}`,
-      `Video: ${generated.filename} (${generated.mimeType}, ${generated.data.length} bytes${dims ? `, ${dims}` : ''}${durSec ? `, ${durSec}` : ''})`,
-      ...(savedThumbnailPath ? [`Thumbnail saved to: ${savedThumbnailPath} (${generated.thumbnail?.width}x${generated.thumbnail?.height})`] : []),
+      `Video: ${generated.filename} (${generated.mimeType}, ${String(generated.data.length)} bytes${dims ? `, ${dims}` : ''}${durSec ? `, ${durSec}` : ''})`,
+      ...(savedThumbnailPath ? [`Thumbnail saved to: ${savedThumbnailPath} (${String(generated.thumbnail?.width)}x${String(generated.thumbnail?.height)})`] : []),
       ...(thumbnailWarning ? [`Warning: ${thumbnailWarning}`] : []),
       ...(generated.attribution ? [`Model: ${generated.attribution}`] : []),
     ];
@@ -1414,7 +1428,7 @@ export function createMcpToolHandlers({
         ...(generated.durationMs ? { durationMs: generated.durationMs } : {}),
         model: generated.model,
         ...(generated.attribution ? { attribution: generated.attribution } : {}),
-        ...(generated.conversationCleanedUp !== null && generated.conversationCleanedUp !== undefined
+        ...(generated.conversationCleanedUp !== null
           ? { conversationCleanedUp: generated.conversationCleanedUp }
           : {}),
       },
@@ -1461,7 +1475,7 @@ export function createMcpToolHandlers({
         code: 'OAUTH_LOGIN_FAILED',
       });
     }
-    const flow = (await authManager.beginLogin({ acceptTerms: acceptTerms === true })) as LoginFlowSnapshot;
+    const flow = (await authManager.beginLogin({ acceptTerms })) as LoginFlowSnapshot;
     const structuredContent = buildAccountStructuredState({
       notice: 'Google OAuth sign-in ready. Click "Open Google Sign-In" or "Copy Link" to continue in your browser.',
       noticeKind: 'info',
@@ -1472,7 +1486,7 @@ export function createMcpToolHandlers({
       content: [
         {
           type: 'text',
-          text: `Google Gemini OAuth Sign-In started.\nOpen this URL in your browser to sign in:\n${flow.authorizationUrl}\n\nFlow ID: ${flow.flowId}\n(For headless/SSH environments without a local browser, open the Gemini App UI panel to paste the redirect URL, or run \`${loginCommand} --remote\` in your terminal.)`,
+          text: `Google Gemini OAuth Sign-In started.\nOpen this URL in your browser to sign in:\n${flow.authorizationUrl ?? ''}\n\nFlow ID: ${flow.flowId}\n(For headless/SSH environments without a local browser, open the Gemini App UI panel to paste the redirect URL, or run \`${loginCommand} --remote\` in your terminal.)`,
         },
       ],
       structuredContent,
@@ -1480,7 +1494,7 @@ export function createMcpToolHandlers({
   }
 
   async function handleGeminiAccount(args: McpToolArgs = {}, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<McpToolResult> {
-    const action = typeof args?.action === 'string' && args.action.trim() ? args.action.trim() : 'status';
+    const action = typeof args.action === 'string' && args.action.trim() ? args.action.trim() : 'status';
     if (!['status', 'refresh_quota', 'login', 'cancel_login'].includes(action)) {
       throw Object.assign(new Error(`Invalid gemini_account action: ${action}`), { code: 'INVALID_ARGUMENTS' });
     }
@@ -1491,8 +1505,8 @@ export function createMcpToolHandlers({
     }
 
     if (action === 'cancel_login') {
-      const flowId = typeof args?.flow_id === 'string' && args.flow_id.trim() ? args.flow_id.trim() : undefined;
-      authManager.cancelLogin?.(flowId);
+      const flowId = typeof args.flow_id === 'string' && args.flow_id.trim() ? args.flow_id.trim() : undefined;
+      if (typeof authManager.cancelLogin === 'function') authManager.cancelLogin(flowId);
       const structuredContent = buildAccountStructuredState({
         notice: 'Pending Google sign-in cancelled.',
         noticeKind: 'info',
@@ -1504,7 +1518,7 @@ export function createMcpToolHandlers({
     }
 
     const st: AccountStatusView = typeof authManager.status === 'function' ? authManager.status({ includeLoginUrl: false }) : { signedIn: false };
-    const wantQuota = st.signedIn && (action === 'refresh_quota' || args?.refresh_quota === true || Object.keys(args || {}).length === 0);
+    const wantQuota = st.signedIn && (action === 'refresh_quota' || args.refresh_quota === true || Object.keys(args).length === 0);
     const backfillEmail =
       st.signedIn && !st.accountEmail && typeof authManager.ensureAccountEmail === 'function'
         ? authManager.ensureAccountEmail({ signal, force: action === 'refresh_quota' }).catch(() => null)
@@ -1551,12 +1565,12 @@ export function createMcpToolHandlers({
   }
 
   async function handleGeminiAccountUiAction(args: McpToolArgs = {}, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<McpToolResult> {
-    const action = typeof args?.action === 'string' && args.action.trim() ? args.action.trim() : '';
+    const action = typeof args.action === 'string' && args.action.trim() ? args.action.trim() : '';
     if (!['poll', 'refresh_quota', 'login', 'complete_callback', 'cancel_login', 'logout', 'accept_terms', 'set_feature', 'set_default_model', 'reset_features'].includes(action)) {
       throw Object.assign(new Error(`Invalid gemini_account_ui_action: ${action}`), { code: 'INVALID_ARGUMENTS' });
     }
     if (action === 'set_default_model') {
-      const modelId = typeof args?.model === 'string' ? args.model.trim() : '';
+      const modelId = typeof args.model === 'string' ? args.model.trim() : '';
       if (!modelId) {
         throw Object.assign(
           new Error(`Invalid default model. Supported values: ${ALLOWED_WORKER_DEFAULT_MODELS.join(', ')}`),
@@ -1576,19 +1590,19 @@ export function createMcpToolHandlers({
       };
     }
     if (action === 'accept_terms') {
-      if (args?.confirmed !== true) {
+      if (args.confirmed !== true) {
         throw Object.assign(new Error('Explicit user confirmation (`confirmed: true`) is required to accept Gemini Terms of Service.'), {
           code: 'INVALID_TOS_CONSENT',
         });
       }
-      const expectedAccountEpoch: unknown = args?.expected_account_epoch;
+      const expectedAccountEpoch: unknown = args.expected_account_epoch;
       if (!Number.isSafeInteger(expectedAccountEpoch) || (expectedAccountEpoch as number) < 0) {
         throw Object.assign(new Error('Expected account snapshot (`expected_account_epoch`) is required to confirm Terms of Service acceptance.'), {
           code: 'INVALID_TOS_CONSENT',
         });
       }
       if (
-        args?.expected_server_instance_id !== undefined &&
+        args.expected_server_instance_id !== undefined &&
         args.expected_server_instance_id !== serverInstanceId
       ) {
         const msg = 'MCP server reconnected since this panel loaded. Review the active account and confirm again if needed.';
@@ -1620,7 +1634,7 @@ export function createMcpToolHandlers({
       }
       const structuredContent = buildAccountStructuredState({
         notice: receipt.version
-          ? `Gemini Terms of Service accepted (v${receipt.version}).`
+          ? `Gemini Terms of Service accepted (v${String(receipt.version)}).`
           : 'Gemini Terms of Service accepted.',
         noticeKind: 'ok',
       });
@@ -1630,8 +1644,8 @@ export function createMcpToolHandlers({
       };
     }
     if (action === 'set_feature') {
-      const featureId = typeof args?.feature === 'string' ? args.feature.trim() : '';
-      const enabled = args?.enabled;
+      const featureId = typeof args.feature === 'string' ? args.feature.trim() : '';
+      const enabled = args.enabled;
       const beforeSig = enabledToolsSignature();
       const next = settingsStore.setFeature(featureId, enabled);
       if (enabledToolsSignature() !== beforeSig) emitToolsChanged();
@@ -1662,11 +1676,11 @@ export function createMcpToolHandlers({
       };
     }
     if (action === 'login') {
-      return await runAccountLogin({ acceptTerms: args?.accept_terms === true });
+      return await runAccountLogin({ acceptTerms: args.accept_terms === true });
     }
     if (action === 'cancel_login') {
-      const flowId = typeof args?.flow_id === 'string' && args.flow_id.trim() ? args.flow_id.trim() : undefined;
-      authManager.cancelLogin?.(flowId);
+      const flowId = typeof args.flow_id === 'string' && args.flow_id.trim() ? args.flow_id.trim() : undefined;
+      if (typeof authManager.cancelLogin === 'function') authManager.cancelLogin(flowId);
       const structuredContent = buildAccountStructuredState({
         notice: 'Pending Google sign-in cancelled.',
         noticeKind: 'info',
@@ -1679,11 +1693,11 @@ export function createMcpToolHandlers({
           code: 'OAUTH_LOGIN_FAILED',
         });
       }
-      const callbackUrl = typeof args?.callback_url === 'string' ? args.callback_url.trim() : '';
+      const callbackUrl = typeof args.callback_url === 'string' ? args.callback_url.trim() : '';
       if (!callbackUrl) {
         throw Object.assign(new Error('Invalid localhost redirect URL.'), { code: 'INVALID_CALLBACK_URL' });
       }
-      const flowId = typeof args?.flow_id === 'string' && args.flow_id.trim() ? args.flow_id.trim() : undefined;
+      const flowId = typeof args.flow_id === 'string' && args.flow_id.trim() ? args.flow_id.trim() : undefined;
       const flow = await authManager.completeLoginCallback(flowId, callbackUrl);
       if (flow?.state === 'failed' || flow?.state === 'expired' || flow?.state === 'cancelled') {
         const structuredContent = buildAccountStructuredState({
@@ -1720,7 +1734,7 @@ export function createMcpToolHandlers({
     }
     if (action === 'logout') {
       if (
-        args?.expected_server_instance_id !== undefined &&
+        args.expected_server_instance_id !== undefined &&
         args.expected_server_instance_id !== serverInstanceId
       ) {
         const msg = 'MCP server reconnected since this panel loaded. Review the active account and confirm sign-out again if needed.';
@@ -1730,7 +1744,7 @@ export function createMcpToolHandlers({
           structuredContent: buildAccountStructuredState({ errorMessage: msg }),
         };
       }
-      const expectedAccountEpoch: unknown = args?.expected_account_epoch;
+      const expectedAccountEpoch: unknown = args.expected_account_epoch;
       if (
         expectedAccountEpoch !== undefined &&
         (!Number.isSafeInteger(expectedAccountEpoch) || (expectedAccountEpoch as number) < 0)
@@ -1749,9 +1763,11 @@ export function createMcpToolHandlers({
         };
       }
       try {
-        authManager.logout?.(
-          expectedAccountEpoch !== undefined ? { expectedAccountEpoch: expectedAccountEpoch as number } : undefined,
-        );
+        if (typeof authManager.logout === 'function') {
+          authManager.logout(
+            expectedAccountEpoch !== undefined ? { expectedAccountEpoch: expectedAccountEpoch as number } : undefined,
+          );
+        }
       } catch (err) {
         const errCode = (err as { code?: unknown } | null)?.code;
         if (errCode === 'OAUTH_ACCOUNT_CHANGED' || errCode === 'OAUTH_LOGGED_OUT') {
@@ -1857,7 +1873,7 @@ export function createMcpToolHandlers({
   }
 
   function dispose() {
-    authManager.dispose?.();
+    if (typeof authManager.dispose === 'function') authManager.dispose();
   }
 
   return {

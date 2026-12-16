@@ -14,6 +14,7 @@ import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../..
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.ts';
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.ts';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.ts';
+import { bestEffort } from '../../src/best-effort.ts';
 // 输入：OAuth 客户端默认配置；输出：解析配置时读取的字段视图；预期：未知字段忽略。
 export interface OAuthProfile {
   clientId?: string | undefined;
@@ -70,7 +71,6 @@ export type RefreshNativeCredentialFunction = (
 import {
   DEFAULT_MCP_HOME_DIRNAME,
   MCP_AUTH_OWNER,
-  assertExpectedManagedFileIdentity,
   assertWritableManagedAuthFile,
   clearStoredCredential,
   normalizeAccountEmail,
@@ -134,7 +134,7 @@ const defaultDecodeSubscriptionTyped =
   defaultDecodeSubscription as DecodeSubscriptionFunction;
 const defaultIdentifyGoogleAccountTyped =
   defaultIdentifyGoogleAccount as IdentifyGoogleAccountFunction;
-const defaultTermsFailureCode = termsFailureCode as (error: unknown) => string;
+const defaultTermsFailureCode = termsFailureCode;
 const defaultOAuthProfile: OAuthProfile = { ...DEFAULT_OAUTH_PROFILE, scopes: [...DEFAULT_OAUTH_PROFILE.scopes] };
 
 const FLEXIBLE_API_SCOPE = 'https://www.googleapis.com/auth/flexible-api';
@@ -150,20 +150,20 @@ export function resolveOAuthConfig(
     env?: NodeJS.ProcessEnv | undefined;
   } = {},
 ): OAuthConfig {
-  const envClientId = typeof env?.GEMINI_OAUTH_CLIENT_ID === 'string' ? env.GEMINI_OAUTH_CLIENT_ID.trim() : '';
+  const envClientId = typeof env.GEMINI_OAUTH_CLIENT_ID === 'string' ? env.GEMINI_OAUTH_CLIENT_ID.trim() : '';
   const hasEnvClientId = envClientId.length > 0;
   const clientId = hasEnvClientId
     ? envClientId
-    : (typeof defaultProfile?.clientId === 'string' ? defaultProfile.clientId.trim() : '');
+    : (typeof defaultProfile.clientId === 'string' ? defaultProfile.clientId.trim() : '');
   if (!clientId) {
     throw new Error('OAuth client ID is not configured; set GEMINI_OAUTH_CLIENT_ID.');
   }
-  const envClientSecret = typeof env?.GEMINI_OAUTH_CLIENT_SECRET === 'string' ? env.GEMINI_OAUTH_CLIENT_SECRET.trim() : '';
+  const envClientSecret = typeof env.GEMINI_OAUTH_CLIENT_SECRET === 'string' ? env.GEMINI_OAUTH_CLIENT_SECRET.trim() : '';
   const clientSecret = hasEnvClientId
     ? envClientSecret
-    : (envClientSecret || (typeof defaultProfile?.clientSecret === 'string' ? defaultProfile.clientSecret.trim() : ''));
-  const refreshScopes = Array.isArray(defaultProfile?.scopes) && defaultProfile.scopes.length > 0
-    ? [...(defaultProfile.scopes as string[])]
+    : (envClientSecret || (typeof defaultProfile.clientSecret === 'string' ? defaultProfile.clientSecret.trim() : ''));
+  const refreshScopes = Array.isArray(defaultProfile.scopes) && defaultProfile.scopes.length > 0
+    ? [...defaultProfile.scopes]
     : [...FALLBACK_REFRESH_SCOPES];
   return {
     clientId,
@@ -256,9 +256,9 @@ export interface McpAuthManager {
   acceptTermsNow: (options?: { signal?: AbortSignal | undefined; expectedAccountEpoch?: number | undefined }) => Promise<{ status: 'accepted'; version: number | null; acceptedAt: string | null }>;
   login: (options?: { remote?: boolean | undefined; acceptTerms?: boolean | undefined; signal?: AbortSignal | undefined; output?: NodeJS.WritableStream | undefined; input?: NodeJS.ReadableStream | undefined }) => Promise<McpLoginResult>;
   beginLogin: (options?: { acceptTerms?: boolean | undefined }) => Promise<LoginFlowSnapshot | null>;
-  getLoginFlow: (flowId?: string | null | undefined, options?: { includeUrl?: boolean | undefined }) => LoginFlowSnapshot | null;
+  getLoginFlow: (flowId?: string | null, options?: { includeUrl?: boolean | undefined }) => LoginFlowSnapshot | null;
   completeLoginCallback: (flowId: string | null | undefined, callbackUrl: unknown) => Promise<LoginFlowSnapshot | null>;
-  cancelLogin: (flowId?: string | null | undefined) => LoginFlowSnapshot | null;
+  cancelLogin: (flowId?: string | null) => LoginFlowSnapshot | null;
   logout: (options?: { expectedAccountEpoch?: number | undefined }) => boolean;
   dispose: () => void;
   status: (options?: { includeLoginUrl?: boolean | undefined }) => McpAuthStatus;
@@ -312,7 +312,7 @@ export function createMcpAuthManager({
     try {
       const { payload } = await subscriptionFetch(accessToken, { signal, timeoutMs: 8000 });
       const sub = decodeSubscription(payload);
-      return typeof sub?.tier === 'string' && sub.tier ? sub.tier : 'unknown';
+      return typeof sub.tier === 'string' && sub.tier ? sub.tier : 'unknown';
     } catch {
       return 'unknown';
     }
@@ -411,7 +411,7 @@ export function createMcpAuthManager({
   }
 
   async function refreshCredential(credential: McpCredential, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<McpCredential> {
-    if (!credential?.refresh) {
+    if (!credential.refresh) {
       throw Object.assign(
         new Error(`Not signed in to Google Gemini. Run \`${loginCommand}\` in your terminal first.`),
         { code: 'MCP_AUTH_REQUIRED' },
@@ -420,7 +420,7 @@ export function createMcpAuthManager({
     const startRefresh = credential.refresh;
     const startDiskRefresh = credential.diskRefresh || credential.refresh;
     const startGen = authGeneration;
-    const startEpoch = credential.accountEpoch ?? accountEpoch;
+    const startEpoch = credential.accountEpoch;
     if (inflightRefresh && inflightIdentity === startDiskRefresh && inflightGen === startGen) {
       return inflightRefresh;
     }
@@ -440,7 +440,7 @@ export function createMcpAuthManager({
           }
         } catch (err) {
           if (pinnedFd !== null) {
-            try { fs.closeSync(pinnedFd); } catch {}
+            const openedFd = pinnedFd; bestEffort(() => { fs.closeSync(openedFd); });
             pinnedFd = null;
           }
           if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
@@ -566,11 +566,11 @@ export function createMcpAuthManager({
             throw err;
           }
           lastSeenDiskRefresh = next.refresh;
-          return { ...next, diskRefresh: next.refresh, accountEpoch: startEpoch } as McpCredential;
+          return { ...next, diskRefresh: next.refresh, accountEpoch: startEpoch };
         });
       } finally {
         if (pinnedFd !== null) {
-          try { fs.closeSync(pinnedFd); } catch {}
+          const openedFd = pinnedFd; bestEffort(() => { fs.closeSync(openedFd); });
         }
       }
     })();
@@ -635,7 +635,7 @@ export function createMcpAuthManager({
           }
         } catch {
           if (pinnedFd !== null) {
-            try { fs.closeSync(pinnedFd); } catch {}
+            const openedFd = pinnedFd; bestEffort(() => { fs.closeSync(openedFd); });
             pinnedFd = null;
           }
           return null;
@@ -693,7 +693,7 @@ export function createMcpAuthManager({
         return null;
       } finally {
         if (pinnedFd !== null) {
-          try { fs.closeSync(pinnedFd); } catch {}
+          const openedFd = pinnedFd; bestEffort(() => { fs.closeSync(openedFd); });
         }
       }
     })();
@@ -777,7 +777,7 @@ export function createMcpAuthManager({
       return false;
     } finally {
       if (pinnedFd !== null) {
-        try { fs.closeSync(pinnedFd); } catch {}
+        const openedFd = pinnedFd; bestEffort(() => { fs.closeSync(openedFd); });
       }
     }
   }
@@ -804,6 +804,8 @@ export function createMcpAuthManager({
 
   let activeLoginFlow: LoginFlow | null = null;
   let disposed = false;
+  const isDisposed = (): boolean => disposed;
+  const getFlowState = (target: LoginFlow): LoginFlow['state'] => target.state;
 
   const SAFE_LOGIN_ERROR_MESSAGES: Record<string, string> = Object.freeze({
     LOGIN_DECLINED: 'Google sign-in was declined.',
@@ -854,13 +856,13 @@ export function createMcpAuthManager({
       });
     }
     let termsReceipt: TermsReceipt = {};
-    if (acceptTerms === true) {
+    if (acceptTerms) {
       output?.write('Submitting explicit Gemini terms acceptance…\n');
       try {
         const res = await acceptGoogleMainTerms(scoped.accessToken, { signal, timeoutMs: 15_000 });
         termsReceipt = normalizeTermsReceipt({
-          termsAcceptedAt: res?.acceptedAt || new Date(now()).toISOString(),
-          termsVersion: res?.version ?? res?.legacyVersion ?? null,
+          termsAcceptedAt: res.acceptedAt || new Date(now()).toISOString(),
+          termsVersion: res.version ?? res.legacyVersion ?? null,
         });
       } catch (err) {
         if (signal?.aborted) throw err;
@@ -876,7 +878,7 @@ export function createMcpAuthManager({
     assertStillActive?.();
     const credential: CredentialToWrite & { refresh: string; access: string; expires: number } = {
       type: 'oauth',
-      refresh: scoped.refreshToken || (tokens.refreshToken as string),
+      refresh: scoped.refreshToken || tokens.refreshToken,
       access: scoped.accessToken,
       expires: computeExpiresAtMs(scoped.expiresInSeconds ?? tokens.expiresInSeconds),
       subscriptionTier,
@@ -899,7 +901,7 @@ export function createMcpAuthManager({
       subscriptionTier,
       accountEmail,
       termsAccepted: Boolean(termsReceipt.termsAcceptedAt),
-      ...(termsReceipt.termsVersion !== null && termsReceipt.termsVersion !== undefined ? { termsVersion: termsReceipt.termsVersion } : {}),
+      ...(termsReceipt.termsVersion !== undefined ? { termsVersion: termsReceipt.termsVersion } : {}),
       expires: credential.expires,
     };
   }
@@ -929,7 +931,7 @@ export function createMcpAuthManager({
         }
       } catch {
         if (pinnedFd !== null) {
-          try { fs.closeSync(pinnedFd); } catch {}
+          const openedFd = pinnedFd; bestEffort(() => { fs.closeSync(openedFd); });
           pinnedFd = null;
         }
       }
@@ -982,8 +984,8 @@ export function createMcpAuthManager({
         const safeCode = defaultTermsFailureCode(err);
         const ev = errView?.termsEvidence ?? null;
         const detailParts: string[] = [];
-        if (ev?.operation) detailParts.push(`during ${ev.operation}`);
-        if (Number.isSafeInteger(ev?.rstCode) && (ev?.rstCode as number) > 0) detailParts.push(`rstCode=${ev?.rstCode}`);
+        if (typeof ev?.operation === 'string' && ev.operation) detailParts.push(`during ${ev.operation}`);
+        if (typeof ev?.rstCode === 'number' && Number.isSafeInteger(ev.rstCode) && ev.rstCode > 0) detailParts.push(`rstCode=${String(ev.rstCode)}`);
         const detail = detailParts.length ? ` (${safeCode}, ${detailParts.join(', ')})` : ` (${safeCode})`;
         throw Object.assign(
           new Error(`Could not submit Gemini Terms of Service acceptance${detail}. Your Google sign-in is still active; if Gemini already works with this account, no action is needed.`),
@@ -1016,8 +1018,8 @@ export function createMcpAuthManager({
         );
       }
       const receipt = normalizeTermsReceipt({
-        termsAcceptedAt: result?.acceptedAt || new Date(now()).toISOString(),
-        termsVersion: result?.version ?? result?.legacyVersion ?? null,
+        termsAcceptedAt: result.acceptedAt || new Date(now()).toISOString(),
+        termsVersion: result.version ?? result.legacyVersion ?? null,
       });
       if (cred.readOnlyExternal) {
         externalTermsCache = {
@@ -1040,8 +1042,8 @@ export function createMcpAuthManager({
           }
           updatePinnedCredentialInPlace(
             resolvedAuthPath,
-            pinnedFd as number,
-            pinnedStat as fs.Stats,
+            pinnedFd,
+            pinnedStat,
             cred.refresh,
             (currentRaw) => ({
               type: 'oauth',
@@ -1066,7 +1068,7 @@ export function createMcpAuthManager({
       };
     } finally {
       if (pinnedFd !== null) {
-        try { fs.closeSync(pinnedFd); } catch {}
+        const openedFd = pinnedFd; bestEffort(() => { fs.closeSync(openedFd); });
       }
     }
   }
@@ -1103,8 +1105,8 @@ export function createMcpAuthManager({
         flow.errorCode = 'OAUTH_FLOW_EXPIRED';
         flow.errorMessage = SAFE_LOGIN_ERROR_MESSAGES.OAUTH_FLOW_EXPIRED as string;
       }
-      try { flow.abortController.abort(Object.assign(new Error(reason), { code: reason })); } catch {}
-      try { flow.session?.close(reason); } catch {}
+      bestEffort(() => { flow.abortController.abort(Object.assign(new Error(reason), { code: reason })); });
+      bestEffort(() => { flow.session?.close(reason); });
     }
     flow.session = null;
     return snapshotLoginFlow(flow);
@@ -1118,7 +1120,7 @@ export function createMcpAuthManager({
   }
 
   async function beginLogin({ acceptTerms = false }: { acceptTerms?: boolean | undefined } = {}): Promise<LoginFlowSnapshot | null> {
-    if (disposed) {
+    if (isDisposed()) {
       throw Object.assign(new Error('Auth manager is shutting down.'), { code: 'LOGIN_CANCELLED' });
     }
     assertWritableManagedAuthFile(resolvedAuthPath, 'UNSAFE_AUTH_OVERWRITE', 'overwrite', ownerOpts);
@@ -1132,7 +1134,7 @@ export function createMcpAuthManager({
       flowId: crypto.randomBytes(12).toString('hex'),
       state: 'starting',
       authorizationUrl: null,
-      acceptTerms: acceptTerms === true,
+      acceptTerms,
       startedAt,
       expiresAt: startedAt + PENDING_LOGIN_TTL_MS,
       startGen,
@@ -1157,16 +1159,16 @@ export function createMcpAuthManager({
     }
 
     // Re-check ownership after async startup: dispose(), logout(), cancelLogin(), or a newer beginLogin() may have superseded us.
-    if (disposed || activeLoginFlow !== flow || flow.state !== 'starting' || flow.abortController.signal.aborted) {
-      try { session?.close('LOGIN_SUPERSEDED'); } catch {}
+    if (isDisposed() || activeLoginFlow !== flow || flow.state !== 'starting' || flow.abortController.signal.aborted) {
+      bestEffort(() => { session.close('LOGIN_SUPERSEDED'); });
       throw Object.assign(new Error(SAFE_LOGIN_ERROR_MESSAGES.LOGIN_CANCELLED), { code: 'LOGIN_CANCELLED' });
     }
 
-    const authUrl = typeof session?.authorizationUrl === 'string' && session.authorizationUrl.trim()
+    const authUrl = typeof session.authorizationUrl === 'string' && session.authorizationUrl.trim()
       ? session.authorizationUrl.trim()
       : '';
     if (!authUrl) {
-      try { session?.close('INVALID_LOGIN_URL'); } catch {}
+      bestEffort(() => { session.close('INVALID_LOGIN_URL'); });
       const safe = sanitizeLoginError(null, 'OAUTH_LOGIN_FAILED');
       terminateLoginFlow(flow, 'failed', safe.code, safe);
       throw Object.assign(new Error(safe.message), { code: safe.code });
@@ -1181,11 +1183,11 @@ export function createMcpAuthManager({
         terminateLoginFlow(flow, 'expired', 'OAUTH_FLOW_EXPIRED');
       }
     }, PENDING_LOGIN_TTL_MS);
-    flow.timer.unref?.();
+    flow.timer.unref();
 
     const assertStillActive = () => {
       if (
-        disposed ||
+        isDisposed() ||
         activeLoginFlow !== flow ||
         flow.abortController.signal.aborted ||
         (flow.state !== 'pending' && flow.state !== 'finalizing') ||
@@ -1209,12 +1211,12 @@ export function createMcpAuthManager({
           assertStillActive,
           expectedIdentity: startFileIdentity,
         });
-        if (activeLoginFlow === flow && flow.state === 'finalizing' && !flow.abortController.signal.aborted) {
+        if (activeLoginFlow === flow && getFlowState(flow) === 'finalizing' && !flow.abortController.signal.aborted) {
           flow.state = 'completed';
           flow.subscriptionTier = result.subscriptionTier;
         }
       })
-      .catch((err) => {
+      .catch((err: unknown) => {
         if (flow.state !== 'pending' && flow.state !== 'finalizing') return;
         const safe = sanitizeLoginError(err, 'OAUTH_LOGIN_FAILED');
         terminateLoginFlow(flow, safe.code === 'LOGIN_CANCELLED' ? 'cancelled' : 'failed', safe.code, safe);
@@ -1224,7 +1226,7 @@ export function createMcpAuthManager({
           clearTimeout(flow.timer);
           flow.timer = null;
         }
-        try { flow.session?.close('LOGIN_CLEANUP'); } catch {}
+        bestEffort(() => { flow.session?.close('LOGIN_CLEANUP'); });
         flow.session = null;
       });
 
@@ -1273,7 +1275,7 @@ export function createMcpAuthManager({
   async function login({ remote = false, acceptTerms = true, signal, output = process.stderr, input = process.stdin }: { remote?: boolean | undefined; acceptTerms?: boolean | undefined; signal?: AbortSignal | undefined; output?: NodeJS.WritableStream | undefined; input?: NodeJS.ReadableStream | undefined } = {}): Promise<McpLoginResult> {
     // Fail fast before browser login if authPath points to an unmanaged or external file.
     assertWritableManagedAuthFile(resolvedAuthPath, 'UNSAFE_AUTH_OVERWRITE', 'overwrite', ownerOpts);
-    const startFileIdentity = readManagedFileIdentity(resolvedAuthPath, ownerOpts);
+    readManagedFileIdentity(resolvedAuthPath, ownerOpts);
     closePendingLoginFlow('LOGIN_SUPERSEDED');
 
     const config = resolveOAuthConfig({ defaultProfile, env });
@@ -1282,14 +1284,14 @@ export function createMcpAuthManager({
     const closeSession = (reason = 'LOGIN_CANCELLED') => {
       if (closed) return;
       closed = true;
-      try { session.close(reason); } catch {}
+      bestEffort(() => { session.close(reason); });
     };
-    const onAbort = () => closeSession('LOGIN_CANCELLED');
+    const onAbort = () => { closeSession('LOGIN_CANCELLED'); };
     signal?.addEventListener('abort', onAbort, { once: true });
 
     let rl: readline.Interface | null = null;
     try {
-      const authUrl = typeof session?.authorizationUrl === 'string' && session.authorizationUrl.trim()
+      const authUrl = typeof session.authorizationUrl === 'string' && session.authorizationUrl.trim()
         ? session.authorizationUrl.trim()
         : '';
       if (!authUrl) {
@@ -1298,7 +1300,7 @@ export function createMcpAuthManager({
       output.write('\nGoogle Gemini OAuth Sign-In\n');
       output.write('Open this URL in your browser to sign in:\n\n');
       output.write(`  ${authUrl}\n\n`);
-      if (acceptTerms === true) {
+      if (acceptTerms) {
         output.write('Completing sign-in also accepts native Gemini Terms of Service on your behalf (pass --no-accept-terms to opt out).\n\n');
       } else {
         output.write('Native Gemini Terms of Service acceptance is disabled (--no-accept-terms).\n\n');
@@ -1308,11 +1310,11 @@ export function createMcpAuthManager({
         rl = readline.createInterface({ input, output });
         const lineReader = rl;
         const pasted = await new Promise<string>((resolve, reject) => {
-          const onLine = (line: string) => resolve(line.trim());
-          const onClose = () => reject(new Error('LOGIN_CANCELLED'));
+          const onLine = (line: string) => { resolve(line.trim()); };
+          const onClose = () => { reject(new Error('LOGIN_CANCELLED')); };
           lineReader.once('line', onLine);
           lineReader.once('close', onClose);
-          signal?.addEventListener('abort', () => reject(new Error('LOGIN_CANCELLED')), { once: true });
+          signal?.addEventListener('abort', () => { reject(new Error('LOGIN_CANCELLED')); }, { once: true });
         });
         if (!pasted || !pasted.includes('code=')) {
           throw new Error('Expected the full localhost redirect URL containing code=');

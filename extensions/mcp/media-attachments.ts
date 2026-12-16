@@ -11,6 +11,7 @@ import {
   MAX_TOTAL_IMAGE_BYTES,
 } from '../../src/image-input.ts';
 import { MAX_MCP_TOOL_IMAGES } from '../../src/gateway/mcp-core.ts';
+import { bestEffort } from '../../src/best-effort.ts';
 
 // 输入：附件字节预算；输出：累计消费视图；预期：usedBytes 只增不减。
 export interface AttachmentByteBudget {
@@ -97,13 +98,13 @@ export function readLocalImageBounded(filePath: string, byteBudget: AttachmentBy
       });
     }
     if (stat.size <= 0 || stat.size > MAX_IMAGE_BYTES) {
-      throw Object.assign(new Error(`Image file size must be between 1 byte and ${MAX_IMAGE_BYTES} bytes`), {
+      throw Object.assign(new Error(`Image file size must be between 1 byte and ${String(MAX_IMAGE_BYTES)} bytes`), {
         code: 'IMAGE_TOO_LARGE',
       });
     }
     if (byteBudget && byteBudget.usedBytes + stat.size > byteBudget.maxTotalBytes) {
       throw Object.assign(
-        new Error(`Total attachments size exceeds maximum budget (${byteBudget.maxTotalBytes} bytes)`),
+        new Error(`Total attachments size exceeds maximum budget (${String(byteBudget.maxTotalBytes)} bytes)`),
         { code: 'IMAGES_TOO_LARGE', status: 413 },
       );
     }
@@ -111,18 +112,18 @@ export function readLocalImageBounded(filePath: string, byteBudget: AttachmentBy
     const chunks: Buffer[] = [];
     let total = 0;
     const buf = Buffer.allocUnsafe(64 * 1024);
-    while (true) {
+    for (;;) {
       const n = fs.readSync(fd, buf, 0, buf.length, null);
       if (n === 0) break;
       total += n;
       if (total > MAX_IMAGE_BYTES) {
-        throw Object.assign(new Error(`Image file exceeds maximum size (${MAX_IMAGE_BYTES} bytes)`), {
+        throw Object.assign(new Error(`Image file exceeds maximum size (${String(MAX_IMAGE_BYTES)} bytes)`), {
           code: 'IMAGE_TOO_LARGE',
         });
       }
       if (byteBudget && byteBudget.usedBytes + total > byteBudget.maxTotalBytes) {
         throw Object.assign(
-          new Error(`Total attachments size exceeds maximum budget (${byteBudget.maxTotalBytes} bytes)`),
+          new Error(`Total attachments size exceeds maximum budget (${String(byteBudget.maxTotalBytes)} bytes)`),
           { code: 'IMAGES_TOO_LARGE', status: 413 },
         );
       }
@@ -133,9 +134,7 @@ export function readLocalImageBounded(filePath: string, byteBudget: AttachmentBy
     }
     return Buffer.concat(chunks, total);
   } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {}
+    bestEffort(() => { fs.closeSync(fd); });
   }
 }
 
@@ -160,13 +159,13 @@ export async function readLocalImageBoundedAsync(filePath: string, byteBudget: A
       });
     }
     if (stat.size <= 0 || stat.size > MAX_IMAGE_BYTES) {
-      throw Object.assign(new Error(`Image file size must be between 1 byte and ${MAX_IMAGE_BYTES} bytes`), {
+      throw Object.assign(new Error(`Image file size must be between 1 byte and ${String(MAX_IMAGE_BYTES)} bytes`), {
         code: 'IMAGE_TOO_LARGE',
       });
     }
     if (byteBudget && byteBudget.usedBytes + stat.size > byteBudget.maxTotalBytes) {
       throw Object.assign(
-        new Error(`Total attachments size exceeds maximum budget (${byteBudget.maxTotalBytes} bytes)`),
+        new Error(`Total attachments size exceeds maximum budget (${String(byteBudget.maxTotalBytes)} bytes)`),
         { code: 'IMAGES_TOO_LARGE', status: 413 },
       );
     }
@@ -174,18 +173,18 @@ export async function readLocalImageBoundedAsync(filePath: string, byteBudget: A
     const chunks: Buffer[] = [];
     let total = 0;
     const buf = Buffer.allocUnsafe(64 * 1024);
-    while (true) {
+    for (;;) {
       const { bytesRead } = await handle.read(buf, 0, buf.length, null);
       if (bytesRead === 0) break;
       total += bytesRead;
       if (total > MAX_IMAGE_BYTES) {
-        throw Object.assign(new Error(`Image file exceeds maximum size (${MAX_IMAGE_BYTES} bytes)`), {
+        throw Object.assign(new Error(`Image file exceeds maximum size (${String(MAX_IMAGE_BYTES)} bytes)`), {
           code: 'IMAGE_TOO_LARGE',
         });
       }
       if (byteBudget && byteBudget.usedBytes + total > byteBudget.maxTotalBytes) {
         throw Object.assign(
-          new Error(`Total attachments size exceeds maximum budget (${byteBudget.maxTotalBytes} bytes)`),
+          new Error(`Total attachments size exceeds maximum budget (${String(byteBudget.maxTotalBytes)} bytes)`),
           { code: 'IMAGES_TOO_LARGE', status: 413 },
         );
       }
@@ -196,20 +195,22 @@ export async function readLocalImageBoundedAsync(filePath: string, byteBudget: A
     }
     return Buffer.concat(chunks, total);
   } finally {
-    try {
-      await handle.close();
-    } catch {}
+    await handle.close().catch(() => undefined);
   }
 }
 
 // 输入：未知 images 值；输出：条目数组或 null；预期：undefined 返回 null、超量抛错。
+function isUnknownArray(value: unknown): value is unknown[] {
+  return Array.isArray(value);
+}
+
 export function validateImageEntryList(images: unknown, { maxImages = MAX_MCP_TOOL_IMAGES }: { maxImages?: number | undefined } = {}): unknown[] | null {
   if (images === undefined) return null;
-  if (!Array.isArray(images)) {
+  if (!isUnknownArray(images)) {
     throw Object.assign(new Error('`images` must be an array'), { code: 'INVALID_ARGUMENTS' });
   }
   if (images.length > maxImages) {
-    throw Object.assign(new Error(`Too many images (max ${maxImages})`), { code: 'IMAGE_COUNT_EXCEEDED' });
+    throw Object.assign(new Error(`Too many images (max ${String(maxImages)})`), { code: 'IMAGE_COUNT_EXCEEDED' });
   }
   return images;
 }
@@ -231,7 +232,8 @@ export function parseImageEntry(item: unknown): MediaEntryKind {
       code: 'INVALID_ARGUMENTS',
     });
   }
-  return hasUrl ? { kind: 'url', value: (urlVal as string).trim() } : { kind: 'path', value: (pathVal as string).trim() };
+  if (hasUrl) return { kind: 'url', value: typeof urlVal === 'string' ? urlVal.trim() : '' };
+  return { kind: 'path', value: typeof pathVal === 'string' ? pathVal.trim() : '' };
 }
 
 // 输入：总额上限；输出：预算对象；预期：初始已用 0。
@@ -245,7 +247,7 @@ export function consumeAttachmentBytes(budget: AttachmentByteBudget | null | und
   budget.usedBytes += bytes;
   if (budget.usedBytes > budget.maxTotalBytes) {
     throw Object.assign(
-      new Error(`Total ${label} size exceeds maximum budget (${budget.maxTotalBytes} bytes)`),
+      new Error(`Total ${label} size exceeds maximum budget (${String(budget.maxTotalBytes)} bytes)`),
       { code: 'IMAGES_TOO_LARGE', status: 413 },
     );
   }
@@ -318,11 +320,11 @@ export async function loadLocalOrInlineImagePartsAsync(
 // 输入：未知 documents 值；输出：条目数组或 null；预期：undefined 返回 null、超量抛错。
 export function validateDocumentEntryList(documents: unknown, { maxDocuments = MAX_MCP_TOOL_IMAGES }: { maxDocuments?: number | undefined } = {}): unknown[] | null {
   if (documents === undefined) return null;
-  if (!Array.isArray(documents)) {
+  if (!isUnknownArray(documents)) {
     throw Object.assign(new Error('`documents` must be an array'), { code: 'INVALID_ARGUMENTS' });
   }
   if (documents.length > maxDocuments) {
-    throw Object.assign(new Error(`Too many documents (max ${maxDocuments})`), { code: 'IMAGE_COUNT_EXCEEDED' });
+    throw Object.assign(new Error(`Too many documents (max ${String(maxDocuments)})`), { code: 'IMAGE_COUNT_EXCEEDED' });
   }
   return documents;
 }
@@ -344,7 +346,8 @@ export function parseDocumentEntry(item: unknown): MediaEntryKind {
       code: 'INVALID_ARGUMENTS',
     });
   }
-  return hasUrl ? { kind: 'url', value: (urlVal as string).trim() } : { kind: 'path', value: (pathVal as string).trim() };
+  if (hasUrl) return { kind: 'url', value: typeof urlVal === 'string' ? urlVal.trim() : '' };
+  return { kind: 'path', value: typeof pathVal === 'string' ? pathVal.trim() : '' };
 }
 
 // 输入：文档条目与缓存/预算；输出：Chat 文件部件；预期：PDF 内联与本地路径统一处理。
@@ -481,7 +484,7 @@ export async function saveGeneratedMediaFile(
     await fs.promises.mkdir(defaultDir, { recursive: true, mode: createDefaultDirMode });
     const stamp = Date.now();
     const rand = crypto.randomBytes(4).toString('hex');
-    targetPath = path.join(defaultDir, `${filenamePrefix}-${stamp}-${rand}.${ext}`);
+    targetPath = path.join(defaultDir, `${filenamePrefix}-${String(stamp)}-${rand}.${ext}`);
   }
   let handle: fs.promises.FileHandle | undefined;
   try {
@@ -503,14 +506,13 @@ export async function saveGeneratedMediaFile(
         { code: 'OUTPUT_FILE_EXISTS', cause: err },
       );
     }
-    throw Object.assign(new Error(`Failed to save generated ${mediaLabel} to ${targetPath}: ${errView?.message || err}`), {
+    const message = typeof errView?.message === 'string' && errView.message ? errView.message : 'unknown error';
+    throw Object.assign(new Error(`Failed to save generated ${mediaLabel} to ${targetPath}: ${message}`), {
       code: saveErrorCode,
       cause: err,
     });
   } finally {
-    try {
-      await handle?.close();
-    } catch {}
+    if (handle) await handle.close().catch(() => undefined);
   }
 }
 

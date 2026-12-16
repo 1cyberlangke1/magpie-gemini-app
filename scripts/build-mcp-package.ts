@@ -39,6 +39,8 @@ export const ALLOWED_MCP_RUNTIME_FILES = Object.freeze([
   'native-wire/robin-current.ts',
   'native-wire/robin-video.ts',
   'src/native-provider.ts',
+  'src/best-effort.ts',
+  'src/text-guards.ts',
   'src/openai-contract.ts',
   'src/openai-usage.ts',
   'src/prompt-tool-schema.ts',

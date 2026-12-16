@@ -59,7 +59,11 @@ export async function runMcpCli(
   }: McpCliDeps = {},
 ): Promise<number> {
   const args = [...argv];
-  const command = args[0] && !args[0].startsWith('-') ? args.shift() : 'serve';
+  const firstArg = args[0];
+  let command = 'serve';
+  if (firstArg !== undefined && !firstArg.startsWith('-')) {
+    command = args.shift() ?? 'serve';
+  }
 
   if (args.includes('--help') || args.includes('-h') || command === 'help') {
     stdout.write(HELP_TEXT);
@@ -110,7 +114,7 @@ export async function runMcpCli(
   if (command === 'quota') {
     const handlers = toolHandlers ?? createMcpToolHandlers({ authManager: auth });
     const res = await handlers.callTool('gemini_quota', {});
-    const text = res.content?.map((c) => (c as { text?: unknown }).text).join('\n') || '';
+    const text = res.content.map((c) => (c as { text?: unknown }).text).join('\n') || '';
     if (res.isError) {
       stderr.write(`${text}\n`);
       return 1;
@@ -146,14 +150,14 @@ export async function runMcpCli(
     try {
       profile = normalizeSettingsProfile(rawProfile);
     } catch (err) {
-      stderr.write(`${(err as { message?: unknown } | null)?.message}\n`);
+      stderr.write(`${err instanceof Error ? err.message : 'Invalid settings profile'}\n`);
       return 2;
     }
-    let enableYoutubeEnv = false;
+    let enableYoutubeEnv: boolean;
     try {
       enableYoutubeEnv = parseMcpNativeYoutubeEnv(env.GEMINI_MCP_NATIVE_YOUTUBE);
     } catch (err) {
-      stderr.write(`${(err as { message?: unknown } | null)?.message}\n`);
+      stderr.write(`${err instanceof Error ? err.message : 'Invalid settings value'}\n`);
       return 2;
     }
     const enableYoutube = enableYoutubeFlag || enableYoutubeEnv;
@@ -167,7 +171,7 @@ export async function runMcpCli(
     });
     const server = createMcpServer({ toolHandlers: handlers });
     const runner = server.startStdio({ input: stdin, output: stdout });
-    const onSignal = () => runner.stop();
+    const onSignal = () => { runner.stop(); };
     process.once('SIGINT', onSignal);
     process.once('SIGTERM', onSignal);
     try {
@@ -198,7 +202,7 @@ if (isMainModule()) {
       process.exitCode = code;
     },
     (err: unknown) => {
-      process.stderr.write(`Error: ${(err as { message?: unknown } | null)?.message || String(err)}\n`);
+      process.stderr.write(`Error: ${err instanceof Error ? err.message : 'Unknown error'}\n`);
       process.exitCode = 1;
     },
   );

@@ -54,7 +54,7 @@ export function formatQuotaDisplay(
     const used = Math.round(pct);
     const remaining = Math.max(0, Math.min(100, 100 - used));
     const reset = row.providerTimestamp ? ` (resets: ${row.providerTimestamp})` : '';
-    return `• ${row.label || 'Usage'}: ${remaining}% remaining (${used}% used)${reset}`;
+    return `• ${row.label || 'Usage'}: ${String(remaining)}% remaining (${String(used)}% used)${reset}`;
   });
   const body = `Gemini Quota:\n${lines.join('\n')}`;
   return header ? `${header}\n${body}` : body;
@@ -86,15 +86,15 @@ export function toStructuredQuotaRows(usageInfo: DecodedUsageInfo | null | undef
 }> {
   if (!Array.isArray(usageInfo?.usageRows)) return [];
   return sortQuotaUsageRows(usageInfo.usageRows).slice(0, 32).map((row) => {
-    const pct: unknown = row?.providerPercent;
+    const pct: unknown = row.providerPercent;
     const hasPct = typeof pct === 'number' && Number.isFinite(pct);
     const usedPercent = hasPct ? Math.max(0, Math.min(100, Math.round(pct))) : null;
     const remainingPercent = usedPercent === null ? null : Math.max(0, Math.min(100, 100 - usedPercent));
     return {
-      label: typeof row?.label === 'string' && row.label ? row.label : 'Usage window',
+      label: typeof row.label === 'string' && row.label ? row.label : 'Usage window',
       remainingPercent,
       usedPercent,
-      resetText: typeof row?.providerTimestamp === 'string' && row.providerTimestamp ? row.providerTimestamp : null,
+      resetText: typeof row.providerTimestamp === 'string' && row.providerTimestamp ? row.providerTimestamp : null,
       valueText: remainingPercent === null ? 'N/A' : null,
     };
   });

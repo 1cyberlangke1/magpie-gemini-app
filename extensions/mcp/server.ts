@@ -6,6 +6,7 @@ import {
   jsonRpcError,
 } from '../../src/gateway/mcp-core.ts';
 import type { McpToolDefinition } from './tool-definitions.ts';
+import { bestEffort } from '../../src/best-effort.ts';
 
 export const SUPPORTED_PROTOCOL_VERSIONS = SUPPORTED_MCP_PROTOCOL_VERSIONS;
 export const DEFAULT_PROTOCOL_VERSION = DEFAULT_MCP_PROTOCOL_VERSION;
@@ -85,7 +86,7 @@ export function createMcpServer({
     let closed = false;
     let activeToolCalls = 0;
     let pendingTasks = 0;
-    let endWaiters: Array<(value: void) => void> = [];
+    let endWaiters: Array<() => void> = [];
     let unsubscribeToolsChanged: (() => void) | null | undefined = null;
 
     const writeResponse = (payload: unknown): void => {
@@ -97,7 +98,7 @@ export function createMcpServer({
       }
     };
 
-    if (typeof toolHandlers?.onToolsChanged === 'function') {
+    if (typeof toolHandlers.onToolsChanged === 'function') {
       unsubscribeToolsChanged = toolHandlers.onToolsChanged(() => {
         writeResponse({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
       });
@@ -107,7 +108,7 @@ export function createMcpServer({
       if (closed && pendingTasks === 0 && endWaiters.length) {
         const list = endWaiters;
         endWaiters = [];
-        for (const resolve of list) resolve(undefined);
+        for (const resolve of list) resolve();
       }
     };
 
@@ -129,7 +130,7 @@ export function createMcpServer({
             jsonRpcError(
               parsedRecord?.id as string | number | null,
               -32001,
-              `Too many concurrent tool calls (max ${maxConcurrent})`,
+              `Too many concurrent tool calls (max ${String(maxConcurrent)})`,
             ),
           );
         }
@@ -207,10 +208,10 @@ export function createMcpServer({
         dispatchLine(tail);
       }
       closed = true;
-      try { unsubscribeToolsChanged?.(); } catch {}
+      bestEffort(() => { unsubscribeToolsChanged?.(); });
       unsubscribeToolsChanged = null;
       cancelAll();
-      toolHandlers?.dispose?.();
+      toolHandlers.dispose?.();
       maybeResolveDone();
     };
 
@@ -220,18 +221,18 @@ export function createMcpServer({
 
     return {
       done: new Promise<void>((resolve) => {
-        if (closed && pendingTasks === 0) resolve(undefined);
-        else endWaiters.push(resolve);
+        if (closed && pendingTasks === 0) resolve();
+        else endWaiters.push(() => { resolve(); });
       }),
       stop() {
         closed = true;
-        try { unsubscribeToolsChanged?.(); } catch {}
+        bestEffort(() => { unsubscribeToolsChanged?.(); });
         unsubscribeToolsChanged = null;
         input.off('data', onData);
         input.off('end', onEnd);
         input.off('close', onEnd);
         cancelAll();
-        toolHandlers?.dispose?.();
+        toolHandlers.dispose?.();
         maybeResolveDone();
       },
     };

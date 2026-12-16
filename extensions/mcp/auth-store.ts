@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { bestEffort } from '../../src/best-effort.ts';
+import { hasControlChars } from '../../src/text-guards.ts';
 
 // 输入：已存储凭据；输出：manager 与工具层消费视图；预期：terms 收据字段仅在有效时出现。
 export interface StoredCredential {
@@ -93,19 +95,23 @@ function assertNotSymlink(targetPath: string): fs.Stats | undefined {
 }
 
 export const MCP_AUTH_OWNER = 'mcp-gemini-app';
-const EMAIL_RE = /^[^\s@\x00-\x1f\x7f]+@[^\s@\x00-\x1f\x7f]+\.[^\s@\x00-\x1f\x7f]+$/;
+const EMAIL_DOMAIN_RE = /^[^\s@]+\.[^\s@]+$/;
 
 // 输入：任意值；输出：规范化邮箱或 null；预期：格式非法时返回 null。
 export function normalizeAccountEmail(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 254 || !EMAIL_RE.test(trimmed)) return null;
+  if (!trimmed || trimmed.length > 254 || hasControlChars(trimmed)) return null;
+  const at = trimmed.indexOf('@');
+  if (at <= 0 || trimmed.indexOf('@', at + 1) !== -1) return null;
+  if (!EMAIL_DOMAIN_RE.test(trimmed.slice(at + 1))) return null;
+  if (/\s/.test(trimmed)) return null;
   return trimmed;
 }
 
 // 输入：任意凭据条目；输出：规范化 terms 收据；预期：非法时间/版本被丢弃。
 export function normalizeTermsReceipt(entry: Record<string, unknown> | null | undefined): TermsReceipt {
-  const rawAt = typeof entry?.termsAcceptedAt === 'string' ? (entry.termsAcceptedAt as string).trim() : '';
+  const rawAt = typeof entry?.termsAcceptedAt === 'string' ? entry.termsAcceptedAt.trim() : '';
   const acceptedAt = rawAt && Number.isFinite(Date.parse(rawAt)) ? rawAt : null;
   const rawVer: unknown = entry?.termsVersion;
   const version = Number.isSafeInteger(rawVer) && (rawVer as number) > 0 && (rawVer as number) <= 0x7fffffff ? (rawVer as number) : null;
@@ -182,8 +188,8 @@ export function tryReclaimDeadLock(lockPath: string): boolean {
   // Serialize stale-lock reclamation via an exclusive .reclaim mutex so two processes
   // detecting the same dead lock can never race to unlink a newly acquired lock.
   const reclaimPath = `${lockPath}.reclaim`;
-  let reclaimFd: number | null = null;
-  let reclaimStat: fs.Stats | null = null;
+  let reclaimFd: number;
+  let reclaimStat: fs.Stats;
   try {
     reclaimFd = fs.openSync(reclaimPath, 'wx', 0o600);
     reclaimStat = fs.fstatSync(reclaimFd);
@@ -206,9 +212,7 @@ export function tryReclaimDeadLock(lockPath: string): boolean {
     return false;
   } finally {
     unlinkIfSameInode(reclaimPath, reclaimStat);
-    if (reclaimFd !== null) {
-      try { fs.closeSync(reclaimFd); } catch {}
-    }
+    bestEffort(() => { fs.closeSync(reclaimFd); });
   }
 }
 
@@ -219,10 +223,10 @@ export function withAuthFileLock<T>(authPath: string, fn: () => T, { createParen
   if (!existingDir) {
     if (!createParentDir) return fn();
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try { fs.chmodSync(dir, 0o700); } catch {}
+    bestEffort(() => { fs.chmodSync(dir, 0o700); });
   }
   const lockPath = `${authPath}.lock`;
-  const token = `${process.pid}:${crypto.randomBytes(12).toString('hex')}`;
+  const token = `${String(process.pid)}:${crypto.randomBytes(12).toString('hex')}`;
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   let lockFd: number | null = null;
   let lockStat: fs.Stats | null = null;
@@ -233,7 +237,8 @@ export function withAuthFileLock<T>(authPath: string, fn: () => T, { createParen
       lockStat = fs.fstatSync(lockFd);
     } catch (err) {
       if (lockFd !== null) {
-        try { fs.closeSync(lockFd); } catch {}
+        const openedFd = lockFd;
+        bestEffort(() => { fs.closeSync(openedFd); });
         lockFd = null;
       }
       if ((err as { code?: unknown } | null)?.code !== 'EEXIST') throw err;
@@ -259,9 +264,7 @@ export function withAuthFileLock<T>(authPath: string, fn: () => T, { createParen
     return fn();
   } finally {
     unlinkIfSameInode(lockPath, lockStat);
-    if (lockFd !== null) {
-      try { fs.closeSync(lockFd); } catch {}
-    }
+    bestEffort(() => { fs.closeSync(lockFd); });
   }
 }
 
@@ -279,7 +282,7 @@ export function assertWritableManagedAuthFile(
       code: 'UNSAFE_AUTH_PATH',
     });
   }
-  let existingRaw: unknown = null;
+  let existingRaw: unknown;
   try {
     existingRaw = JSON.parse(fs.readFileSync(authPath, 'utf8'));
   } catch {
@@ -437,7 +440,7 @@ export function writeStoredCredentialUnlocked(
       // Ignore chmod failures on filesystems that do not support POSIX modes.
     }
   }
-  const tempPath = `${authPath}.tmp-${process.pid}-${Date.now()}`;
+  const tempPath = `${authPath}.tmp-${String(process.pid)}-${String(Date.now())}`;
   fs.writeFileSync(tempPath, formatManagedAuthPayload(credential, expectedOwner), { mode: 0o600 });
   try {
     fs.chmodSync(tempPath, 0o600);
@@ -513,7 +516,7 @@ export function updatePinnedCredentialInPlace<T extends CredentialToWrite>(
     if (n === 0) break;
     offset += n;
   }
-  let raw: RawCredentialRecord | null = null;
+  let raw: RawCredentialRecord | null;
   try {
     raw = JSON.parse(readBuf.subarray(0, offset).toString('utf8')) as RawCredentialRecord;
   } catch {
@@ -534,7 +537,7 @@ export function updatePinnedCredentialInPlace<T extends CredentialToWrite>(
   const outBuf = Buffer.from(formatManagedAuthPayload(next, expectedOwner), 'utf8');
   fs.writeSync(pinnedFd, outBuf, 0, outBuf.length, 0);
   fs.ftruncateSync(pinnedFd, outBuf.length);
-  try { fs.fsyncSync(pinnedFd); } catch {}
+  bestEffort(() => { fs.fsyncSync(pinnedFd); });
   return next;
 }
 
@@ -548,9 +551,9 @@ export function writeStoredCredential(
     expectedIdentity?: ManagedFileIdentity | null | undefined;
   } = {},
 ): void {
-  return withAuthFileLock(
+  withAuthFileLock(
     authPath,
-    () => writeStoredCredentialUnlocked(authPath, credential, { expectedOwner, authPathEnv, expectedIdentity }),
+    () => { writeStoredCredentialUnlocked(authPath, credential, { expectedOwner, authPathEnv, expectedIdentity }); },
     { createParentDir: true },
   );
 }

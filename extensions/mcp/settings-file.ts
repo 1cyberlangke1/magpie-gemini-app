@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { bestEffort } from '../../src/best-effort.ts';
 
 // 输入：设置文件 JSON 视图；输出：settings.ts 持久层消费类型；预期：version 为 1 且 profiles 为普通对象。
 // 输入：设置文件 JSON；输出：已验证的顶层视图；预期：version 为 1 且 profiles 为普通对象。
@@ -26,12 +27,9 @@ const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 // 输入：任意值；输出：是否为普通对象；预期：数组与类实例返回 false。
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(
-    value &&
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    [Object.prototype, null].includes(Object.getPrototypeOf(value)),
-  );
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Reflect.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 // 输入：毫秒数；输出：无；预期：同步睡眠供锁重试使用。
@@ -71,7 +69,9 @@ function tryClearStaleLock(lockPath: string): boolean {
         fs.unlinkSync(lockPath);
         return true;
       }
-    } catch {}
+    } catch {
+      return false;
+    }
   }
   return false;
 }
@@ -90,15 +90,16 @@ export function withSettingsLock<T>(filePath: string, fn: () => T): T {
     try {
       const fd = fs.openSync(lockPath, flags, 0o600);
       try {
-        fs.writeFileSync(fd, `${process.pid}:${Date.now()}\n`, 'utf8');
+        fs.writeFileSync(fd, `${String(process.pid)}:${String(Date.now())}\n`, 'utf8');
       } finally {
-        try { fs.closeSync(fd); } catch {}
+        bestEffort(() => { fs.closeSync(fd); });
       }
       acquired = true;
     } catch (err) {
       const errView = err as { code?: unknown; message?: unknown } | null;
       if (errView?.code !== 'EEXIST') {
-        throw Object.assign(new Error(`Failed to acquire settings lock: ${errView?.message || err}`), {
+        const message = typeof errView?.message === 'string' && errView.message ? errView.message : 'unknown error';
+        throw Object.assign(new Error(`Failed to acquire settings lock: ${message}`), {
           code: 'SETTINGS_WRITE_FAILED',
           cause: err,
         });
@@ -118,7 +119,7 @@ export function withSettingsLock<T>(filePath: string, fn: () => T): T {
   try {
     return fn();
   } finally {
-    try { fs.unlinkSync(lockPath); } catch {}
+    bestEffort(() => { fs.unlinkSync(lockPath); });
   }
 }
 
@@ -220,7 +221,7 @@ export function readSettingsFileBounded(filePath: string): SettingsReadResult {
         corrupt: true,
         rawText: raw,
         version: parsed.version,
-        error: `Unsupported settings version (${parsed.version})`,
+        error: `Unsupported settings version (${String(parsed.version)})`,
       };
     }
     if (parsed.version !== 1 || !isPlainObject(parsed.profiles)) {
@@ -244,9 +245,9 @@ export function readSettingsFileBounded(filePath: string): SettingsReadResult {
       error: errMessage(err, 'Unable to read settings file'),
     };
   } finally {
-    try {
+    bestEffort(() => {
       fs.closeSync(fd);
-    } catch {}
+    });
   }
 }
 
@@ -260,7 +261,7 @@ function writeFileAtomic(filePath: string, content: string): void {
       code: 'SETTINGS_WRITE_FAILED',
     });
   }
-  const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+  const tmpPath = path.join(dir, `.${path.basename(filePath)}.${String(process.pid)}.${crypto.randomBytes(4).toString('hex')}.tmp`);
   const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
   let fd: number | undefined;
   try {
@@ -270,15 +271,17 @@ function writeFileAtomic(filePath: string, content: string): void {
     fs.closeSync(fd);
     fd = undefined;
     fs.renameSync(tmpPath, filePath);
-    try {
+    bestEffort(() => {
       fs.chmodSync(filePath, 0o600);
-    } catch {}
+    });
   } catch (err) {
     if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch {}
+      const openedFd = fd;
+      bestEffort(() => { fs.closeSync(openedFd); });
     }
-    try { fs.unlinkSync(tmpPath); } catch {}
-    throw Object.assign(new Error(`Failed to save settings: ${(err as { message?: unknown } | null)?.message || err}`), {
+    bestEffort(() => { fs.unlinkSync(tmpPath); });
+    const message = err instanceof Error ? err.message : 'unknown error';
+    throw Object.assign(new Error(`Failed to save settings: ${message}`), {
       code: 'SETTINGS_WRITE_FAILED',
       cause: err,
     });
@@ -292,7 +295,7 @@ export function writeSettingsFileAtomic(filePath: string, payload: unknown): voi
 
 // 输入：原路径与原始文本；输出：备份路径；预期：备份内容与原文一致（非字符串按空处理）。
 export function backupCorruptSettingsFile(filePath: string, rawText: unknown): string {
-  const stamp = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const stamp = `${String(Date.now())}-${crypto.randomBytes(3).toString('hex')}`;
   const backupPath = `${filePath}.corrupt.${stamp}.bak`;
   writeFileAtomic(backupPath, typeof rawText === 'string' ? rawText : '');
   return backupPath;

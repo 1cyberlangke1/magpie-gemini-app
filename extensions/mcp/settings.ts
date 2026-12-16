@@ -145,7 +145,7 @@ export function resolveSettingsFilePath({
 export function defaultFeatures({ youtubeDefault = false }: { youtubeDefault?: boolean | undefined } = {}): FeatureState {
   const out = {} as FeatureState;
   for (const def of FEATURE_DEFINITIONS) {
-    out[def.id] = def.id === 'youtube' ? Boolean(youtubeDefault) : def.defaultEnabled;
+    out[def.id] = def.id === 'youtube' ? youtubeDefault : def.defaultEnabled;
   }
   return out;
 }
@@ -174,7 +174,7 @@ function deriveStateFromFileResult(res: SettingsReadResult, normalizedProfile: s
   }
   if (res.kind !== 'ok') {
     const errorMessage = res.kind === 'unsupported_version'
-      ? `Settings file uses unsupported version (${res.version}); optional features are paused. Upgrade mcp-gemini-app or inspect settings.json.`
+      ? `Settings file uses unsupported version (${String(res.version)}); optional features are paused. Upgrade mcp-gemini-app or inspect settings.json.`
       : res.kind === 'corrupt_json'
         ? 'Settings file is unreadable or corrupt; optional features are paused until you reset settings.'
         : `Settings file could not be read (${res.error || res.kind}); optional features are paused.`;
@@ -289,7 +289,7 @@ export interface McpFeatureSettingsStore {
   profile: string;
   filePath: string | null;
   readState: () => SettingsState;
-  isToolEnabled: (toolName: string, stateSnapshot?: SettingsState | null | undefined) => boolean;
+  isToolEnabled: (toolName: string, stateSnapshot?: SettingsState | null) => boolean;
   setFeature: (featureId: unknown, enabled: unknown) => SettingsState;
   setDefaultModel: (modelId: unknown) => SettingsState;
   resetFeatures: () => SettingsState;
@@ -339,7 +339,7 @@ export function createMcpFeatureSettingsStore({
     const def = FEATURE_BY_TOOL[toolName];
     if (!def) return true;
     const state = stateSnapshot ?? readState();
-    return Boolean(state.features[def.id]);
+    return state.features[def.id];
   }
 
   function assertWritableState(prev: SettingsState): void {
@@ -356,7 +356,10 @@ export function createMcpFeatureSettingsStore({
   }
 
   function setFeature(featureId: unknown, enabled: unknown): SettingsState {
-    if (typeof featureId !== 'string' || !Object.hasOwn(FEATURE_BY_ID, featureId)) {
+    if (typeof featureId !== 'string') {
+      throw Object.assign(new Error('Unknown feature: non-string'), { code: 'INVALID_FEATURE' });
+    }
+    if (!Object.hasOwn(FEATURE_BY_ID, featureId)) {
       throw Object.assign(new Error(`Unknown feature: ${featureId}`), { code: 'INVALID_FEATURE' });
     }
     if (typeof enabled !== 'boolean') {
@@ -373,7 +376,7 @@ export function createMcpFeatureSettingsStore({
       const currentFile = readSettingsFileBounded(filePath as string);
       const prev = deriveStateFromFileResult(currentFile, normalizedProfile, youtubeDefault);
       assertWritableState(prev);
-      const existingProfiles = currentFile.kind === 'ok' && isPlainObject(currentFile.data?.profiles)
+      const existingProfiles = currentFile.kind === 'ok' && isPlainObject(currentFile.data.profiles)
         ? { ...currentFile.data.profiles }
         : {};
       // Persist only explicit overrides so transient CLI/env defaults (e.g. --enable-youtube)
@@ -408,7 +411,7 @@ export function createMcpFeatureSettingsStore({
       const currentFile = readSettingsFileBounded(filePath as string);
       const prev = deriveStateFromFileResult(currentFile, normalizedProfile, youtubeDefault);
       assertWritableState(prev);
-      const existingProfiles = currentFile.kind === 'ok' && isPlainObject(currentFile.data?.profiles)
+      const existingProfiles = currentFile.kind === 'ok' && isPlainObject(currentFile.data.profiles)
         ? { ...currentFile.data.profiles }
         : {};
       existingProfiles[normalizedProfile] = buildProfileRecord(prev.overrides, normalizedModel);
@@ -445,7 +448,7 @@ export function createMcpFeatureSettingsStore({
       // Fail closed on unsupported versions, non-regular files (symlinks/FIFOs), oversized files, or I/O errors.
       if (currentFile.kind === 'unsupported_version') {
         throw Object.assign(
-          new Error(`Refusing to reset settings file with unsupported version (${currentFile.version}).`),
+          new Error(`Refusing to reset settings file with unsupported version (${String(currentFile.version)}).`),
           { code: 'SETTINGS_UNSUPPORTED_VERSION' },
         );
       }
@@ -458,7 +461,7 @@ export function createMcpFeatureSettingsStore({
 
       let backupPath: string | null = null;
       let existingProfiles: Record<string, unknown> = {};
-      if (currentFile.kind === 'ok' && isPlainObject(currentFile.data?.profiles)) {
+      if (currentFile.kind === 'ok' && isPlainObject(currentFile.data.profiles)) {
         existingProfiles = { ...currentFile.data.profiles };
       } else if (currentFile.kind === 'corrupt_json') {
         // Preserve a 0600 backup before replacing an unreadable global settings file.
@@ -495,7 +498,7 @@ export function createMcpFeatureSettingsStore({
         toolName: def.toolName,
         label: def.label,
         description: def.description,
-        enabled: Boolean(state.features[def.id]),
+        enabled: state.features[def.id],
       })),
     };
   }
