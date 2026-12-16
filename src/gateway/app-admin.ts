@@ -84,7 +84,7 @@ export async function handleAdminRoute(
     admission, gatewayProvider, auditEvent, overview, effectiveSettings,
     execute, controllers, runtime, bodyBudget, adminAllowedOrigins, isAdminHost,
   } = ctx;
-  const isDisconnected = (): boolean => isDisconnected();
+  const isDisconnected = (): boolean => req.readableAborted || res.destroyed;
 
       if (p.startsWith("/admin/api/")) {
         if (req.method === "POST" && p === "/admin/api/login") {

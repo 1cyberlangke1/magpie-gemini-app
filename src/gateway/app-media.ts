@@ -162,7 +162,7 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
     };
     req.once("aborted", disconnect);
     res.once("close", disconnect);
-    if (req.destroyed || res.destroyed) disconnect();
+    if (req.readableAborted || res.destroyed) disconnect();
 
     const id = "req_" + crypto.randomUUID().replace(/-/g, "");
     const at = Date.now();

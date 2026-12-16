@@ -79,7 +79,7 @@ export async function handleMcpRoute(
     executeImageGeneration, executeMusicGeneration, executeVideoGeneration,
     runtime, bodyBudget, adminAllowedOrigins, version,
   } = ctx;
-  const isHttpDisconnected = (): boolean => req.destroyed || res.destroyed;
+  const isHttpDisconnected = (): boolean => req.readableAborted || res.destroyed;
   const formatReason = (value: unknown): string => typeof value === 'string' ? value : value === null || value === undefined || value === '' ? '' : 'unknown';
 
         // DNS-rebinding defense per MCP Streamable HTTP spec: allow absent Origin

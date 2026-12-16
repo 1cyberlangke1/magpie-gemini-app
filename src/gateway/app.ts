@@ -88,6 +88,7 @@ function containsRemoteImageUrl(messages: Array<{ content?: unknown }>): boolean
 interface GatewayRequestView {
   headers: Record<string, unknown>;
   destroyed?: boolean | undefined;
+  readableAborted?: boolean | undefined;
   once(event: string, listener: () => void): unknown;
   off(event: string, listener: () => void): unknown;
 }
@@ -553,7 +554,7 @@ export function createGateway({
       grant = null;
       g.release();
     };
-    if (req.destroyed || res.destroyed) {
+    if (req.readableAborted || res.destroyed) {
       releaseGrant();
       return;
     }
@@ -649,7 +650,7 @@ export function createGateway({
     const disconnect = () => {
       if (!res.writableEnded) controller.abort(fault('CLIENT_DISCONNECTED', 499));
     };
-    const isDisconnected = (): boolean => req.destroyed || res.destroyed;
+    const isDisconnected = (): boolean => req.readableAborted || res.destroyed;
     const isResponseClosed = (): boolean => res.destroyed || res.writableEnded;
     req.once("aborted", disconnect);
     res.once("close", disconnect);
@@ -1123,7 +1124,7 @@ export function createGateway({
         ) {
           const settings = store.settings();
           const body = await readJson(req, settings.maxBodyBytes, { budget: bodyBudget });
-          if (req.destroyed || res.destroyed) return;
+          if (req.readableAborted || res.destroyed) return;
           assertPromptByteLimit(body);
           const route = p.endsWith('responses') ? 'responses' : 'chat';
           const bodyScope = allowAutomaticRecovery ? resumption.scopeBody(body) : null;
@@ -1249,7 +1250,7 @@ export function createGateway({
         if (req.method === "POST" && p === "/v1/images/generations") {
           const settings = store.settings();
           const body = await readJson(req, settings.maxBodyBytes, { budget: bodyBudget });
-          if (req.destroyed || res.destroyed) return;
+          if (req.readableAborted || res.destroyed) return;
           assertPromptByteLimit(body);
           const maxPromptBytes = settings.maxPromptBytes > 0
             ? Math.min(settings.maxPromptBytes, MAX_IMAGE_GEN_PROMPT_BYTES)
@@ -1274,7 +1275,7 @@ export function createGateway({
         if (req.method === "POST" && p === "/v1/music/generations") {
           const settings = store.settings();
           const body = await readJson(req, settings.maxBodyBytes, { budget: bodyBudget });
-          if (req.destroyed || res.destroyed) return;
+          if (req.readableAborted || res.destroyed) return;
           assertPromptByteLimit(body);
           const maxPromptBytes = settings.maxPromptBytes > 0
             ? Math.min(settings.maxPromptBytes, MAX_MUSIC_GEN_PROMPT_BYTES)
@@ -1306,7 +1307,7 @@ export function createGateway({
         if (req.method === "POST" && p === "/v1/videos/generations") {
           const settings = store.settings();
           const body = await readJson(req, settings.maxBodyBytes, { budget: bodyBudget });
-          if (req.destroyed || res.destroyed) return;
+          if (req.readableAborted || res.destroyed) return;
           assertPromptByteLimit(body);
           const maxPromptBytes = settings.maxPromptBytes > 0
             ? Math.min(settings.maxPromptBytes, MAX_VIDEO_GEN_PROMPT_BYTES)
