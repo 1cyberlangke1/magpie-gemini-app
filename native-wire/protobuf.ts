@@ -115,31 +115,32 @@ export function singular(input: Buffer, number: number, { required = false }: { 
   const found = parse(input).filter(f => f.number === number);
   // Protobuf singular messages may merge duplicates. Reject rather than silently
   // choose a fragment or accidentally alter merge/oneof semantics.
-  if (found.length > 1) throw new Error(`Ambiguous duplicate singular field ${number}`);
+  if (found.length > 1) throw new Error(`Ambiguous duplicate singular field ${String(number)}`);
   if (!found.length) {
-    if (required) throw new Error(`Missing required existing field ${number}`);
+    if (required) throw new Error(`Missing required existing field ${String(number)}`);
     return undefined;
   }
   const first = found[0];
   if (first === undefined) return undefined;
-  if (first.wire !== 2) throw new Error(`Field ${number} must be length-delimited`);
+  if (first.wire !== 2) throw new Error(`Field ${String(number)} must be length-delimited`);
   return first.payload;
 }
 
 export function replaceFields(input: Buffer, number: number, values: readonly Buffer[]): Buffer {
   if (!Array.isArray(values)) throw new TypeError('Expected replacement array');
+  const replacementValues: readonly Buffer[] = values;
   let replacementSize = 0;
-  for (const value of values) {
+  for (const value of replacementValues) {
     bytes(value);
     replacementSize += value.length + varint(value.length).length + varint(BigInt(number) * 8n + 2n).length;
     if (replacementSize > MAX_MESSAGE_BYTES) throw new RangeError('Replacements exceed 16 MiB');
   }
-  const replacements = values.map(v => lengthDelimited(number, v));
+  const replacements = replacementValues.map(v => lengthDelimited(number, v));
   const fields = parse(input), out: Buffer[] = [];
   let inserted = false;
   for (const field of fields) {
     if (field.number === number) {
-      if (field.wire !== 2) throw new Error(`Field ${number} has wrong wire type`);
+      if (field.wire !== 2) throw new Error(`Field ${String(number)} has wrong wire type`);
       if (!inserted) out.push(...replacements);
       inserted = true;
     } else out.push(field.raw);

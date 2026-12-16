@@ -3,6 +3,7 @@
  */
 import { lengthDelimited as message, varintField, varint, parse, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
 import { TextDecoder } from 'node:util';
+import { hasControlChars } from '../src/text-guards.ts';
 
 export const NATIVE_VERSION = '1.135.1.1291';
 export const GATEWAY_USER_AGENT = 'node';
@@ -34,11 +35,11 @@ function text(value: unknown): Buffer {
 const string = (field: number, value: unknown): Buffer => message(field, text(value));
 function scalar(fields: readonly ProtoField[], number: number): number | bigint | null {
   const found = fields.filter(field => field.number === number);
-  if (found.length > 1) throw new Error(`Duplicate scalar ${number}`);
+  if (found.length > 1) throw new Error(`Duplicate scalar ${String(number)}`);
   if (!found.length) return null;
   const first = found[0];
   if (first === undefined) return null;
-  if (first.wire !== 0) throw new Error(`Invalid scalar wire type ${number}`);
+  if (first.wire !== 0) throw new Error(`Invalid scalar wire type ${String(number)}`);
   let value = 0n, shift = 0n;
   for (const byte of first.payload) {
     value |= BigInt(byte & 127) << shift;
@@ -49,9 +50,9 @@ function scalar(fields: readonly ProtoField[], number: number): number | bigint 
 }
 function field(fields: readonly ProtoField[], number: number): Buffer | undefined {
   const found = fields.filter(value => value.number === number);
-  if (found.length > 1) throw new Error(`Duplicate message ${number}`);
+  if (found.length > 1) throw new Error(`Duplicate message ${String(number)}`);
   const first = found[0];
-  if (first && first.wire !== 2) throw new Error(`Invalid message wire type ${number}`);
+  if (first && first.wire !== 2) throw new Error(`Invalid message wire type ${String(number)}`);
   return first?.payload;
 }
 const stringValue = (fields: readonly ProtoField[], number: number): string | null => {
@@ -166,11 +167,11 @@ function imageAttachments(images: readonly unknown[]): Buffer[] {
     const extension = typeof mimeType === 'string' && Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType) ? NATIVE_ATTACHMENT_EXTENSIONS[mimeType] : null;
     const kind = attachmentKindForMime(mimeType);
     const id = record.blobId;
-    if (!extension || !kind || Object.hasOwn(record, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s|[\x00-\x1f\x7f]/u.test(id) || !isWellFormedString(id)) throw new TypeError('Invalid native image');
+    if (!extension || !kind || Object.hasOwn(record, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s/.test(id) || hasControlChars(id) || !isWellFormedString(id)) throw new TypeError('Invalid native image');
     // Verified UserQueryAttachment.Blob.FileType: FILE_TYPE_PDF = 11, FILE_TYPE_IMAGE = 1.
     const fileType = mimeType === 'application/pdf' ? 11 : 1;
     const blob = Buffer.concat([string(1, id), varintField(2, fileType), string(3, mimeType), varintField(4, 1)]);
-    return message(3, Buffer.concat([message(1, blob), string(2, `${kind}-${index + 1}.${extension}`)]));
+    return message(3, Buffer.concat([message(1, blob), string(2, `${kind}-${String(index + 1)}.${extension}`)]));
   });
 }
 

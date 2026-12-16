@@ -5,6 +5,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { fetchWithProxy } from '../src/gateway/outbound-proxy.ts';
+import { bestEffort } from '../src/best-effort.ts';
 
 const AUTH = 'https://accounts.google.com/o/oauth2/auth';
 const TOKEN = 'https://oauth2.googleapis.com/token';
@@ -71,14 +72,14 @@ async function tokenRequest(body: URLSearchParams, config: LoopbackLoginConfig, 
   const boundedSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
   const response = await fetchImpl(config.nativeLoopback ? NATIVE_TOKEN : TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body, redirect: 'error', signal: boundedSignal });
   let data: unknown;
-  try { data = await response.json(); } catch { throw new Error(`OAuth token response invalid (HTTP ${response.status})`); }
+  try { data = await response.json(); } catch { throw new Error(`OAuth token response invalid (HTTP ${String(response.status)})`); }
   const dataRecord: Readonly<Record<string, unknown>> = typeof data === 'object' && data !== null ? data as Readonly<Record<string, unknown>> : {};
   const accessToken: unknown = dataRecord.access_token;
   if (!response.ok || typeof accessToken !== 'string') {
     // Never echo token endpoint bodies: they can contain credentials or account data.
     const allowed = new Set(['invalid_grant','invalid_client','unauthorized_client','invalid_scope','access_denied']);
     const errorCode: unknown = dataRecord.error;
-    throw codedError(`OAuth exchange rejected (HTTP ${response.status})`, typeof errorCode === 'string' && allowed.has(errorCode) ? errorCode : 'OAUTH_REJECTED');
+    throw codedError(`OAuth exchange rejected (HTTP ${String(response.status)})`, typeof errorCode === 'string' && allowed.has(errorCode) ? errorCode : 'OAUTH_REJECTED');
   }
   return { accessToken, refreshToken: typeof dataRecord.refresh_token === 'string' ? dataRecord.refresh_token : null,
     expiresInSeconds: Number.isFinite(Number(dataRecord.expires_in)) ? Number(dataRecord.expires_in) : null,
@@ -95,13 +96,12 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
   const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
   const callbackPath = config.nativeLoopback ? '/' : '/oauth/callback';
   let used = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   let resolveDone!: (tokens: OAuthTokens) => void;
   let rejectDone!: (error: unknown) => void;
   const done = new Promise<OAuthTokens>((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
   // Avoid unhandled-rejection warnings if the user closes before awaiting done.
   done.catch(() => {});
-  const server = http.createServer(async (req, res) => {
+  const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     let consumed = false;
     try {
       res.setHeader('Cache-Control', 'no-store'); res.setHeader('Referrer-Policy', 'no-referrer');
@@ -110,7 +110,7 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
       if (used || !safeEqual(url.searchParams.get('state'), state)) { res.writeHead(400); res.end('Invalid or expired login state.'); return; }
       // close() alone does not drain browser preconnects without an HTTP request.
       // Wait until the callback response is flushed before closing all owned peers.
-      res.once('finish', () => server.closeAllConnections());
+      res.once('finish', () => { server.closeAllConnections(); });
       const code = url.searchParams.get('code');
       if (url.searchParams.has('error') || !code) {
         used = consumed = true; res.writeHead(400); res.end('Login was not completed.');
@@ -141,11 +141,14 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
         rejectDone(codedError('Login callback failed.', 'LOGIN_CALLBACK_ERROR'));
       }
     }
+  };
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res);
   });
   await new Promise<void>((resolve, reject) => {
-    server.once('error', reject); server.listen(config.port ?? 0, config.listenHost ?? '127.0.0.1', () => resolve());
+    server.once('error', reject); server.listen(config.port ?? 0, config.listenHost ?? '127.0.0.1', () => { resolve(); });
   });
-  const redirectUri = `http://${config.redirectHost ?? '127.0.0.1'}:${(server.address() as AddressInfo).port}${config.nativeLoopback ? '' : callbackPath}`;
+  const redirectUri = `http://${config.redirectHost ?? '127.0.0.1'}:${String((server.address() as AddressInfo).port)}${config.nativeLoopback ? '' : callbackPath}`;
   const url = new URL(AUTH);
   url.search = new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, response_type: 'code', scope: config.scopes.join(' '), access_type: 'offline', state, code_challenge: challenge, code_challenge_method: 'S256' }).toString();
   if (config.forceConsent) url.searchParams.set('prompt', 'consent');
@@ -180,7 +183,7 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
     const code = parsed.searchParams.get('code');
     if (parsed.searchParams.has('error')) {
       used = true; clearTimeout(timer);
-      try { server.closeAllConnections(); } catch {}
+      bestEffort(() => { server.closeAllConnections(); });
       server.close();
       const declError = codedError('User login not completed', 'LOGIN_DECLINED');
       rejectDone(declError);
@@ -196,23 +199,23 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
       const tokens = await tokenRequest(body, config, tokenDependencies);
       if (tokenController.signal.aborted) throw codedError('Login aborted', 'LOGIN_ABORTED');
       clearTimeout(timer);
-      try { server.closeAllConnections(); } catch {} 
+      bestEffort(() => { server.closeAllConnections(); });
       server.close();
       resolveDone(tokens);
       return tokens;
     } catch (error) {
       clearTimeout(timer);
-      try { server.closeAllConnections(); } catch {} 
+      bestEffort(() => { server.closeAllConnections(); });
       server.close();
       rejectDone(error);
       throw error;
     }
   }
-  const abort = () => close();
+  const abort = () => { close(); };
   dependencies.signal?.addEventListener('abort', abort, { once: true });
-  const cleanup = () => dependencies.signal?.removeEventListener('abort', abort);
+  const cleanup = () => { dependencies.signal?.removeEventListener('abort', abort); };
   done.then(cleanup, cleanup);
-  timer = setTimeout(() => close('LOGIN_TIMEOUT'), config.loginTimeoutMs ?? 10 * 60 * 1000);
+  const timer = setTimeout(() => { close('LOGIN_TIMEOUT'); }, config.loginTimeoutMs ?? 10 * 60 * 1000);
   if (dependencies.signal?.aborted) close();
   return { authorizationUrl: url.href, redirectUri, done, close, completeCallbackUrl };
 }

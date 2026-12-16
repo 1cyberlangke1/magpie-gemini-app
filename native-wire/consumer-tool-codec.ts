@@ -21,7 +21,11 @@ export function rejectTool(code: string, status = 400): never { throw new Consum
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const cat = (...parts: readonly Buffer[]): Buffer => Buffer.concat(parts);
 const s = (n: number, value: string): Buffer => m(n, Buffer.from(value));
-const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const object = (value: unknown): value is Record<string, unknown> => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Reflect.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
 function string(value: unknown, max = TOOL_LIMITS.bytes, empty = true): string {
   if (typeof value !== 'string' || (!empty && !value.length) || Buffer.byteLength(value) > max || !isWellFormedString(value) || value.charCodeAt(0) === 0xfeff) rejectTool('INVALID_TOOL_STRING');
   return value;
@@ -51,7 +55,8 @@ function literalSchema(schema: unknown): Record<string, unknown> {
       return branchConst;
     });
     if (new Set(values).size !== values.length) rejectTool('UNSUPPORTED_TOOL_SCHEMA');
-    const { anyOf: _anyOf, ...rest } = schema;
+    const rest: Record<string, unknown> = { ...schema };
+    delete rest.anyOf;
     return { ...rest, type: 'string', enum: values };
   }
   if (Object.hasOwn(schema, 'const')) {
@@ -324,7 +329,8 @@ export function buildConsumerToolInitial({ userText, images = [], systemText, to
   if (typeof smartModelSelection !== 'boolean') rejectTool('INVALID_SMART_MODEL_SELECTION');
   if (allowNativeTools) {
     if (!Array.isArray(images)) rejectTool('NATIVE_SEARCH_MEDIA_UNSUPPORTED');
-    if (images.length) {
+    const imageList: readonly unknown[] = images;
+    if (imageList.length) {
       if (nativeToolMode !== 'google' && nativeToolMode !== 'image_generation' && nativeToolMode !== 'video_generation') {
         rejectTool(
           nativeToolMode === 'youtube_tool'
@@ -334,7 +340,7 @@ export function buildConsumerToolInitial({ userText, images = [], systemText, to
               : 'NATIVE_SEARCH_IMAGES_UNSUPPORTED',
         );
       }
-      if (images.some(img => attachmentKindForMime(img?.mimeType) !== 'image')) {
+      if (imageList.some(img => !object(img) || attachmentKindForMime(img.mimeType) !== 'image')) {
         rejectTool(
           nativeToolMode === 'image_generation'
             ? 'NATIVE_IMAGE_GENERATION_MEDIA_UNSUPPORTED'
