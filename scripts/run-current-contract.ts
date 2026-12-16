@@ -7,6 +7,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, type SpawnOptions } from 'node:child_process';
+import { bestEffort } from '../src/best-effort.ts';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const files = Object.freeze([
   'test/models-metadata-offline.ts',
@@ -30,7 +31,7 @@ function runChild(command: string, args: string[], options: SpawnOptions, { time
     let bytes = 0, stdout = '', stderr = '', settled = false;
     let error: (Error & { code?: string | undefined }) | null = null;
     const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-    const stop = (): void => { try { child.kill('SIGKILL'); } catch {} };
+    const stop = (): void => { bestEffort(() => { child.kill('SIGKILL'); }); };
     const timer = setTimeout(() => { error = Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }); stop(); }, timeoutMs);
     const collect = (isErr: boolean) => (chunk: Buffer): void => {
       bytes += chunk.length;
@@ -38,8 +39,8 @@ function runChild(command: string, args: string[], options: SpawnOptions, { time
       if (isErr) stderr += chunk.toString('utf8');
       else stdout += chunk.toString('utf8');
     };
-    child.stdout?.on('data', collect(false));
-    child.stderr?.on('data', collect(true));
+    child.stdout.on('data', collect(false));
+    child.stderr.on('data', collect(true));
     const finish = (status: number | null, signal: string | null): void => {
       if (settled) return;
       settled = true;
@@ -47,7 +48,7 @@ function runChild(command: string, args: string[], options: SpawnOptions, { time
       resolve({ status, signal, stdout, stderr, error });
     };
     child.once('error', (err: Error) => { error = err; finish(null, null); });
-    child.once('close', (code: number | null, signal: NodeJS.Signals | null) => finish(code, signal));
+    child.once('close', (code: number | null, signal: NodeJS.Signals | null) => { finish(code, signal); });
   });
 }
 
@@ -99,7 +100,7 @@ if (args.length !== 1 || !['--run', '--list'].includes(args[0] as string)) {
     const full = path.join(root, relative), stat = fs.lstatSync(full);
     if (!stat.isFile() || stat.isSymbolicLink()) throw Error('UNSAFE_TEST_FILE');
     const sourceSha256 = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
-    const childHome = path.join(directory, `home-${index + 1}`), childAgent = path.join(childHome, 'agent');
+    const childHome = path.join(directory, `home-${String(index + 1)}`), childAgent = path.join(childHome, 'agent');
     fs.mkdirSync(childAgent, { recursive: true, mode: 0o700 });
     return { relative, index, full, sourceSha256, childHome, childAgent };
   });
@@ -109,7 +110,7 @@ if (args.length !== 1 || !['--run', '--list'].includes(args[0] as string)) {
       cwd: root, env: { ...env, HOME: task.childHome, USERPROFILE: task.childHome, PI_CODING_AGENT_DIR: task.childAgent },
     });
     const stdout = result.stdout || '', stderr = result.stderr || '';
-    fs.writeFileSync(path.join(directory, `${task.index + 1}.log`), stdout + stderr, { mode: 0o600 });
+    fs.writeFileSync(path.join(directory, `${String(task.index + 1)}.log`), stdout + stderr, { mode: 0o600 });
     const passed = !result.error && result.status === 0 && !`${stdout}\n${stderr}`.includes('OFFLINE_NETWORK_DENIED');
     return {
       check: {

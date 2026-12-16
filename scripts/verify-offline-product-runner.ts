@@ -10,7 +10,9 @@ try {
   assert.equal(selectTests(['--list']), null);
   const files: string[] = selectTests(['--run']) as string[];
   assert.equal(files.length, 86); assert.equal(new Set(files).size, 86);
-  assert.deepEqual(selectTests(['--run', `--file=${files[0]}`]), [files[0]]);
+  const firstFile = files[0];
+  assert.ok(firstFile);
+  assert.deepEqual(selectTests(['--run', `--file=${firstFile}`]), [firstFile]);
   for (const args of [[], ['--unknown'], ['--run', '--file=../private.mjs'], ['--list', '--run']]) assert.throws(() => selectTests(args));
   const env = childEnvironment(path.join(directory, 'child'));
   for (const name of ['OPENAI_API_KEY', 'GATEWAY_DATA_DIR', 'GATEWAY_ADMIN_PASSWORD', 'NODE_OPTIONS', 'NODE_PATH', 'HTTPS_PROXY']) assert.equal(env[name], undefined);

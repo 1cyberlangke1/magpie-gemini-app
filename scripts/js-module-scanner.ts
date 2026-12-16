@@ -37,11 +37,12 @@ export function scanEcmaModule(sourceText: string, label: string = '<module>'): 
 
   // Pass 1: unconditional security primitive check across every token (never skipped by statement advances)
   for (const tok of tokens) {
-    if (tok.type === 'ident' && FORBIDDEN_IDENTIFIERS.has(tok.value as string)) {
-      throw new Error(`Forbidden dynamic/process primitive (${tok.value}) in Pi package file: ${label}`);
+    const value = tok.value;
+    if (tok.type === 'ident' && typeof value === 'string' && FORBIDDEN_IDENTIFIERS.has(value)) {
+      throw new Error(`Forbidden dynamic/process primitive (${value}) in Pi package file: ${label}`);
     }
-    if ((tok.type === 'string' || tok.type === 'template_nosub') && FORBIDDEN_STRING_VALUES.has(tok.value as string)) {
-      throw new Error(`Forbidden dynamic/process primitive (${tok.value}) in Pi package file: ${label}`);
+    if ((tok.type === 'string' || tok.type === 'template_nosub') && typeof value === 'string' && FORBIDDEN_STRING_VALUES.has(value)) {
+      throw new Error(`Forbidden dynamic/process primitive (${value}) in Pi package file: ${label}`);
     }
   }
 
@@ -63,14 +64,11 @@ export function scanEcmaModule(sourceText: string, label: string = '<module>'): 
         // Dynamic import(...): fail closed unless exact single string literal argument
         const argTok = tokens[i + 2];
         const closeTok = tokens[i + 3];
-        if (
-          argTok?.type !== 'string' ||
-          closeTok?.type !== 'punct' ||
-          closeTok.value !== ')'
-        ) {
+        const argValue = argTok?.type === 'string' ? argTok.value : undefined;
+        if (typeof argValue !== 'string' || closeTok?.type !== 'punct' || closeTok.value !== ')') {
           throw new Error(`Non-literal dynamic import is forbidden in Pi package file: ${label}`);
         }
-        dynamicSpecifiers.push((argTok as EcmaToken).value as string);
+        dynamicSpecifiers.push(argValue);
         i += 3;
         continue;
       }
@@ -134,10 +132,11 @@ export function scanEcmaModule(sourceText: string, label: string = '<module>'): 
         }
         if (tokens[j]?.type === 'ident' && (tokens[j] as EcmaToken).value === 'from') {
           const specTok = tokens[j + 1];
-          if (specTok?.type !== 'string') {
+          const specValue = specTok?.type === 'string' ? specTok.value : undefined;
+          if (typeof specValue !== 'string') {
             throw new Error(`Invalid export specifier in Pi package file: ${label}`);
           }
-          staticSpecifiers.push((specTok as EcmaToken).value as string);
+          staticSpecifiers.push(specValue);
           i = j + 1;
           continue;
         }
@@ -158,10 +157,11 @@ export function scanEcmaModule(sourceText: string, label: string = '<module>'): 
         }
         if (tokens[j]?.type === 'ident' && (tokens[j] as EcmaToken).value === 'from') {
           const specTok = tokens[j + 1];
-          if (specTok?.type !== 'string') {
+          const specValue = specTok?.type === 'string' ? specTok.value : undefined;
+          if (typeof specValue !== 'string') {
             throw new Error(`Invalid export specifier in Pi package file: ${label}`);
           }
-          staticSpecifiers.push((specTok as EcmaToken).value as string);
+          staticSpecifiers.push(specValue);
           i = j + 1;
           continue;
         }

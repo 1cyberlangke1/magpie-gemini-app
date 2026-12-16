@@ -40,7 +40,7 @@ interface McpRpcResponse {
   } | undefined;
 }
 
-export async function verifyMcpPackageStaging({ baseRoot }: { baseRoot?: string | undefined } = {}): Promise<VerifyMcpPackageResult> {
+export function verifyMcpPackageStaging({ baseRoot }: { baseRoot?: string | undefined } = {}): Promise<VerifyMcpPackageResult> {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-gemini-app-check-'));
   try {
     const outDir = path.join(tempRoot, 'package');
@@ -110,33 +110,47 @@ export async function verifyMcpPackageStaging({ baseRoot }: { baseRoot?: string 
     const response4: McpRpcResponse = responses[4] as McpRpcResponse;
     assert.equal(responses.length, 5);
     assert.equal(response0.id, 1);
-    assert.equal(response0.result?.protocolVersion, '2025-03-26');
-    assert.equal(response0.result?.serverInfo?.name, 'mcp-gemini-app');
-    assert.equal(response0.result?.serverInfo?.version, pkg.version);
-    assert.deepEqual(response0.result?.capabilities, { tools: { listChanged: true }, resources: {} });
+    const result0 = response0.result;
+    assert.ok(result0);
+    assert.equal(result0.protocolVersion, '2025-03-26');
+    const serverInfo = result0.serverInfo;
+    assert.ok(serverInfo);
+    assert.equal(serverInfo.name, 'mcp-gemini-app');
+    assert.equal(serverInfo.version, pkg.version);
+    assert.deepEqual(result0.capabilities, { tools: { listChanged: true }, resources: {} });
     assert.equal(response1.id, 2);
     assert.deepEqual(response1.result, {});
     assert.equal(response2.id, 3);
+    const result2 = response2.result;
+    assert.ok(result2);
     // Plain MCP client (without io.modelcontextprotocol/ui capability) must NOT see app-only UI action tools.
     assert.deepEqual(
-      response2.result?.tools?.map((t) => t.name),
+      result2.tools?.map((t) => t.name),
       ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_generate_music', 'gemini_generate_video', 'gemini_quota', 'gemini_account'],
     );
     assert.equal(response3.id, 4);
-    assert.equal(response3.result?.resources?.[0]?.uri, 'ui://gemini-app/account.html');
-    assert.equal(response3.result?.resources?.[0]?.mimeType, 'text/html;profile=mcp-app');
+    const result3 = response3.result;
+    assert.ok(result3);
+    const firstResource = result3.resources?.[0];
+    assert.ok(firstResource);
+    assert.equal(firstResource.uri, 'ui://gemini-app/account.html');
+    assert.equal(firstResource.mimeType, 'text/html;profile=mcp-app');
     assert.equal(response4.id, 5);
-    assert.equal(response4.result?.contents?.[0]?.mimeType, 'text/html;profile=mcp-app');
-    assert.match(response4.result?.contents?.[0]?.text || '', /ui\/initialize/);
+    const result4 = response4.result;
+    assert.ok(result4);
+    const firstContent = result4.contents?.[0];
+    assert.ok(firstContent);
+    assert.equal(firstContent.mimeType, 'text/html;profile=mcp-app');
+    assert.match(firstContent.text || '', /ui\/initialize/);
 
-    return {
+    return Promise.resolve({
       verified: true,
       package: pkg.name,
       version: pkg.version,
       unpackedFiles: actualFiles.length,
       unpackedBytes,
       stdioSmoke: 'passed',
-    };
+    });
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

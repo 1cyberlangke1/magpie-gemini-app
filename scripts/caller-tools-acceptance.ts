@@ -181,7 +181,7 @@ export function createCallerCase(
         fail("UNSAFE_CALLER_TOOL_ARGUMENTS");
       used = true;
       let result: CallerToolResult,
-        actionVerified = false;
+        actionVerified: boolean;
       if (name === "read") {
         const content: string = read(expected.path as string);
         result = { content };
@@ -521,12 +521,15 @@ export async function runCallerCase({
       if (errorCodeOf(error)) throw error;
       fail("CALLER_TEST_INVALID_RESPONSE");
     }
-    if (!response.ok)
+    if (!response.ok) {
+      const code = data.error?.code;
+      const codeText = typeof code === "string" ? code : "";
       fail(
-        /^[A-Z0-9_]{1,80}$/.test(String(data.error?.code ?? ""))
-          ? data.error?.code as string
+        /^[A-Z0-9_]{1,80}$/.test(codeText)
+          ? codeText
           : "CALLER_TEST_HTTP_FAILURE",
       );
+    }
     if ((!stream && mode !== "3") || (mode !== null && mode !== "3") || data.model !== "gemini-neon")
       fail("CALLER_TEST_MODEL_MISMATCH");
     return data;
@@ -567,9 +570,9 @@ export async function runCallerCase({
         : (assistant?.tool_calls ?? []);
     report.calls = calls.length;
     const onlyCall: CallerToolCall = calls[0] as CallerToolCall;
-    if (calls.length !== 1 || onlyCall.function?.name !== name)
+    if (calls.length !== 1 || onlyCall.function.name !== name)
       fail("CALLER_TEST_EXPECTED_SINGLE_TOOL");
-    const execution: CallerExecution = (sandbox as CallerCase).execute(onlyCall);
+    const execution: CallerExecution = sandbox.execute(onlyCall);
     report.argumentsValidated = true;
     report.executions = 1;
     report.actionVerified = execution.actionVerified;
@@ -603,14 +606,15 @@ export async function runCallerCase({
             .filter((item: CallerOutputContent): boolean => item.type === "output_text")
             .map((item: CallerOutputContent): string => item.text as string)
             .join("")
-        : last.choices?.[0]?.message?.content,
+        : last.choices?.[0]?.message.content,
     );
     if (!report.followedCallerResult) fail("CALLER_RESULT_NOT_FOLLOWED");
     report.verified = true;
   } catch (error) {
     const errorCode: unknown = errorCodeOf(error);
-    report.errorCode = /^[A-Z0-9_]{1,80}$/.test(String(errorCode ?? ""))
-      ? errorCode as string
+    const errorCodeText = typeof errorCode === "string" ? errorCode : "";
+    report.errorCode = /^[A-Z0-9_]{1,80}$/.test(errorCodeText)
+      ? errorCodeText
       : "CALLER_TEST_FAILED";
     report.stopRound = [
       "NATIVE_QUOTA_EXHAUSTED",

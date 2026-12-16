@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { bestEffort } from '../src/best-effort.ts';
 
 // Private deployment file primitives: verified reads, atomic JSON writes and lock snapshots.
 // 输入：私有根目录与同步暂停函数；输出：文件存储接口；预期：不安全文件/路径抛带 code 的错误。
@@ -27,14 +28,14 @@ export interface ReadVerifiedOptions {
 export interface PrivateFileStore {
   exists: (file: string) => boolean;
   safeAncestors: (file: string) => void;
-  readVerified: (file: string, opts?: ReadVerifiedOptions | undefined) => VerifiedSnapshot | null;
-  safeFile: (file: string, opts?: ReadVerifiedOptions | undefined) => void;
+  readVerified: (file: string, opts?: ReadVerifiedOptions) => VerifiedSnapshot | null;
+  safeFile: (file: string, opts?: ReadVerifiedOptions) => void;
   atomicJSON: (file: string, value: unknown) => void;
-  readJSON: (file: string, opts?: ReadVerifiedOptions | undefined) => unknown;
-  readJSONIfExists: (file: string, opts?: ReadVerifiedOptions | undefined) => unknown;
+  readJSON: (file: string, opts?: ReadVerifiedOptions) => unknown;
+  readJSONIfExists: (file: string, opts?: ReadVerifiedOptions) => unknown;
   dead: (pid: number) => boolean;
-  snapshot: (file: string, opts?: ReadVerifiedOptions | undefined) => VerifiedSnapshot;
-  snapshotIfExists: (file: string, opts?: ReadVerifiedOptions | undefined) => VerifiedSnapshot | null;
+  snapshot: (file: string, opts?: ReadVerifiedOptions) => VerifiedSnapshot;
+  snapshotIfExists: (file: string, opts?: ReadVerifiedOptions) => VerifiedSnapshot | null;
   unchanged: (file: string, prior: VerifiedSnapshot) => void;
 }
 
@@ -116,13 +117,13 @@ export function createPrivateFileStore({ privateRoot, pauseSync }: PrivateFileSt
     }
     return failWithCode("UNSAFE_PRIVATE_FILE");
   }
-  function safeFile(file: string, opts?: ReadVerifiedOptions | undefined): void {
+  function safeFile(file: string, opts?: ReadVerifiedOptions): void {
     readVerified(file, { readBytes: false, ...opts });
   }
 
   function atomicJSON(file: string, value: unknown): void {
     safeFile(file, { allowMissing: true });
-    const temp = `${file}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
+    const temp = `${file}.${String(process.pid)}.${Math.random().toString(16).slice(2)}.tmp`;
     let renamed = false;
     const fd = fs.openSync(
       temp,
@@ -141,12 +142,12 @@ export function createPrivateFileStore({ privateRoot, pauseSync }: PrivateFileSt
       renamed = true;
     } finally {
       if (!renamed) {
-        try { fs.unlinkSync(temp); } catch {}
+        bestEffort(() => { fs.unlinkSync(temp); });
       }
     }
   }
-  function readJSON(file: string, opts?: ReadVerifiedOptions | undefined): unknown { return JSON.parse((readVerified(file, opts) as VerifiedSnapshot).bytes); }
-  function readJSONIfExists(file: string, opts?: ReadVerifiedOptions | undefined): unknown {
+  function readJSON(file: string, opts?: ReadVerifiedOptions): unknown { return JSON.parse((readVerified(file, opts) as VerifiedSnapshot).bytes); }
+  function readJSONIfExists(file: string, opts?: ReadVerifiedOptions): unknown {
     const snap: VerifiedSnapshot | null = readVerified(file, { allowMissing: true, ...opts });
     return snap ? JSON.parse(snap.bytes) : null;
   }
@@ -154,10 +155,10 @@ export function createPrivateFileStore({ privateRoot, pauseSync }: PrivateFileSt
     try { process.kill(pid, 0); return false; }
     catch (e) { if (errorField(e, 'code') === "ESRCH") return true; throw e; }
   }
-  function snapshot(file: string, opts?: ReadVerifiedOptions | undefined): VerifiedSnapshot {
+  function snapshot(file: string, opts?: ReadVerifiedOptions): VerifiedSnapshot {
     return readVerified(file, opts) as VerifiedSnapshot;
   }
-  function snapshotIfExists(file: string, opts?: ReadVerifiedOptions | undefined): VerifiedSnapshot | null {
+  function snapshotIfExists(file: string, opts?: ReadVerifiedOptions): VerifiedSnapshot | null {
     return readVerified(file, { allowMissing: true, ...opts });
   }
   function unchanged(file: string, prior: VerifiedSnapshot): void {

@@ -6,6 +6,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { normalizeRoutingAccountIds } from '../src/gateway/routing-policy.ts';
 import { createPrivateFileStore, failWithCode as fail, sleep, errorField, assertSourcePath, type VerifiedSnapshot } from "./internal-private-files.ts";
+import { bestEffort } from '../src/best-effort.ts';
 import type { ChildProcess } from "node:child_process";
 export const COMMANDS: readonly string[] = Object.freeze([
   "start",
@@ -71,14 +72,14 @@ export interface SuperviseResult {
 
 export interface LocalController {
   start: () => Promise<DeploymentStatus & { started: true }>;
-  stop: (localOnly?: boolean | undefined) => Promise<StopResult>;
+  stop: (localOnly?: boolean) => Promise<StopResult>;
   restart: () => Promise<DeploymentStatus & { started: true }>;
   deploy: () => Promise<DeploymentStatus & { started?: true | undefined; deployed: true; unchanged?: boolean | undefined }>;
   status: () => Promise<DeploymentStatus>;
   rollback: () => Promise<DeploymentStatus & { started: true }>;
   supervise: () => Promise<SuperviseResult>;
   verifyDeployment: () => Promise<{ running: boolean; supervised: boolean }>;
-  withDeploymentLock: (fn: () => Promise<unknown>) => Promise<unknown>;
+  withDeploymentLock?: ((fn: () => Promise<unknown>) => Promise<unknown>) | undefined;
 }
 
 export interface LocalControllerOptions {
@@ -154,7 +155,7 @@ export function createLocalController({
     if (c.directory !== path.join(privateRoot, "state"))
       fail("STATE_SCOPE_GUARD");
     assertSourcePath(root, c.source);
-    if (!/^[a-f0-9]{64}$/.test(c.runtimeSha256 ?? ""))
+    if (!/^[a-f0-9]{64}$/.test(c.runtimeSha256))
       fail("INVALID_PINNED_HASH");
     if (
       c.callbackPort !== undefined &&
@@ -238,14 +239,14 @@ export function createLocalController({
     return value as ServiceIntent;
   }
   async function request(enabled: boolean): Promise<void> {
-    const value = { enabled, revision: `${process.pid}-${Date.now()}-${Math.random()}` };
+    const value = { enabled, revision: `${String(process.pid)}-${String(Date.now())}-${String(Math.random())}` };
     atomicJSON(intentPath, value);
     if (!supervisorActive()) {
       if (!enabled) return;
       if (wakeSupervisor) await wakeSupervisor();
       else {
         const { createService } = await import("./internal-service.ts");
-        await createService({ root }).wake();
+        createService({ root }).wake();
       }
     }
     for (let n = 0; n < 200; n++) {
@@ -279,7 +280,7 @@ export function createLocalController({
     const entry = path.join(c.source, "src/gateway-server.ts");
     try {
       if (process.platform === "linux") {
-        const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+        const cmdline = fs.readFileSync(`/proc/${String(pid)}/cmdline`, "utf8");
         if (!cmdline) fail("STALE_LOCK_REQUIRES_INSPECTION");
         owned = cmdline.split("\0").includes(entry);
       } else {
@@ -325,7 +326,7 @@ export function createLocalController({
     if (c.automaticRecovery === true && !exists(path.join(c.source, 'src/gateway/automatic-recovery.ts')))
       fail('AUTOMATIC_RECOVERY_UNSUPPORTED_BY_SOURCE');
   }
-  async function readOwnedState(onControl?: ((control: DeploymentControl) => Promise<void>) | undefined): Promise<{ c: DeploymentControl; pid: number | null }> {
+  async function readOwnedState(onControl?: (control: DeploymentControl) => Promise<void>): Promise<{ c: DeploymentControl; pid: number | null }> {
     let c: DeploymentControl = loadControl();
     for (let attempt = 0; attempt < 30; attempt++) {
       if (onControl) {
@@ -433,6 +434,7 @@ export function createLocalController({
     const fd = fs.openSync(log, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW, 0o600);
     let child: ChildProcess | undefined;
     let spawnError = false;
+    const isSpawnError = (): boolean => spawnError;
     try {
       const stat = fs.fstatSync(fd);
       if (!stat.isFile() || stat.nlink !== 1 || stat.mode & 0o077 ||
@@ -474,23 +476,26 @@ export function createLocalController({
     } finally {
       fs.closeSync(fd);
     }
-    const spawnedChild: ChildProcess = child as ChildProcess;
+    const spawnedChild: ChildProcess = child;
     if (spawnedChild.pid !== undefined && Number.isSafeInteger(spawnedChild.pid) && spawnedChild.pid >= 2) {
       c.serverPid = spawnedChild.pid;
       saveControl(c);
     }
     if (supervising) { supervisedChild = spawnedChild; supervisedControl = c; }
     for (let n = 0; n < 150; n++) {
-      if (spawnError || spawnedChild.exitCode !== null || spawnedChild.signalCode !== null) fail("SERVER_START_FAILED");
+      if (isSpawnError() || spawnedChild.exitCode !== null || spawnedChild.signalCode !== null) fail("SERVER_START_FAILED");
+      let s: DeploymentStatus | null;
       try {
-        const s = await status();
-        if (s.running && s.healthStatus === 200 && s.generalFailoverDisabled &&
-            (c.quotaFailover === true ? s.quotaFailoverEnabled : true) &&
-            (c.emptyResponseFailover === true ? s.emptyResponseFailoverEnabled : true) &&
-            (c.automaticRecovery === true ? s.automaticRecoveryEnabled : true) &&
-            (c.quotaFailover === true || c.emptyResponseFailover === true || c.automaticRecovery === true || s.liveFailoverDisabled))
-          return { ...s, started: true };
-      } catch {}
+        s = await status();
+      } catch {
+        s = null;
+      }
+      if (s && s.running && s.healthStatus === 200 && s.generalFailoverDisabled &&
+          (c.quotaFailover === true ? s.quotaFailoverEnabled : true) &&
+          (c.emptyResponseFailover === true ? s.emptyResponseFailoverEnabled : true) &&
+          (c.automaticRecovery === true ? s.automaticRecoveryEnabled : true) &&
+          (c.quotaFailover === true || c.emptyResponseFailover === true || c.automaticRecovery === true || s.liveFailoverDisabled))
+        return { ...s, started: true };
       await sleep(100);
     }
     fail("STARTUP_TIMEOUT");
@@ -510,7 +515,7 @@ export function createLocalController({
         stdio: ["ignore", "pipe", "ignore"],
       }).trim();
       if (/^[0-9a-f]{7,40}$/i.test(head)) commit = head;
-    } catch {}
+    } catch { commit = "local"; }
     const { runtimeHash } = await import(
       pathToFileURL(path.join(root, "scripts/live-acceptance.ts")).href
     ) as { runtimeHash: () => string };
@@ -561,7 +566,9 @@ export function createLocalController({
         });
         saveControl(revert);
         await start();
-      } catch {}
+      } catch {
+        throw error;
+      }
       throw error;
     }
   }
@@ -572,13 +579,15 @@ export function createLocalController({
     // Verify rollback candidate before stopping the running service; never restore stale credentials.
     await verifySource({
       ...c,
-      source: c.previousSource as string,
-      runtimeSha256: c.previousRuntimeSha256 as string,
+      source: c.previousSource,
+      runtimeSha256: c.previousRuntimeSha256,
     });
     await stop();
     c = loadControl();
-    const rollbackSource: string = c.previousSource as string;
-    const rollbackRuntimeSha256: string = c.previousRuntimeSha256 as string;
+    if (!c.previousSource || !c.previousRuntimeSha256)
+      fail("ROLLBACK_SOURCE_UNAVAILABLE");
+    const rollbackSource: string = c.previousSource;
+    const rollbackRuntimeSha256: string = c.previousRuntimeSha256;
     const rollbackSourceCommit: string | undefined = c.previousSourceCommit;
     const current = {
       source: c.source,
@@ -627,7 +636,7 @@ export function createLocalController({
     // An unregistered standalone start may already be between verification and spawn.
     if (!exists(registrationPath) && exists(path.join(privateRoot, "controller.private.lock")))
       fail("CONTROLLER_BUSY");
-    const token = `${process.pid}-${Math.random()}`;
+    const token = `${String(process.pid)}-${String(Math.random())}`;
     const lockFd = fs.openSync(
       supervisorPath,
       fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
@@ -638,13 +647,14 @@ export function createLocalController({
       fs.writeFileSync(lockFd, JSON.stringify({ pid: process.pid, token }));
       fs.fsyncSync(lockFd);
     } catch (e) {
-      try { fs.closeSync(lockFd); } catch {}
-      try { fs.unlinkSync(supervisorPath); } catch {}
+      bestEffort(() => { fs.closeSync(lockFd); });
+      bestEffort(() => { fs.unlinkSync(supervisorPath); });
       throw e;
     }
     fs.closeSync(lockFd);
     supervising = true;
     let stopping = false, failures = 0;
+    const isStopping = (): boolean => stopping;
     let lastRevision: string | undefined;
     const onSignal = (): void => { stopping = true; };
     process.on("SIGTERM", onSignal);
@@ -653,7 +663,7 @@ export function createLocalController({
       // Never adopt an unrelated gateway: an installer must first stop it.
       await recoverDeadLock(loadControl());
       if (ownedPid(loadControl())) fail("UNMANAGED_SERVER_RUNNING");
-      while (!stopping) {
+      while (!isStopping()) {
         const desired = intent();
         try {
           if (!desired.enabled) {
@@ -666,7 +676,7 @@ export function createLocalController({
               if (supervisedChild) {
                 failures++;
                 await sleep(Math.min(2000, 100 * 2 ** Math.min(failures, 5)));
-                if (stopping || !intent().enabled) continue;
+                if (isStopping() || !intent().enabled) continue;
               }
               try { await start(); }
               catch (e) { if (errorField(e, 'code') === "SERVER_START_FAILED") continue; throw e; }
@@ -677,7 +687,8 @@ export function createLocalController({
             lastRevision = desired.revision;
           }
         } catch (e) {
-          atomicJSON(ackPath, { revision: desired.revision, error: /^[A-Z0-9_]{1,80}$/.test(String(errorField(e, 'code') ?? "")) ? errorField(e, 'code') as string : "SUPERVISOR_FAILED" });
+          const failureCode = errorField(e, 'code');
+          atomicJSON(ackPath, { revision: desired.revision, error: typeof failureCode === 'string' && /^[A-Z0-9_]{1,80}$/.test(failureCode) ? failureCode : "SUPERVISOR_FAILED" });
           throw e;
         }
         await sleep(100);
@@ -685,7 +696,8 @@ export function createLocalController({
     } catch (e) {
       // Configuration/ownership failures are terminal, successful exits for launchd.
       // Only an unexpected supervisor process crash should trigger launchd KeepAlive.
-      return { stopped: true, errorCode: /^[A-Z0-9_]{1,80}$/.test(String(errorField(e, 'code') ?? "")) ? errorField(e, 'code') as string : "SUPERVISOR_FAILED" };
+      const failureCode = errorField(e, 'code');
+      return { stopped: true, errorCode: typeof failureCode === 'string' && /^[A-Z0-9_]{1,80}$/.test(failureCode) ? failureCode : "SUPERVISOR_FAILED" };
     } finally {
       // Only this supervisor's validated direct child may be signalled.
       try {
@@ -694,7 +706,7 @@ export function createLocalController({
           const child: ChildProcess = supervisedChild;
           const c: DeploymentControl = supervisedControl as DeploymentControl;
           if (ownedPid(c) !== child.pid) fail("OWNERSHIP_GUARD");
-          process.kill(child.pid as number, "SIGTERM");
+          process.kill(child.pid, "SIGTERM");
           for (let n = 0; n < 150; n++) {
             if (child.exitCode !== null || child.signalCode !== null) break;
             await sleep(100);
@@ -710,9 +722,15 @@ export function createLocalController({
         process.off("SIGTERM", onSignal);
         process.off("SIGINT", onSignal);
         const lock = readJSONIfExists(supervisorPath) as { token?: unknown } | null;
-        if (lock?.token === token) {
-          try { fs.unlinkSync(supervisorPath); } catch (e) { if (errorField(e, 'code') !== "ENOENT") throw e; }
-        }
+        bestEffort(() => {
+          if (lock?.token === token) {
+            try {
+              fs.unlinkSync(supervisorPath);
+            } catch (e) {
+              if (errorField(e, 'code') !== "ENOENT") throw e;
+            }
+          }
+        });
         supervising = false;
       }
     }
@@ -758,14 +776,14 @@ export function createLocalController({
         fs.fchmodSync(fd, 0o600);
         fs.writeFileSync(fd, String(process.pid));
       } catch (e) {
-        try { fs.closeSync(fd); } catch {}
-        try { fs.unlinkSync(file); } catch {}
+        bestEffort(() => { fs.closeSync(fd); });
+        bestEffort(() => { fs.unlinkSync(file); });
         throw e;
       }
       try { return await fn(); }
       finally {
-        try { fs.closeSync(fd); } catch {}
-        try { fs.unlinkSync(file); } catch {}
+        bestEffort(() => { fs.closeSync(fd); });
+        bestEffort(() => { fs.unlinkSync(file); });
       }
     }
     return fail("CONTROLLER_BUSY");
@@ -793,11 +811,12 @@ if (
     console.log(JSON.stringify(result));
   } catch (error) {
     const code: unknown = errorField(error, 'code');
+    const errorCodeText = typeof code === "string" ? code : "";
     console.error(
       JSON.stringify({
         ok: false,
-        errorCode: /^[A-Z0-9_]{1,80}$/.test(String(code ?? ""))
-          ? code as string
+        errorCode: /^[A-Z0-9_]{1,80}$/.test(errorCodeText)
+          ? errorCodeText
           : "LOCAL_CONTROL_FAILED",
       }),
     );

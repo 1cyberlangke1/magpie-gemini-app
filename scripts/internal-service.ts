@@ -5,11 +5,12 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createLocalController, type LocalController } from "./internal-server.ts";
+import { hasNonWhitespaceControlChars } from '../src/text-guards.ts';
 
 function fail(code: string): never { throw Object.assign(new Error(code), { code }); }
 const hash = (s: string): string => createHash("sha256").update(s).digest("hex");
 const esc = (value: unknown): string => {
-  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value as string)) fail("INVALID_SERVICE_PATH");
+  if (hasNonWhitespaceControlChars(String(value))) fail("INVALID_SERVICE_PATH");
   return String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
 };
 function errorField(error: unknown, key: string): unknown {
@@ -48,7 +49,7 @@ export function createService({
   const localController: LocalController = controller;
   const label = `com.gemini-app2api.internal.${hash(root).slice(0, 32)}`;
   const plistPath = path.join(home ?? "", "Library/LaunchAgents", `${label}.plist`);
-  const domain = `gui/${uid}`, target = `${domain}/${label}`;
+  const domain = `gui/${String(uid)}`, target = `${domain}/${label}`;
   const privateDir = path.join(root, ".gemini-app2api/internal");
   const registration = path.join(privateDir, "service-registration.private.json");
   // launchd opens stdio and changes cwd before Node runs; keep that setup out of protected project folders.
@@ -103,7 +104,7 @@ export function createService({
     try { output = launchctl("print", target); }
     catch (e) { if (errorField(e, 'status') === 113 || errorField(e, 'code') === "SERVICE_NOT_LOADED") return false; throw e; }
     if (verify) {
-      const text = String(output ?? "");
+      const text = typeof output === "string" ? output : "";
       const value = (key: string): string | undefined => text.match(new RegExp(`^\\s*${key} = (.+)$`, "m"))?.[1]?.trim();
       const args = text.match(/^\s*arguments = \{\r?\n([\s\S]*?)^\s*\}/m)?.[1]
         ?.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);

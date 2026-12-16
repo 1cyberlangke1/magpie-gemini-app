@@ -129,7 +129,7 @@ export function trackedFiles(base: string = root): Set<string> | null {
     maxBuffer: 8 * 1024 * 1024,
   });
   if (listed.status !== 0)
-    throw Error("git ls-files failed: " + (listed.stderr?.trim() || base));
+    throw Error("git ls-files failed: " + listed.stderr.trim());
   return new Set(listed.stdout.split("\0").filter(Boolean));
 }
 function walk(relative: string, base: string = root, tracked: Set<string> | null = null): string[] {
@@ -240,7 +240,7 @@ export function resolveCanonicalTarget(targetPath: string): ResolvedCanonicalTar
   }
   let cursor = resolved;
   const tail: string[] = [];
-  while (true) {
+  for (;;) {
     const stat = fs.lstatSync(cursor, { throwIfNoEntry: false });
     if (stat) {
       if (stat.isSymbolicLink() && !fs.existsSync(cursor)) {
@@ -418,12 +418,12 @@ export function checkDockerRuntime({
     const parts = line.split(/\s+/).slice(1), destination = parts.pop();
     while (parts[0]?.startsWith("--")) {
       const flag = parts.shift();
-      assert(/^--chmod=(?:a\+rX|[0-7]{3,4})$/.test(flag as string), "Unsupported Docker COPY option: " + flag);
+      assert(typeof flag === "string" && /^--chmod=(?:a\+rX|[0-7]{3,4})$/.test(flag), "Unsupported Docker COPY option: " + String(flag));
     }
     assert(parts.length && parts.every(name => /^[A-Za-z0-9_./-]+$/.test(name) && !name.startsWith("--") && !name.split("/").includes("..")), "Unsupported Docker COPY source");
     assert(destination && !path.posix.isAbsolute(destination) && !destination.split("/").includes("..") && /^[A-Za-z0-9_./-]+$/.test(destination), "Unsupported Docker COPY destination");
-    assert(parts.length === 1 || (destination as string).endsWith("/"), "Docker multi-source COPY must target a directory");
-    const destinationPath: string = destination as string;
+    assert(parts.length === 1 || destination.endsWith("/"), "Docker multi-source COPY must target a directory");
+    const destinationPath: string = destination;
     for (const source of parts) {
       const directory = source.endsWith("/");
       const matches: string[] = directory ? files.filter(name => name.startsWith(source)) : approved.has(source) ? [source] : [];

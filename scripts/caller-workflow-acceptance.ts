@@ -37,8 +37,9 @@ function errorCodeOf(error: unknown): unknown {
 }
 const safeCode = (error: unknown): string => {
   const code: unknown = errorCodeOf(error);
-  return /^[A-Z0-9_]{1,80}$/.test(String(code || ""))
-    ? code as string
+  const codeText = typeof code === 'string' ? code : '';
+  return /^[A-Z0-9_]{1,80}$/.test(codeText)
+    ? codeText
     : "CALLER_WORKFLOW_FAILED";
 };
 
@@ -323,12 +324,15 @@ export async function runCallerWorkflow({
         if (errorCodeOf(error)) throw error;
         fail("CALLER_TEST_INVALID_RESPONSE");
       }
-      if (!response.ok)
+      if (!response.ok) {
+        const code = data.error?.code;
+        const codeText = typeof code === "string" ? code : "";
         fail(
-          /^[A-Z0-9_]{1,80}$/.test(String(data.error?.code || ""))
-            ? data.error?.code as string
+          /^[A-Z0-9_]{1,80}$/.test(codeText)
+            ? codeText
             : "CALLER_TEST_HTTP_FAILURE",
         );
+      }
       if ((!stream && (mode !== "3" || thinking !== "2")) || (mode !== null && mode !== "3") || (thinking !== null && thinking !== "2") || data.model !== "gemini-neon")
         fail("CALLER_TEST_MODEL_MISMATCH");
       report.successfulModelResponses++;
@@ -346,7 +350,7 @@ export async function runCallerWorkflow({
         typeof call.id !== "string" ||
         !CALL_ID.test(call.id) ||
         usedCallIds.has(call.id) ||
-        call.function?.name !== name
+        call.function.name !== name
       )
         fail("WORKFLOW_UNEXPECTED_STEP");
       usedCallIds.add(call.id);
@@ -489,7 +493,7 @@ if (
     console.log(JSON.stringify(report));
     if (!report.verified) process.exitCode = 1;
   };
-  code().catch((error) => {
+  code().catch((error: unknown) => {
     console.error(safeCode(error));
     process.exitCode = 1;
   });

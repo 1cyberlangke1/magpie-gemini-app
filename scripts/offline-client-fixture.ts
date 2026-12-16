@@ -24,7 +24,7 @@ export const sha256 = (p: string): string => createHash('sha256').update(fs.read
 export function requireIsolation(): string {
   const scratch: string | undefined = process.env.PI_SCRATCH_DIR;
   assert.ok(scratch && path.isAbsolute(scratch), 'PI_SCRATCH_DIR required');
-  const scratchDir: string = scratch as string;
+  const scratchDir: string = scratch;
   assert.ok(process.env.HOME?.startsWith(scratchDir + path.sep), 'HOME must be inside scratch');
   assert.ok(process.env.PI_CODING_AGENT_DIR?.startsWith(scratchDir + path.sep), 'agent directory must be inside scratch');
   assert.equal(process.env.PI_OFFLINE, '1', 'PI_OFFLINE=1 required');
@@ -41,7 +41,9 @@ export function installNetworkGuard(): NetworkGuard {
   const allowed = new Set<string>();
   let blocked = 0;
   const fetchOriginal = globalThis.fetch;
-  const connectOriginal = net.Socket.prototype.connect;
+  const connectDescriptor = Object.getOwnPropertyDescriptor(net.Socket.prototype, 'connect');
+  const connectOriginal: unknown = connectDescriptor?.value;
+  if (typeof connectOriginal !== 'function') throw new TypeError('net.Socket.prototype.connect missing');
   type FetchInputLike = string | URL | { url: string };
   globalThis.fetch = (input: FetchInputLike, init?: RequestInit): Promise<Response> => {
     const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
@@ -56,9 +58,11 @@ export function installNetworkGuard(): NetworkGuard {
     if (!['127.0.0.1', 'localhost'].includes(host as string) || ![...allowed].some(o => Number(new URL(o).port) === Number(port))) {
       blocked++; throw Error('NON_FIXTURE_SOCKET_BLOCKED');
     }
-    return connectOriginal.apply(this, args as Parameters<typeof connectOriginal>);
+    const result: unknown = Reflect.apply(connectOriginal, this, args);
+    if (!(result instanceof net.Socket)) throw new TypeError('net.Socket.connect returned unexpected value');
+    return result;
   };
-  net.Socket.prototype.connect = patchedConnect as typeof net.Socket.prototype.connect;
+  net.Socket.prototype.connect = patchedConnect;
   syncBuiltinESMExports();
   return { allowed, get blocked() { return blocked; } };
 }
@@ -180,7 +184,7 @@ export async function gatewayFixture({ scratch, guard, respond, onBody, maxReque
     data: { version: 1, admin: null, settings: { ...defaults, host: '127.0.0.1', port: 0, timeoutMs: 5000 }, accounts: [], keys: [], profile: {} } });
   const key = store.createKey('synthetic offline client');
   const accounts = { list: () => [{ id: 'synthetic-account', enabled: true, status: 'ready', authenticationStatus: 'signed_in' }],
-    getValidAccessToken: async (): Promise<string> => 'synthetic-never-network', recordProviderSuccess(): void {}, recordUpstreamError(): void {}, close(): void {} };
+    getValidAccessToken: (): Promise<string> => Promise.resolve('synthetic-never-network'), recordProviderSuccess(): void {}, recordUpstreamError(): void {}, close(): void {} };
   const str = (n: number, s: string): Buffer => m(n, Buffer.from(s));
   const frame = (text: string, complete: boolean, mode = 3): Buffer => m(1003, m(1, Buffer.concat([
     m(1, Buffer.concat([str(1, 'synthetic-response'), m(2, str(1, text))])), v(9, complete ? 1 : 0), ...(mode === 1 ? [str(30, 'Used 4 Hydrogen High model')] : mode === 3 ? [str(30, 'Used 4 Neon High model')] : mode === 8 ? [str(30, 'Used 4 Carbon High model')] : []), v(41, mode), v(42, 2) ])));
@@ -211,7 +215,7 @@ export async function gatewayFixture({ scratch, guard, respond, onBody, maxReque
     const chunks: Buffer[] = [], bytes: Buffer[] = [];
     const record: FixtureRequestRecord = { ordinal: requests.length + 1 };
     requests.push(record);
-    const emit = req.emit;
+    const emit = req.emit.bind(req);
     req.emit = function(this: IncomingMessage, type: string, data: unknown, ...args: unknown[]): boolean {
       if (type === 'data') chunks.push(Buffer.from(data as Uint8Array));
       if (type === 'end') {
@@ -222,17 +226,18 @@ export async function gatewayFixture({ scratch, guard, respond, onBody, maxReque
           summary: texts.some(t => t.startsWith('<conversation>\n') || t.startsWith('# Conversation\n')),
           ...onBody?.(body) });
       }
-      return emit.call(this, type, data, ...args);
+      return emit(type, data, ...args);
     } as typeof req.emit;
-    const write = res.write, end = res.end;
+    const writeOriginal = res.write.bind(res);
+    const endOriginal = res.end.bind(res);
     res.write = function(this: ServerResponse, chunk: unknown, ...args: unknown[]): boolean {
       if (chunk) bytes.push(Buffer.from(chunk as Uint8Array));
-      const writeCall = write as (this: ServerResponse, chunk: unknown, ...a: unknown[]) => boolean;
+      const writeCall = writeOriginal as (this: ServerResponse, chunk: unknown, ...a: unknown[]) => boolean;
       return writeCall.call(this, chunk, ...args);
     } as typeof res.write;
     res.end = function(this: ServerResponse, chunk: unknown, ...args: unknown[]): ServerResponse {
       if (chunk) bytes.push(Buffer.from(chunk as Uint8Array));
-      const endCall = end as (this: ServerResponse, chunk: unknown, ...a: unknown[]) => ServerResponse;
+      const endCall = endOriginal as (this: ServerResponse, chunk: unknown, ...a: unknown[]) => ServerResponse;
       return endCall.call(this, chunk, ...args);
     } as typeof res.end;
     res.on('finish', (): void => {

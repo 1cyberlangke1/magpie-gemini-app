@@ -144,7 +144,7 @@ export function traceZeroDepRuntimeClosure({
 }: TraceRuntimeClosureOptions): string[] {
   const allowed = new Set<string>(allowedRuntimeFiles);
   const visited = new Set<string>();
-  const queue: string[] = Array.isArray(entry) ? [...entry] : [entry];
+  const queue: string[] = typeof entry === 'string' ? [entry] : [...entry];
 
   while (queue.length > 0) {
     const relPosix: string = queue.shift() as string;
@@ -208,7 +208,7 @@ export function cleanStagedBuildOutputs({
   if (existingOutStat) {
     fs.rmSync(resolvedOut, { recursive: true, force: true });
   }
-  let cleanPackDir: string | null = null;
+  let cleanPackDir: string | null;
   if (packDir) {
     cleanPackDir = resolvedPackDir;
   } else {

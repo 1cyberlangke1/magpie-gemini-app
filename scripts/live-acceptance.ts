@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { sourceFiles, sourceDigest } from "./release-files.ts";
+import { bestEffortValue } from "../src/best-effort.ts";
 const PACKAGE_VERSION: string = (JSON.parse(
   fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 ) as { version: string }).version;
@@ -168,7 +169,7 @@ export async function liveCase({
     const r = await fetch(u.origin + path, {
       method: "POST",
       headers: {
-        Authorization: "Bearer " + key,
+        Authorization: "Bearer " + (key ?? ""),
         "Content-Type": "application/json",
         "X-Session-ID": session,
       },
@@ -193,12 +194,10 @@ export async function liveCase({
     }
     const text: string = Buffer.concat(chunks).toString("utf8");
     if (!r.ok) {
-      let code: unknown;
-      try {
-        code = (JSON.parse(text) as { error?: { code?: unknown } }).error?.code;
-      } catch {}
+      const code = bestEffortValue(() => (JSON.parse(text) as { error?: { code?: unknown } }).error?.code);
+      const codeText = typeof code === "string" ? code : "";
       throw Object.assign(Error(), {
-        code: /^[A-Z0-9_]+$/.test(String(code || "")) ? code as string : "LIVE_HTTP_ERROR",
+        code: /^[A-Z0-9_]+$/.test(codeText) ? codeText : "LIVE_HTTP_ERROR",
       });
     }
     if ((!sse && mode !== "3") || (mode !== null && mode !== "3"))
@@ -290,9 +289,10 @@ export async function liveCase({
         messages: [{ role: "user", content: "Reply with a brief greeting." }],
         thinking_level: thinkingLevel,
       });
+      const firstChoice = r.choices?.[0];
       if (
         r.model !== "gemini-neon" ||
-        !r.choices?.[0]?.message?.content?.trim()
+        !firstChoice?.message.content?.trim()
       )
         throw Object.assign(Error(), { code: "LIVE_TEXT_INVALID" });
       report.verified = true;
@@ -326,7 +326,7 @@ export async function liveCase({
               name: x.name,
               arguments: x.arguments,
             }))
-        : (first.choices?.[0]?.message?.tool_calls ?? []).map((x: LiveToolCall) => ({
+        : (first.choices?.[0]?.message.tool_calls ?? []).map((x: LiveToolCall) => ({
             id: x.id,
             name: x.function?.name,
             arguments: x.function?.arguments,
@@ -336,8 +336,10 @@ export async function liveCase({
       if (calls.length !== 1 || onlyCall.name !== fn.name || !onlyCall.id)
         throw Object.assign(Error(), { code: "LIVE_TOOL_REQUEST_INVALID" });
       const args: unknown = JSON.parse(onlyCall.arguments as string);
+      if (!args || typeof args !== "object" || Array.isArray(args))
+        throw Object.assign(Error(), { code: "LIVE_TOOL_ARGUMENT_INVALID" });
       const argsRecord: Record<string, unknown> = args as Record<string, unknown>;
-      if (!argsRecord || argsRecord.key !== "acceptance" || Object.keys(argsRecord).length !== 1)
+      if (argsRecord.key !== "acceptance" || Object.keys(argsRecord).length !== 1)
         throw Object.assign(Error(), { code: "LIVE_TOOL_ARGUMENT_INVALID" });
       // The caller executes only this fixed local lookup, after receiving a validated request.
       const value = crypto.randomBytes(16).toString("hex"),
@@ -366,6 +368,7 @@ export async function liveCase({
         thinking_level: thinkingLevel,
         stream: sse,
       });
+      const finalChoice = last.choices?.[0];
       const content: string = responses
         ? (last.output ?? [])
             .filter((x: LiveOutputItem): boolean => x.type === "message")
@@ -373,7 +376,7 @@ export async function liveCase({
             .filter((x: LiveOutputContent): boolean => x.type === "output_text")
             .map((x: LiveOutputContent): string => x.text as string)
             .join("")
-        : last.choices?.[0]?.message?.content as string;
+        : (typeof finalChoice?.message.content === "string" ? finalChoice.message.content : "");
       report.followedCallerResult =
         typeof content === "string" && content.includes(value);
       if (!report.followedCallerResult || last.model !== "gemini-neon")
@@ -384,8 +387,9 @@ export async function liveCase({
     }
   } catch (error) {
     const errorCode: unknown = liveErrorCode(error);
-    report.errorCode = /^[A-Z0-9_]+$/.test(String(errorCode || ""))
-      ? errorCode as string
+    const errorCodeText = typeof errorCode === "string" ? errorCode : "";
+    report.errorCode = /^[A-Z0-9_]+$/.test(errorCodeText)
+      ? errorCodeText
       : "LIVE_CASE_FAILED";
     report.stopRound = true; // No next case or account is automatically invoked.
   }

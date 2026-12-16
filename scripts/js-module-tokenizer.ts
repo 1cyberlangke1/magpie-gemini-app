@@ -171,6 +171,7 @@ export function tokenizeEcmaModule(sourceText: string, label: string = '<module>
   const pendingBodyStack: PendingBodyEntry[] = [];
   const scopeTernaryStack: number[] = [0];
   let slashIsRegex = true;
+  const slashStartsRegex = (): boolean => slashIsRegex;
   let atStatementStart = true;
   let asyncStartedAtStmt = false;
   let hadNewline = false;
@@ -188,7 +189,6 @@ export function tokenizeEcmaModule(sourceText: string, label: string = '<module>
     return Boolean(
       entry &&
       typeof entry === 'object' &&
-      entry.kind === 'for' &&
       parenStack.length === entry.depth &&
       braceStack.length === entry.braceBase &&
       bracketDepth === entry.bracketBase,
@@ -319,7 +319,7 @@ export function tokenizeEcmaModule(sourceText: string, label: string = '<module>
       if (tok.value === ')') {
         if (scopeTernaryStack.length > 1) scopeTernaryStack.pop();
         const parenKind: ParenEntry = parenStack.pop() ?? false;
-        const isCondHeader = parenKind === 'cond' || (typeof parenKind === 'object' && parenKind.kind === 'for');
+        const isCondHeader = parenKind === 'cond' || typeof parenKind === 'object';
         updateForHeaderState(tok, afterDot);
         slashIsRegex = isCondHeader;
         atStatementStart = isCondHeader;
@@ -550,7 +550,7 @@ export function tokenizeEcmaModule(sourceText: string, label: string = '<module>
     }
 
     // Regex literal vs '/'
-    if (ch === '/' && slashIsRegex) {
+    if (ch === '/' && slashStartsRegex()) {
       i = readRegexLiteral(sourceText, i, label);
       pushToken({ type: 'regex' });
       continue;

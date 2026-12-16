@@ -99,14 +99,14 @@ interface V2ProviderApi {
 
 interface V2SetupInput {
   integration: {
-    transform: (callback: (api: V2IntegrationApi) => Promise<{ dispose: () => Promise<void> }>) => Promise<{ dispose: () => Promise<void> }>;
+    transform: (callback: (api: V2IntegrationApi) => void) => Promise<{ dispose: () => Promise<void> }>;
     connection: {
       active: () => Promise<undefined>;
       resolve: () => Promise<undefined>;
     };
   };
   provider: {
-    transform: (callback: (api: V2ProviderApi) => Promise<{ dispose: () => Promise<void> }>) => Promise<{ dispose: () => Promise<void> }>;
+    transform: (callback: (api: V2ProviderApi) => void) => Promise<{ dispose: () => Promise<void> }>;
   };
   model: {
     transform: () => Promise<{ dispose: () => Promise<void> }>;
@@ -137,7 +137,7 @@ export async function verifyOpenCodePackageStaging({ baseRoot }: { baseRoot?: st
 
     const unpackDir = path.join(tempRoot, 'unpacked');
     fs.mkdirSync(unpackDir, { recursive: true });
-    execFileSync('tar', ['-xzf', built.tarball as string, '-C', unpackDir], { stdio: 'ignore' });
+    execFileSync('tar', ['-xzf', built.tarball, '-C', unpackDir], { stdio: 'ignore' });
     const pkgDir = path.join(unpackDir, 'package');
 
     const pkg: StagedOpenCodePackageJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8')) as StagedOpenCodePackageJson;
@@ -196,22 +196,26 @@ export async function verifyOpenCodePackageStaging({ baseRoot }: { baseRoot?: st
 
     const hooks = await mod.default({});
     assert.equal(typeof hooks.config, 'function');
-    assert.equal(hooks.auth?.provider, 'gemini-app');
-    assert.equal(typeof hooks.auth?.loader, 'function');
-    assert.equal(hooks.auth?.methods?.length, 2);
+    const auth = hooks.auth;
+    assert.ok(auth);
+    assert.equal(auth.provider, 'gemini-app');
+    assert.equal(typeof auth.loader, 'function');
+    assert.equal(auth.methods?.length, 2);
     assert.equal(hooks.provider?.id, 'gemini-app');
 
     const cfg: OpenCodeConfig = {} as OpenCodeConfig;
     const configHook: (config: OpenCodeConfig) => Promise<void> = hooks.config as (config: OpenCodeConfig) => Promise<void>;
     await configHook(cfg);
-    assert.equal(cfg.provider['gemini-app']?.npm, '@ai-sdk/openai-compatible');
+    const providerCfg = cfg.provider['gemini-app'];
+    assert.ok(providerCfg);
+    assert.equal(providerCfg.npm, '@ai-sdk/openai-compatible');
     assert.deepEqual(
-      Object.keys(cfg.provider['gemini-app']?.models ?? {}),
+      Object.keys(providerCfg.models),
       ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'],
     );
 
-    const authLoader = hooks.auth?.loader as (getAuth: () => Promise<OpenCodeOAuthTokenResult>) => Promise<{ fetch: unknown }>;
-    const loaderRes = await authLoader(async (): Promise<OpenCodeOAuthTokenResult> => ({
+    const authLoader = auth.loader as (getAuth: () => Promise<OpenCodeOAuthTokenResult>) => Promise<{ fetch: unknown }>;
+    const loaderRes = await authLoader((): Promise<OpenCodeOAuthTokenResult> => Promise.resolve({
       type: 'oauth',
       refresh: 'synthetic-refresh',
       access: 'synthetic-access',
@@ -229,22 +233,22 @@ export async function verifyOpenCodePackageStaging({ baseRoot }: { baseRoot?: st
     const v2Methods: V2MethodRegistration[] = [];
     const cleanupV2 = await v2Mod.default.setup({
       integration: {
-        async transform(cb) {
+        transform(cb) {
           cb({
             update() {},
             method: {
               update(reg) { v2Methods.push(reg); },
             },
           });
-          return { async dispose() {} };
+          return Promise.resolve({ dispose: () => Promise.resolve() });
         },
         connection: {
-          async active() { return undefined; },
-          async resolve() { return undefined; },
+          active: () => Promise.resolve(undefined),
+          resolve: () => Promise.resolve(undefined),
         },
       },
       provider: {
-        async transform(cb) {
+        transform(cb) {
           cb({
             add(entry) {
               // Ensure Provider.Info & Model.Info survive OpenCode V2's structuredClone()
@@ -254,12 +258,12 @@ export async function verifyOpenCodePackageStaging({ baseRoot }: { baseRoot?: st
               });
             },
           });
-          return { async dispose() {} };
+          return Promise.resolve({ dispose: () => Promise.resolve() });
         },
       },
       model: {
-        async transform() { return { async dispose() {} }; },
-        async reload() {},
+        transform: () => Promise.resolve({ dispose: () => Promise.resolve() }),
+        reload: () => Promise.resolve(),
       },
     });
     assert.equal(typeof cleanupV2, 'function');

@@ -9,6 +9,7 @@ import { spawn, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { root, sourceFiles, checkFiles } from './release-files.ts';
 import { productTests } from './offline-product-tests.ts';
+import { bestEffort } from '../src/best-effort.ts';
 
 export function selectTests(args: readonly string[]): string[] | null {
   if (args.length === 1 && args[0] === '--list') return null;
@@ -103,10 +104,10 @@ export async function execute(command: string, args: string[], options: SpawnOpt
     let failure: string | null = null;
     const child = spawn(command, args, { ...options, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
     const stop = (): void => {
-      try {
+      bestEffort(() => {
         if (process.platform === 'win32') child.kill('SIGKILL');
         else if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
-      } catch { /* Already exited. */ }
+      });
     };
     const timer = setTimeout(() => { failure = 'TEST_TIMEOUT'; stop(); }, timeoutMs);
     const collect = (chunk: Buffer): void => {
@@ -114,7 +115,7 @@ export async function execute(command: string, args: string[], options: SpawnOpt
       if (bytes > maxBytes) { failure = 'OUTPUT_LIMIT'; stop(); return; }
       output += chunk.toString('utf8');
     };
-    child.stdout?.on('data', collect); child.stderr?.on('data', collect);
+    child.stdout.on('data', collect); child.stderr.on('data', collect);
     const finish = (code: number | null, signal: string | null): void => {
       if (settled) return; settled = true; clearTimeout(timer); stop();
       if (output.includes('OFFLINE_NETWORK_DENIED')) failure ||= 'OFFLINE_NETWORK_DENIED';
@@ -125,7 +126,7 @@ export async function execute(command: string, args: string[], options: SpawnOpt
       failure = (typeof code === 'string' && code ? code : 'SPAWN_FAILED');
       finish(null, null);
     });
-    child.once('close', (code: number | null, signal: NodeJS.Signals | null) => finish(code, signal));
+    child.once('close', (code: number | null, signal: NodeJS.Signals | null) => { finish(code, signal); });
   });
 }
 export interface OfflineProductCheck {
@@ -202,14 +203,14 @@ async function main(): Promise<void> {
         const job = queue[cursor++];
         if (!job) return;
         const { file, index } = job;
-        const temporary = path.join(directory, `case-${index + 1}`);
+        const temporary = path.join(directory, `case-${String(index + 1)}`);
         fs.mkdirSync(temporary, { mode: 0o700 });
         const env = childEnvironment(temporary);
         // Inherit the preload in ordinary Node subprocesses, not just the test worker.
         env.NODE_OPTIONS = `--import=${pathToFileURL(path.join(stage, 'scripts/offline-contract-network-guard.ts')).href}`;
         const start = Date.now();
         const result = await execute(process.execPath, ['--test', '--test-concurrency=1', file], { cwd: stage, env });
-        fs.writeFileSync(path.join(directory, `${index + 1}.log`), result.output, { mode: 0o600 });
+        fs.writeFileSync(path.join(directory, `${String(index + 1)}.log`), result.output, { mode: 0o600 });
         const { output, ...verdict } = result;
         results[index] = { file, ...verdict, durationMs: Date.now() - start };
         console.log(`${result.passed ? 'PASS' : 'FAIL'} ${file}`);

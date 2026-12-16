@@ -37,8 +37,8 @@ function runStage(stage: Stage): Promise<StageResult> {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    child.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
-    child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+    child.stdout.on('data', (c: Buffer) => { stdout += c.toString('utf8'); });
+    child.stderr.on('data', (c: Buffer) => { stderr += c.toString('utf8'); });
     child.once('error', (err) => {
       resolve({ name: stage.name, passed: false, code: null, durationMs: Date.now() - started, stdout, stderr: stderr + '\n' + err.message });
     });
@@ -61,7 +61,7 @@ async function runStagesParallel(stages: Stage[]): Promise<void> {
   const results = await Promise.all(stages.map(runStage));
   const failed = results.filter((r) => !r.passed);
   for (const item of failed) {
-    console.error(`\n--- FAIL: ${item.name} (exit=${item.code}) ---`);
+    console.error(`\n--- FAIL: ${item.name} (exit=${String(item.code)}) ---`);
     if (item.stdout.trim()) console.error(item.stdout.trim().slice(-4000));
     if (item.stderr.trim()) console.error(item.stderr.trim().slice(-4000));
   }
@@ -78,7 +78,6 @@ async function runStagesParallel(stages: Stage[]): Promise<void> {
 const args = new Set(process.argv.slice(2));
 const modeRelease = args.has('--release');
 const modePrerelease = args.has('--prerelease');
-const skipDocker = args.has('--no-docker');
 
 if (!modeRelease && !modePrerelease) {
   console.error('Usage: node scripts/run-parallel.ts --release | --prerelease [--no-docker]');

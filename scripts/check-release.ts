@@ -30,7 +30,7 @@ if (tracked) {
   assert.equal(
     untracked.length,
     0,
-    "untracked file in curated directory: " + untracked[0],
+    "untracked file in curated directory: " + String(untracked[0]),
   );
 }
 const source = sourceFiles();
@@ -42,19 +42,27 @@ checkPackageScripts(
   (JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { scripts?: Record<string, string> | undefined }).scripts,
   source,
 );
-interface NpmPackResult {
-  files: Array<{ path: string }>;
-  unpackedSize: number;
-}
-const packed = JSON.parse(
+const rawPack: unknown = JSON.parse(
   execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
     cwd: root,
     encoding: "utf8",
     maxBuffer: 4 * 1024 * 1024,
   }),
-)[0] as NpmPackResult;
-const files: string[] = packed.files.map((item) => item.path),
-  names = new Set<string>(files);
+);
+const packResults: unknown[] = Array.isArray(rawPack) ? rawPack : [];
+const firstPack: unknown = packResults[0];
+if (typeof firstPack !== "object" || firstPack === null) throw new Error("Invalid npm pack output");
+const packRecord = firstPack as Record<string, unknown>;
+const rawPackFiles = packRecord.files;
+if (!Array.isArray(rawPackFiles)) throw new Error("Invalid npm pack files");
+const files: string[] = rawPackFiles.map((item: unknown): string => {
+  if (typeof item !== "object" || item === null) throw new Error("Invalid npm pack file entry");
+  const entry = item as Record<string, unknown>;
+  if (typeof entry.path !== "string") throw new Error("Invalid npm pack file path");
+  return entry.path;
+});
+const unpackedSize = typeof packRecord.unpackedSize === "number" ? packRecord.unpackedSize : 0;
+const names = new Set<string>(files);
 checkFiles(files);
 const approved = new Set(source);
 for (const name of files)
@@ -103,7 +111,7 @@ console.log(
     verified: true,
     sourceFiles: source.length,
     npmFiles: files.length,
-    unpackedBytes: packed.unpackedSize,
+    unpackedBytes: unpackedSize,
     runtimeDependencies: 0,
     privateHistoryIncluded: false,
     liveVerified: false,

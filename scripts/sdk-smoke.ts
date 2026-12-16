@@ -19,8 +19,8 @@ async function python(args: string[], env: Record<string, string>): Promise<stri
     );
     let output = "";
     const timer = setTimeout(() => child.kill(), 60000);
-    child.stdout.on("data", (b) => {
-      output += b;
+    child.stdout.on("data", (b: Buffer) => {
+      output += b.toString();
       if (output.length > 4096) child.kill();
     });
     child.stderr.on("data", () => {}); // Fixtures are synthetic; do not normalize a habit of dumping raw SDK errors.

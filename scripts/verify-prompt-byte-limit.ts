@@ -85,7 +85,7 @@ try {
       response = await new Promise<PromptHttpResponse>((resolve, reject) => {
         const req = http.request(fixtureBase + '/v1/chat/completions', { method: 'POST', headers }, res => {
           const chunks: Buffer[] = []; res.on('data', (b: Buffer) => chunks.push(b));
-          res.on('end', () => resolve({ status: res.statusCode as number, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as PromptGatewayBody }));
+          res.on('end', () => { resolve({ status: res.statusCode as number, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as PromptGatewayBody }); });
         });
         req.on('error', reject);
         const bytes = Buffer.from(c.raw), at = bytes.indexOf(Buffer.from('中')) + 1;
@@ -101,13 +101,19 @@ try {
       assert.equal(response.body.error?.code, 'PROMPT_SIZE_LIMIT', c.name);
       assert.equal(fixture.attempts, before, 'reject before any upstream attempt');
     } else {
-      assert.equal(response.body.choices?.[0]?.message.content, 'OFFLINE_BYTE_OK');
-      assert.equal(response.body.choices?.[0]?.finish_reason, 'stop');
+      const choice = response.body.choices?.[0];
+      assert.ok(choice);
+      assert.equal(choice.message.content, 'OFFLINE_BYTE_OK');
+      assert.equal(choice.finish_reason, 'stop');
       assert.equal(fixture.attempts, before + 1);
-      assert.equal(response.body.usage?.estimated, true);
+      const usage = response.body.usage;
+      assert.ok(usage);
+      assert.equal(usage.estimated, true);
       assert.ok(lastPromptChars > 0, 'upstream must receive non-empty canonical prompt');
-      assert.equal(response.body.usage?.prompt_tokens, Math.ceil(lastPromptChars / 3.5), 'usage estimator must reflect actual upstream prompt chars');
-      promptTokensByName.set(c.name, response.body.usage?.prompt_tokens as number);
+      const promptTokens = usage.prompt_tokens;
+      if (promptTokens === undefined) throw new Error('usage.prompt_tokens missing');
+      assert.equal(promptTokens, Math.ceil(lastPromptChars / 3.5), 'usage estimator must reflect actual upstream prompt chars');
+      promptTokensByName.set(c.name, promptTokens);
     }
     report.cases.push({ name: c.name, passed: true, bytes: Buffer.byteLength(c.raw), utf16Units: c.raw.length,
       limit: c.limit, status: response.status, upstreamAttempts: fixture.attempts - before });

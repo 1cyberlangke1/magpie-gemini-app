@@ -6,7 +6,9 @@ import { syncBuiltinESMExports } from 'node:module';
 let denied = 0;
 const reject = (): never => { denied++; throw Object.assign(Error('OFFLINE_NETWORK_DENIED'), { code: 'OFFLINE_NETWORK_DENIED' }); };
 const local = (host: unknown): boolean => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(String(host).toLowerCase());
-const connect = net.Socket.prototype.connect;
+const connectDescriptor = Object.getOwnPropertyDescriptor(net.Socket.prototype, 'connect');
+const connectOriginal: unknown = connectDescriptor?.value;
+if (typeof connectOriginal !== 'function') throw new TypeError('net.Socket.prototype.connect missing');
 const patchedConnect = function(this: net.Socket, ...args: unknown[]): net.Socket {
   let options: unknown = args[0];
   if (Array.isArray(options)) options = options[0];
@@ -14,9 +16,11 @@ const patchedConnect = function(this: net.Socket, ...args: unknown[]): net.Socke
   const host: unknown = optionsRecord !== null ? optionsRecord.host ?? 'localhost' : typeof args[1] === 'string' ? args[1] : 'localhost';
   const port: unknown = optionsRecord !== null ? optionsRecord.port : options;
   if (!local(host) || !Number.isInteger(Number(port)) || Number(port) < 1 || Number(port) > 65535) return reject();
-  return connect.apply(this, args as Parameters<typeof connect>);
+  const result: unknown = Reflect.apply(connectOriginal, this, args);
+  if (!(result instanceof net.Socket)) throw new TypeError('net.Socket.connect returned unexpected value');
+  return result;
 };
-net.Socket.prototype.connect = patchedConnect as typeof net.Socket.prototype.connect;
+net.Socket.prototype.connect = patchedConnect;
 const fetchOriginal = globalThis.fetch;
 type FetchInputLike = string | URL | { url: string };
 globalThis.fetch = (input: FetchInputLike, init?: RequestInit): Promise<Response> => {
@@ -27,5 +31,5 @@ globalThis.fetch = (input: FetchInputLike, init?: RequestInit): Promise<Response
 dgram.createSocket = reject;
 syncBuiltinESMExports();
 process.on('exit', () => {
-  if (denied) { console.error(`OFFLINE_NETWORK_DENIED: ${denied} blocked attempt(s)`); process.exitCode = 1; }
+  if (denied) { console.error(`OFFLINE_NETWORK_DENIED: ${String(denied)} blocked attempt(s)`); process.exitCode = 1; }
 });
