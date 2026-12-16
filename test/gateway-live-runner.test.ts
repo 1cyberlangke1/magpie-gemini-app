@@ -4,9 +4,24 @@ import { asParam } from "./gateway-fixture-types.ts";
 import assert from "node:assert/strict";
 import { fixture } from "./gateway-fixture.ts";
 import { liveCase } from "../scripts/live-acceptance.ts";
-import type { UntypedRecord, ApiErrorBody } from "./gateway-fixture-types.ts";
+import type {
+  UntypedRecord,
+  ApiErrorBody,
+  SeenTurnOptions,
+} from "./gateway-fixture-types.ts";
 const call =
   '```tool_call\n{"name":"acceptance_lookup","arguments":{"key":"acceptance"}}\n```';
+// 输入：夹具记录的回合选项；输出：最后一个 32 位十六进制 ID（可能 undefined）；
+// 预期行为：缺消息/非字符串内容/无匹配时断言失败（等价于旧非空断言的崩溃），成功路径与旧逻辑一致。
+function lastHexId(options: SeenTurnOptions): string | undefined {
+  const message = options.messages?.[0];
+  assert.ok(message);
+  const content = message.content;
+  assert.ok(typeof content === "string");
+  const match = content.match(/[a-f0-9]{32}/g);
+  assert.ok(match);
+  return match.at(-1);
+}
 for (const caseName of [
   "text",
   "chat-tools-json",
@@ -14,7 +29,7 @@ for (const caseName of [
   "responses-tools-json",
   "responses-tools-sse",
 ])
-  test(
+  void test(
     "live runner synthetic correctness and safe report: " + caseName,
     async (t) => {
       const f = await fixture({
@@ -24,11 +39,10 @@ for (const caseName of [
             ? ["Synthetic greeting"]
             : [
                 call,
-                (options) =>
-                  (options.messages![0]!.content as string).match(/[a-f0-9]{32}/g)!.at(-1),
+                lastHexId,
               ],
       });
-      t.after(f.close);
+      t.after(() => f.close());
       const report = await liveCase({
         base: f.base,
         key: f.key.key,
@@ -50,9 +64,9 @@ for (const caseName of [
       );
     },
   );
-test("live runner refuses failover-enabled runtime before inference and stops on quota", async (t) => {
+void test("live runner refuses failover-enabled runtime before inference and stops on quota", async (t) => {
   const f = await fixture();
-  t.after(f.close);
+  t.after(() => f.close());
   const input = {
     base: f.base,
     key: f.key.key,
@@ -74,7 +88,7 @@ test("live runner refuses failover-enabled runtime before inference and stops on
       }),
     ],
   });
-  t.after(stop.close);
+  t.after(() => stop.close());
   const result = await liveCase({
     ...input,
     base: stop.base,
@@ -87,15 +101,15 @@ test("live runner refuses failover-enabled runtime before inference and stops on
   assert.equal((stop.app.pool.failovers as UntypedRecord).length, 0);
 });
 
-test("live runner records explicit thinking without substituting models or silently changing requested levels", async (t) => {
+void test("live runner records explicit thinking without substituting models or silently changing requested levels", async (t) => {
   const f = await fixture({
     allowFailover: false,
     turns: [
       call,
-      (options) => (options.messages![0]!.content as string).match(/[a-f0-9]{32}/g)!.at(-1),
+      lastHexId,
     ],
   });
-  t.after(f.close);
+  t.after(() => f.close());
   const report = await liveCase({
     base: f.base,
     key: f.key.key,

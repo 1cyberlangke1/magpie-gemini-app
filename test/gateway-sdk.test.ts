@@ -8,7 +8,7 @@ import {
   toolBlock,
 } from "./gateway-fixture.ts";
 
-test("official JavaScript SDK: models, Chat JSON/SSE tools and caller result continuation", async (t) => {
+void test("official JavaScript SDK: models, Chat JSON/SSE tools and caller result continuation", async (t) => {
   const f = await fixture({
     turns: [
       toolBlock,
@@ -17,45 +17,58 @@ test("official JavaScript SDK: models, Chat JSON/SSE tools and caller result con
       "Synthetic streamed final",
     ],
   });
-  t.after(f.close);
+  t.after(() => f.close());
   const client = new OpenAI({
     apiKey: f.key.key,
     baseURL: f.base + "/v1",
     maxRetries: 0,
   });
-  assert.equal((await client.models.list()).data[0]!.id, "gemini-neon");
+  const models = await client.models.list();
+  const firstModel = models.data[0];
+  assert.ok(firstModel);
+  assert.equal(firstModel.id, "gemini-neon");
   const messages = [{ role: "user" as const, content: "Synthetic request" }];
   const first = await client.chat.completions.create({
     model: "gemini-argon",
     messages,
     tools,
   });
-  assert.equal(first.choices[0]!.finish_reason, "tool_calls");
+  const firstChoice = first.choices[0];
+  assert.ok(firstChoice);
+  assert.equal(firstChoice.finish_reason, "tool_calls");
+  const firstToolCalls = firstChoice.message.tool_calls;
+  assert.ok(firstToolCalls);
+  const firstToolCall = firstToolCalls[0];
+  assert.ok(firstToolCall);
   const second = await client.chat.completions.create({
     model: "gemini-argon",
     tools,
     messages: [
       ...messages,
-      first.choices[0]!.message,
+      firstChoice.message,
       {
         role: "tool",
-        tool_call_id: first.choices[0]!.message.tool_calls![0]!.id,
+        tool_call_id: firstToolCall.id,
         content: "Synthetic caller output",
       },
     ],
   });
-  assert.equal(second.choices[0]!.message.content, "Synthetic final");
+  const secondChoice = second.choices[0];
+  assert.ok(secondChoice);
+  assert.equal(secondChoice.message.content, "Synthetic final");
   const stream = await client.chat.completions.create({
     model: "gemini-argon",
     messages,
     tools,
     stream: true,
   });
-  let calls = 0,
-    finish;
+  let calls = 0;
+  let finish: string | null | undefined;
   for await (const chunk of stream) {
-    calls += chunk.choices[0]?.delta?.tool_calls?.length ?? 0;
-    finish = chunk.choices[0]?.finish_reason ?? finish;
+    const choice = chunk.choices[0];
+    if (!choice) continue;
+    calls += choice.delta.tool_calls?.length ?? 0;
+    finish = choice.finish_reason ?? finish;
   }
   assert.equal(calls, 1);
   assert.equal(finish, "tool_calls");
@@ -65,11 +78,14 @@ test("official JavaScript SDK: models, Chat JSON/SSE tools and caller result con
     stream: true,
   });
   let output = "";
-  for await (const chunk of text)
-    output += chunk.choices[0]?.delta?.content ?? "";
+  for await (const chunk of text) {
+    const choice = chunk.choices[0];
+    if (!choice) continue;
+    output += choice.delta.content ?? "";
+  }
   assert.equal(output, "Synthetic streamed final");
 });
-test("official JavaScript SDK: Responses JSON and event stream with tools/results", async (t) => {
+void test("official JavaScript SDK: Responses JSON and event stream with tools/results", async (t) => {
   const f = await fixture({
     turns: [
       toolBlock,
@@ -78,7 +94,7 @@ test("official JavaScript SDK: Responses JSON and event stream with tools/result
       "Synthetic response stream",
     ],
   });
-  t.after(f.close);
+  t.after(() => f.close());
   const client = new OpenAI({
     apiKey: f.key.key,
     baseURL: f.base + "/v1",
@@ -120,10 +136,10 @@ test("official JavaScript SDK: Responses JSON and event stream with tools/result
   }
   assert.ok(types.includes("response.function_call_arguments.done"));
   assert.ok(types.includes("response.completed"));
-  assert.equal(
-    finished!.output.find((v) => v.type === "function_call")!.name,
-    "fixture_lookup",
-  );
+  assert.ok(finished);
+  const finishedCall = finished.output.find((v) => v.type === "function_call");
+  assert.ok(finishedCall);
+  assert.equal(finishedCall.name, "fixture_lookup");
   const textStream = await client.responses.create({
     model: "gemini-argon",
     input: "Synthetic request",

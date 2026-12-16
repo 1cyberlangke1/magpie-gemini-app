@@ -32,7 +32,7 @@
     "internal:service:status": "node scripts/internal-service.ts status",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint .",
+    "lint": "eslint . --max-warnings 0",
     "test:current-contract": "node scripts/run-current-contract.ts --run",
     "test:historical": "node scripts/run-historical-tests.ts --run",
     "test:admin": "node --test test/admin-v2-static.test.ts",

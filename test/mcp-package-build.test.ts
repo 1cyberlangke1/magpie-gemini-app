@@ -10,7 +10,7 @@ import {
 } from '../scripts/build-mcp-package.ts';
 import { verifyMcpPackageStaging } from '../scripts/check-mcp-package.ts';
 
-test('traceMcpRuntimeClosure resolves zero-dependency ESM closure with no child_process or state.mjs', () => {
+void test('traceMcpRuntimeClosure resolves zero-dependency ESM closure with no child_process or state.mjs', () => {
   const files: string[] = traceMcpRuntimeClosure();
   assert.ok(files.includes('extensions/mcp/cli.ts'));
   assert.ok(files.includes('extensions/mcp/server.ts'));
@@ -24,7 +24,7 @@ test('traceMcpRuntimeClosure resolves zero-dependency ESM closure with no child_
   }
 });
 
-test('assertSafeMcpOutDir rejects repository root, protected subdirs, and symlinks', () => {
+void test('assertSafeMcpOutDir rejects repository root, protected subdirs, and symlinks', () => {
   const repoRoot = path.resolve(import.meta.dirname, '..');
   assert.throws(() => assertSafeMcpOutDir(repoRoot, repoRoot), /Refusing repository root/);
   assert.throws(() => assertSafeMcpOutDir(path.join(repoRoot, 'src'), repoRoot), /Refusing protected repository path/);
@@ -40,7 +40,7 @@ test('assertSafeMcpOutDir rejects repository root, protected subdirs, and symlin
   }
 });
 
-test('verifyMcpPackageStaging packs, unpacks, and passes real stdio MCP handshake smoke test', async () => {
+void test('verifyMcpPackageStaging packs, unpacks, and passes real stdio MCP handshake smoke test', async () => {
   const result = await verifyMcpPackageStaging();
   assert.equal(result.verified, true);
   assert.equal(result.package, 'mcp-gemini-app');
