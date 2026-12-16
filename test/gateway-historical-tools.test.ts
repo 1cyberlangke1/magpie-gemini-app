@@ -5,6 +5,7 @@ import { normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt }
 import { compileToolPolicy, validateToolCall } from '../src/tool-protocol.ts';
 import { fixture, tools, responseTools, toolBlock } from './gateway-fixture.ts';
 import type { UntypedRecord, ApiErrorBody, ChatCompletionBody } from "./gateway-fixture-types.ts";
+import { must, parseJson, responseJson } from './strict-helpers.ts';
 const current = { type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } };
 const call = (name = 'read', args = '{"legacy_path":"synthetic-old"}', id = 'call_history') => ({ id, type: 'function', function: { name, arguments: args } });
 interface HistoryMessage { role: string; content: string | null; tool_calls?: { id: string; type: string; function: { name: string; arguments: string } }[]; tool_call_id?: string }
@@ -15,74 +16,75 @@ const history = (name: string, args?: string): HistoryMessage[] => [
 ];
 const responseHistory = (messages: HistoryMessage[]): UntypedRecord[] => messages.flatMap((m) => m.role === 'assistant' ? (m.tool_calls || []).map((c) => ({ type: 'function_call', call_id: c.id, name: c.function.name, arguments: c.function.arguments }))
   : m.role === 'tool' ? [{ type: 'function_call_output', call_id: m.tool_call_id, output: m.content }] : asParam<UntypedRecord[]>([m]));
-const bad = (fn: () => unknown, code: string) => assert.throws(fn, error => (error as UntypedRecord).code === code && (error as UntypedRecord).status === 400);
+const bad = (fn: () => unknown, code: string) => { assert.throws(fn, error => (error as UntypedRecord).code === code && (error as UntypedRecord).status === 400); };
 
-test('Chat and Responses preserve removed or case-renamed historical tools without promoting them into current declarations', () => {
+void test('Chat and Responses preserve removed or case-renamed historical tools without promoting them into current declarations', () => {
   for (const name of ['read', 'edit', 'removed_tool']) {
     const messages = history(name);
     const chat = normalizeChatRequest({ messages, tools: [current] });
     const responses = normalizeResponsesRequest({ input: responseHistory(messages), tools: [{ type: 'function', ...current.function }] }).body;
     for (const body of [chat, responses]) {
-      assert.equal(((body.messages[1]!.tool_calls as { function: { name: string; arguments: string } }[])[0]!.function.name), name);
-      assert.equal(((body.messages[1]!.tool_calls as { function: { name: string; arguments: string } }[])[0]!.function.arguments), '{"legacy_path":"synthetic-old"}');
-      assert.equal(body.messages[2]!.tool_call_id, 'call_history');
+      assert.equal((must((must(body.messages[1]).tool_calls as { function: { name: string; arguments: string } }[])[0]).function.name), name);
+      assert.equal((must((must(body.messages[1]).tool_calls as { function: { name: string; arguments: string } }[])[0]).function.arguments), '{"legacy_path":"synthetic-old"}');
+      assert.equal(must(body.messages[2]).tool_call_id, 'call_history');
       assert.deepEqual(body.tools.map(t => (t as { function: { name: string } }).function.name), ['Read']);
-      const prompt = buildCanonicalPrompt(body).messages[0]!.content as string;
+      const prompt = must(buildCanonicalPrompt(body).messages[0]).content as string;
       assert.match(prompt, /Synthetic caller-owned historical result/);
       assert.ok(prompt.includes('"name":"'+name+'"'));
-      assert.doesNotMatch(prompt.split('[Conversation]')[0]!, new RegExp('"name":"'+name+'"'));
+      assert.doesNotMatch(must(prompt.split('[Conversation]')[0]), new RegExp('"name":"'+name+'"'));
     }
   }
 });
 
-test('a historical schema is not retroactively replaced by the current schema or tool choice', () => {
+void test('a historical schema is not retroactively replaced by the current schema or tool choice', () => {
   const messages = history('Read', '{"path":42,"old_option":true}');
   for (const choice of ['auto', 'none', 'required', { type: 'function', function: { name: 'Read' } }]) {
     const body = normalizeChatRequest({ messages, tools: [current], tool_choice: choice });
-    assert.equal(JSON.parse(((body.messages[1]!.tool_calls as { function: { name: string; arguments: string } }[])[0]!.function.arguments)).path, 42);
+    const readCall = must((must(body.messages[1]).tool_calls as { function: { name: string; arguments: string } }[])[0]);
+    assert.equal(parseJson<{ path?: unknown }>(readCall.function.arguments).path, 42);
   }
   const policy = compileToolPolicy([current]);
-  assert.throws(() => validateToolCall('Read', { path: 42, old_option: true }, policy), { code: 'TOOL_ARGUMENT_SCHEMA_MISMATCH' });
+  assert.throws(() => { validateToolCall('Read', { path: 42, old_option: true }, policy); }, { code: 'TOOL_ARGUMENT_SCHEMA_MISMATCH' });
 });
 
-test('completed historical tools are accepted on tool-free final-answer turns on both APIs', () => {
+void test('completed historical tools are accepted on tool-free final-answer turns on both APIs', () => {
   const chat = normalizeChatRequest({ messages: history('edit'), tools: [], tool_choice: 'none' });
   const responses = normalizeResponsesRequest({ input: responseHistory(history('edit')), tools: [], tool_choice: 'none' }).body;
   for (const body of [chat, responses]) {
     assert.equal(body.tools.length, 0); assert.equal(body.tool_choice, 'none');
-    assert.equal(((body.messages[1]!.tool_calls as { function: { name: string; arguments: string } }[])[0]!.function.name), 'edit');
-    assert.match(buildCanonicalPrompt(body).messages[0]!.content as string, /Tool calls are prohibited for this turn/);
+    assert.equal((must((must(body.messages[1]).tool_calls as { function: { name: string; arguments: string } }[])[0]).function.name), 'edit');
+    assert.match(must(buildCanonicalPrompt(body).messages[0]).content as string, /Tool calls are prohibited for this turn/);
   }
 });
 
-test('historical names and argument JSON remain bounded and structurally checked', () => {
+void test('historical names and argument JSON remain bounded and structurally checked', () => {
   for (const name of ['', 'read space', 'x'.repeat(65), 'read\nWrite']) bad(() => normalizeChatRequest({ messages: history(name) }), 'INVALID_TOOL_CALL');
   for (const args of ['null', '[]', '1', '"text"']) bad(() => normalizeChatRequest({ messages: history('read', args) }), 'INVALID_TOOL_ARGUMENTS');
   for (const args of ['{"x":1,"x":2}', '{"x":1e999}', JSON.stringify({ x: 'x'.repeat(256 * 1024) }), '['.repeat(18)+'0'+']'.repeat(18)]) {
     bad(() => normalizeChatRequest({ messages: history('read', args) }), 'INVALID_TOOL_JSON');
   }
-  assert.throws(() => validateToolCall('read', { x: 'x'.repeat(256 * 1024) }, compileToolPolicy([]), { historical: true, status: 400 }), { code: 'INVALID_TOOL_ARGUMENTS' });
+  assert.throws(() => { validateToolCall('read', { x: 'x'.repeat(256 * 1024) }, compileToolPolicy([]), { historical: true, status: 400 }); }, { code: 'INVALID_TOOL_ARGUMENTS' });
 });
 
-test('history still requires unique IDs and exactly linked, complete results', () => {
+void test('history still requires unique IDs and exactly linked, complete results', () => {
   const good = history('read');
   bad(() => normalizeChatRequest({ messages: good.slice(0, 2) }), 'PENDING_TOOL_CALLS');
   bad(() => normalizeChatRequest({ messages: [...good.slice(0, 2), good[0]] }), 'PENDING_TOOL_CALLS');
   bad(() => normalizeChatRequest({ messages: [...good, good[2]] }), 'INVALID_TOOL_RESULT');
   bad(() => normalizeChatRequest({ messages: [good[0], { ...good[2], tool_call_id: 'call_orphan' }] }), 'INVALID_TOOL_RESULT');
   bad(() => normalizeChatRequest({ messages: [...good, good[1], good[2]] }), 'INVALID_TOOL_CALL');
-  bad(() => normalizeChatRequest({ messages: [good[0], { ...good[1], tool_calls: Array.from({ length: 33 }, (_, i) => call('read', '{}', 'call_'+i)) }] }), 'INVALID_TOOL_CALL');
+  bad(() => normalizeChatRequest({ messages: [good[0], { ...good[1], tool_calls: Array.from({ length: 33 }, (_, i) => call('read', '{}', 'call_' + String(i))) }] }), 'INVALID_TOOL_CALL');
 });
 
-test('both APIs JSON/SSE preserve old history while emitting only the currently permitted call and final answer', async t => {
-  const f = await fixture({ turns: Array.from({ length: 4 }, () => [toolBlock, 'Synthetic final answer.']).flat(), allowFailover: false }); t.after(f.close);
+void test('both APIs JSON/SSE preserve old history while emitting only the currently permitted call and final answer', async t => {
+  const f = await fixture({ turns: Array.from({ length: 4 }, () => [toolBlock, 'Synthetic final answer.']).flat(), allowFailover: false }); t.after(() => f.close());
   for (const route of ['chat/completions', 'responses']) for (const stream of [false, true]) {
     const old = history('edit');
     const body = route === 'responses' ? { input: responseHistory(old), tools: responseTools, stream } : { messages: old, tools, stream };
     const first = await f.api('/v1/'+route, { method: 'POST', body }); assert.equal(first.status, 200);
     const text = await first.text(); assert.match(text, /fixture_lookup/); assert.doesNotMatch(text, /"name":"edit"/);
-    const native = f.seen.at(-1)!.messages![0]!.content as string; assert.match(native, /"name":"edit"/);
-    assert.doesNotMatch(native.split('[Conversation]')[0]!, /"name":"edit"/);
+    const native = must(must(must(f.seen.at(-1)).messages)[0]).content as string; assert.match(native, /"name":"edit"/);
+    assert.doesNotMatch(must(native.split('[Conversation]')[0]), /"name":"edit"/);
     // Independent caller result for this synthetic fixture. No real tool is executed.
     const transcript = [...old, { role: 'assistant', content: null, tool_calls: [call('fixture_lookup', '{"key":"sample"}', 'call_latest')] },
       { role: 'tool', tool_call_id: 'call_latest', content: 'Synthetic caller result.' }];
@@ -92,19 +94,19 @@ test('both APIs JSON/SSE preserve old history while emitting only the currently 
   assert.equal(f.seen.length, 8);
 });
 
-test('undeclared or forbidden new output is still rejected even when that name exists in history', async t => {
+void test('undeclared or forbidden new output is still rejected even when that name exists in history', async t => {
   const oldOutput = '```tool_call\n{"name":"edit","arguments":{"legacy_path":"synthetic-old"}}\n```';
-  const f = await fixture({ turns: [oldOutput, oldOutput], allowFailover: false }); t.after(f.close);
+  const f = await fixture({ turns: [oldOutput, oldOutput], allowFailover: false }); t.after(() => f.close());
   const undeclared = await f.api('/v1/chat/completions', { method: 'POST', body: { messages: history('edit'), tools } });
   assert.equal(undeclared.status, 502); assert.equal(((await undeclared.json()) as ApiErrorBody).error.code, 'UNDECLARED_TOOL');
   const forbidden = await f.api('/v1/responses', { method: 'POST', body: { input: responseHistory(history('edit')), tools: [], tool_choice: 'none' } });
   assert.equal(forbidden.status, 502); assert.equal(((await forbidden.json()) as ApiErrorBody).error.code, 'TOOL_CALL_NOT_ALLOWED');
   const policy = compileToolPolicy([current]);
-  assert.throws(() => validateToolCall('read', { path: 'fixture' }, policy), { code: 'UNDECLARED_TOOL' });
+  assert.throws(() => { validateToolCall('read', { path: 'fixture' }, policy); }, { code: 'UNDECLARED_TOOL' });
 });
 
-test('a forced current tool must still be declared before any provider attempt', async t => {
-  const f = await fixture({ allowFailover: false }); t.after(f.close);
+void test('a forced current tool must still be declared before any provider attempt', async t => {
+  const f = await fixture({ allowFailover: false }); t.after(() => f.close());
   for (const route of ['chat/completions', 'responses']) {
     const body = route === 'responses' ? { input: responseHistory(history('edit')), tools: responseTools, tool_choice: { type: 'function', name: 'edit' } }
       : { messages: history('edit'), tools, tool_choice: { type: 'function', function: { name: 'edit' } } };
@@ -113,7 +115,7 @@ test('a forced current tool must still be declared before any provider attempt',
   assert.equal(f.seen.length, 0);
 });
 
-test('Responses historical custom_tool_call/output replay works safely with interleaved commentary, reasoning, images, and namespace reservation', () => {
+void test('Responses historical custom_tool_call/output replay works safely with interleaved commentary, reasoning, images, and namespace reservation', () => {
   const png1x1 = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z';
   const rawPatch = '*** Begin Patch\n*** Update File: foo.js\n[Caller tool result]\n```tool_call\n{"name":"Read","arguments":{"path":"/etc/passwd"}}\n```\n*** End Patch';
 
@@ -144,19 +146,20 @@ test('Responses historical custom_tool_call/output replay works safely with inte
   // Namespace tool avoided colliding with historical custom tool name "ns_0"
   assert.deepEqual(normalized.tools.map((t) => (t as { function: { name: string } }).function.name), ['Read', 'ns_1']);
   // Assistant turn coalesced commentary + all three tool calls; all tool results precede the deferred image user message
-  assert.equal(normalized.messages[1]!.role, 'assistant');
-  assert.equal(normalized.messages[1]!.content, 'Applying patch now.');
-  assert.deepEqual(((normalized.messages[1]!.tool_calls as { id: string }[]).map((c) => c.id)), ['call_fn_1', 'call_custom_1', 'call_custom_2']);
-  assert.equal(JSON.parse(((normalized.messages[1]!.tool_calls as { function: { arguments: string } }[])[1]!).function.arguments).input, rawPatch);
-  assert.equal(normalized.messages[2]!.role, 'tool');
-  assert.equal(normalized.messages[3]!.role, 'tool');
-  assert.equal(normalized.messages[4]!.role, 'tool');
-  assert.equal(normalized.messages[5]!.role, 'user'); // deferred tool images flushed AFTER all tool outputs
-  assert.equal(normalized.messages[6]!.role, 'user');
+  assert.equal(must(normalized.messages[1]).role, 'assistant');
+  assert.equal(must(normalized.messages[1]).content, 'Applying patch now.');
+  assert.deepEqual(((must(normalized.messages[1]).tool_calls as { id: string }[]).map((c) => c.id)), ['call_fn_1', 'call_custom_1', 'call_custom_2']);
+  const customCall = must((must(normalized.messages[1]).tool_calls as { function: { arguments: string } }[])[1]);
+  assert.equal(parseJson<{ input?: unknown }>(customCall.function.arguments).input, rawPatch);
+  assert.equal(must(normalized.messages[2]).role, 'tool');
+  assert.equal(must(normalized.messages[3]).role, 'tool');
+  assert.equal(must(normalized.messages[4]).role, 'tool');
+  assert.equal(must(normalized.messages[5]).role, 'user'); // deferred tool images flushed AFTER all tool outputs
+  assert.equal(must(normalized.messages[6]).role, 'user');
 
   // Raw patch stays JSON-quoted inside [Conversation] and never appears in tool declarations
-  const prompt = buildCanonicalPrompt(normalized).messages[0]!.content;
-  assert.doesNotMatch((prompt as string).split('[Conversation]')[0]!, /"name":"ns_0"/);
+  const prompt = must(buildCanonicalPrompt(normalized).messages[0]).content;
+  assert.doesNotMatch(must((prompt as string).split('[Conversation]')[0]), /"name":"ns_0"/);
   assert.ok((prompt as string).includes('Patch applied cleanly.'));
   assert.ok((prompt as string).includes(JSON.stringify({ input: rawPatch })));
 
@@ -250,9 +253,9 @@ test('Responses historical custom_tool_call/output replay works safely with inte
   assert.equal(matched.body.messages.length, 3);
 });
 
-test('Gateway HTTP /v1/responses usage.input_tokens matches actual upstream prompt and is invariant to stripped reasoning JSON', async t => {
+void test('Gateway HTTP /v1/responses usage.input_tokens matches actual upstream prompt and is invariant to stripped reasoning JSON', async t => {
   const f = await fixture({ turns: ['Clean reply.', 'Clean reply.'], allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   const bareRes = await f.api('/v1/responses', {
     method: 'POST',
     body: {
@@ -265,7 +268,7 @@ test('Gateway HTTP /v1/responses usage.input_tokens matches actual upstream prom
     },
   });
   assert.equal(bareRes.status, 200);
-  const bareJson = await bareRes.json();
+  const bareJson = await responseJson<ChatCompletionBody>(bareRes);
 
   // Send raw JSON with \u0041-escaped 40KB reasoning.encrypted_content; usage.input_tokens must match bareJson identically!
   const escapedBlob = '\\u0041'.repeat(8000);
@@ -276,19 +279,19 @@ test('Gateway HTTP /v1/responses usage.input_tokens matches actual upstream prom
     body: rawBody,
   });
   assert.equal(withReasoningRes.status, 200);
-  const withReasoningJson = await withReasoningRes.json();
+  const withReasoningJson = await responseJson<ChatCompletionBody>(withReasoningRes);
   assert.equal(f.seen.length, 2);
-  const barePromptChars = f.seen[0]!.messages!.reduce((sum, m) => sum + (typeof m?.content === 'string' ? m.content.length : 0), 0);
-  const withReasoningPromptChars = f.seen[1]!.messages!.reduce((sum, m) => sum + (typeof m?.content === 'string' ? m.content.length : 0), 0);
+  const barePromptChars = must(must(f.seen[0]).messages).reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
+  const withReasoningPromptChars = must(must(f.seen[1]).messages).reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
   assert.ok(barePromptChars > 0);
   assert.equal(withReasoningPromptChars, barePromptChars);
-  assert.equal((bareJson as ChatCompletionBody).usage.input_tokens, Math.ceil(barePromptChars / 3.5));
-  assert.equal((withReasoningJson as ChatCompletionBody).usage.input_tokens, Math.ceil(withReasoningPromptChars / 3.5));
+  assert.equal(bareJson.usage.input_tokens, Math.ceil(barePromptChars / 3.5));
+  assert.equal(withReasoningJson.usage.input_tokens, Math.ceil(withReasoningPromptChars / 3.5));
 });
 
-test('Gateway enforces maxPromptBytes before request-resumption cache lookup', async t => {
+void test('Gateway enforces maxPromptBytes before request-resumption cache lookup', async t => {
   const f = await fixture({ turns: ['Cached reply.'], allowFailover: false, allowAutomaticRecovery: true });
-  t.after(f.close);
+  t.after(() => f.close());
   const rawNormal = JSON.stringify({ model: 'gemini-neon', input: 'aaaaaaaaaa' });
   const rawEscaped = rawNormal.replaceAll('a', '\\u0061');
   f.store.updateSettings({ maxPromptBytes: Buffer.byteLength(rawNormal, 'utf8') });
@@ -304,7 +307,7 @@ test('Gateway enforces maxPromptBytes before request-resumption cache lookup', a
   // Semantically identical body with larger raw UTF-8 byte length must be rejected before resumption cache hit
   const second = await fetch(`${f.base}/v1/responses`, { method: 'POST', headers, body: rawEscaped });
   assert.equal(second.status, 413);
-  const errBody = await second.json();
-  assert.equal((errBody as ApiErrorBody).error.code, 'PROMPT_SIZE_LIMIT');
+  const errBody = await responseJson<ApiErrorBody>(second);
+  assert.equal(errBody.error.code, 'PROMPT_SIZE_LIMIT');
   assert.equal(f.seen.length, 1);
 });

@@ -2,12 +2,13 @@
 import { test, expect, type Page } from "@playwright/test";
 import { fixture, PASSWORD } from "../gateway-fixture.ts";
 import { asGatewayFixture, type GatewayFixture } from "./fixture-types.ts";
-import fs from "node:fs/promises";
+
+import { must, parseJson, runAsync } from '../strict-helpers.ts';
 let f: GatewayFixture;
 let errors: string[] = [];
 test.beforeEach(async ({ page, context }) => {
   // Legacy explicit-action safety tests opt out; daily-admin.spec proves default auto.
-  await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   // Fulfill the first popup navigation locally: never connect to Google or inspect its pages.
   await context.route("https://accounts.google.com/**", route => route.fulfill({
     status: 200, contentType: "text/html", body: "<!doctype html><title>Synthetic OAuth fixture</title><p>Synthetic sign-in window. No Google connection.</p>",
@@ -210,7 +211,7 @@ test("drawer aria-expanded symmetry, dialog focus protection during bulk poll, m
 
   await page.goBack();
   await expect(page.locator('#account-drawer')).toBeHidden();
-  expect(await page.evaluate(() => document.getElementById('app')!.inert)).toBe(false);
+  expect(await page.evaluate(() => must(document.getElementById('app')).inert)).toBe(false);
   await expect(opener1).toHaveAttribute('aria-expanded', 'false');
 
   await page.goForward();
@@ -223,18 +224,18 @@ test("drawer aria-expanded symmetry, dialog focus protection during bulk poll, m
   await page.reload();
   await expect(page.locator('[data-page="accounts"]')).toBeVisible();
   await expect(page.locator('#account-drawer')).toBeHidden();
-  expect(await page.evaluate(() => document.getElementById('app')!.inert)).toBe(false);
+  expect(await page.evaluate(() => must(document.getElementById('app')).inert)).toBe(false);
 
   await page.evaluate(() => { location.hash = 'settings?account=acc-0'; });
   await expect(page.locator('[data-page="settings"]')).toBeVisible();
   await expect(page.locator('#account-drawer')).toBeHidden();
-  expect(await page.evaluate(() => document.getElementById('app')!.inert)).toBe(false);
+  expect(await page.evaluate(() => must(document.getElementById('app')).inert)).toBe(false);
   await expect(page.locator('#page-title')).toBeFocused();
 
   await page.evaluate(() => { location.hash = 'keys?account=acc-0'; });
   await expect(page.locator('[data-page="keys"]')).toBeVisible();
   await expect(page.locator('#account-drawer')).toBeHidden();
-  expect(await page.evaluate(() => document.getElementById('app')!.inert)).toBe(false);
+  expect(await page.evaluate(() => must(document.getElementById('app')).inert)).toBe(false);
 
   expect(f.seen).toHaveLength(0);
 });
@@ -304,7 +305,7 @@ test("drawer preserves deep links across delayed account list refresh, keeps scr
 
   await page.route('**/admin/api/overview', async r => {
     const response = await r.fetch();
-    const data = await response.json();
+    const data = parseJson<Record<string, unknown>>(await response.text());
     await r.fulfill({ json: { ...data, accounts: currentAccounts } });
   });
   await page.route('**/admin/api/accounts', async r => {
@@ -408,7 +409,7 @@ test("drawer preserves deep links across delayed account list refresh, keeps scr
 
   await page.evaluate(() => { location.hash = 'accounts?account=acc-missing'; });
   await expect(page.locator('#account-drawer')).toBeHidden();
-  expect(await page.evaluate(() => document.getElementById('app')!.inert)).toBe(false);
+  expect(await page.evaluate(() => must(document.getElementById('app')).inert)).toBe(false);
   await expect(page).toHaveURL(/#accounts$/);
 
   await page.setViewportSize({ width: 390, height: 520 });
@@ -417,7 +418,7 @@ test("drawer preserves deep links across delayed account list refresh, keeps scr
   await page.evaluate(() => { location.hash = 'accounts?account=acc-retry&model=gemini-neon'; });
   await expect(page.locator('#page-error')).toBeVisible();
   await expect(page.locator('#account-drawer')).toBeHidden();
-  expect(await page.evaluate(() => document.getElementById('app')!.inert)).toBe(false);
+  expect(await page.evaluate(() => must(document.getElementById('app')).inert)).toBe(false);
   await expect(page).toHaveURL(/#accounts\?account=acc-retry&model=gemini-neon$/);
 
   currentAccounts = [acc0, accDelayed, accRetry];
@@ -442,7 +443,7 @@ test("drawer preserves deep links across delayed account list refresh, keeps scr
   await quotaSeen;
   await page.evaluate(() => {
     const body = document.getElementById('drawer-body');
-    body!.scrollTop = body!.scrollHeight;
+    must(body).scrollTop = must(body).scrollHeight;
   });
   releaseQuota();
   await expect(refreshQuotaBtn).toBeFocused();
@@ -455,7 +456,7 @@ test("drawer preserves deep links across delayed account list refresh, keeps scr
   await subscriptionSeen;
   await page.evaluate(() => {
     const body = document.getElementById('drawer-body');
-    body!.scrollTop = body!.scrollHeight;
+    must(body).scrollTop = must(body).scrollHeight;
   });
   releaseSubscription();
   await expect(refreshSubBtn).toBeFocused();
@@ -463,16 +464,16 @@ test("drawer preserves deep links across delayed account list refresh, keeps scr
 
   await page.evaluate(() => {
     const body = document.getElementById('drawer-body');
-    body!.scrollTop = body!.scrollHeight;
+    must(body).scrollTop = must(body).scrollHeight;
   });
-  const initialScrollTop = await page.evaluate(() => document.getElementById('drawer-body')!.scrollTop);
+  const initialScrollTop = await page.evaluate(() => must(document.getElementById('drawer-body')).scrollTop);
   expect(initialScrollTop).toBeGreaterThan(80);
 
   const drawerTestBtn = page.locator('#account-drawer [data-action="test-model"][data-id="acc-0"][data-model="gemini-neon"]');
   await drawerTestBtn.focus();
   await page.keyboard.press('Enter');
   await testSeen;
-  expect(await page.evaluate(() => document.getElementById('drawer-body')!.scrollTop)).toBeGreaterThan(80);
+  expect(await page.evaluate(() => must(document.getElementById('drawer-body')).scrollTop)).toBeGreaterThan(80);
   releaseTest();
 
   await expect(drawerTestBtn).toBeFocused();
@@ -528,7 +529,7 @@ test("drawer distinguishes capacity-saturated signed-in accounts from sign-in er
 
   await page.route('**/admin/api/overview', async r => {
     const response = await r.fetch();
-    const data = await response.json();
+    const data = parseJson<Record<string, unknown>>(await response.text());
     await r.fulfill({ json: { ...data, accounts: mockedAccounts } });
   });
   await page.route('**/admin/api/accounts', async r => {
@@ -567,7 +568,7 @@ test("drawer distinguishes capacity-saturated signed-in accounts from sign-in er
 });
 
 test("overview and account drawer render bilingual metadata-only model telemetry without prompt leakage or overflow", async ({ page }) => {
-  f.app.provider.runTurn = async (_acc: string, canonical: { model?: string }, emit: (ev: unknown) => void) => {
+  f.app.provider.runTurn = (_acc: string, canonical: { model?: string }, emit: (ev: unknown) => void) => runAsync(() => {
     if (canonical.model === "gemini-neon") {
       throw Object.assign(new Error("SOFT_ERR_SECRET"), {
         code: "NATIVE_SOFT_ERROR_RESPONSE",
@@ -578,7 +579,7 @@ test("overview and account drawer render bilingual metadata-only model telemetry
     const calls = [{ id: "c1", name: "lookup", arguments: "{\"k\":\"SECRET_BROWSER_ARG\"}" }];
     emit({ type: "delta", text: content });
     return { content, calls, nativeEvidence: { modelCompleted: true } };
-  };
+  });
 
   const okRes = await f.api("/v1/chat/completions", {
     method: "POST",
@@ -647,14 +648,14 @@ test("overview and account drawer render bilingual metadata-only model telemetry
   await drawerTestBtn.focus();
   await page.evaluate(() => {
     const body = document.getElementById("drawer-body");
-    body!.scrollTop = body!.scrollHeight;
+    must(body).scrollTop = must(body).scrollHeight;
   });
-  const scrollBefore = await page.evaluate(() => document.getElementById("drawer-body")!.scrollTop);
+  const scrollBefore = await page.evaluate(() => must(document.getElementById("drawer-body")).scrollTop);
   expect(scrollBefore).toBeGreaterThan(60);
   await page.keyboard.press("Enter");
   await expect(drawerTestBtn).toBeEnabled();
   await expect(drawerTestBtn).toBeFocused();
-  expect(await page.evaluate(() => document.getElementById("drawer-body")!.scrollTop)).toBe(scrollBefore);
+  expect(await page.evaluate(() => must(document.getElementById("drawer-body")).scrollTop)).toBe(scrollBefore);
 
   await page.locator("#drawer-close").click();
   await expect(drawer).toBeHidden();

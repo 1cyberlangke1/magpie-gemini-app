@@ -4,28 +4,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parse, lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
-import {
-  buildRequestMetadata,
-  buildClientGenerate,
-  decodeGeneratedImagesDetailed,
-  decodeGeneratedImagesFromClientGenerateResponse,
-} from '../native-wire/robin-current.ts';
-import { buildConsumerToolInitial } from '../native-wire/consumer-tool-codec.ts';
-import {
-  normalizeImageGenerationRequest,
-  validateGeneratedImageUrl,
-  downloadGeneratedImage,
-  runNativeImageGeneration as runNativeImageGenerationSource,
-  classifyNativeTurnEnd,
-} from '../src/gateway/native-image-generation.ts';
+import { decodeGeneratedImagesDetailed } from '../native-wire/robin-current.ts';
+
+import { normalizeImageGenerationRequest, runNativeImageGeneration as runNativeImageGenerationSource } from '../src/gateway/native-image-generation.ts';
 import { createImageBlobCache } from '../src/gateway/image-upload.ts';
 import { createMediaDiagnostics } from '../src/gateway/native-media-turn.ts';
-import { createMcpDispatcher } from '../src/gateway/mcp-core.ts';
+
 import { createGateway } from '../src/gateway/app.ts';
 import { StateStore } from '../src/gateway/state.ts';
-import { createMcpToolHandlers } from '../extensions/mcp/tools.ts';
-import { TINY_PNG, TINY_PNG_DATA_URL, SAMPLE_GG_DL_URL, decodePackedVarints, buildImageGenResponseFrame, makeFakeTurn, buildImageGenFrameVariant, makeControllableTurn } from './native-image-fixture.ts';
+
+import { TINY_PNG, TINY_PNG_DATA_URL, SAMPLE_GG_DL_URL, buildImageGenResponseFrame, makeFakeTurn, buildImageGenFrameVariant, makeControllableTurn } from './native-image-fixture.ts';
 import { asParam } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, runAsync, textValue } from './strict-helpers.ts';
 
 // Fixture turn shapes + run result asserted below.
 // Wrapper: source options use runtime callbacks whose inferred types omit fixture turn shapes; cast once at this boundary.
@@ -42,7 +32,7 @@ function runNativeImageGeneration(token: string, normalized: unknown, options: R
 }
 // Input: unknown thrown value. Output: fault fields asserted by validators.
 const faultInfo = (e: unknown) => e as { code?: string; status?: number; generationCommitted?: boolean; publicMessage?: string };
-test('runNativeImageGeneration separates generation vs download retry, classifies terminal gRPC statuses, and detects malformed image blocks', async () => {
+void test('runNativeImageGeneration separates generation vs download retry, classifies terminal gRPC statuses, and detects malformed image blocks', async () => {
   const seenTurns: Array<{ token: string; opts: TurnOpts }> = [];
   const seenUploads: Array<{ token: string; count: number; mime: string }> = [];
   const normalized = normalizeImageGenerationRequest({
@@ -55,33 +45,33 @@ test('runNativeImageGeneration separates generation vs download retry, classifie
   let downloadCalls = 0;
   let refreshCalls = 0;
   const result = await runNativeImageGeneration('tok-img-1', normalized, {
-    uploadImages: async (token: string, imgs: Array<{ mimeType: string }>) => {
-      seenUploads.push({ token, count: imgs.length, mime: imgs[0]!.mimeType });
-      return [{ blobId: 'blob_ref_1', mimeType: imgs[0]!.mimeType }];
-    },
+    uploadImages: (token: string, imgs: Array<{ mimeType: string }>) => runAsync(() => {
+      seenUploads.push({ token, count: imgs.length, mime: must(imgs[0]).mimeType });
+      return [{ blobId: 'blob_ref_1', mimeType: must(imgs[0]).mimeType }];
+    }),
     openTurn: (token: string, opts: TurnOpts) => {
       seenTurns.push({ token, opts });
       return makeFakeTurn([buildImageGenResponseFrame()]);
     },
-    refreshAccessToken: async () => {
+    refreshAccessToken: () => runAsync(() => {
       refreshCalls++;
       return 'tok-img-refreshed';
-    },
-    downloadImage: async (_url: string, token: string) => {
+    }),
+    downloadImage: (_url: string, token: string) => runAsync(() => {
       downloadCalls++;
       if (token === 'tok-img-1') {
         throw Object.assign(new Error('GENERATED_IMAGE_DOWNLOAD_AUTH'), { code: 'GENERATED_IMAGE_DOWNLOAD_AUTH', status: 502, generationCommitted: true });
       }
       return { data: TINY_PNG, mimeType: 'image/png', width: 2720, height: 1530 };
-    },
+    }),
   });
   assert.equal(seenUploads.length, 1);
   assert.equal(seenTurns.length, 1);
   assert.equal(refreshCalls, 1);
   assert.equal(downloadCalls, 2);
-  assert.equal(seenTurns[0]!.opts.temporaryChat, true);
-  assert.equal(seenTurns[0]!.opts.nativeToolMode, 'image_generation');
-  assert.equal(result.images[0]!.width, 2720);
+  assert.equal(must(seenTurns[0]).opts.temporaryChat, true);
+  assert.equal(must(seenTurns[0]).opts.nativeToolMode, 'image_generation');
+  assert.equal(must(result.images[0]).width, 2720);
 
   // 2. Persistent download 403 -> fails with GENERATED_IMAGE_DOWNLOAD_FAILED (502), never replays generation
   let genCountPersistent = 0;
@@ -93,11 +83,11 @@ test('runNativeImageGeneration separates generation vs download retry, classifie
           genCountPersistent++;
           return makeFakeTurn([buildImageGenResponseFrame()]);
         },
-        refreshAccessToken: async () => 'tok-b',
-        downloadImage: async () => {
+        refreshAccessToken: () => runAsync(() => 'tok-b'),
+        downloadImage: () => runAsync(() => {
           dlCountPersistent++;
           throw Object.assign(new Error('GENERATED_IMAGE_DOWNLOAD_AUTH'), { code: 'GENERATED_IMAGE_DOWNLOAD_AUTH', status: 502, generationCommitted: true });
-        },
+        }),
       }),
     (err) => faultInfo(err).code === 'GENERATED_IMAGE_DOWNLOAD_FAILED' && faultInfo(err).generationCommitted === true,
   );
@@ -161,16 +151,16 @@ test('runNativeImageGeneration separates generation vs download retry, classifie
 });
 
 
-test('Post-image stream failure marks generationCommitted, blocks Gateway failover replay, and sets X-Should-Retry: false', async (t) => {
+void test('Post-image stream failure marks generationCommitted, blocks Gateway failover replay, and sets X-Should-Retry: false', async (t) => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-imggen-commit-')));
   fs.chmodSync(dir, 0o700);
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
   const store = new StateStore({
     directory: dir,
     adminPassword: 'synthetic-commit-password',
   });
   const createdKey = store.createKey('test');
-  const rawKey = createdKey.key ?? createdKey;
+  const rawKey = createdKey.key;
 
   const accounts = {
     list: () => [
@@ -178,7 +168,7 @@ test('Post-image stream failure marks generationCommitted, blocks Gateway failov
       { id: 'acc_b', enabled: true, status: 'ready', subscription: { tier: 'pro', rpc: 'GetUserStatus' } },
     ],
     get: (id: string) => ({ id, enabled: true, status: 'ready', subscription: { tier: 'pro', rpc: 'GetUserStatus' } }),
-    getValidAccessToken: async (id: string) => `tok-${id}`,
+    getValidAccessToken: (id: string) => runAsync(() => `tok-${id}`),
     recordProviderSuccess: () => {},
     close: () => {},
   };
@@ -191,22 +181,22 @@ test('Post-image stream failure marks generationCommitted, blocks Gateway failov
     openTurn: () => {
       openTurnCount += 1;
       return {
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield { type: 'frame', bytes: buildImageGenResponseFrame() };
           throw Object.assign(new Error('Late stream reset'), {
             code: 'NATIVE_STREAM_FAILED',
             status: 502,
           });
-        })(),
+        })()); })(),
         cancel() {},
       };
     },
-    downloadGeneratedImage: async () => ({
+    downloadGeneratedImage: () => runAsync(() => ({
       data: TINY_PNG,
       mimeType: 'image/png',
       width: 1024,
       height: 1024,
-    }),
+    })),
   }));
   const base = await gw.listen({ host: '127.0.0.1', port: 0 });
   t.after(() => gw.close());
@@ -221,7 +211,7 @@ test('Post-image stream failure marks generationCommitted, blocks Gateway failov
   assert.equal(openTurnCount, 1);
 });
 
-test('Image media turn completion: post_complete grace, post_asset idle with duplicate frames, placeholder wait, refusal grace, and late error preservation', async () => {
+void test('Image media turn completion: post_complete grace, post_asset idle with duplicate frames, placeholder wait, refusal grace, and late error preservation', async () => {
   const req = normalizeImageGenerationRequest({ prompt: 'A chibi dragon' });
 
   // 1. Image + completed=true, stream never sends END -> completes via complete_grace and downloads
@@ -236,13 +226,13 @@ test('Image media turn completion: post_complete grace, post_asset idle with dup
       diagnostics: diag,
       openTurn: (_tok: string, opts: TurnOpts) => {
         opts.onHeaders?.();
-        setTimeout(() => ctrl.push({ type: 'frame', bytes: buildImageGenFrameVariant({ completed: true }) }), 5);
+        setTimeout(() => { ctrl.push({ type: 'frame', bytes: buildImageGenFrameVariant({ completed: true }) }); }, 5);
         return ctrl.turn;
       },
-      downloadImage: async () => {
+      downloadImage: () => runAsync(() => {
         downloads++;
         return { data: TINY_PNG, mimeType: 'image/png', width: 1, height: 1 };
-      },
+      }),
     });
     const out = await promise;
     assert.equal(out.images.length, 1);
@@ -269,13 +259,13 @@ test('Image media turn completion: post_complete grace, post_asset idle with dup
       openTurn: (_tok: string, opts: TurnOpts) => {
         opts.onHeaders?.();
         ctrl.push({ type: 'frame', bytes: dupFrame });
-        timer = setInterval(() => ctrl.push({ type: 'frame', bytes: dupFrame }), 15);
-        timer.unref?.();
+        timer = setInterval(() => { ctrl.push({ type: 'frame', bytes: dupFrame }); }, 15);
+        timer.unref();
         return ctrl.turn;
       },
-      downloadImage: async () => ({ data: TINY_PNG, mimeType: 'image/png', width: 1, height: 1 }),
+      downloadImage: () => runAsync(() => ({ data: TINY_PNG, mimeType: 'image/png', width: 1, height: 1 })),
     });
-    if (timer) clearInterval(timer);
+    clearInterval(must(timer));
     assert.equal(out.images.length, 1);
     assert.equal(diag.snapshot().exitReason, 'asset_idle');
     assert.equal(diag.snapshot().wireEnded, false);
@@ -312,7 +302,7 @@ test('Image media turn completion: post_complete grace, post_asset idle with dup
         }, 70);
         return ctrl.turn;
       },
-      downloadImage: async () => ({ data: TINY_PNG, mimeType: 'image/png', width: 1, height: 1 }),
+      downloadImage: () => runAsync(() => ({ data: TINY_PNG, mimeType: 'image/png', width: 1, height: 1 })),
     });
     assert.equal(out.images.length, 1);
   }
@@ -338,7 +328,7 @@ test('Image media turn completion: post_complete grace, post_asset idle with dup
             return ctrl.turn;
           },
         }),
-      (err) => faultInfo(err).code === 'IMAGE_GENERATION_NO_IMAGE' && faultInfo(err).status === 422 && /cannot generate/i.test(faultInfo(err).publicMessage!),
+      (err) => faultInfo(err).code === 'IMAGE_GENERATION_NO_IMAGE' && faultInfo(err).status === 422 && /cannot generate/i.test(must(faultInfo(err).publicMessage)),
     );
   }
 
@@ -367,20 +357,20 @@ test('Image media turn completion: post_complete grace, post_asset idle with dup
   // 6. Field-2-only and imageId-only frames set hasGeneratedImageEvidence=true without inventing downloadable URL
   {
     const f2 = buildImageGenFrameVariant({ includeImage: false, field2OnlyUrl: SAMPLE_GG_DL_URL });
-    const inner2 = parse(parse(f2)[0]!.payload)[0]!.payload;
+    const inner2 = must(parse(must(parse(f2)[0]).payload)[0]).payload;
     const dec2 = decodeGeneratedImagesDetailed(parse(inner2));
     assert.equal(dec2.images.length, 0);
     assert.equal(dec2.hasGeneratedImageEvidence, true);
 
     const fId = buildImageGenFrameVariant({ includeImage: false, imageIdOnly: 'im_only_1' });
-    const innerId = parse(parse(fId)[0]!.payload)[0]!.payload;
+    const innerId = must(parse(must(parse(fId)[0]).payload)[0]).payload;
     const decId = decodeGeneratedImagesDetailed(parse(innerId));
     assert.equal(decId.images.length, 0);
     assert.equal(decId.hasGeneratedImageEvidence, true);
   }
 });
 
-test('I2I shared upload recovery: intra-batch dedup, blobCache reuse, and bounded RESET retry with concurrency=1', async () => {
+void test('I2I shared upload recovery: intra-batch dedup, blobCache reuse, and bounded RESET retry with concurrency=1', async () => {
   const TINY_PNG_B = Buffer.from(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
     'hex',
@@ -397,7 +387,7 @@ test('I2I shared upload recovery: intra-batch dedup, blobCache reuse, and bounde
   const out1 = await runNativeImageGeneration('tok-shared', req, {
     accountId: 'acc_1',
     blobCache,
-    uploadImages: async (_tok: string, batch: unknown[], opts: { concurrency?: number; onUploaded?: (index: number, info: { blobId: string; mimeType: string }) => void }) => {
+    uploadImages: (_tok: string, batch: unknown[], opts: { concurrency?: number; onUploaded?: (index: number, info: { blobId: string; mimeType: string }) => void }) => runAsync(() => {
       attempt++;
       uploadCalls.push({ count: batch.length, concurrency: opts.concurrency });
       if (attempt === 1) {
@@ -405,16 +395,16 @@ test('I2I shared upload recovery: intra-batch dedup, blobCache reuse, and bounde
         opts.onUploaded?.(0, { blobId: 'blob_a', mimeType: 'image/png' });
         throw Object.assign(new Error('reset'), { code: 'NATIVE_IMAGE_UPLOAD_RESET', status: 502 });
       }
-      return batch.map((_, idx) => ({ blobId: `blob_retry_${idx}`, mimeType: 'image/png' }));
-    },
+      return batch.map((_, idx) => ({ blobId: `blob_retry_${textValue(idx)}`, mimeType: 'image/png' }));
+    }),
     openTurn: (_tok: string, opts: TurnOpts) => {
-      assert.equal(opts.images!.length, 3);
-      assert.equal(opts.images![0]!.blobId, 'blob_a');
-      assert.equal(opts.images![1]!.blobId, 'blob_a');
-      assert.equal(opts.images![2]!.blobId, 'blob_retry_0');
+      assert.equal(must(opts.images).length, 3);
+      assert.equal(must(must(opts.images)[0]).blobId, 'blob_a');
+      assert.equal(must(must(opts.images)[1]).blobId, 'blob_a');
+      assert.equal(must(must(opts.images)[2]).blobId, 'blob_retry_0');
       return makeFakeTurn([buildImageGenResponseFrame()]);
     },
-    downloadImage: async () => ({ data: TINY_PNG, mimeType: 'image/png', width: 1, height: 1 }),
+    downloadImage: () => runAsync(() => ({ data: TINY_PNG, mimeType: 'image/png', width: 1, height: 1 })),
   });
   assert.equal(out1.images.length, 1);
   // Batch dedup reduced 3 images (2 identical + 1 distinct) to 2 on attempt 1, then 1 remaining on attempt 2 at concurrency=1
@@ -427,14 +417,14 @@ test('I2I shared upload recovery: intra-batch dedup, blobCache reuse, and bounde
   const out2 = await runNativeImageGeneration('tok-shared', req, {
     accountId: 'acc_1',
     blobCache,
-    uploadImages: async () => {
+    uploadImages: () => runAsync(() => {
       throw new Error('should have hit blobCache');
-    },
+    }),
     openTurn: (_tok: string, opts: TurnOpts) => {
-      assert.equal(opts.images!.length, 3);
+      assert.equal(must(opts.images).length, 3);
       return makeFakeTurn([buildImageGenResponseFrame()]);
     },
-    downloadImage: async () => ({ data: TINY_PNG, mimeType: 'image/png', width: 1, height: 1 }),
+    downloadImage: () => runAsync(() => ({ data: TINY_PNG, mimeType: 'image/png', width: 1, height: 1 })),
   });
   assert.equal(out2.images.length, 1);
 
@@ -445,9 +435,9 @@ test('I2I shared upload recovery: intra-batch dedup, blobCache reuse, and bounde
       runNativeImageGeneration('tok-shared', req, {
         accountId: 'acc_1',
         blobCache,
-        uploadImages: async () => {
+        uploadImages: () => runAsync(() => {
           throw new Error('should not re-upload inside same turn');
-        },
+        }),
         openTurn: () => makeFakeTurn([], { type: 'end', httpStatus: 200, grpcStatus: 9 }),
       }),
     (err) => faultInfo(err).code === 'NATIVE_PRECONDITION_REQUIRED',

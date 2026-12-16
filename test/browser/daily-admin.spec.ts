@@ -3,6 +3,7 @@ import { test, expect, type Page, type Request } from '@playwright/test';
 import { PASSWORD } from '../gateway-fixture.ts';
 import { typedFixture, type GatewayFixture } from './fixture-types.ts';
 import { lengthDelimited as m, varintField as v } from '../../native-wire/protobuf.ts';
+import { must, runAsync, textValue } from '../strict-helpers.ts';
 
 // Every provider lookup below is a synthetic protobuf response, never Google.
 const float = (value: number) => { const b = Buffer.alloc(5); b[0] = 21; b.writeFloatLE(value, 1); return b; };
@@ -37,9 +38,9 @@ test('default auto performs real POST/GET job progress; one click refreshes mult
   try {
     await login(page, f);
     await expect.poll(() => calls).toBe(2);
-    expect(posts).toHaveLength(1); expect(posts[0]!.method()).toBe('POST');
-    expect(posts[0]!.postDataJSON()).toEqual({ trigger: 'auto' });
-    expect(posts[0]!.headers()['x-csrf-token']).toBeTruthy();
+    expect(posts).toHaveLength(1); expect(must(posts[0]).method()).toBe('POST');
+    expect(must(posts[0]).postDataJSON()).toEqual({ trigger: 'auto' });
+    expect(must(posts[0]).headers()['x-csrf-token']).toBeTruthy();
     await expect(page.locator('#refresh-all')).toBeDisabled();
     await expect(page.locator('#bulk-status')).toContainText('0/2');
     await expect.poll(() => polls.length).toBeGreaterThan(0);
@@ -75,7 +76,7 @@ test('default auto performs real POST/GET job progress; one click refreshes mult
     expect(posts).toHaveLength(2);
     await expect(current(page, 'acc-1')).toHaveText('40% used');
     await expect(weekly(page, 'acc-0')).toHaveText('80% used');
-    expect(posts).toHaveLength(2); expect(posts[1]!.postDataJSON()).toEqual({ trigger: 'manual' });
+    expect(posts).toHaveLength(2); expect(must(posts[1]).postDataJSON()).toEqual({ trigger: 'manual' });
     expect(calls).toBe(4); expect(f.seen).toHaveLength(0); expect(errors).toEqual([]);
   } finally { release(); await f.close(); }
 });
@@ -120,10 +121,10 @@ test('automatic five-minute checks pause while hidden, never overlap, resume vis
 
 test('mixed outcomes keep failed cached numbers, missing/unknown values honest and skipped separate', async ({ page }) => {
   let calls = 0;
-  const f = await typedFixture({ accountCount: 4, quotaFetch: async () => { const n = calls++; if (!n) throw Object.assign(Error('synthetic'), { code: 'QUOTA_TIMEOUT', status: 504 }); return { payload: Buffer.alloc(0) }; } });
-  f.store.data.accounts[0]!.quota = stored();
-  f.store.data.accounts[2]!.enabled = false;
-  f.store.data.accounts[3]!.refreshToken = '';
+  const f = await typedFixture({ accountCount: 4, quotaFetch: () => runAsync(() => { const n = calls++; if (!n) throw Object.assign(Error('synthetic'), { code: 'QUOTA_TIMEOUT', status: 504 }); return { payload: Buffer.alloc(0) }; }) });
+  must(f.store.data.accounts[0]).quota = stored();
+  must(f.store.data.accounts[2]).enabled = false;
+  must(f.store.data.accounts[3]).refreshToken = '';
   f.store.save();
   try {
     await login(page, f);
@@ -139,13 +140,13 @@ test('mixed outcomes keep failed cached numbers, missing/unknown values honest a
   } finally { await f.close(); }
 });
 
-for (const width of [390, 1440]) test(`daily layout, label semantics, keyboard and preferences at ${width}px`, async ({ page, context }, testInfo) => {
+for (const width of [390, 1440]) test(`daily layout, label semantics, keyboard and preferences at ${textValue(width)}px`, async ({ page, context }, testInfo) => {
   let calls = 0;
-  const f = await typedFixture({ accountCount: 3, quotaFetch: async () => { calls++; return { payload: Buffer.alloc(0) }; } });
-  f.store.data.accounts[0]!.quota = stored(0, 37);
-  f.store.data.accounts[0]!.label = 'team.operations@example.invalid';
-  f.store.data.accounts[0]!.subscription = { source: 'official', status: 'ok', tier: 'pro', updatedAt: new Date().toISOString() };
-  f.store.data.accounts[1]!.quota = { source: 'official', provider: 'google-robin', updatedAt: '2025-01-01T00:00:00.000Z', usageRows: [{ label: 'Unidentified row', providerPercent: 77, sourcePath: 'getUsageInfo.3[0].2[0]' }, { label: 'Current usage', providerPercent: 9 }] };
+  const f = await typedFixture({ accountCount: 3, quotaFetch: () => runAsync(() => { calls++; return { payload: Buffer.alloc(0) }; }) });
+  must(f.store.data.accounts[0]).quota = stored(0, 37);
+  must(f.store.data.accounts[0]).label = 'team.operations@example.invalid';
+  must(f.store.data.accounts[0]).subscription = { source: 'official', status: 'ok', tier: 'pro', updatedAt: new Date().toISOString() };
+  must(f.store.data.accounts[1]).quota = { source: 'official', provider: 'google-robin', updatedAt: '2025-01-01T00:00:00.000Z', usageRows: [{ label: 'Unidentified row', providerPercent: 77, sourcePath: 'getUsageInfo.3[0].2[0]' }, { label: 'Current usage', providerPercent: 9 }] };
   f.store.save();
   await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   try {
@@ -159,19 +160,19 @@ for (const width of [390, 1440]) test(`daily layout, label semantics, keyboard a
     await expect(weekly(page, 'acc-1')).toHaveText('Unknown');
     await expect(current(page, 'acc-2')).toHaveText('Unknown');
     const left = await current(page, 'acc-0').boundingBox(), right = await weekly(page, 'acc-0').boundingBox();
-    expect(left!.x).toBeLessThan(right!.x);
+    expect(must(left).x).toBeLessThan(must(right).x);
     for (const theme of ['dark', 'light']) {
       if (theme === 'light') await page.locator('#theme-toggle').click();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      const sizes = await page.locator('[data-account-card]').evaluateAll(nodes => nodes.map(n => ({ height: n.getBoundingClientRect().height, main: n.querySelector('.daily-account-main')!.getBoundingClientRect().height, terms: n.querySelector('[data-account-terms]')!.getBoundingClientRect().height, trigger: n.querySelector('[data-action="open-drawer"]')!.getBoundingClientRect().height })));
+      const sizes = await page.locator('[data-account-card]').evaluateAll(nodes => nodes.map(n => ({ height: n.getBoundingClientRect().height, main: must(n.querySelector('.daily-account-main')).getBoundingClientRect().height, terms: must(n.querySelector('[data-account-terms]')).getBoundingClientRect().height, trigger: must(n.querySelector('[data-action="open-drawer"]')).getBoundingClientRect().height })));
       // Terms and the bottom drawer trigger add content, not empty card padding.
       expect(sizes.every(s => s.main <= (width < 640 ? 230 : 110) && s.trigger <= 44)).toBe(true);
       expect(sizes.every(s => s.terms > 0 && s.terms <= (width < 640 ? 96 : 48))).toBe(true);
       expect(sizes.every(s => s.height <= s.main + s.terms + s.trigger + 2)).toBe(true);
       const moreBox = await page.locator('[data-account-card="acc-0"] [data-action="open-drawer"]').boundingBox(), testBox = await page.locator('[data-account-card="acc-0"] .daily-test').boundingBox();
-      expect(moreBox!.x + moreBox!.width <= testBox!.x || moreBox!.y >= testBox!.y + testBox!.height).toBe(true);
+      expect(must(moreBox).x + must(moreBox).width <= must(testBox).x || must(moreBox).y >= must(testBox).y + must(testBox).height).toBe(true);
       for (const text of ['Google reported', 'Stale', 'sourcePath', 'Routing eligible']) await expect(page.getByText(text, { exact: true }).filter({ visible: true })).toHaveCount(0);
-      await page.screenshot({ path: testInfo.outputPath(`daily-${width}-${theme}.png`), fullPage: true });
+      await page.screenshot({ path: testInfo.outputPath(`daily-${textValue(width)}-${theme}.png`), fullPage: true });
     }
     const more = page.locator('[data-account-card="acc-1"] [data-action="open-drawer"]');
     await more.focus(); await page.keyboard.press('Enter');
@@ -183,7 +184,7 @@ for (const width of [390, 1440]) test(`daily layout, label semantics, keyboard a
     await expect(more).toBeFocused();
     expect(await more.evaluate(n => getComputedStyle(n).outlineStyle)).toBe('solid');
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    expect(await more.evaluate(n => getComputedStyle(n.closest('article')!).animationName)).toBe('none');
+    expect(await more.evaluate(n => getComputedStyle(must(n.closest('article'))).animationName)).toBe('none');
     await page.locator('#lang-zh-HK').click();
     await expect(page.locator('nav a')).toHaveText(['帳戶', 'API 金鑰', '設定']);
     await expect(current(page, 'acc-0')).toHaveText('0% 已用');
@@ -197,7 +198,7 @@ for (const width of [390, 1440]) test(`daily layout, label semantics, keyboard a
 
 test('due automatic lookup waits for typing and dialogs, then resumes without losing drafts', async ({ page }) => {
   let calls = 0;
-  const f = await typedFixture({ quotaFetch: async () => { calls++; return { payload: usage(5, 15) }; } });
+  const f = await typedFixture({ quotaFetch: () => runAsync(() => { calls++; return { payload: usage(5, 15) }; }) });
   let posts = 0; page.on('request', r => { if (r.url().endsWith('/accounts/quota-refresh')) posts++; });
   try {
     await page.clock.install(); await login(page, f);
@@ -217,7 +218,7 @@ test('due automatic lookup waits for typing and dialogs, then resumes without lo
     await page.clock.runFor(16000);
     await expect.poll(() => posts).toBe(2);
     await page.clock.runFor(1000); await expect(page.locator('#refresh-all')).toBeEnabled();
-    expect(calls).toBe(4); expect(f.store.data.accounts[0]!.label).toBe('Fixture 0'); expect(f.seen).toHaveLength(0);
+    expect(calls).toBe(4); expect(must(f.store.data.accounts[0]).label).toBe('Fixture 0'); expect(f.seen).toHaveLength(0);
     await page.locator('[data-route="settings"]').click();
     await expect(page.locator('#advanced')).not.toHaveAttribute('open');
     await page.locator('#advanced > summary').click();
@@ -232,10 +233,10 @@ test('newer saved quota is applied from a skipped result and the visible date be
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const f = await typedFixture({ accountCount: 1, quotaFetch: async () => { called = true; await gate; return { payload: usage(20, 40), observedAt: '2025-01-02T00:00:00.000Z' }; } });
-  f.store.data.accounts[0]!.quota = stored(); f.store.save();
+  must(f.store.data.accounts[0]).quota = stored(); f.store.save();
   try {
     await login(page, f); await expect.poll(() => called).toBe(true);
-    f.store.data.accounts[0]!.quota = { ...stored(75, 88), updatedAt: '2025-01-04T00:00:00.000Z', usageUpdatedAt: '2025-01-03T00:00:00.000Z' }; f.store.save(); release();
+    must(f.store.data.accounts[0]).quota = { ...stored(75, 88), updatedAt: '2025-01-04T00:00:00.000Z', usageUpdatedAt: '2025-01-03T00:00:00.000Z' }; f.store.save(); release();
     await expect(page.locator('#bulk-status')).toContainText('1 skipped');
     await expect(current(page, 'acc-0')).toHaveText('75% used'); await expect(weekly(page, 'acc-0')).toHaveText('88% used');
     await expect(quota(page, 'acc-0').locator('.daily-data-time')).toHaveAttribute('data-usage-observed-at', '2025-01-03T00:00:00.000Z');
@@ -268,8 +269,8 @@ test('an expired hidden-page progress record cannot leave refresh permanently at
 });
 
 test('enabling automatic usage updates starts a batch without having to blur its checkbox', async ({ page, context }) => {
-  let calls = 0; const f = await typedFixture({ quotaFetch: async () => { calls++; return { payload: usage(5, 15) }; } });
-  await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  let calls = 0; const f = await typedFixture({ quotaFetch: () => runAsync(() => { calls++; return { payload: usage(5, 15) }; }) });
+  await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   try {
     await login(page, f); await expect(page.locator('#auto-refresh')).not.toBeChecked(); expect(calls).toBe(0);
     await page.locator('#auto-refresh').check(); await expect(page.locator('#auto-refresh')).toBeFocused();
@@ -288,7 +289,7 @@ test('unwanted labels are absent even with all old quota/subscription details ex
     account.quota = { ...stored(12, 34), updatedAt: old, usageUpdatedAt: old, status: index ? 'error' : 'ok', errorCode: index ? 'QUOTA_TIMEOUT' : null };
     account.subscription = { source: 'official', status: index ? 'error' : 'ok', tier: 'pro', updatedAt: old, errorCode: index ? 'SUBSCRIPTION_TIMEOUT' : null };
   }
-  f.store.save(); await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  f.store.save(); await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   const forbidden = /\bCached\b|\bStale\b|Google reported|Google 回報|快取|過時/i;
   try {
     await login(page, f);
@@ -297,11 +298,11 @@ test('unwanted labels are absent even with all old quota/subscription details ex
       for (const route of ['accounts', 'overview']) {
         await page.goto(f.base + '/admin/#' + route);
         await expect(page.locator(`[data-page="${route}"]`)).toHaveAttribute('aria-busy', 'false');
-        await page.evaluate(() => document.querySelectorAll('details').forEach(node => { node.open = true; }));
+        await page.evaluate(() => { document.querySelectorAll('details').forEach(node => { node.open = true; }); });
         await expect(page.locator('body')).not.toContainText(forbidden);
         if (route === 'accounts') {
           await page.locator('[data-account-card="acc-0"] [data-action="open-drawer"]').click();
-          await page.evaluate(() => document.querySelectorAll('#account-drawer details').forEach(node => { (node as HTMLDetailsElement).open = true; }));
+          await page.evaluate(() => { document.querySelectorAll('#account-drawer details').forEach(node => { (node as HTMLDetailsElement).open = true; }); });
           await expect(page.locator('body')).not.toContainText(forbidden);
           await expect(page.locator('#account-drawer [data-quota="acc-0"] [data-quota-percent]')).toHaveText(['34%', '12%']);
           await expect(page.locator('#account-drawer [data-subscription="acc-0"] [data-subscription-observed]')).toHaveAttribute('datetime', old);

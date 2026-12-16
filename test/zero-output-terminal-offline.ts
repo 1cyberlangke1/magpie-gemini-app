@@ -5,10 +5,11 @@ import assert from 'node:assert/strict';
 import { StateStore, defaults, fault } from '../src/gateway/state.ts';
 import { createGateway } from '../src/gateway/app.ts';
 import { asParam } from "./gateway-fixture-types.ts";
+import { must, textValue } from './strict-helpers.ts';
 const scratch = process.env.PI_SCRATCH_DIR;
 assert.ok(scratch && path.isAbsolute(scratch));
 const dir = fs.mkdtempSync(path.join(scratch, 'zero-output-contract-'));
-const state = Object.create(StateStore.prototype);
+const state = asParam<StateStore>(Object.create(StateStore.prototype));
 Object.assign(state, { directory: dir, runtimeAdminRequired: false, runtimeAdmin: null, save() {},
   data: { version: 1, admin: null, settings: { ...defaults, host: '127.0.0.1', port: 0, timeoutMs: 1500 }, accounts: [], keys: [], profile: {} } });
 const key = state.createKey('synthetic zero-output');
@@ -26,8 +27,7 @@ interface GatewayErrorBody {
 let spec: ProviderSpec = {}, attempts = 0, cases = 0;
 const accounts = { list: () => ['a', 'b'].map(id => ({ id, enabled: true, status: 'ready', authenticationStatus: 'signed_in' })),
   getValidAccessToken(): string { throw Error('AUTH_NOT_ALLOWED'); }, recordProviderSuccess() {}, recordUpstreamError() {}, close() {} };
-const provider = { sessions: new Map<string, unknown>(), async runTurn(account: string, body: { model: string }, onDelta: (event: ProviderDelta) => Promise<void> | void) {
-  void account;
+const provider = { sessions: new Map<string, unknown>(), async runTurn(_account: string, body: { model: string }, onDelta: (event: ProviderDelta) => Promise<void> | void) {
   attempts++;
   const identity: ProviderIdentity = { id: 'chatcmpl-synthetic', model: body.model, created: 1 };
   if (spec.headers) await onDelta({ start: true, response: identity });
@@ -49,7 +49,7 @@ try {
   for (const route of ['chat', 'responses']) for (const stream of [false, true]) for (const headers of [false, true]) for (const code of eligible) {
     spec = { code, status: code === 'NATIVE_TURN_TIMEOUT' ? 504 : 502, headers };
     const before = attempts, res = await request(route, stream), body = await res.json() as GatewayErrorBody;
-    assert.equal(res.status, route === 'responses' ? 400 : 422, `${route}/${stream}/${headers}/${code}`);
+    assert.equal(res.status, route === 'responses' ? 400 : 422, `${route}/${textValue(stream)}/${textValue(headers)}/${code}`);
     assert.equal(res.headers.get('content-type'), 'application/json; charset=utf-8');
     assert.equal(res.headers.get('x-should-retry'), 'false');
     assert.deepEqual(body.error, { message: 'Generation ended without output. Gateway recovery is exhausted; this turn has failed.', type: 'server_error', param: null, code: 'GENERATION_FAILED',
@@ -57,7 +57,7 @@ try {
     assert.equal('choices' in body || 'output' in body, false, 'no synthetic model answer');
     assert.equal(Number(res.headers.get('x-gemini-provider-attempts')), attempts - before);
     if (code === 'NATIVE_STREAM_CLOSED_EARLY') assert.equal(attempts - before, 2, 'bounded recovery happens before terminal conversion');
-    const log = app.overview().requests[0]!;
+    const log = must(app.overview().requests[0]);
     assert.equal(log.errorCode, 'GENERATION_FAILED'); assert.equal(log.status, route === 'responses' ? 400 : 422); assert.equal(log.outputIncomplete, true);
     cases++;
   }
@@ -99,4 +99,4 @@ try {
   spec = { headers: true, text: 'SYNTHETIC_OK' };
   const recovered = await request('chat', true, {}, headers); assert.equal(recovered.status, 200); assert.ok((await recovered.text()).includes('SYNTHETIC_OK')); cases++;
   console.log(JSON.stringify({ passed: true, cases, realGenerationRequests: 0, internalRecoveryPreserved: true, partialPolicyPreserved: true, noFakeAnswer: true }));
-} finally { clearTimeout(timeout); app.server.closeAllConnections?.(); await app.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+} finally { clearTimeout(timeout); app.server.closeAllConnections(); await app.close(); fs.rmSync(dir, { recursive: true, force: true }); }

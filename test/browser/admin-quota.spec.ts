@@ -2,12 +2,13 @@
 import { test, expect, type Page } from "@playwright/test";
 import { fixture, PASSWORD } from "../gateway-fixture.ts";
 import { asGatewayFixture, type GatewayFixture } from "./fixture-types.ts";
-import fs from "node:fs/promises";
+
+import { must, runAsync, textValue } from '../strict-helpers.ts';
 let f: GatewayFixture;
 let errors: string[] = [];
 test.beforeEach(async ({ page, context }) => {
   // Legacy explicit-action safety tests opt out; daily-admin.spec proves default auto.
-  await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   // Fulfill the first popup navigation locally: never connect to Google or inspect its pages.
   await context.route("https://accounts.google.com/**", route => route.fulfill({
     status: 200, contentType: "text/html", body: "<!doctype html><title>Synthetic OAuth fixture</title><p>Synthetic sign-in window. No Google connection.</p>",
@@ -36,7 +37,7 @@ async function route(page: Page, name: string) {
 test("per-account quota display and explicit refresh do not query other accounts", async ({ page }) => {
   const old = new Date(Date.now() - 3600000).toISOString();
   const next = new Date(Date.now() + 3600000).toISOString();
-  f.store.data.accounts[0]!.quota = {
+  must(f.store.data.accounts[0]).quota = {
     source: "official", provider: "google-robin", status: "ok", updatedAt: old, lastAttemptAt: old,
     budgets: [{ sourcePath: "clientGenerateResponse.20.1[0]", available: 12, max: 20, remainingPercent: 60, unit: 1, refillAt: next, scope: "unknown" }],
     refills: [], usageRows: [{ label: "Weekly limit", providerPercent: 25, providerTimestamp: next }, { label: "Current usage", providerPercent: 0, providerTimestamp: next, helpTitle: "How limits work", helpItems: [{ label: "Current usage", description: "Your usage over a 5-hour window." }] }],
@@ -47,7 +48,7 @@ test("per-account quota display and explicit refresh do not query other accounts
     queried.push(request.request().url().split("/").at(-2));
     expect(request.request().method()).toBe("POST");
     expect(request.request().postDataJSON()).toEqual({});
-    await request.fulfill({ json: { quota: f.store.data.accounts[0]!.quota } });
+    await request.fulfill({ json: { quota: must(f.store.data.accounts[0]).quota } });
   });
   await login(page);
   await route(page, "accounts");
@@ -89,7 +90,7 @@ test("per-account quota display and explicit refresh do not query other accounts
 
 test('account quota pending, failed and successful refresh retain cached values and disclosure state', async ({ page }) => {
   const observed = new Date().toISOString();
-  f.store.data.accounts[0]!.quota = {source:'official', status:'ok', updatedAt:observed, usageUpdatedAt:observed, usageRows:[{label:'Provider supplied label', providerPercent:17}], budgets:[], refills:[]};
+  must(f.store.data.accounts[0]).quota = {source:'official', status:'ok', updatedAt:observed, usageUpdatedAt:observed, usageRows:[{label:'Provider supplied label', providerPercent:17}], budgets:[], refills:[]};
   f.store.save();
   let release!: () => void;
   const pending = new Promise<void>(resolve => { release = resolve; });
@@ -126,7 +127,7 @@ test('account quota pending, failed and successful refresh retain cached values 
   await expect(quota.locator('[data-quota-feedback]')).toContainText('QUOTA_FIXTURE_FAILED');
   await expect(page.locator('body')).not.toContainText('PRIVATE_FIXTURE_MESSAGE');
   await page.unroute('**/admin/api/accounts/*/quota');
-  await page.route('**/admin/api/accounts/*/quota', r => {calls.push(r.request().url().split('/').at(-2));return r.fulfill({json:{quota:f.store.data.accounts[0]!.quota}});});
+  await page.route('**/admin/api/accounts/*/quota', r => {calls.push(r.request().url().split('/').at(-2));return r.fulfill({json:{quota:must(f.store.data.accounts[0]).quota}});});
   await refresh.click();
   await expect(refresh).toBeEnabled();
   await expect(quota).not.toContainText('Update failed');
@@ -136,7 +137,7 @@ test('account quota pending, failed and successful refresh retain cached values 
   expect(f.seen).toHaveLength(0);
 });
 
-for (const width of [390, 1440]) test(`technical quota and model evidence stay accessible in details at ${width}px`, async ({ page }) => {
+for (const width of [390, 1440]) test(`technical quota and model evidence stay accessible in details at ${textValue(width)}px`, async ({ page }) => {
   const now = new Date().toISOString(), old = new Date(Date.now() - 3600000).toISOString();
   const base = { enabled: true, authenticationStatus: 'signed_in', status: 'ready', requests: 12, failures: 1, inFlight: 0, modelStates: {} };
   const accounts = [
@@ -209,11 +210,11 @@ test("delayed key copy never leaks across logout, bulk refresh syncs focused dra
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: {
-        write: async () => { throw new Error('Clipboard write blocked'); },
-        writeText: async (value: string) => {
-          window.__writeTextCalls!.push(value);
+        write: () => runAsync(() => { throw new Error('Clipboard write blocked'); }),
+        writeText: (value: string) => runAsync(() => {
+          must(window.__writeTextCalls).push(value);
           throw new Error('Clipboard writeText blocked');
-        },
+        }),
       },
     });
   });
@@ -229,21 +230,21 @@ test("delayed key copy never leaks across logout, bulk refresh syncs focused dra
     await r.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ id: record!.id, label: record!.label, key }),
+      body: JSON.stringify({ id: must(record).id, label: must(record).label, key }),
     });
   });
 
-  await page.locator(`[data-action="copy-key"][data-id="${record!.id}"]`).click();
+  await page.locator(`[data-action="copy-key"][data-id="${must(record).id}"]`).click();
   await revealSeen;
   await page.locator('#logout').click();
   await page.locator('#dialog-confirm').click();
   await expect(page.locator('#login-form')).toBeVisible();
   releaseReveal();
   await page.waitForTimeout(150);
-  expect(await page.evaluate(() => window.__writeTextCalls!.length)).toBe(0);
+  expect(await page.evaluate(() => must(window.__writeTextCalls).length)).toBe(0);
   expect(await page.locator('#action-dialog').evaluate((n) => (n as HTMLDialogElement).open)).toBe(false);
   await expect(page.locator('.key-fallback-secret')).toHaveCount(0);
-  expect(await page.evaluate((secret: string) => document.body!.textContent!.includes(secret), key!)).toBe(false);
+  expect(await page.evaluate((secret: string) => must(must(document.body).textContent).includes(secret), must(key))).toBe(false);
   await page.unroute('**/admin/api/keys/*/reveal');
 
   await page.locator('#admin-password').fill(PASSWORD);
@@ -262,19 +263,19 @@ test("delayed key copy never leaks across logout, bulk refresh syncs focused dra
       await r.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ id: record!.id, label: record!.label, key }),
+        body: JSON.stringify({ id: must(record).id, label: must(record).label, key }),
       });
     });
-    await page.locator(`[data-action="${action}"][data-id="${record!.id}"]`).click();
+    await page.locator(`[data-action="${action}"][data-id="${must(record).id}"]`).click();
     await routeRevealSeen;
     await route(page, 'accounts');
     await route(page, 'keys');
     releaseRouteReveal();
     await page.waitForTimeout(150);
-    expect(await page.evaluate(() => window.__writeTextCalls!.length)).toBe(0);
+    expect(await page.evaluate(() => must(window.__writeTextCalls).length)).toBe(0);
     expect(await page.locator('#action-dialog').evaluate((n) => (n as HTMLDialogElement).open)).toBe(false);
     await expect(page.locator('.key-fallback-secret')).toHaveCount(0);
-    expect(await page.evaluate((secret: string) => document.body!.textContent!.includes(secret), key!)).toBe(false);
+    expect(await page.evaluate((secret: string) => must(must(document.body).textContent).includes(secret), must(key))).toBe(false);
     await page.unroute('**/admin/api/keys/*/reveal');
   }
   await route(page, 'accounts');

@@ -3,24 +3,24 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+
 import { PassThrough } from 'node:stream';
-import { deflateSync } from 'node:zlib';
+
 import { startLoopbackLogin as realStartLoopbackLogin, refreshNativeCredential as realRefreshNativeCredential } from '../native-wire/oauth-loopback.ts';
-import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
+
 import { createMcpAuthManager as createMcpAuthManagerSource, writeStoredCredential } from '../extensions/mcp/auth.ts';
-import { createMcpFeatureSettingsStore } from '../extensions/mcp/settings.ts';
-import { createMcpToolHandlers, MCP_TOOL_DEFINITIONS } from '../extensions/mcp/tools.ts';
-import { createMcpServer } from '../extensions/mcp/server.ts';
-import { runMcpCli } from '../extensions/mcp/cli.ts';
-import {
-  ACCOUNT_APP_I18N,
-  ACCOUNT_APP_LOCALES,
-  renderAccountAppHtml,
-  resolveAccountAppLocale,
-} from '../extensions/mcp/account-app.ts';
-import { TINY_PNG, TINY_PNG_URL, TINY_GIF, TINY_GIF_URL } from './mcp-fixture.ts';
+
+import { createMcpToolHandlers } from '../extensions/mcp/tools.ts';
+
+
+
+
 import { asParam } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseJson, runAsync, textValue } from './strict-helpers.ts';
+// 输入：fetch URL；输出：字符串 URL；预期：支持字符串、URL 与 Request。
+function urlText(url: string | URL | Request): string {
+  return typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
+}
 
 // Wrapper: source auth-manager options use runtime callbacks whose inferred types omit fixture shapes; cast once at this boundary.
 interface StoredCred { access: string; subscriptionTier?: string; subscriptionRpc?: string; readOnlyExternal?: boolean; [key: string]: unknown }
@@ -45,15 +45,15 @@ interface McpHandlersLike {
   dispose: () => void;
 }
 
-test('MCP authManager performs real loopback login + scoped refresh + 0600 storage + single-flight refresh', async (t) => {
+void test('MCP authManager performs real loopback login + scoped refresh + 0600 storage + single-flight refresh', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-auth-test-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
   const authPath = path.join(tmpDir, 'auth.json');
 
   const fetchCalls: Array<{ url: string; bodyText: string }> = [];
-  const syntheticFetch = async (url: string | URL | Request, init?: RequestInit) => {
-    const bodyText = String(init?.body ?? '');
-    fetchCalls.push({ url: String(url), bodyText });
+  const syntheticFetch = (url: string | URL | Request, init?: RequestInit) => runAsync(() => {
+    const bodyText = (init?.body as URLSearchParams).toString();
+    fetchCalls.push({ url: urlText(url), bodyText });
     if (bodyText.includes('grant_type=authorization_code')) {
       return new Response(
         JSON.stringify({ access_token: 'initial-flex', refresh_token: 'refresh-mcp-1', expires_in: 3600 }),
@@ -62,12 +62,12 @@ test('MCP authManager performs real loopback login + scoped refresh + 0600 stora
     }
     if (bodyText.includes('grant_type=refresh_token')) {
       return new Response(
-        JSON.stringify({ access_token: `scoped-token-${fetchCalls.length}`, expires_in: 3600 }),
+        JSON.stringify({ access_token: `scoped-token-${textValue(fetchCalls.length)}`, expires_in: 3600 }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     }
-    throw new Error(`Unexpected fetch URL: ${url}`);
-  };
+    throw new Error(`Unexpected fetch URL: ${textValue(url)}`);
+  });
 
   let termsCalled = 0;
   let refreshCalls = 0;
@@ -77,10 +77,10 @@ test('MCP authManager performs real loopback login + scoped refresh + 0600 stora
     startLoopbackLogin: (cfg: unknown, opts: Record<string, unknown>) => realStartLoopbackLogin(cfg as Parameters<typeof realStartLoopbackLogin>[0], asParam<Parameters<typeof realStartLoopbackLogin>[1]>({ ...opts, fetchImpl: syntheticFetch })),
     refreshNativeCredential: async (cfg: unknown, token: string, opts: Record<string, unknown>) => {
       refreshCalls++;
-      return realRefreshNativeCredential(cfg as Parameters<typeof realRefreshNativeCredential>[0], token as Parameters<typeof realRefreshNativeCredential>[1], asParam<Parameters<typeof realRefreshNativeCredential>[2]>({ ...opts, fetchImpl: syntheticFetch }));
+      return realRefreshNativeCredential(cfg as Parameters<typeof realRefreshNativeCredential>[0], token, asParam<Parameters<typeof realRefreshNativeCredential>[2]>({ ...opts, fetchImpl: syntheticFetch }));
     },
-    acceptGoogleMainTerms: async () => { termsCalled++; },
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+    acceptGoogleMainTerms: () => runAsync(() => { termsCalled++; }),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
     decodeSubscription: () => ({ tier: 'pro' }),
   });
 
@@ -88,14 +88,14 @@ test('MCP authManager performs real loopback login + scoped refresh + 0600 stora
   const input = new PassThrough();
   const output = new PassThrough();
   let printed = '';
-  output.on('data', (chunk) => {
+  output.on('data', (chunk: Buffer | string) => {
     printed += chunk.toString('utf8');
     const match = printed.match(/https:\/\/accounts\.google\.com\/\S+/);
     if (match && !input.writableEnded) {
       const authUrl = new URL(match[0]);
       const redirectUri = authUrl.searchParams.get('redirect_uri');
       const state = authUrl.searchParams.get('state');
-      input.end(`${redirectUri}?code=synthetic-mcp-code&state=${state}\n`);
+      input.end(`${textValue(redirectUri)}?code=synthetic-mcp-code&state=${textValue(state)}\n`);
     }
   });
 
@@ -105,7 +105,7 @@ test('MCP authManager performs real loopback login + scoped refresh + 0600 stora
   assert.match(printed, /accepts native Gemini Terms of Service/i);
   assert.match(printed, /--no-accept-terms/);
   assert.equal(refreshCalls, 1);
-  assert.equal(fs.statSync(authPath).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(authPath).mode & 0o777, 0o600);
   assert.equal(auth.status().signedIn, true);
   assert.equal(auth.status().subscriptionTier, 'pro');
 
@@ -113,12 +113,12 @@ test('MCP authManager performs real loopback login + scoped refresh + 0600 stora
   const optOutIn = new PassThrough();
   const optOutOut = new PassThrough();
   let optOutPrinted = '';
-  optOutOut.on('data', (chunk) => {
+  optOutOut.on('data', (chunk: Buffer | string) => {
     optOutPrinted += chunk.toString('utf8');
     const match = optOutPrinted.match(/https:\/\/accounts\.google\.com\/\S+/);
     if (match && !optOutIn.writableEnded) {
       const authUrl = new URL(match[0]);
-      optOutIn.end(`${authUrl.searchParams.get('redirect_uri')}?code=synthetic-mcp-optout&state=${authUrl.searchParams.get('state')}\n`);
+      optOutIn.end(`${textValue(authUrl.searchParams.get('redirect_uri'))}?code=synthetic-mcp-optout&state=${textValue(authUrl.searchParams.get('state'))}\n`);
     }
   });
   await auth.login({ remote: true, acceptTerms: false, input: optOutIn, output: optOutOut });
@@ -142,9 +142,9 @@ test('MCP authManager performs real loopback login + scoped refresh + 0600 stora
 });
 
 
-test('MCP authManager treats external multi-provider Pi auth.json as strictly read-only on refresh, login, and logout', async (t) => {
+void test('MCP authManager treats external multi-provider Pi auth.json as strictly read-only on refresh, login, and logout', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-pi-auth-ro-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
   const piAuthPath = path.join(tmpDir, 'auth.json');
   const originalPiAuth = {
     anthropic: { type: 'api', key: 'sk-ant-keep-me' },
@@ -156,11 +156,11 @@ test('MCP authManager treats external multi-provider Pi auth.json as strictly re
   const auth = createMcpAuthManager({
     authPath: piAuthPath,
     env: {},
-    refreshNativeCredential: async () => {
+    refreshNativeCredential: () => runAsync(() => {
       refreshCount++;
-      return { accessToken: `mem-access-${refreshCount}`, expiresInSeconds: 3600 };
-    },
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+      return { accessToken: `mem-access-${textValue(refreshCount)}`, expiresInSeconds: 3600 };
+    }),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
     decodeSubscription: () => ({ tier: 'ultra' }),
   });
 
@@ -173,7 +173,7 @@ test('MCP authManager treats external multi-provider Pi auth.json as strictly re
   assert.equal(refreshCount, 1);
 
   // External Pi auth.json on disk is completely untouched (anthropic key preserved!).
-  const onDisk = JSON.parse(fs.readFileSync(piAuthPath, 'utf8'));
+  const onDisk = parseJson<Record<string, unknown>>(fs.readFileSync(piAuthPath, 'utf8'));
   assert.deepEqual(onDisk, originalPiAuth);
 
   // logout() and login() refuse to delete or overwrite the external multi-provider Pi file.
@@ -207,7 +207,7 @@ test('MCP authManager treats external multi-provider Pi auth.json as strictly re
       await new Promise<void>((r) => { releaseRefresh = r; });
       return { accessToken: 'late-token', expiresInSeconds: 3600 };
     },
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
     decodeSubscription: () => ({ tier: 'pro' }),
   });
   const pendingRefresh = slowAuth.getValidCredential();
@@ -228,7 +228,7 @@ test('MCP authManager treats external multi-provider Pi auth.json as strictly re
       await new Promise<void>((r) => { releaseSameRefresh = r; });
       return { accessToken: 'old-refresh-token', expiresInSeconds: 3600 };
     },
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
     decodeSubscription: () => ({ tier: 'pro' }),
   });
   const pendingInodeRefresh = inodeAuth.getValidCredential();
@@ -237,7 +237,7 @@ test('MCP authManager treats external multi-provider Pi auth.json as strictly re
   writeStoredCredential(ownedPath, { refresh: 'same-refresh-1', access: 'brand-new-login-access', expires: Date.now() + 600_000, subscriptionTier: 'ultra' });
   releaseSameRefresh();
   await assert.rejects(() => pendingInodeRefresh, { code: 'OAUTH_ACCOUNT_CHANGED' });
-  assert.equal(JSON.parse(fs.readFileSync(ownedPath, 'utf8')).access, 'brand-new-login-access');
+  assert.equal(parseJson<{ access?: string }>(fs.readFileSync(ownedPath, 'utf8')).access, 'brand-new-login-access');
 
   // Foreign file with version:1 + type:'oauth' + refresh BUT extra app-specific keys is refused fail-closed.
   const foreignOauthPath = path.join(tmpDir, 'foreign-oauth.json');
@@ -271,11 +271,11 @@ test('MCP authManager treats external multi-provider Pi auth.json as strictly re
     const rotAuth = createMcpAuthManager({
       authPath: rotPiPath,
       env: {},
-      refreshNativeCredential: async (_cfg: unknown, r: string) => {
+      refreshNativeCredential: (_cfg: unknown, r: string) => runAsync(() => {
         seenRefreshes.push(r);
-        return { refreshToken: 'pi-rotated-refresh', accessToken: `tok-${seenRefreshes.length}`, expiresInSeconds: 3600 };
-      },
-      fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+        return { refreshToken: 'pi-rotated-refresh', accessToken: `tok-${textValue(seenRefreshes.length)}`, expiresInSeconds: 3600 };
+      }),
+      fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
       decodeSubscription: () => ({ tier: 'pro' }),
     });
     const r1 = await rotAuth.getValidCredential({ forceRefresh: true });
@@ -299,8 +299,8 @@ test('MCP authManager treats external multi-provider Pi auth.json as strictly re
   const pinAuth = createMcpAuthManager({
     authPath: pinPath,
     env: {},
-    refreshNativeCredential: async (_cfg: unknown, r: string) => ({ accessToken: `fresh-${r}`, expiresInSeconds: 3600 }),
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+    refreshNativeCredential: (_cfg: unknown, r: string) => runAsync(() => ({ accessToken: `fresh-${r}`, expiresInSeconds: 3600 })),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
     decodeSubscription: () => ({ tier: 'pro' }),
   });
   let pinTurnCalls = 0;
@@ -314,22 +314,22 @@ test('MCP authManager treats external multi-provider Pi auth.json as strictly re
       return {
         cancel() {},
         getSafeStatus: () => ({ httpStatus: 401, grpcStatus: 16, ended: true }),
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield { type: 'end', httpStatus: 401, grpcStatus: 16 };
-        })(),
+        })()); })(),
       };
     },
   })));
   const pinRes = await pinTools.callTool('ask_gemini', { prompt: 'secret for A' });
   assert.equal(pinRes.isError, true);
-  assert.match(pinRes.content[0]!.text, /OAUTH_ACCOUNT_CHANGED/);
+  assert.match(must(pinRes.content[0]).text, /OAUTH_ACCOUNT_CHANGED/);
   assert.equal(pinTurnCalls, 1, 'must never replay Account A prompt to Account B');
 });
 
 
-test('MCP gemini_quota retries GetUserStatus once on SUBSCRIPTION_AUTH_REJECTED and auth refresh drops un-provenanced legacy tier on outage', async (t) => {
+void test('MCP gemini_quota retries GetUserStatus once on SUBSCRIPTION_AUTH_REJECTED and auth refresh drops un-provenanced legacy tier on outage', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-sub-test-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
   const authPath = path.join(dir, 'auth.json');
 
   // 1. Legacy auth.json with subscriptionTier: 'pro' (no subscriptionRpc) drops stale tier on refresh outage,
@@ -338,8 +338,8 @@ test('MCP gemini_quota retries GetUserStatus once on SUBSCRIPTION_AUTH_REJECTED 
   const outageAuth = createMcpAuthManager({
     authPath,
     env: {},
-    refreshNativeCredential: async () => ({ accessToken: 'tok-fresh', expiresInSeconds: 3600 }),
-    fetchGoogleSubscription: async () => { throw new Error('subscription down'); },
+    refreshNativeCredential: () => runAsync(() => ({ accessToken: 'tok-fresh', expiresInSeconds: 3600 })),
+    fetchGoogleSubscription: () => runAsync(() => { throw new Error('subscription down'); }),
   });
   const afterLegacy = await outageAuth.getValidCredential();
   assert.equal(afterLegacy.subscriptionTier, 'unknown');
@@ -363,45 +363,45 @@ test('MCP gemini_quota retries GetUserStatus once on SUBSCRIPTION_AUTH_REJECTED 
   let forceRefreshCalls = 0;
   const quotaHandlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager: {
-      getValidCredential: async ({ forceRefresh }: { forceRefresh?: boolean } = {}) => {
+      getValidCredential: ({ forceRefresh }: { forceRefresh?: boolean } = {}) => runAsync(() => {
         if (forceRefresh) {
           forceRefreshCalls++;
           return { access: 'tok-refreshed', subscriptionTier: 'free', accountEpoch: 1 };
         }
         return { access: 'tok-initial', subscriptionTier: 'free', accountEpoch: 1 };
-      },
+      }),
     },
     env: {},
-    fetchGoogleUsageInfo: async (tok: string) => {
+    fetchGoogleUsageInfo: (tok: string) => runAsync(() => {
       usageCalls++;
       assert.equal(tok, 'tok-initial');
       return { payload: Buffer.from('usage-ok') };
-    },
-    fetchGoogleSubscription: async (tok: string) => {
+    }),
+    fetchGoogleSubscription: (tok: string) => runAsync(() => {
       subCalls++;
       if (tok === 'tok-initial') {
         throw Object.assign(new Error('auth rejected'), { code: 'SUBSCRIPTION_AUTH_REJECTED', status: 401 });
       }
       assert.equal(tok, 'tok-refreshed');
       return { payload: Buffer.from('sub-ok') };
-    },
+    }),
     decodeUsageInfo: () => ({ usageRows: [{ label: 'Daily limit', providerPercent: 10, percentMeaning: 'used' }] }),
     decodeSubscription: () => ({ tier: 'free' }),
   })));
 
   const qRes = await quotaHandlers.callTool('gemini_quota', {});
-  assert.equal(qRes.isError, undefined, qRes.content?.[0]?.text);
+  assert.equal(qRes.isError, undefined, qRes.content[0]?.text);
   assert.equal(usageCalls, 1);
   assert.equal(subCalls, 2);
   assert.equal(forceRefreshCalls, 1);
-  assert.match(qRes.content[0]!.text, /Subscription: Free/);
-  assert.match(qRes.content[0]!.text, /Daily limit/);
+  assert.match(must(qRes.content[0]).text, /Subscription: Free/);
+  assert.match(must(qRes.content[0]).text, /Daily limit/);
 });
 
 
-test('MCP lazily backfills signed-in accountEmail for pre-existing owned and read-only external auth files without touching external disk', async (t) => {
+void test('MCP lazily backfills signed-in accountEmail for pre-existing owned and read-only external auth files without touching external disk', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-email-backfill-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
 
   // 1. Owned auth.json without accountEmail: first gemini_account call backfills and persists once
   const ownedPath = path.join(tmpDir, 'owned-auth.json');
@@ -416,33 +416,33 @@ test('MCP lazily backfills signed-in accountEmail for pre-existing owned and rea
   const ownedAuth = createMcpAuthManager({
     authPath: ownedPath,
     env: {},
-    fetchGoogleSubscription: async () => ({ payload: Buffer.from('mock') }),
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.from('mock') })),
     decodeSubscription: () => ({ tier: 'plus' }),
-    identifyGoogleAccount: async (tokens: { accessToken: string }) => {
+    identifyGoogleAccount: (tokens: { accessToken: string }) => runAsync(() => {
       ownedIdentifyCalls += 1;
       assert.equal(tokens.accessToken, 'tok-owned-valid');
       return { email: 'plus.user@example.com', subject: 'sub_plus' };
-    },
+    }),
   });
-  t.after(() => ownedAuth.dispose());
+  t.after(() => { ownedAuth.dispose(); });
   const ownedHandlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager: ownedAuth,
     env: {},
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.from('mock') }),
-    fetchGoogleSubscription: async () => ({ payload: Buffer.from('mock') }),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.from('mock') })),
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.from('mock') })),
     decodeUsageInfo: () => ({ usageRows: [] }),
     decodeSubscription: () => ({ tier: 'plus' }),
   })));
-  t.after(() => ownedHandlers.dispose());
+  t.after(() => { ownedHandlers.dispose(); });
 
   const first = await ownedHandlers.callTool('gemini_account', { action: 'status' });
-  assert.equal(first.structuredContent!.accountEmail, 'plus.user@example.com');
-  assert.match(first.content[0]!.text, /plus\.user@example\.com/);
+  assert.equal(must(first.structuredContent).accountEmail, 'plus.user@example.com');
+  assert.match(must(first.content[0]).text, /plus\.user@example\.com/);
   assert.equal(ownedIdentifyCalls, 1);
-  assert.equal(JSON.parse(fs.readFileSync(ownedPath, 'utf8')).accountEmail, 'plus.user@example.com');
+  assert.equal(parseJson<{ accountEmail?: string }>(fs.readFileSync(ownedPath, 'utf8')).accountEmail, 'plus.user@example.com');
 
   const second = await ownedHandlers.callTool('gemini_account', { action: 'status' });
-  assert.equal(second.structuredContent!.accountEmail, 'plus.user@example.com');
+  assert.equal(must(second.structuredContent).accountEmail, 'plus.user@example.com');
   assert.equal(ownedIdentifyCalls, 1, 'cached accountEmail must not re-fetch userinfo');
 
   // 2. External read-only Pi auth.json: backfills in memory ONLY without modifying file or creating .lock
@@ -461,27 +461,27 @@ test('MCP lazily backfills signed-in accountEmail for pre-existing owned and rea
   const extAuth = createMcpAuthManager({
     authPath: extPath,
     env: {},
-    fetchGoogleSubscription: async () => ({ payload: Buffer.from('mock') }),
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.from('mock') })),
     decodeSubscription: () => ({ tier: 'pro' }),
-    identifyGoogleAccount: async () => {
+    identifyGoogleAccount: () => runAsync(() => {
       extIdentifyCalls += 1;
       return { email: 'ext.user@example.com', subject: 'sub_ext' };
-    },
+    }),
   });
-  t.after(() => extAuth.dispose());
+  t.after(() => { extAuth.dispose(); });
   const extHandlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager: extAuth,
     env: {},
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.from('mock') }),
-    fetchGoogleSubscription: async () => ({ payload: Buffer.from('mock') }),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.from('mock') })),
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.from('mock') })),
     decodeUsageInfo: () => ({ usageRows: [] }),
     decodeSubscription: () => ({ tier: 'pro' }),
   })));
-  t.after(() => extHandlers.dispose());
+  t.after(() => { extHandlers.dispose(); });
 
   const extRes = await extHandlers.callTool('gemini_account', { action: 'status' });
-  assert.equal(extRes.structuredContent!.readOnlyExternal, true);
-  assert.equal(extRes.structuredContent!.accountEmail, 'ext.user@example.com');
+  assert.equal(must(extRes.structuredContent).readOnlyExternal, true);
+  assert.equal(must(extRes.structuredContent).accountEmail, 'ext.user@example.com');
   assert.equal(extIdentifyCalls, 1);
   assert.equal(fs.readFileSync(extPath, 'utf8'), extOriginal, 'external auth file must never be mutated');
   assert.equal(fs.existsSync(`${extPath}.lock`), false, 'external auth file must never create a .lock file');

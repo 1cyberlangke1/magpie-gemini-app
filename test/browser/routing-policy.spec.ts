@@ -7,7 +7,7 @@ test('deployment-excluded account remains visible and signed in, without any pro
   const before = JSON.stringify(f.store.data.accounts[1]); let providerRequests = 0;
   page.on('request', r => { if (r.method() === 'POST' && /\/(?:quota|playground)$/.test(new URL(r.url()).pathname)) providerRequests++; });
   // This read-only policy inspection must not run the opt-out usage scheduler.
-  await page.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await page.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   try {
     await page.goto(f.base + '/admin/'); await page.locator('#admin-password').fill(PASSWORD); await page.locator('#login-submit').click();
     await expect(page.locator('[data-page="accounts"]')).toBeVisible();

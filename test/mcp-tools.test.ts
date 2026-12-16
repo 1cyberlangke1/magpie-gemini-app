@@ -3,24 +3,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { PassThrough } from 'node:stream';
-import { deflateSync } from 'node:zlib';
-import { startLoopbackLogin as realStartLoopbackLogin, refreshNativeCredential as realRefreshNativeCredential } from '../native-wire/oauth-loopback.ts';
+
+
+
+
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
-import { createMcpAuthManager, writeStoredCredential } from '../extensions/mcp/auth.ts';
-import { createMcpFeatureSettingsStore } from '../extensions/mcp/settings.ts';
+import { createMcpAuthManager } from '../extensions/mcp/auth.ts';
+
 import { createMcpToolHandlers, MCP_TOOL_DEFINITIONS } from '../extensions/mcp/tools.ts';
-import { createMcpServer } from '../extensions/mcp/server.ts';
-import { runMcpCli } from '../extensions/mcp/cli.ts';
-import {
-  ACCOUNT_APP_I18N,
-  ACCOUNT_APP_LOCALES,
-  renderAccountAppHtml,
-  resolveAccountAppLocale,
-} from '../extensions/mcp/account-app.ts';
+
+
+
 import { TINY_PNG, TINY_PNG_URL, TINY_GIF, TINY_GIF_URL } from './mcp-fixture.ts';
 import { asParam } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, runAsync, textValue, throwingAsyncIterable } from './strict-helpers.ts';
 
 // Turn/handler shapes asserted below.
 interface TurnOpts {
@@ -34,9 +30,9 @@ interface McpHandlersLike {
   tools: Array<{ name: string; inputSchema: { properties: { model: { enum: string[] } } } }>;
 }
 
-test('ask_gemini, gemini_search, and gemini_quota work in direct mode and free-tier auto mode (ignoring GEMINI_GATEWAY_URL)', async (t) => {
+void test('ask_gemini, gemini_search, and gemini_quota work in direct mode and free-tier auto mode (ignoring GEMINI_GATEWAY_URL)', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-tools-test-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
   const imgPath = path.join(tmpDir, 'sample.png');
   fs.writeFileSync(imgPath, TINY_PNG);
   const symImgPath = path.join(tmpDir, 'link.png');
@@ -68,20 +64,20 @@ test('ask_gemini, gemini_search, and gemini_quota work in direct mode and free-t
   let forceAuthFailOnce = true;
   const seenTurns: Array<{ accessToken: string; opts: TurnOpts }> = [];
   const authManager = {
-    getValidCredential: async ({ forceRefresh = false }: { forceRefresh?: boolean } = {}) => ({
+    getValidCredential: ({ forceRefresh = false }: { forceRefresh?: boolean } = {}) => runAsync(() => ({
       type: 'oauth',
       refresh: 'r1',
       access: forceRefresh ? 'tok-refreshed' : 'tok-1',
       expires: Date.now() + 600_000,
       subscriptionTier: tier,
       ...(subscriptionRpc ? { subscriptionRpc } : {}),
-    }),
+    })),
   };
 
   const handlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager,
     env: {},
-    uploadImages: async (_token: string, imgs: Array<{ mimeType: string }>) => imgs.map((img, i) => ({ blobId: `mcp_blob_${i}`, mimeType: img.mimeType })),
+    uploadImages: (_token: string, imgs: Array<{ mimeType: string }>) => runAsync(() => imgs.map((img, i) => ({ blobId: `mcp_blob_${textValue(i)}`, mimeType: img.mimeType }))),
     openTurn: (accessToken: string, opts: TurnOpts) => {
       seenTurns.push({ accessToken, opts });
       if (forceAuthFailOnce) {
@@ -89,9 +85,7 @@ test('ask_gemini, gemini_search, and gemini_quota work in direct mode and free-t
         return {
           cancel() {},
           getSafeStatus: () => ({ httpStatus: 401, grpcStatus: 16, ended: true }),
-          events: (async function* () {
-            throw Object.assign(new Error('auth expired'), { code: 'NATIVE_PERMISSION_OR_AUTH', status: 401 });
-          })(),
+          events: throwingAsyncIterable(() => Object.assign(new Error('auth expired'), { code: 'NATIVE_PERMISSION_OR_AUTH', status: 401 })),
         };
       }
       const isSearch = Boolean(opts.allowNativeTools);
@@ -107,14 +101,14 @@ test('ask_gemini, gemini_search, and gemini_quota work in direct mode and free-t
       return {
         cancel() {},
         getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 0, ended: true }),
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield { type: 'frame', bytes: frame };
           yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-        })(),
+        })()); })(),
       };
     },
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.from('mock') }),
-    fetchGoogleSubscription: async () => ({ payload: Buffer.from('mock-sub') }),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.from('mock') })),
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.from('mock-sub') })),
     decodeUsageInfo: () => ({
       usageRows: [{ label: 'Daily limit', providerPercent: 25, percentMeaning: 'used' }],
     }),
@@ -129,12 +123,12 @@ test('ask_gemini, gemini_search, and gemini_quota work in direct mode and free-t
     thinking_level: 'low',
     images: [{ path: imgPath }, { url: TINY_PNG_URL }],
   });
-  assert.equal(askRes.isError, undefined, askRes.content?.[0]?.text);
-  assert.equal(askRes.content[0]!.text, 'reply:gemini-neon');
+  assert.equal(askRes.isError, undefined, askRes.content[0]?.text);
+  assert.equal(must(askRes.content[0]).text, 'reply:gemini-neon');
   assert.equal(seenTurns.length, 2);
-  assert.equal(seenTurns[1]!.accessToken, 'tok-refreshed');
-  assert.equal(seenTurns[1]!.opts.thinkingLevel, 1);
-  assert.equal(seenTurns[1]!.opts.images!.length, 2);
+  assert.equal(must(seenTurns[1]).accessToken, 'tok-refreshed');
+  assert.equal(must(seenTurns[1]).opts.thinkingLevel, 1);
+  assert.equal(must(must(seenTurns[1]).opts.images).length, 2);
 
   // 1b. ask_gemini accepts local .gif files (magic-byte detected) and inline data:image/gif URLs
   const gifPath = path.join(tmpDir, 'sample.gif');
@@ -143,83 +137,83 @@ test('ask_gemini, gemini_search, and gemini_quota work in direct mode and free-t
     prompt: 'Inspect these GIFs',
     images: [{ path: gifPath }, { url: TINY_GIF_URL }],
   });
-  assert.equal(gifAskRes.isError, undefined, gifAskRes.content?.[0]?.text);
+  assert.equal(gifAskRes.isError, undefined, gifAskRes.content[0]?.text);
   assert.deepEqual(
-    seenTurns.at(-1)!.opts.images!.map((img) => img.mimeType),
+    must(must(seenTurns.at(-1)).opts.images).map((img) => img.mimeType),
     ['image/gif', 'image/gif'],
   );
 
   // 2. Symlinked image path is rejected safely
   const symRes = await handlers.callTool('ask_gemini', { prompt: 'x', images: [{ path: symImgPath }] });
   assert.equal(symRes.isError, true);
-  assert.match(symRes.content[0]!.text, /INVALID_IMAGE_PATH/);
+  assert.match(must(symRes.content[0]).text, /INVALID_IMAGE_PATH/);
 
   // 3. Free tier auto-routes ask_gemini to gemini-auto
   tier = 'free';
   const freeRes = await handlers.callTool('ask_gemini', { prompt: 'hello', model: 'gemini-neon' });
-  assert.equal(freeRes.isError, undefined, freeRes.content?.[0]?.text);
-  assert.equal(freeRes.content[0]!.text, 'reply:gemini-auto');
-  assert.equal(seenTurns.at(-1)!.opts.smartModelSelection, true);
+  assert.equal(freeRes.isError, undefined, freeRes.content[0]?.text);
+  assert.equal(must(freeRes.content[0]).text, 'reply:gemini-auto');
+  assert.equal(must(seenTurns.at(-1)).opts.smartModelSelection, true);
 
   // 3b. Confirmed Plus defaults omitted ask_gemini model to gemini-hydrogen, keeps explicit gemini-neon untouched,
   //     and unconfirmed Plus (no subscriptionRpc) keeps default gemini-neon.
   tier = 'plus';
   subscriptionRpc = 'GetUserStatus';
   const plusDefaultRes = await handlers.callTool('ask_gemini', { prompt: 'hello plus default' });
-  assert.equal(plusDefaultRes.isError, undefined, plusDefaultRes.content?.[0]?.text);
-  assert.equal(plusDefaultRes.content[0]!.text, 'reply:gemini-hydrogen');
-  assert.equal(seenTurns.at(-1)!.opts.modeCategory, 1);
+  assert.equal(plusDefaultRes.isError, undefined, plusDefaultRes.content[0]?.text);
+  assert.equal(must(plusDefaultRes.content[0]).text, 'reply:gemini-hydrogen');
+  assert.equal(must(seenTurns.at(-1)).opts.modeCategory, 1);
 
   const plusExplicitRes = await handlers.callTool('ask_gemini', { prompt: 'hello plus explicit', model: 'gemini-neon' });
-  assert.equal(plusExplicitRes.isError, undefined, plusExplicitRes.content?.[0]?.text);
-  assert.equal(plusExplicitRes.content[0]!.text, 'reply:gemini-neon');
-  assert.equal(seenTurns.at(-1)!.opts.modeCategory, 3);
+  assert.equal(plusExplicitRes.isError, undefined, plusExplicitRes.content[0]?.text);
+  assert.equal(must(plusExplicitRes.content[0]).text, 'reply:gemini-neon');
+  assert.equal(must(seenTurns.at(-1)).opts.modeCategory, 3);
 
   subscriptionRpc = null;
   const plusUnconfirmedRes = await handlers.callTool('ask_gemini', { prompt: 'hello plus unconfirmed' });
-  assert.equal(plusUnconfirmedRes.isError, undefined, plusUnconfirmedRes.content?.[0]?.text);
-  assert.equal(plusUnconfirmedRes.content[0]!.text, 'reply:gemini-neon');
-  assert.equal(seenTurns.at(-1)!.opts.modeCategory, 3);
+  assert.equal(plusUnconfirmedRes.isError, undefined, plusUnconfirmedRes.content[0]?.text);
+  assert.equal(must(plusUnconfirmedRes.content[0]).text, 'reply:gemini-neon');
+  assert.equal(must(seenTurns.at(-1)).opts.modeCategory, 3);
   subscriptionRpc = 'GetUserStatus';
 
   // 4. gemini_search routes native_search=true through gemini-hydrogen (level 1) with allowNativeTools=true and renders verified Markdown sources
   tier = 'plus';
   const searchRes = await handlers.callTool('gemini_search', { query: 'latest node lts' });
-  assert.equal(searchRes.isError, undefined, searchRes.content?.[0]?.text);
-  assert.match(searchRes.content[0]!.text, /Grounded answer\./);
-  assert.match(searchRes.content[0]!.text, /### Sources/);
-  assert.match(searchRes.content[0]!.text, /- \[Example A\]\(https:\/\/example\.com\/a\)/);
-  assert.match(searchRes.content[0]!.text, /- \[Example B\]\(https:\/\/example\.com\/b\)/);
-  assert.equal(seenTurns.at(-1)!.opts.allowNativeTools, true);
-  assert.equal(seenTurns.at(-1)!.opts.modeCategory, 1);
-  assert.equal(seenTurns.at(-1)!.opts.thinkingLevel, 1);
+  assert.equal(searchRes.isError, undefined, searchRes.content[0]?.text);
+  assert.match(must(searchRes.content[0]).text, /Grounded answer\./);
+  assert.match(must(searchRes.content[0]).text, /### Sources/);
+  assert.match(must(searchRes.content[0]).text, /- \[Example A\]\(https:\/\/example\.com\/a\)/);
+  assert.match(must(searchRes.content[0]).text, /- \[Example B\]\(https:\/\/example\.com\/b\)/);
+  assert.equal(must(seenTurns.at(-1)).opts.allowNativeTools, true);
+  assert.equal(must(seenTurns.at(-1)).opts.modeCategory, 1);
+  assert.equal(must(seenTurns.at(-1)).opts.thinkingLevel, 1);
 
   // 5. gemini_quota returns formatted subscription + usage rows
   const quotaRes = await handlers.callTool('gemini_quota', {});
   assert.equal(quotaRes.isError, undefined);
-  assert.match(quotaRes.content[0]!.text, /AI Ultra/);
-  assert.match(quotaRes.content[0]!.text, /Daily limit/);
+  assert.match(must(quotaRes.content[0]).text, /AI Ultra/);
+  assert.match(must(quotaRes.content[0]).text, /Daily limit/);
 
   // 6. Direct-only contract: GEMINI_GATEWAY_URL in env is ignored; status stays oauth and tools include gemini-auto
   const ignoredGwAuth = createMcpAuthManager({
-    authPath: path.join(os.tmpdir(), `mcp-unused-${Date.now()}.json`),
+    authPath: path.join(os.tmpdir(), `mcp-unused-${textValue(Date.now())}.json`),
     env: { GEMINI_GATEWAY_URL: 'http://127.0.0.1:49688', GEMINI_GATEWAY_API_KEY: 'gw-key' },
   });
   assert.equal(ignoredGwAuth.status().mode, 'oauth');
   assert.equal(ignoredGwAuth.status().signedIn, false);
   const directHandlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({ authManager: ignoredGwAuth })));
-  const askToolEnum = directHandlers.tools.find((x) => x.name === 'ask_gemini')!.inputSchema.properties.model.enum;
+  const askToolEnum = must(directHandlers.tools.find((x) => x.name === 'ask_gemini')).inputSchema.properties.model.enum;
   assert.equal(askToolEnum.includes('gemini-auto'), true);
   const unsignedRes = await directHandlers.callTool('ask_gemini', { prompt: 'hello' });
   assert.equal(unsignedRes.isError, true);
-  assert.match(unsignedRes.content[0]!.text, /npx mcp-gemini-app login/);
+  assert.match(must(unsignedRes.content[0]).text, /npx mcp-gemini-app login/);
 });
 
-test('MCP ask_gemini offers gemini-carbon in the direct schema, sends native mode 8 on Ultra, and still routes Free to gemini-auto', async () => {
-  const direct = (asParam<{ properties: { model: { enum: string[] } } }>(MCP_TOOL_DEFINITIONS.find((x) => x.name === 'ask_gemini')!.inputSchema)).properties.model.enum;
+void test('MCP ask_gemini offers gemini-carbon in the direct schema, sends native mode 8 on Ultra, and still routes Free to gemini-auto', async () => {
+  const direct = (asParam<{ properties: { model: { enum: string[] } } }>(must(MCP_TOOL_DEFINITIONS.find((x) => x.name === 'ask_gemini')).inputSchema)).properties.model.enum;
   assert.deepEqual(direct, ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto']);
   // The handlers expose the same direct enum (the standalone extension is direct native HTTP/2 only).
-  const handlerEnum = (asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({ authManager: {} })))).tools.find((x) => x.name === 'ask_gemini')!.inputSchema.properties.model.enum;
+  const handlerEnum = must((asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({ authManager: {} })))).tools.find((x) => x.name === 'ask_gemini')).inputSchema.properties.model.enum;
   assert.deepEqual(handlerEnum, direct);
 
   const str = (n: number, value: string) => m(n, Buffer.from(value));
@@ -235,7 +229,7 @@ test('MCP ask_gemini offers gemini-carbon in the direct schema, sends native mod
     const seen: TurnOpts[] = [];
     const handlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
       authManager: {
-        getValidCredential: async () => ({ type: 'oauth', refresh: 'r1', access: 'tok-1', expires: Date.now() + 600_000, subscriptionTier: tier, subscriptionRpc: 'GetUserStatus' }),
+        getValidCredential: () => runAsync(() => ({ type: 'oauth', refresh: 'r1', access: 'tok-1', expires: Date.now() + 600_000, subscriptionTier: tier, subscriptionRpc: 'GetUserStatus' })),
       },
       env: {},
       openTurn: (_token: string, opts: TurnOpts) => {
@@ -246,10 +240,10 @@ test('MCP ask_gemini offers gemini-carbon in the direct schema, sends native mod
         return {
           cancel() {},
           getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 0, ended: true }),
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield { type: 'frame', bytes };
             yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-          })(),
+          })()); })(),
         };
       },
     })));
@@ -258,14 +252,14 @@ test('MCP ask_gemini offers gemini-carbon in the direct schema, sends native mod
   };
 
   const ultra = await run('ultra');
-  assert.equal(ultra.res.isError, undefined, ultra.res.content?.[0]?.text);
-  assert.equal(ultra.res.content[0]!.text, 'reply:gemini-carbon');
+  assert.equal(ultra.res.isError, undefined, ultra.res.content[0]?.text);
+  assert.equal(must(ultra.res.content[0]).text, 'reply:gemini-carbon');
   assert.equal(ultra.seen.length, 1);
-  assert.equal(ultra.seen[0]!.modeCategory, 8);
+  assert.equal(must(ultra.seen[0]).modeCategory, 8);
 
   const free = await run('free');
-  assert.equal(free.res.isError, undefined, free.res.content?.[0]?.text);
-  assert.equal(free.res.content[0]!.text, 'reply:gemini-auto');
-  assert.equal(free.seen.at(-1)!.smartModelSelection, true);
+  assert.equal(free.res.isError, undefined, free.res.content[0]?.text);
+  assert.equal(must(free.res.content[0]).text, 'reply:gemini-auto');
+  assert.equal(must(free.seen.at(-1)).smartModelSelection, true);
 });
 

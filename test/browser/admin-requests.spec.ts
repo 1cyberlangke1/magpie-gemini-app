@@ -7,7 +7,7 @@ let f: GatewayFixture;
 let errors: string[] = [];
 test.beforeEach(async ({ page, context }) => {
   // Legacy explicit-action safety tests opt out; daily-admin.spec proves default auto.
-  await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   // Fulfill the first popup navigation locally: never connect to Google or inspect its pages.
   await context.route("https://accounts.google.com/**", route => route.fulfill({
     status: 200, contentType: "text/html", body: "<!doctype html><title>Synthetic OAuth fixture</title><p>Synthetic sign-in window. No Google connection.</p>",
@@ -67,7 +67,7 @@ test("request filtering/pagination, safe export, sessions and audit are backend 
   await page.locator("#export-requests").click();
   const saved = await (await download).path();
   const exported = await fs.readFile(saved, "utf8");
-  expect(JSON.parse(exported).requests).toHaveLength(12);
+  expect((JSON.parse(exported) as { requests: unknown[] }).requests).toHaveLength(12);
   expect(exported).not.toMatch(
     /private synthetic prompt|Synthetic answer|synthetic-refresh|Bearer/,
   );

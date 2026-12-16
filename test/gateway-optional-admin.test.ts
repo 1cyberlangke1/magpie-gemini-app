@@ -10,7 +10,8 @@ import path from "node:path";
 import { StateStore } from "../src/gateway/state.ts";
 import { createGateway } from "../src/gateway/app.ts";
 import type { UntypedRecord, TestStateStore } from "./gateway-fixture-types.ts";
-interface RawResponse { status: number | undefined; headers?: http.IncomingHttpHeaders; text?: string; json: ({ error?: { code?: string; [key: string]: unknown }; [key: string]: unknown } | null) }
+import { must, parseJson, responseJson, textValue } from './strict-helpers.ts';
+interface RawResponse { status: number | undefined; headers?: http.IncomingHttpHeaders; text?: string; json: ({ error?: { code?: string; [key: string]: unknown }; csrf?: string; [key: string]: unknown } | null) }
 function appFor(store: TestStateStore, options: { publicOrigin?: string; probeHosts?: string[] } = {}) {
   const accounts = { close() {}, list: () => [] };
   return createGateway(asParam<Parameters<typeof createGateway>[0]>({
@@ -28,26 +29,26 @@ function state(t: TestContext, password: string = "") {
       "gateway-admin-test-",
     ),
   );
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(directory, { recursive: true, force: true }); });
   return {
     directory,
     store: (new StateStore({ directory, adminPassword: password }) as TestStateStore),
   };
 }
-test("passwordless bootstrap is local, CSRF-protected, and never grants API bearer access", async (t) => {
+void test("passwordless bootstrap is local, CSRF-protected, and never grants API bearer access", async (t) => {
   const { store } = state(t),
     app = appFor(store);
   t.after(() => app.close());
   const base = await app.listen({ host: "127.0.0.1", port: 0 });
-  const session = await fetch(base + "/admin/api/session"),
-    data = await session.json();
+  const session = await fetch(base + "/admin/api/session");
+  const data = await responseJson<UntypedRecord>(session);
   assert.equal(session.status, 200);
-  assert.equal((data as UntypedRecord).authRequired, false);
-  assert.match(session.headers.get("set-cookie")!, /HttpOnly; SameSite=Strict/);
-  const cookie = session.headers.get("set-cookie")!.split(";")[0];
+  assert.equal(data.authRequired, false);
+  assert.match(must(session.headers.get("set-cookie")), /HttpOnly; SameSite=Strict/);
+  const cookie = must(session.headers.get("set-cookie")).split(";")[0];
   assert.equal((await fetch(base + "/admin/api/settings")).status, 401);
   assert.equal(
-    (await fetch(base + "/admin/api/settings", { headers: { Cookie: cookie! } }))
+    (await fetch(base + "/admin/api/settings", { headers: { Cookie: must(cookie) } }))
       .status,
     200,
   );
@@ -57,11 +58,11 @@ test("passwordless bootstrap is local, CSRF-protected, and never grants API bear
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify({ timeoutMs: 181000 }),
     });
-  assert.equal((await mutate({ Cookie: cookie!, Origin: base })).status, 403);
+  assert.equal((await mutate({ Cookie: must(cookie), Origin: base })).status, 403);
   assert.equal(
     (
       await mutate({
-        Cookie: cookie!,
+        Cookie: must(cookie),
         Origin: "https://other.test",
         "X-CSRF-Token": (data as { csrf: string }).csrf,
       })
@@ -73,12 +74,12 @@ test("passwordless bootstrap is local, CSRF-protected, and never grants API bear
     401,
   );
   assert.equal(
-    (await mutate({ Cookie: cookie!, Origin: base, "X-CSRF-Token": (data as { csrf: string }).csrf }))
+    (await mutate({ Cookie: must(cookie), Origin: base, "X-CSRF-Token": (data as { csrf: string }).csrf }))
       .status,
     200,
   );
   assert.equal(
-    (await fetch(base + "/v1/models", { headers: { Cookie: cookie! } })).status,
+    (await fetch(base + "/v1/models", { headers: { Cookie: must(cookie) } })).status,
     401,
   );
   const key = store.createKey("synthetic local client");
@@ -91,7 +92,7 @@ test("passwordless bootstrap is local, CSRF-protected, and never grants API bear
     200,
   );
 });
-test("passwordless bootstrap rejects cross-site, wrong Origin and rebinding Host without issuing cookies", async (t) => {
+void test("passwordless bootstrap rejects cross-site, wrong Origin and rebinding Host without issuing cookies", async (t) => {
   const { store } = state(t),
     app = appFor(store);
   t.after(() => app.close());
@@ -122,7 +123,7 @@ test("passwordless bootstrap rejects cross-site, wrong Origin and rebinding Host
   assert.equal(good.status, 200);
   assert.equal(((await good.json()) as UntypedRecord).authRequired, false);
 });
-test("runtime password supersedes persisted hash; unset config ignores legacy hash without altering state", (t) => {
+void test("runtime password supersedes persisted hash; unset config ignores legacy hash without altering state", (t) => {
   const { directory, store } = state(t, "synthetic-first-password"),
     before = fs.readFileSync(store.file);
   assert.equal((store.data.admin as { hash: string }).hash.length, 128);
@@ -155,11 +156,11 @@ test("runtime password supersedes persisted hash; unset config ignores legacy ha
     123,
   ])
     assert.throws(
-      () => (new StateStore({ directory, adminPassword: adminPassword as never }) as TestStateStore),
+      () => (new StateStore({ directory, adminPassword: adminPassword as never })),
       (error) => (error as UntypedRecord).code === "ADMIN_PASSWORD_MIN_12_CHARS",
     );
 });
-test("configured runtime login rejects the old persisted password and retains API-key separation", async (t) => {
+void test("configured runtime login rejects the old persisted password and retains API-key separation", async (t) => {
   const { directory } = state(t, "synthetic-original-password");
   const current = (new StateStore({
       directory,
@@ -188,7 +189,7 @@ test("configured runtime login rejects the old persisted password and retains AP
     401,
   );
 });
-test("passwordless listener rejects public binds and origins before binding", async (t) => {
+void test("passwordless listener rejects public binds and origins before binding", async (t) => {
   const { store } = state(t);
   for (const host of ["0.0.0.0", "::"]) {
     const app = appFor(store);
@@ -207,7 +208,7 @@ test("passwordless listener rejects public binds and origins before binding", as
     await app.close();
   }
 });
-test("new state without password uses no generated admin credential", (t) => {
+void test("new state without password uses no generated admin credential", (t) => {
   const { store } = state(t);
   assert.equal(store.data.admin, null);
   assert.equal(store.runtimeAdminRequired, false);
@@ -215,7 +216,7 @@ test("new state without password uses no generated admin credential", (t) => {
   assert.deepEqual(store.data.keys, []);
 });
 
-test("container Host headers work on /v1/* and health probes while /admin/* stays restricted to configured loopback origins", async (t) => {
+void test("container Host headers work on /v1/* and health probes while /admin/* stays restricted to configured loopback origins", async (t) => {
   const http = await import("node:http");
   const { store } = state(t, "synthetic-container-password");
   const key = store.createKey("compose client");
@@ -242,7 +243,7 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
           res.once("end", () => {
             let parsed: RawResponse["json"] = null;
             try {
-              parsed = JSON.parse(text);
+              parsed = parseJson<NonNullable<RawResponse["json"]>>(text);
             } catch {
               /* Non-JSON response body */
             }
@@ -289,7 +290,7 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
       headers: { Host: host },
     });
     assert.equal(unauthed.status, 401, host);
-    assert.equal((unauthed as RawResponse).json?.error?.code, "INVALID_API_KEY", host);
+    assert.equal((unauthed).json?.error?.code, "INVALID_API_KEY", host);
   }
 
   for (const badHost of [
@@ -304,7 +305,7 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
       headers: { Host: badHost, Authorization: "Bearer " + key.key },
     });
     assert.equal(rejected.status, 403, JSON.stringify(badHost));
-    assert.equal((rejected as RawResponse).json?.error?.code, "HOST_REJECTED", JSON.stringify(badHost));
+    assert.equal((rejected).json?.error?.code, "HOST_REJECTED", JSON.stringify(badHost));
   }
 
   const net = await import("node:net");
@@ -319,7 +320,7 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
         raw += chunk;
       });
       socket.once("error", reject);
-      socket.once("end", () => resolve(raw));
+      socket.once("end", () => { resolve(raw); });
     });
 
   const missingHostRaw = await rawSocket(
@@ -329,7 +330,7 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
   assert.match(missingHostRaw, /"code":"HOST_REJECTED"/);
 
   const duplicateHostRaw = await rawSocket(
-    `GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\nHost: attacker.invalid\r\nAuthorization: Bearer ${key.key}\r\nConnection: close\r\n\r\n`,
+    `GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:${textValue(targetPort)}\r\nHost: attacker.invalid\r\nAuthorization: Bearer ${key.key}\r\nConnection: close\r\n\r\n`,
   );
   assert.match(duplicateHostRaw, /^HTTP\/1\.1 403 /);
   assert.match(duplicateHostRaw, /"code":"HOST_REJECTED"/);
@@ -346,7 +347,7 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
     "/health?null=%00",
   ]) {
     const badTargetRaw = await rawSocket(
-      `GET ${weirdTarget} HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\nAuthorization: Bearer ${key.key}\r\nConnection: close\r\n\r\n`,
+      `GET ${weirdTarget} HTTP/1.1\r\nHost: 127.0.0.1:${textValue(targetPort)}\r\nAuthorization: Bearer ${key.key}\r\nConnection: close\r\n\r\n`,
     );
     assert.match(badTargetRaw, /^HTTP\/1\.1 404 /, weirdTarget);
     assert.match(badTargetRaw, /"code":"ENDPOINT_NOT_FOUND"/, weirdTarget);
@@ -355,7 +356,7 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
     headers: { Host: "127.0.0.1:28989" },
   });
   assert.equal(validEncodedRedirect.status, 302);
-  assert.equal((validEncodedRedirect as RawResponse).headers!.location, "/admin/?next=%2Fadmin%2F");
+  assert.equal(must((validEncodedRedirect).headers).location, "/admin/?next=%2Fadmin%2F");
 
   for (const probeHost of [
     "gemini-app2api:18989",
@@ -371,7 +372,7 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
     "[fd00::2]:18989",
     "[fe80::1]:18989",
     "[febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:18989",
-    `localhost:${targetPort}`,
+    `localhost:${textValue(targetPort)}`,
   ]) {
     const health = await rawRequest("GET", "/health", {
       headers: { Host: probeHost },
@@ -401,15 +402,15 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
       headers: { Host: forgedHost },
     });
     assert.equal(health.status, 403, forgedHost);
-    assert.equal((health as RawResponse).json?.error?.code, "HOST_REJECTED", forgedHost);
+    assert.equal((health).json?.error?.code, "HOST_REJECTED", forgedHost);
   }
 
   // Alternate internal listener port does not bypass the publicOrigin port on /admin/*.
   const wrongAdminPort = await rawRequest("GET", "/admin/", {
-    headers: { Host: `localhost:${targetPort}` },
+    headers: { Host: `localhost:${textValue(targetPort)}` },
   });
   assert.equal(wrongAdminPort.status, 403);
-  assert.equal((wrongAdminPort as RawResponse).json?.error?.code, "HOST_REJECTED");
+  assert.equal((wrongAdminPort).json?.error?.code, "HOST_REJECTED");
 
   // Explicit GATEWAY_ALLOWED_PROBE_HOSTS permits custom cluster names and global IPv6 Pod IPs on probes only.
   const clusterApp = appFor(store, {
@@ -455,8 +456,8 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
         headers: { Host: containerHost },
       });
       assert.equal(blocked.status, 403, `${containerHost} ${adminRoute}`);
-      assert.equal((blocked as RawResponse).json?.error?.code, "HOST_REJECTED", `${containerHost} ${adminRoute}`);
-      assert.equal(blocked.headers!["set-cookie"], undefined, `${containerHost} ${adminRoute}`);
+      assert.equal((blocked).json?.error?.code, "HOST_REJECTED", `${containerHost} ${adminRoute}`);
+      assert.equal(must(blocked.headers)["set-cookie"], undefined, `${containerHost} ${adminRoute}`);
     }
   }
 
@@ -475,14 +476,14 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
     body: JSON.stringify({ password: "synthetic-container-password" }),
   });
   assert.equal(login.status, 200);
-  const cookie = (login as RawResponse).headers!["set-cookie"]?.[0]?.split(";")[0];
+  const cookie = must((login).headers)["set-cookie"]?.[0]?.split(";")[0];
   assert.ok(cookie);
   const patchOk = await rawRequest("PATCH", "/admin/api/settings", {
     headers: {
       Host: localhostHost,
       Origin: localhostOrigin,
-      Cookie: cookie!,
-      "X-CSRF-Token": (login as RawResponse).json!.csrf as string,
+      Cookie: must(cookie),
+      "X-CSRF-Token": must(must((login.json)).csrf),
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ timeoutMs: 182000 }),
@@ -493,14 +494,14 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
     headers: {
       Host: localhostHost,
       Origin: "http://localhost:1",
-      Cookie: cookie!,
-      "X-CSRF-Token": (login as RawResponse).json!.csrf as string,
+      Cookie: must(cookie),
+      "X-CSRF-Token": must(must((login.json)).csrf),
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ timeoutMs: 183000 }),
   });
   assert.equal(wrongPortOrigin.status, 403);
-  assert.equal((wrongPortOrigin as RawResponse).json?.error?.code, "ORIGIN_REJECTED");
+  assert.equal((wrongPortOrigin).json?.error?.code, "ORIGIN_REJECTED");
 
   // Also check passwordless loopback bootstrap on http://localhost:28989.
   const passwordless = state(t, "");
@@ -526,20 +527,20 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
           text += c;
         });
         res.once("end", () =>
-          resolve({
+          { resolve({
             status: res.statusCode,
             headers: res.headers,
             json: JSON.parse(text) as RawResponse["json"],
-          }),
+          }); },
         );
       },
     );
     req.once("error", reject);
     req.end();
   });
-  assert.equal((bootstrap as RawResponse).status, 200);
-  assert.equal((bootstrap as RawResponse).json!.authRequired, false);
-  const openCookie = (bootstrap as RawResponse).headers!["set-cookie"]?.[0]?.split(";")[0];
+  assert.equal((bootstrap).status, 200);
+  assert.equal(must((bootstrap).json).authRequired, false);
+  const openCookie = must((bootstrap).headers)["set-cookie"]?.[0]?.split(";")[0];
   assert.ok(openCookie);
 
   const passwordlessMutation = await new Promise<RawResponse>((resolve, reject) => {
@@ -552,8 +553,8 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
         headers: {
           Host: localhostHost,
           Origin: localhostOrigin,
-          Cookie: openCookie!,
-          "X-CSRF-Token": (bootstrap as RawResponse).json!.csrf as string,
+          Cookie: must(openCookie),
+          "X-CSRF-Token": must(must((bootstrap.json)).csrf),
           "Content-Type": "application/json",
         },
       },
@@ -563,17 +564,17 @@ test("container Host headers work on /v1/* and health probes while /admin/* stay
         res.on("data", (c: string) => {
           text += c;
         });
-        res.once("end", () => resolve({ status: res.statusCode, json: JSON.parse(text) as RawResponse["json"] }));
+        res.once("end", () => { resolve({ status: res.statusCode, json: JSON.parse(text) as RawResponse["json"] }); });
       },
     );
     req.once("error", reject);
     req.end(JSON.stringify({ timeoutMs: 184000 }));
   });
   assert.equal(passwordlessMutation.status, 200);
-  assert.equal(passwordlessMutation.json!.timeoutMs, 184000);
+  assert.equal(must(passwordlessMutation.json).timeoutMs, 184000);
 });
 
-test("explicit default ports and remote HTTPS public origins keep Host and Origin validation strict and symmetric", async (t) => {
+void test("explicit default ports and remote HTTPS public origins keep Host and Origin validation strict and symmetric", async (t) => {
   const http = await import("node:http");
   const request = (port: number, method: string, route: string, headers: Record<string, string> = {}, body: string | null = null): Promise<RawResponse> =>
     new Promise<RawResponse>((resolve, reject) => {
@@ -588,7 +589,7 @@ test("explicit default ports and remote HTTPS public origins keep Host and Origi
           res.once("end", () => {
             let json: RawResponse["json"] = null;
             try {
-              json = JSON.parse(text);
+              json = parseJson<NonNullable<RawResponse["json"]>>(text);
             } catch {
               /* Non-JSON body */
             }
@@ -649,12 +650,12 @@ test("explicit default ports and remote HTTPS public origins keep Host and Origi
       allowedHost,
     );
   }
-  for (const blockedHost of ["api.example.test:80", `127.0.0.1:${httpsPort}`]) {
+  for (const blockedHost of ["api.example.test:80", `127.0.0.1:${textValue(httpsPort)}`]) {
     const res = await request(httpsPort, "GET", "/admin/", { Host: blockedHost });
     assert.equal(res.status, 403, blockedHost);
-    assert.equal((res as RawResponse).json?.error?.code, "HOST_REJECTED", blockedHost);
+    assert.equal((res).json?.error?.code, "HOST_REJECTED", blockedHost);
   }
-  for (const badOrigin of [`http://127.0.0.1:${httpsPort}`, `http://localhost:${httpsPort}`]) {
+  for (const badOrigin of [`http://127.0.0.1:${textValue(httpsPort)}`, `http://localhost:${textValue(httpsPort)}`]) {
     const res = await request(
       httpsPort,
       "POST",
@@ -667,7 +668,7 @@ test("explicit default ports and remote HTTPS public origins keep Host and Origi
       JSON.stringify({ password: "synthetic-https443-password" }),
     );
     assert.equal(res.status, 403, badOrigin);
-    assert.equal((res as RawResponse).json?.error?.code, "ORIGIN_REJECTED", badOrigin);
+    assert.equal((res).json?.error?.code, "ORIGIN_REJECTED", badOrigin);
   }
   const httpsLogin = await request(
     httpsPort,
@@ -681,7 +682,7 @@ test("explicit default ports and remote HTTPS public origins keep Host and Origi
     JSON.stringify({ password: "synthetic-https443-password" }),
   );
   assert.equal(httpsLogin.status, 200);
-  const httpsCookie = httpsLogin.headers!["set-cookie"]?.[0]?.split(";")[0];
+  const httpsCookie = must(httpsLogin.headers)["set-cookie"]?.[0]?.split(";")[0];
   assert.ok(httpsCookie);
   const httpsPatch = await request(
     httpsPort,
@@ -691,7 +692,7 @@ test("explicit default ports and remote HTTPS public origins keep Host and Origi
       Host: "api.example.test:443",
       Origin: "https://api.example.test",
       Cookie: httpsCookie,
-      "X-CSRF-Token": (httpsLogin as RawResponse).json!.csrf as string,
+      "X-CSRF-Token": must(must((httpsLogin.json)).csrf),
       "Content-Type": "application/json",
     },
     JSON.stringify({ timeoutMs: 185000 }),
@@ -713,7 +714,7 @@ test("explicit default ports and remote HTTPS public origins keep Host and Origi
   for (const rejectedHost of ["api.example.test", "api.example.test:443"]) {
     const blocked = await request(https80Port, "GET", "/admin/", { Host: rejectedHost });
     assert.equal(blocked.status, 403, rejectedHost);
-    assert.equal((blocked as RawResponse).json?.error?.code, "HOST_REJECTED", rejectedHost);
+    assert.equal((blocked).json?.error?.code, "HOST_REJECTED", rejectedHost);
   }
   assert.equal(
     ((
@@ -805,7 +806,7 @@ test("explicit default ports and remote HTTPS public origins keep Host and Origi
       JSON.stringify({ password: "synthetic-httpsip-password" }),
     );
     assert.equal(res.status, 403, badOrigin);
-    assert.equal((res as RawResponse).json?.error?.code, "ORIGIN_REJECTED", badOrigin);
+    assert.equal((res).json?.error?.code, "ORIGIN_REJECTED", badOrigin);
   }
   assert.equal(
     ((
@@ -855,7 +856,7 @@ test("explicit default ports and remote HTTPS public origins keep Host and Origi
       JSON.stringify({ password: "synthetic-httpslocal-password" }),
     );
     assert.equal(res.status, 403, badOrigin);
-    assert.equal((res as RawResponse).json?.error?.code, "ORIGIN_REJECTED", badOrigin);
+    assert.equal((res).json?.error?.code, "ORIGIN_REJECTED", badOrigin);
   }
   assert.equal(
     ((

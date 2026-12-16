@@ -2,11 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { EventEmitter } from "node:events";
-import { fixture, tools, responseTools, toolBlock, textFrame } from "./gateway-fixture.ts";
+import { fixture, tools, toolBlock, textFrame } from "./gateway-fixture.ts";
 import { createResponseDelivery } from "../src/gateway/response-delivery.ts";
 import { NativeDirectProvider } from "../src/native-provider.ts";
 import { lengthDelimited as m, varintField as v } from "../native-wire/protobuf.ts";
 import type { UntypedRecord, ApiErrorBody } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseJson, parseSseJson, responseJson, runAsync, textValue } from './strict-helpers.ts';
+// 输入：Chat SSE usage 块；输出：choices 与 usage 读取面；预期：仅描述测试断言字段。
+interface ChatUsageChunkBody {
+  choices?: unknown[];
+  usage?: { prompt_tokens?: number; [key: string]: unknown } | null;
+  [key: string]: unknown;
+}
 interface MockResponse extends EventEmitter { destroyed: boolean; writableEnded: boolean; headersSent: boolean; writableNeedDrain: boolean; writeHead(status: number, headers?: Record<string, string>): void; flushHeaders(): void; write(chunk: string): boolean; end(chunk?: string): void; destroy(): void }
 interface McpResultBody { result?: { isError?: boolean; content?: Array<{ text?: string; [key: string]: unknown }>; [key: string]: unknown }; [key: string]: unknown }
 interface PartialResultView { partialResult?: { content?: string; calls?: unknown[]; [key: string]: unknown }; [key: string]: unknown }
@@ -14,9 +21,9 @@ const body = {
   model: "gemini-argon",
   messages: [{ role: "user", content: "synthetic" }],
 };
-test("oversized fixed-length and chunked JSON return safe 413, not connection reset", async (t) => {
+void test("oversized fixed-length and chunked JSON return safe 413, not connection reset", async (t) => {
   const f = await fixture();
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.data.settings.maxBodyBytes = 1024;
   const large = JSON.stringify({ ...body, padding: "x".repeat(8192) });
   const direct = await fetch(f.base + "/v1/chat/completions", {
@@ -43,8 +50,8 @@ test("oversized fixed-length and chunked JSON return safe 413, not connection re
       (res) => {
         let value = "";
         res.setEncoding("utf8");
-        res.on("data", (b) => (value += b));
-        res.on("end", () => resolve({ status: res.statusCode, value }));
+        res.on("data", (b: Buffer | string) => (value += b.toString()));
+        res.on("end", () => { resolve({ status: res.statusCode, value }); });
       },
     );
     req.on("error", reject);
@@ -55,13 +62,13 @@ test("oversized fixed-length and chunked JSON return safe 413, not connection re
     timer.unref();
   });
   assert.equal((chunked as UntypedRecord).status, 413);
-  assert.equal(JSON.parse((chunked as { value: string }).value).error.code, "REQUEST_TOO_LARGE");
+  assert.equal(parseJson<ApiErrorBody>((chunked as { value: string }).value).error.code, "REQUEST_TOO_LARGE");
   assert.equal(f.seen.length, 0);
   assert.equal((await f.request("/health")).status, 200);
 });
-test("unsupported continuation setting is rejected before any inference", async (t) => {
+void test("unsupported continuation setting is rejected before any inference", async (t) => {
   const f = await fixture();
-  t.after(f.close);
+  t.after(() => f.close());
   const r = await f.admin("settings", {
     method: "PATCH",
     body: { continuation: true },
@@ -71,9 +78,9 @@ test("unsupported continuation setting is rejected before any inference", async 
   assert.equal(f.store.settings().continuation, false);
   assert.equal(f.seen.length, 0);
 });
-test("global generation capacity, same-session conflict and disconnect clean active resources", async (t) => {
+void test("global generation capacity, same-session conflict and disconnect clean active resources", async (t) => {
   const f = await fixture({ delay: 180 });
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.updateSettings({ maxConcurrent: 1 });
   const first = f.api("/v1/chat/completions", {
     method: "POST",
@@ -86,7 +93,7 @@ test("global generation capacity, same-session conflict and disconnect clean act
     429,
   );
   assert.equal((await first).status, 200);
-  assert.equal((f.app.overview().metrics!.active!), 0);
+  assert.equal((must(must(f.app.overview().metrics).active)), 0);
   const controller = new AbortController();
   const pending = fetch(f.base + "/v1/chat/completions", {
     method: "POST",
@@ -96,12 +103,12 @@ test("global generation capacity, same-session conflict and disconnect clean act
     },
     body: JSON.stringify(body),
     signal: controller.signal,
-  }).catch((e) => e);
+  }).catch((e: unknown) => e);
   while (f.seen.length < 2) await new Promise((r) => setTimeout(r, 5));
   controller.abort();
   await pending;
   await new Promise((r) => setTimeout(r, 240));
-  assert.equal((f.app.overview().metrics!.active!), 0);
+  assert.equal((must(must(f.app.overview().metrics).active)), 0);
   assert.ok(f.cancelled > 0);
   assert.equal(
     f.app.pool.listSessions().some((s: UntypedRecord) => s.inFlight),
@@ -109,7 +116,7 @@ test("global generation capacity, same-session conflict and disconnect clean act
   );
 });
 
-test("SSE backpressure is bounded by writeTimeoutMs and AbortSignal, destroying stalled sockets and freeing active/inFlight slots", async (t) => {
+void test("SSE backpressure is bounded by writeTimeoutMs and AbortSignal, destroying stalled sockets and freeing active/inFlight slots", async (t) => {
   function backpressuredSink(): MockResponse {
     const res = new EventEmitter() as MockResponse;
     res.destroyed = false;
@@ -145,7 +152,7 @@ test("SSE backpressure is bounded by writeTimeoutMs and AbortSignal, destroying 
     signal: deadlineCtrl.signal,
     writeTimeoutMs: 30000,
   });
-  setTimeout(() => deadlineCtrl.abort(Object.assign(new Error("REQUEST_DEADLINE"), { code: "REQUEST_DEADLINE", status: 504 })), 20);
+  setTimeout(() => { deadlineCtrl.abort(Object.assign(new Error("REQUEST_DEADLINE"), { code: "REQUEST_DEADLINE", status: 504 })); }, 20);
   await assert.rejects(
     deliveryDeadline.accept({ content: "x".repeat(3000) }),
     { code: "NATIVE_TURN_TIMEOUT", status: 504 },
@@ -153,7 +160,7 @@ test("SSE backpressure is bounded by writeTimeoutMs and AbortSignal, destroying 
   assert.equal(sinkDeadline.destroyed, true);
 
   const f = await fixture({ accountCount: 1, allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.data.settings.maxConcurrent = 1;
   for (const configuredTimeoutMs of [50, -930]) {
     f.store.data.settings.timeoutMs = configuredTimeoutMs;
@@ -199,26 +206,26 @@ test("SSE backpressure is bounded by writeTimeoutMs and AbortSignal, destroying 
       req.on("error", resolve);
       req.end(JSON.stringify({ ...body, stream: true }));
     });
-    for (let i = 0; i < 40 && (f.app.overview().metrics!.active!) > 0; i++) {
+    for (let i = 0; i < 40 && (must(must(f.app.overview().metrics).active)) > 0; i++) {
       await new Promise((r) => setTimeout(r, 10));
     }
-    assert.equal(serverRes!.destroyed, true);
-    assert.equal((f.app.overview().metrics!.active!), 0);
+    assert.equal(must(serverRes).destroyed, true);
+    assert.equal((must(must(f.app.overview().metrics).active)), 0);
     assert.equal(f.app.pool.stats("acc-0").inFlight, 0);
   }
   f.store.data.settings.timeoutMs = 180000;
   f.app.provider.openTurn = () => ({
-    events: (async function* () {
+    events: (function() { return asyncFromSync((function* () {
       yield { type: "frame", bytes: textFrame("Recovered slot", 3, 2) };
       yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-    })(),
+    })()); })(),
     cancel() {},
   });
   const ok = await f.api("/v1/chat/completions", { method: "POST", body });
   assert.equal(ok.status, 200);
 });
 
-test("publish() commits publishedContent/publishedCalls only after onDelta resolves and interrupt enforces 8 MiB / 32-call limits", async (t) => {
+void test("publish() commits publishedContent/publishedCalls only after onDelta resolves and interrupt enforces 8 MiB / 32-call limits", async (t) => {
   const frame1Text = "Safe prefix\n" + toolBlock + "\n";
   const frame2Text = frame1Text + "Rejected suffix\n" + toolBlock + "\n";
   const makeFrame = (txt: string, complete: boolean) =>
@@ -232,14 +239,14 @@ test("publish() commits publishedContent/publishedCalls only after onDelta resol
   for (const rejectOn of ["content", "call"]) {
     let seenCalls = 0, seenContents = 0;
     const provider = new NativeDirectProvider(
-      { getValidAccessToken: async () => "synthetic-access" },
+      { getValidAccessToken: () => runAsync(() => "synthetic-access") },
       {
         openTurn: () => ({
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield { type: "frame", bytes: makeFrame(frame1Text, false) };
             yield { type: "frame", bytes: makeFrame(frame2Text, true) };
             yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-          })(),
+          })()); })(),
           cancel() {},
         }),
       },
@@ -248,7 +255,7 @@ test("publish() commits publishedContent/publishedCalls only after onDelta resol
       provider.runTurn(
         "synthetic",
         { ...body, tools },
-        async (delta: UntypedRecord) => {
+        (delta: UntypedRecord) => runAsync(() => {
           if (delta.content) {
             seenContents++;
             if (rejectOn === "content" && seenContents === 2) {
@@ -261,17 +268,17 @@ test("publish() commits publishedContent/publishedCalls only after onDelta resol
               throw Object.assign(new Error("RESPONSE_TOO_LARGE"), { code: "RESPONSE_TOO_LARGE", status: 502 });
             }
           }
-        },
+        }),
         { incrementalOutput: true },
       ),
       (err) => {
         assert.equal((err as UntypedRecord).code, "RESPONSE_TOO_LARGE");
         assert.ok((err as PartialResultView).partialResult);
         if (rejectOn === "content") {
-          assert.equal((err as PartialResultView).partialResult!.content!.trim(), "Safe prefix");
-          assert.equal((err as PartialResultView).partialResult!.calls!.length, 1);
+          assert.equal(must(must((err as PartialResultView).partialResult).content).trim(), "Safe prefix");
+          assert.equal(must(must((err as PartialResultView).partialResult).calls).length, 1);
         } else {
-          assert.equal((err as PartialResultView).partialResult!.calls!.length, 1);
+          assert.equal(must(must((err as PartialResultView).partialResult).calls).length, 1);
         }
         return true;
       },
@@ -286,7 +293,7 @@ test("publish() commits publishedContent/publishedCalls only after onDelta resol
       model: "gemini-argon",
       content: "",
       calls: Array.from({ length: 33 }, (_, i) => ({
-        id: `call_${i}`,
+        id: `call_${textValue(i)}`,
         type: "function",
         function: { name: "fixture_lookup", arguments: '{"key":"v"}' },
       })),
@@ -308,7 +315,7 @@ test("publish() commits publishedContent/publishedCalls only after onDelta resol
   }
 
   const f = await fixture({ accountCount: 1, allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   f.app.provider.runTurn = async (_acc: string, reqBody: { model: string; [key: string]: unknown }, onDelta: (delta: { content?: string; [key: string]: unknown }) => Promise<void>) => {
     await onDelta({ content: "Safe prefix " });
     await onDelta({ content: "x".repeat(8 * 1024 * 1024) });
@@ -322,7 +329,7 @@ test("publish() commits publishedContent/publishedCalls only after onDelta resol
     assert.equal(res.status, 502);
     assert.equal(((await res.json()) as ApiErrorBody).error.code, "RESPONSE_TOO_LARGE");
   }
-  f.app.provider.runTurn = async (_acc: string, reqBody: { model: string; [key: string]: unknown }) => {
+  f.app.provider.runTurn = (_acc: string, reqBody: { model: string; [key: string]: unknown }) => runAsync(() => {
     throw Object.assign(new Error("NATIVE_STREAM_RESET"), {
       code: "NATIVE_STREAM_RESET",
       status: 502,
@@ -334,34 +341,34 @@ test("publish() commits publishedContent/publishedCalls only after onDelta resol
         calls: [],
       },
     });
-  };
+  });
   const oversizedInterruptRes = await f.api("/v1/chat/completions", { method: "POST", body: { ...body, stream: false } });
   assert.equal(oversizedInterruptRes.status, 502);
   assert.equal(((await oversizedInterruptRes.json()) as ApiErrorBody).error.code, "RESPONSE_TOO_LARGE");
 });
 
-test("SSE keepalive comments prevent idle bodyTimeout and REQUEST_DEADLINE flushes tool_calls cleanly instead of destroying healthy sockets", async (t) => {
+void test("SSE keepalive comments prevent idle bodyTimeout and REQUEST_DEADLINE flushes tool_calls cleanly instead of destroying healthy sockets", async (t) => {
   // 1. SSE keepalive emits periodic comments while idle and stops cleanly on complete().
   const chunks: string[] = [];
   const sink = new EventEmitter() as MockResponse;
   sink.destroyed = false; sink.writableEnded = false; sink.headersSent = false; sink.writableNeedDrain = false;
   sink.writeHead = () => { sink.headersSent = true; };
   sink.flushHeaders = () => {};
-  sink.write = (c: string) => { chunks.push(String(c)); return true; };
+  sink.write = (c: string) => { chunks.push(c); return true; };
   sink.end = () => { sink.writableEnded = true; };
   const delivery = createResponseDelivery(sink, { route: "chat", stream: true, model: "gemini-neon", keepaliveMs: 20 });
   await delivery.accept({ start: true, response: { id: "chatcmpl-ka", created: 1, model: "gemini-neon" } } as Parameters<typeof delivery.accept>[0]);
   await new Promise((r) => setTimeout(r, 75));
   await delivery.complete({ id: "chatcmpl-ka", created: 1, model: "gemini-neon", content: "Done", calls: [] });
   const keepaliveCount = chunks.filter((c) => c === ": keepalive\n\n").length;
-  assert.ok(keepaliveCount >= 2, `expected >=2 SSE keepalives, saw ${keepaliveCount}`);
+  assert.ok(keepaliveCount >= 2, `expected >=2 SSE keepalives, saw ${textValue(keepaliveCount)}`);
   const afterCompleteCount = chunks.length;
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(chunks.length, afterCompleteCount, "keepalive timer must stop after complete()");
 
   // 2. REQUEST_DEADLINE after tool_call emission flushes finish_reason: tool_calls + [DONE] cleanly on healthy clients.
   const f = await fixture({ accountCount: 1, allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.data.settings.timeoutMs = 100;
   const toolSpec = [{ type: "function", function: { name: "fixture_lookup", parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] } } }];
   const toolFrameText = 'Checking.\n```tool_call\n{"name":"fixture_lookup","arguments":{"key":"abc"}}\n```\n';
@@ -405,14 +412,14 @@ test("SSE keepalive comments prevent idle bodyTimeout and REQUEST_DEADLINE flush
   assert.equal(fastRes.status, 200);
   const fastText = await fastRes.text();
   assert.equal(cancelled, true, "upstream turn must be cancelled immediately on post-tool hallucination");
-  assert.ok(elapsed < 5000, `expected immediate early-stop, took ${elapsed}ms`);
+  assert.ok(elapsed < 5000, `expected immediate early-stop, took ${textValue(elapsed)}ms`);
   assert.match(fastText, /fixture_lookup/);
   assert.equal(fastText.includes("Fake output"), false);
   assert.match(fastText, /"finish_reason":"tool_calls"/);
   assert.match(fastText, /data: \[DONE\]/);
 });
 
-test("post-complete and post-output upstream idle watchdogs stop hung streams without disturbing prefill silence", async (t) => {
+void test("post-complete and post-output upstream idle watchdogs stop hung streams without disturbing prefill silence", async (t) => {
   const incompleteFrame = (text: string, mode: number = 3, thinking: number = 2) =>
     m(
       1003,
@@ -431,7 +438,7 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
     );
 
   const f = await fixture({ accountCount: 1, allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.data.settings.timeoutMs = 30000;
   f.app.provider.postCompleteGraceMs = 50;
   f.app.provider.postToolIdleMs = 60;
@@ -587,12 +594,12 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.match(text4, /data: \[DONE\]/);
 });
 
-test('F2 & F8: global in-flight body-byte budget, pre-decode GATEWAY_BUSY admission, and Chat SSE single-usage compliance', async (t) => {
+void test('F2 & F8: global in-flight body-byte budget, pre-decode GATEWAY_BUSY admission, and Chat SSE single-usage compliance', async (t) => {
   // 1. Pre-decode admission: when maxConcurrent is saturated, a new request carrying an invalid
   //    image_url is rejected immediately with 429 GATEWAY_BUSY (before normalization/image decoding),
   //    and once idle the same request reaches normalization and returns 400.
   const f = await fixture({ delay: 180, allowAutomaticRecovery: true });
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.updateSettings({ maxConcurrent: 1 });
   const inFlight = f.api('/v1/chat/completions', {
     method: 'POST',
@@ -632,9 +639,9 @@ test('F2 & F8: global in-flight body-byte budget, pre-decode GATEWAY_BUSY admiss
     },
   });
   assert.equal(rejectedMcp.status, 200);
-  const mcpJson = await rejectedMcp.json();
-  assert.equal((mcpJson as McpResultBody).result?.isError, true);
-  assert.match((mcpJson as McpResultBody).result?.content?.[0]?.text || '', /GATEWAY_BUSY/);
+  const mcpJson = await responseJson<McpResultBody>(rejectedMcp);
+  assert.equal(mcpJson.result?.isError, true);
+  assert.match(must(mcpJson.result).content?.[0]?.text || '', /GATEWAY_BUSY/);
   assert.equal((await inFlight).status, 200);
   const rejectedAfterIdle = await f.api('/v1/chat/completions', { method: 'POST', body: badImagePayload });
   assert.equal(rejectedAfterIdle.status, 400);
@@ -647,20 +654,21 @@ test('F2 & F8: global in-flight body-byte budget, pre-decode GATEWAY_BUSY admiss
   });
   assert.equal(sseRes.status, 200);
   const sseText = await sseRes.text();
-  const packets = sseText.split('\n').filter((l) => l.startsWith('data: {')).map((l) => JSON.parse(l.slice(6)));
+  const packets = parseSseJson<ChatUsageChunkBody>(sseText);
   assert.ok(packets.length >= 4);
   for (const p of packets.slice(0, -1)) {
     assert.equal(p.usage, null, 'gateway intermediate Chat SSE chunks must emit usage: null');
   }
-  assert.deepEqual(packets.at(-1).choices, []);
-  assert.equal(typeof packets.at(-1).usage?.prompt_tokens, 'number');
-  assert.ok(packets.at(-1).usage.prompt_tokens > 0);
+  const lastPacket = must(packets.at(-1));
+  assert.deepEqual(lastPacket.choices, []);
+  assert.equal(typeof lastPacket.usage?.prompt_tokens, 'number');
+  assert.ok(must(must(lastPacket.usage).prompt_tokens) > 0);
 
   // 3. Global in-flight body-bytes budget sheds oversized concurrent body before completing read,
   //    retains the reservation across a detached resumable leader until execution finishes,
   //    and releases cleanly afterwards.
   const fBudget = await fixture({ delay: 180, allowAutomaticRecovery: true, maxInFlightBodyBytes: 6000 });
-  t.after(fBudget.close);
+  t.after(() => fBudget.close());
   const mediumPayload = JSON.stringify({ model: 'gemini-argon', messages: [{ role: 'user', content: 'a'.repeat(4000) }] });
   const detachCtrl = new AbortController();
   const detachedLeader = fetch(fBudget.base + '/v1/chat/completions', {
@@ -673,7 +681,7 @@ test('F2 & F8: global in-flight body-byte budget, pre-decode GATEWAY_BUSY admiss
   detachCtrl.abort();
   await detachedLeader;
   // Leader disconnected, but its resumable turn is still running -> body budget stays reserved!
-  assert.equal((fBudget.app.overview().metrics!.active!), 1);
+  assert.equal((must(must(fBudget.app.overview().metrics).active)), 1);
   const secondBig = await fetch(fBudget.base + '/v1/chat/completions', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + fBudget.key.key, 'Content-Type': 'application/json' },
@@ -681,7 +689,7 @@ test('F2 & F8: global in-flight body-byte budget, pre-decode GATEWAY_BUSY admiss
   });
   assert.equal(secondBig.status, 429);
   assert.equal(((await secondBig.json()) as ApiErrorBody).error.code, 'GATEWAY_BUSY');
-  while ((fBudget.app.overview().metrics!.active!) > 0) await new Promise((r) => setTimeout(r, 10));
+  while ((must(must(fBudget.app.overview().metrics).active)) > 0) await new Promise((r) => setTimeout(r, 10));
   // After background leader settles, budget is released and a new mediumPayload succeeds.
   const thirdBig = await fetch(fBudget.base + '/v1/chat/completions', {
     method: 'POST',

@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as identity from '../src/gateway/request-identity.ts';
 import type { UntypedRecord } from "./gateway-fixture-types.ts";
+import { must } from './strict-helpers.ts';
 const { resolveSessionIdentity, describeRequest } = identity;
 const piHeaders = { 'User-Agent': 'PI (darwin 25.1; arm64)' };
 function canonical(text = 'hello', extra = {}) {
   return { model: 'gemini-argon', thinking_level: 2, messages: [{ role: 'user', content: text }], tools: [], tool_choice: 'auto', ...extra };
 }
 
-test('PI cache key fallback is stable and derived without exposing the key', () => {
+void test('PI cache key fallback is stable and derived without exposing the key', () => {
   const cacheKey = 'private prompt cache marker';
   const first = resolveSessionIdentity({ ...piHeaders, 'user-agent': undefined }, {});
   const left = resolveSessionIdentity({ 'user-agent': 'pi (darwin 25.1)', unused: 'x' }, { prompt_cache_key: cacheKey });
@@ -19,10 +20,10 @@ test('PI cache key fallback is stable and derived without exposing the key', () 
   assert.equal(left.source, 'pi_prompt_cache_key'); assert.equal(left.sessionId, right.sessionId);
   assert.equal(versioned.source, 'pi_prompt_cache_key'); assert.equal(versioned.sessionId, left.sessionId);
   assert.equal(versionedBare.source, 'pi_prompt_cache_key'); assert.equal(versionedBare.sessionId, left.sessionId);
-  assert.match(left.sessionId!, /^pi_cache_[a-f0-9]{64}$/); assert.equal(left.sessionId!.includes(cacheKey), false);
+  assert.match(must(left.sessionId), /^pi_cache_[a-f0-9]{64}$/); assert.equal(must(left.sessionId).includes(cacheKey), false);
 });
 
-test('explicit headers win in documented priority order', () => {
+void test('explicit headers win in documented priority order', () => {
   assert.deepEqual(resolveSessionIdentity({ 'x-session-id': 'one', 'x-session-affinity': 'two', 'session-id': 'three', session_id: 'four' }, {}), { sessionId: 'one', source: 'x-session-id' });
   assert.deepEqual(resolveSessionIdentity({ 'x-session-affinity': 'two', 'session-id': 'three', session_id: 'four' }, {}), { sessionId: 'two', source: 'x-session-affinity' });
   assert.deepEqual(resolveSessionIdentity({ 'session-id': 'three', session_id: 'four' }, {}), { sessionId: 'three', source: 'session-id' });
@@ -38,7 +39,7 @@ test('explicit headers win in documented priority order', () => {
   );
 });
 
-test('non-PI prompt cache key stays inert and malformed explicit identity fails', () => {
+void test('non-PI prompt cache key stays inert and malformed explicit identity fails', () => {
   for (const ua of ['curl/8', 'pip/24.0 (python)', 'pi', 'pi/1.5.2 extra', 'pi/foo/bar']) {
     assert.deepEqual(resolveSessionIdentity({ 'user-agent': ua, 'x-session-id': undefined }, { prompt_cache_key: 'key' }), { sessionId: undefined, source: 'generated' });
   }
@@ -48,12 +49,12 @@ test('non-PI prompt cache key stays inert and malformed explicit identity fails'
   }
 });
 
-test('identity describes routing only: the removed failure replay guard is not exported', () => {
+void test('identity describes routing only: the removed failure replay guard is not exported', () => {
   assert.equal(Object.hasOwn(identity, 'FailureReplayGuard'), false);
   assert.deepEqual(Object.keys(identity).sort(), ['describeRequest', 'resolveSessionIdentity']);
 });
 
-test('PI branch identity follows the first user task, not later history or diagnostic calls', () => {
+void test('PI branch identity follows the first user task, not later history or diagnostic calls', () => {
   const body = canonical('Parent task', { prompt_cache_key: 'shared-cache' });
   const parent = resolveSessionIdentity(piHeaders, body);
   const continued = resolveSessionIdentity(piHeaders, { ...body, messages: [...body.messages, { role: 'assistant', content: 'Progress' }, { role: 'user', content: 'Continue' }] });
@@ -63,7 +64,7 @@ test('PI branch identity follows the first user task, not later history or diagn
   for (let i = 0; i < 3; i++) { describeRequest(body); assert.deepEqual(resolveSessionIdentity(piHeaders, body), parent); }
 });
 
-test('diagnostics count prompt bytes and declarations without retaining fingerprints or caller data', () => {
+void test('diagnostics count prompt bytes and declarations without retaining fingerprints or caller data', () => {
   const secretPrompt = 'DO_NOT_RETAIN_SUPER_SECRET_PROMPT_中文';
   const body = canonical(secretPrompt);
   const desc = describeRequest(body);
@@ -75,7 +76,7 @@ test('diagnostics count prompt bytes and declarations without retaining fingerpr
   assert.doesNotMatch(JSON.stringify(desc), /DO_NOT_RETAIN|fingerprint|owner|session/);
 });
 
-test('image URLs are replay data, not a retained replay fingerprint or serialized diagnostic', () => {
+void test('image URLs are replay data, not a retained replay fingerprint or serialized diagnostic', () => {
   const secretUrl = 'https://example.com/DO_NOT_RETAIN_PRIVATE_IMAGE.png';
   const body = canonical('inspect', { messages: [{ role: 'user', content: [
     { type: 'text', text: 'inspect' }, { type: 'image_url', image_url: { url: secretUrl } },

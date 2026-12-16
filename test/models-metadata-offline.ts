@@ -6,12 +6,13 @@ import { StateStore, defaults } from '../src/gateway/state.ts';
 import { createGateway } from '../src/gateway/app.ts';
 import { NATIVE_MODELS } from '../src/openai-contract.ts';
 import { asParam } from './gateway-fixture-types.ts';
+import { must, parseJson } from './strict-helpers.ts';
 const scratch = process.env.PI_SCRATCH_DIR;
 assert.ok(scratch && path.isAbsolute(scratch), 'scratch required');
 const directory = fs.mkdtempSync(path.join(scratch, 'models-metadata-'));
 let upstream = 0;
 const deny = () => { upstream++; throw Error('UPSTREAM_NOT_ALLOWED'); };
-const store = Object.create(StateStore.prototype);
+const store = asParam<StateStore>(Object.create(StateStore.prototype));
 Object.assign(store, { directory, runtimeAdminRequired: false, runtimeAdmin: null, save() {},
   data: { version: 1, admin: null, settings: { ...defaults, host: '127.0.0.1', port: 0 }, accounts: [], keys: [], profile: {} } });
 const key = store.createKey('synthetic models metadata');
@@ -34,9 +35,9 @@ try {
   const repeat = await get(); assert.equal(repeat.status, 200); assert.deepEqual(await repeat.json(), body);
   const query = await get('?unknown=true'); assert.equal(query.status, 400); assert.equal(((await query.json()) as { error: { code?: string } }).error.code, 'UNSUPPORTED_QUERY_PARAMETER');
   assert.equal(upstream, 0);
-  assert.ok(Number.isFinite(store.data.keys[0].lastUsedAt), 'normal key-use accounting retained');
-  const after = JSON.parse(JSON.stringify(store.data));
-  after.keys[0].lastUsedAt = null;
-  assert.deepEqual(after, JSON.parse(before), 'only normal lastUsedAt accounting may change');
+  assert.ok(Number.isFinite(must(store.data.keys[0]).lastUsedAt), 'normal key-use accounting retained');
+  const after = parseJson<typeof store.data>(JSON.stringify(store.data));
+  must(after.keys[0]).lastUsedAt = null;
+  assert.deepEqual(after, parseJson<typeof store.data>(before), 'only normal lastUsedAt accounting may change');
   console.log('PASS: authenticated context_window (neon=512000, carbon=512000, hydrogen=512000), flash-lite unchanged, auth/query checks, repeat stable, zero upstream, settings/accounts preserved');
-} finally { app.server.closeAllConnections?.(); await app.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+} finally { app.server.closeAllConnections(); await app.close(); fs.rmSync(directory, { recursive: true, force: true }); }

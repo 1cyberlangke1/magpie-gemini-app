@@ -18,9 +18,20 @@ import { classifyFailure } from "../src/gateway/pool.ts";
 import { frameGrpcMessage } from "../native-wire/robin-current.ts";
 import { lengthDelimited as m } from "../native-wire/protobuf.ts";
 import { fixture, textFrame, tools, toolBlock } from "./gateway-fixture.ts";
-import type { UntypedRecord, OverviewBody, SeenTurnOptions } from "./gateway-fixture-types.ts";
+import type { UntypedRecord, OverviewBody, SeenTurnOptions, ChatStreamEventBody } from "./gateway-fixture-types.ts";
 import { asParam } from "./gateway-fixture-types.ts";
+import { must, parseJson, parseSseJson, responseJson, runAsync, textValue } from './strict-helpers.ts';
 interface ErrorEvidence { nativeEvidence: { http2ResetCode?: unknown; grpcStatus?: unknown; wireEnded?: unknown; [key: string]: unknown }; [key: string]: unknown }
+// 输入：NativeDiagnostic 持久化报告；输出：attempt 事件名与状态字段；预期：仅描述测试已断言字段。
+interface DiagnosticReportView {
+  attempts: Array<{
+    events: Array<{ name?: string; rstCode?: number; [key: string]: unknown }>;
+    tailEvents: Array<{ name?: string; rstCode?: number; [key: string]: unknown }>;
+  }>;
+  status?: number;
+  providerAttempts?: number;
+  [key: string]: unknown;
+}
 // 边界适配器：wire.openTurn 返回 NativeTransportTurn，与源码 OpenTurnFunction 事件联合不完全重合，仅此一处收口。
 const asOpenTurn = (fn: (token: string, options: SeenTurnOptions) => NativeTransportTurn): OpenTurnFunction => asParam<OpenTurnFunction>(fn);
 
@@ -55,7 +66,7 @@ async function resetFixture(
       else stream.write(frameGrpcMessage(output));
     });
   });
-  await new Promise<void>((resolve) => backend.listen(0, "127.0.0.1", () => resolve(undefined)));
+  await new Promise<void>((resolve) => backend.listen(0, "127.0.0.1", () => { resolve(undefined); }));
   proxy.on("connection", (down) => {
     const up = net.connect((backend.address() as net.AddressInfo).port, "127.0.0.1");
     for (const [socket, peer] of [
@@ -63,10 +74,10 @@ async function resetFixture(
       [down, up],
     ] as Array<[net.Socket, net.Socket]>) {
       sockets.add(socket);
-      socket!.on("error", () => {});
-      socket!.on("close", () => {
-        sockets.delete(socket!);
-        peer!.destroy();
+      must(socket).on("error", () => {});
+      must(socket).on("close", () => {
+        sockets.delete(must(socket));
+        must(peer).destroy();
       });
     }
     down.pipe(up);
@@ -98,20 +109,20 @@ async function resetFixture(
       }
     });
   });
-  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", () => resolve(undefined)));
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", () => { resolve(undefined); }));
   t.after(async () => {
     turn?.cancel();
     for (const socket of sockets) socket.destroy();
     for (const session of sessions) session.destroy();
     await Promise.all([
-      new Promise<void>((resolve) => proxy.close(() => resolve(undefined))),
-      new Promise<void>((resolve) => backend.close(() => resolve(undefined))),
+      new Promise<void>((resolve) => proxy.close(() => { resolve(undefined); })),
+      new Promise<void>((resolve) => backend.close(() => { resolve(undefined); })),
     ]);
   });
   const openTurn = (token: string, options: SeenTurnOptions) => {
     requests++;
     turn = openDirectTurn(token, options as Parameters<typeof openDirectTurn>[1], {
-      connect: () => http2.connect(`http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`),
+      connect: () => http2.connect(`http://127.0.0.1:${textValue((proxy.address() as net.AddressInfo).port)}`),
     });
     return turn;
   };
@@ -133,10 +144,10 @@ const chat = {
   messages: [{ role: "user", content: "Synthetic request" }],
 };
 for (const code of [8, 2, 7]) {
-  test(`actual HTTP2 reset ${code} with a completed model frame must not escape as success`, async (t) => {
+  void test(`actual HTTP2 reset ${textValue(code)} with a completed model frame must not escape as success`, async (t) => {
     const wire = await resetFixture(t, { code });
     const provider = new NativeDirectProvider(
-      { getValidAccessToken: async () => "synthetic-token" },
+      { getValidAccessToken: () => runAsync(() => "synthetic-token") },
       { openTurn: asOpenTurn(wire.openTurn), timeoutMs: 1000 },
     );
     const output: UntypedRecord[] = [];
@@ -162,19 +173,19 @@ for (const code of [8, 2, 7]) {
     assert.equal(wire.injections, 1);
     assert.equal(wire.requests, 1);
     assert.equal(
-      wire.turn!.getSafeStatus().http2ResetCode,
+      must(wire.turn).getSafeStatus().http2ResetCode,
       code,
       "local cleanup retains observed peer evidence",
     );
     const names = diagnosticEvents.map(event => event.name);
     assert.ok(names.indexOf('peer_reset') >= 0);
     assert.ok(names.indexOf('peer_reset') < names.indexOf('local_stream_close'));
-    assert.equal(diagnosticEvents.find(event => event.name === 'peer_reset')!.rstCode, code);
+    assert.equal(must(diagnosticEvents.find(event => event.name === 'peer_reset')).rstCode, code);
     assert.equal(names.slice(0, names.indexOf('peer_reset')).includes('local_signal_abort'), false);
   });
 }
 
-test("reset of an empty initialization is a transport failure, not a successful HTTP end", async (t) => {
+void test("reset of an empty initialization is a transport failure, not a successful HTTP end", async (t) => {
   const wire = await resetFixture(t, { output: m(1003, Buffer.alloc(0)) });
   const turn = wire.openTurn("synthetic-token", { messages: chat.messages });
   const events: string[] = [];
@@ -188,10 +199,10 @@ test("reset of an empty initialization is a transport failure, not a successful 
   assert.equal(turn.getSafeStatus().ended, false);
 });
 
-test("normal completed response without trailers still validates and local cleanup creates no peer-reset evidence", async (t) => {
+void test("normal completed response without trailers still validates and local cleanup creates no peer-reset evidence", async (t) => {
   const wire = await resetFixture(t, { code: null });
   const provider = new NativeDirectProvider(
-    { getValidAccessToken: async () => "synthetic-token" },
+    { getValidAccessToken: () => runAsync(() => "synthetic-token") },
     { openTurn: asOpenTurn(wire.openTurn), timeoutMs: 1000 },
   );
   const diagnosticEvents: string[] = [];
@@ -200,18 +211,18 @@ test("normal completed response without trailers still validates and local clean
   });
   assert.equal(result.content, "Synthetic complete reply");
   assert.equal(result.resolvedModeCategory, 3);
-  assert.equal(wire.turn!.getSafeStatus().ended, true);
-  assert.equal(wire.turn!.getSafeStatus().http2ResetCode, undefined);
+  assert.equal(must(wire.turn).getSafeStatus().ended, true);
+  assert.equal(must(wire.turn).getSafeStatus().http2ResetCode, undefined);
   assert.equal(wire.injections, 0);
   assert.equal(diagnosticEvents.includes('peer_reset'), false);
   assert.ok(diagnosticEvents.indexOf('stream_end') < diagnosticEvents.indexOf('local_stream_close'));
 });
 
-test("caller cancellation is not reclassified as a provider reset after local cleanup", async (t) => {
+void test("caller cancellation is not reclassified as a provider reset after local cleanup", async (t) => {
   const wire = await resetFixture(t, { code: null, hang: true });
   const controller = new AbortController();
   const provider = new NativeDirectProvider(
-    { getValidAccessToken: async () => "synthetic-token" },
+    { getValidAccessToken: () => runAsync(() => "synthetic-token") },
     { openTurn: asOpenTurn(wire.openTurn), timeoutMs: 1000 },
   );
   const output: UntypedRecord[] = [];
@@ -222,7 +233,7 @@ test("caller cancellation is not reclassified as a provider reset after local cl
     (x: UntypedRecord) => output.push(x),
     { signal: controller.signal, nativeDiagnostic: { event: (name: string) => diagnosticEvents.push(name) } },
   );
-  const timer = setTimeout(() => controller.abort(), 40);
+  const timer = setTimeout(() => { controller.abort(); }, 40);
   try {
     await assert.rejects(
       pending,
@@ -236,75 +247,75 @@ test("caller cancellation is not reclassified as a provider reset after local cl
   }
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(output, []);
-  assert.equal(wire.turn!.getSafeStatus().http2ResetCode, undefined);
+  assert.equal(must(wire.turn).getSafeStatus().http2ResetCode, undefined);
   assert.equal(diagnosticEvents.includes('peer_reset'), false);
   assert.ok(diagnosticEvents.indexOf('provider_stop') < diagnosticEvents.indexOf('local_signal_abort'));
   assert.ok(diagnosticEvents.indexOf('local_signal_abort') < diagnosticEvents.indexOf('local_stream_close'));
 });
 
-test("real gateway keeps a committed validated SSE tool call from a reset native turn with incomplete diagnostics", async (t) => {
+void test("real gateway keeps a committed validated SSE tool call from a reset native turn with incomplete diagnostics", async (t) => {
   const wire = await resetFixture(t, { output: textFrame(toolBlock) });
   const f = await fixture({ accountCount: 1 });
-  t.after(f.close);
+  t.after(() => f.close());
   f.app.provider.openTurn = wire.openTurn;
   const response = await f.api("/v1/chat/completions", {
     method: "POST",
     body: { ...chat, tools, tool_choice: "required", stream: true },
   });
   assert.equal(response.status, 200);
-  assert.match(response.headers.get("content-type")!, /text\/event-stream/);
+  assert.match(must(response.headers.get("content-type")), /text\/event-stream/);
   const body = await response.text();
   assert.doesNotMatch(body, /SYNTHETIC|http2ResetCode|rstCode/);
-  const events = body.split("\n").filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice(6)));
+  const events = parseSseJson<ChatStreamEventBody>(body);
   const calls = events.flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? []);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].function.name, "fixture_lookup");
-  assert.deepEqual(JSON.parse(calls[0].function.arguments), { key: "sample" });
-  const terminal = events.at(-1);
-  assert.equal(terminal.choices[0].finish_reason, "tool_calls");
+  assert.equal(must(must(calls[0]).function).name, "fixture_lookup");
+  assert.deepEqual(parseJson<{ key: string }>(must(must(calls[0]).function).arguments), { key: "sample" });
+  const terminal = must(events.at(-1));
+  assert.equal(must(must(terminal.choices)[0]).finish_reason, "tool_calls");
   assert.equal(terminal.incomplete, true);
-  assert.equal(terminal.incomplete_details.code, "NATIVE_STREAM_RESET");
+  assert.equal(must(terminal.incomplete_details).code, "NATIVE_STREAM_RESET");
   assert.match(body, /data: \[DONE\]\n\n$/);
-  assert.equal(f.app.overview().requests[0]!.toolCalls, 1);
-  assert.equal(f.app.overview().requests[0]!.outputIncomplete, true);
+  assert.equal(must(f.app.overview().requests[0]).toolCalls, 1);
+  assert.equal(must(f.app.overview().requests[0]).outputIncomplete, true);
   assert.equal(wire.requests, 1);
   assert.equal((f.app.pool.failovers as UntypedRecord).length, 0);
-  const overview = await (await f.admin("overview")).json();
-  assert.equal((overview as OverviewBody).requests[0]!.nativeEvidence!.http2ResetCode, 8);
-  assert.equal((overview as OverviewBody).requests[0]!.nativeEvidence!.grpcStatus, null);
+  const overview = await responseJson<OverviewBody>(await f.admin("overview"));
+  assert.equal(must(must(overview.requests[0]).nativeEvidence).http2ResetCode, 8);
+  assert.equal(must(must(overview.requests[0]).nativeEvidence).grpcStatus, null);
   assert.equal(
-    f.app.accounts.list()[0]!.modelStates["gemini-neon"]!.state,
+    must(must(f.app.accounts.list()[0]).modelStates["gemini-neon"]).state,
     "unverified",
   );
 });
 
-test("reset diagnostic codes are numeric and bounded, never an arbitrary message or quota alias", () => {
+void test("reset diagnostic codes are numeric and bounded, never an arbitrary message or quota alias", () => {
   for (const bad of [0, -1, 0x100000000, "8", "SYNTHETIC_PRIVATE"])
     assert.equal(
-      safeNativeEvidence({ http2ResetCode: bad })!.http2ResetCode,
+      must(safeNativeEvidence({ http2ResetCode: bad })).http2ResetCode,
       undefined,
     );
-  assert.equal(safeNativeEvidence({ http2ResetCode: 8 })!.http2ResetCode, 8);
-  assert.equal(safeNativeEvidence({ http2ResetCode: 8 })!.grpcStatus, null);
+  assert.equal(must(safeNativeEvidence({ http2ResetCode: 8 })).http2ResetCode, 8);
+  assert.equal(must(safeNativeEvidence({ http2ResetCode: 8 })).grpcStatus, null);
 });
 
-test('one-shot report persists actual HTTP2 peer reset before local cleanup, without changing rejection', async t => {
+void test('one-shot report persists actual HTTP2 peer reset before local cleanup, without changing rejection', { skip: process.platform === 'win32' }, async t => {
   const directory = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'reset-metadata-test-'));
   fs.chmodSync(directory, 0o700);
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(directory, { recursive: true, force: true }); });
   fs.writeFileSync(path.join(directory, F.arm), JSON.stringify({ version: 1, expiresAt: Date.now() + 60000 }), { mode: 0o600 });
   const trace = new NativeDiagnostic(directory).claim('req_' + crypto.randomUUID());
   const wire = await resetFixture(t);
-  const provider = new NativeDirectProvider({ getValidAccessToken: async () => 'synthetic-token' }, { openTurn: asOpenTurn(wire.openTurn), timeoutMs: 1000 });
-  await assert.rejects(provider.runTurn('synthetic-account', chat, () => {}, { nativeDiagnostic: trace!.attempt() }), error => (error as UntypedRecord).code === 'NATIVE_STREAM_RESET' && (error as UntypedRecord).status === 502);
-  trace!.finish({ status: 502, errorCode: 'NATIVE_STREAM_RESET', providerAttempts: 1 });
+  const provider = new NativeDirectProvider({ getValidAccessToken: () => runAsync(() => 'synthetic-token') }, { openTurn: asOpenTurn(wire.openTurn), timeoutMs: 1000 });
+  await assert.rejects(provider.runTurn('synthetic-account', chat, () => {}, { nativeDiagnostic: must(trace).attempt() }), error => (error as UntypedRecord).code === 'NATIVE_STREAM_RESET' && (error as UntypedRecord).status === 502);
+  must(trace).finish({ status: 502, errorCode: 'NATIVE_STREAM_RESET', providerAttempts: 1 });
   const resultFile = path.join(directory, F.result);
   for (let i = 0; i < 200 && !fs.existsSync(resultFile); i++) await new Promise(resolve => setTimeout(resolve, 5));
-  const report = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
-  const attempt = report.attempts[0], events = [...attempt.events, ...attempt.tailEvents], names = events.map(event => event.name);
+  const report = parseJson<DiagnosticReportView>(fs.readFileSync(resultFile, 'utf8'));
+  const attempt = must(report.attempts[0]), events = [...attempt.events, ...attempt.tailEvents], names = events.map(event => event.name);
   assert.ok(names.indexOf('peer_reset') >= 0);
   assert.ok(names.indexOf('peer_reset') < names.indexOf('local_stream_close'));
-  assert.equal(events.find(event => event.name === 'peer_reset').rstCode, 8);
+  assert.equal(must(events.find(event => event.name === 'peer_reset')).rstCode, 8);
   assert.equal(report.status, 502); assert.equal(report.providerAttempts, 1);
   assert.doesNotMatch(JSON.stringify(report), /Synthetic request|Synthetic complete reply|synthetic-token|synthetic-account/);
   assert.equal(new NativeDiagnostic(directory).claim('req_' + crypto.randomUUID()), null);

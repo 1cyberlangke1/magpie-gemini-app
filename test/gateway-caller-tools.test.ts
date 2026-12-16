@@ -10,15 +10,16 @@ import {
 } from "../scripts/caller-tools-acceptance.ts";
 import { fixture } from "./gateway-fixture.ts";
 import type { ApiErrorBody, UntypedRecord } from "./gateway-fixture-types.ts";
+import { must, textValue } from './strict-helpers.ts';
 const callFor = (c: ReturnType<typeof createCallerCase>, args = c.expectedArguments) => ({
   id: "call_synthetic",
   type: "function",
   function: { name: c.name, arguments: JSON.stringify(args) },
 });
 for (const name of CALLER_CASES) {
-  test(`caller ${name} executes the isolated operation and verifies an actual result once`, (t) => {
+  void test(`caller ${name} executes the isolated operation and verifies an actual result once`, (t) => {
     const c = createCallerCase(name);
-    t.after(c.close);
+    t.after(() => { c.close(); });
     const executed = c.execute(callFor(c));
     assert.equal(executed.actionVerified, true);
     const text = JSON.stringify(executed.result);
@@ -31,20 +32,20 @@ for (const name of CALLER_CASES) {
       );
     if (name === "bash") {
       assert.equal(executed.result.exitCode, 0);
-      assert.match(executed.result.stdout!, /shell-ok\ntool_value_/);
+      assert.match(must(executed.result.stdout), /shell-ok\ntool_value_/);
     }
     if (name === "search") {
-      assert.equal(executed.result.matches!.length, 1);
-      assert.equal(executed.result.matches![0]!.line, 2);
+      assert.equal(must(executed.result.matches).length, 1);
+      assert.equal(must(must(executed.result.matches)[0]).line, 2);
     }
     assert.throws(
       () => c.execute(callFor(c)),
       (e) => (asParam<UntypedRecord>(e)).code === "CALLER_TOOL_ALREADY_EXECUTED",
     );
   });
-  test(`actual fixture HTTP ${name} call, real caller execution and linked result-following`, async (t) => {
+  void test(`actual fixture HTTP ${name} call, real caller execution and linked result-following`, async (t) => {
     const prototype = createCallerCase(name);
-    t.after(prototype.close);
+    t.after(() => { prototype.close(); });
     const fence =
       "```tool_call\n" +
       JSON.stringify({ name, arguments: prototype.expectedArguments }) +
@@ -54,7 +55,7 @@ for (const name of CALLER_CASES) {
       turns: [
         fence,
         (options) => {
-          const text = options.messages![0]!.content as string;
+          const text = must(must(options.messages)[0]).content as string;
           return [
             ...text.matchAll(/(?:caller_receipt_|tool_value_)[a-f0-9]{24}/g),
           ]
@@ -63,7 +64,7 @@ for (const name of CALLER_CASES) {
         },
       ],
     });
-    t.after(f.close);
+    t.after(() => f.close());
     const r = await runCallerCase({
       base: f.base,
       key: f.key.key,
@@ -85,10 +86,10 @@ for (const name of CALLER_CASES) {
     );
   });
 }
-test("caller rejects path traversal, arbitrary shell, undeclared names and write overwrite", (t) => {
+void test("caller rejects path traversal, arbitrary shell, undeclared names and write overwrite", (t) => {
   for (const name of CALLER_CASES) {
     const c = createCallerCase(name);
-    t.after(c.close);
+    t.after(() => { c.close(); });
     const bad = { ...c.expectedArguments };
     if (name === "bash") bad.command = "touch outside";
     else bad.path = "../outside";
@@ -98,7 +99,7 @@ test("caller rejects path traversal, arbitrary shell, undeclared names and write
     assert.throws(() => c.execute(unknown));
   }
   const c = createCallerCase("write");
-  t.after(c.close);
+  t.after(() => { c.close(); });
   fs.writeFileSync(
     path.join(c.directory, "write-output.txt"),
     "existing synthetic data",
@@ -112,9 +113,9 @@ test("caller rejects path traversal, arbitrary shell, undeclared names and write
     "existing synthetic data",
   );
 });
-test("caller read refuses a symlink even at the expected fixture name", (t) => {
+void test("caller read refuses a symlink even at the expected fixture name", (t) => {
   const c = createCallerCase("read");
-  t.after(c.close);
+  t.after(() => { c.close(); });
   const input = path.join(c.directory, "read-input.txt"),
     other = path.join(c.directory, "other.txt");
   fs.writeFileSync(other, "other synthetic");
@@ -125,7 +126,7 @@ test("caller read refuses a symlink even at the expected fixture name", (t) => {
     (e) => (asParam<UntypedRecord>(e)).code === "UNSAFE_CALLER_FIXTURE",
   );
 });
-test("no-call upstream failure executes no local tool and native quota stops further cases", async (t) => {
+void test("no-call upstream failure executes no local tool and native quota stops further cases", async (t) => {
   const f = await fixture({
     allowFailover: false,
     turns: [
@@ -135,7 +136,7 @@ test("no-call upstream failure executes no local tool and native quota stops fur
       }),
     ],
   });
-  t.after(f.close);
+  t.after(() => f.close());
   const r = await runCallerCase({
     base: f.base,
     key: f.key.key,
@@ -157,7 +158,7 @@ test("no-call upstream failure executes no local tool and native quota stops fur
       }),
     ],
   });
-  t.after(q.close);
+  t.after(() => q.close());
   const stopped = await runCallerCase({
     base: q.base,
     key: q.key.key,
@@ -168,9 +169,9 @@ test("no-call upstream failure executes no local tool and native quota stops fur
   assert.equal(stopped.executions, 0);
   assert.equal(q.seen.length, 1);
 });
-test("receipt is not fabricated and a wrong final response cannot pass the tool loop", async (t) => {
+void test("receipt is not fabricated and a wrong final response cannot pass the tool loop", async (t) => {
   const c = createCallerCase("write");
-  t.after(c.close);
+  t.after(() => { c.close(); });
   const fence =
     "```tool_call\n" +
     JSON.stringify({ name: "write", arguments: c.expectedArguments }) +
@@ -179,7 +180,7 @@ test("receipt is not fabricated and a wrong final response cannot pass the tool 
     allowFailover: false,
     turns: [fence, "I did something"],
   });
-  t.after(f.close);
+  t.after(() => f.close());
   const r = await runCallerCase({
     base: f.base,
     key: f.key.key,
@@ -193,7 +194,7 @@ test("receipt is not fabricated and a wrong final response cannot pass the tool 
   assert.equal(r.errorCode, "CALLER_RESULT_NOT_FOLLOWED");
 });
 
-test("caller acceptance CLI requires explicit opt-in before any provider request", async () => {
+void test("caller acceptance CLI requires explicit opt-in before any provider request", async () => {
   const { spawnSync } = await import("node:child_process");
   const result = spawnSync(
     process.execPath,
@@ -210,9 +211,9 @@ for (const [name, api, stream] of [
   ["bash", "chat", true],
   ["search", "responses", true],
 ] as [string, string, boolean][]) {
-  test(`caller ${name} preserves result linkage through ${api} ${stream ? "SSE" : "JSON"}`, async (t) => {
+  void test(`caller ${name} preserves result linkage through ${api} ${stream ? "SSE" : "JSON"}`, async (t) => {
     const c = createCallerCase(name);
-    t.after(c.close);
+    t.after(() => { c.close(); });
     const fence =
       "```tool_call\n" +
       JSON.stringify({ name, arguments: c.expectedArguments }) +
@@ -223,7 +224,7 @@ for (const [name, api, stream] of [
         fence,
         (options) =>
           [
-            ...(options.messages![0]!.content as string).matchAll(
+            ...(must(must(options.messages)[0]).content as string).matchAll(
               /(?:caller_receipt_|tool_value_)[a-f0-9]{24}/g,
             ),
           ]
@@ -231,7 +232,7 @@ for (const [name, api, stream] of [
             .join(" "),
       ],
     });
-    t.after(f.close);
+    t.after(() => f.close());
     const report = await runCallerCase({
       base: f.base,
       key: f.key.key,
@@ -251,7 +252,7 @@ for (const [name, api, stream] of [
     assert.equal(f.seen.length, 2);
   });
 }
-test("caller SSE decoder requires a unique completed terminal and ordered Responses lifecycle", async () => {
+void test("caller SSE decoder requires a unique completed terminal and ordered Responses lifecycle", async () => {
   const { decodeCallerResponse } =
     await import("../scripts/caller-tools-acceptance.ts");
   const chunk = JSON.stringify({
@@ -265,7 +266,7 @@ test("caller SSE decoder requires a unique completed terminal and ordered Respon
   const decoded = decodeCallerResponse("data: " + chunk + "\n\ndata: [DONE]\n\n", {
     stream: true,
   }) as { choices: { message: { content: string } }[] };
-  assert.equal(decoded.choices[0]!.message.content, "Synthetic");
+  assert.equal(must(decoded.choices[0]).message.content, "Synthetic");
   const events = [
     { type: "response.created", sequence_number: 0 },
     {
@@ -284,7 +285,7 @@ test("caller SSE decoder requires a unique completed terminal and ordered Respon
   );
 });
 
-test("acceptance decoder rejects qualified partial completion rather than treating delivery completion as task success", async () => {
+void test("acceptance decoder rejects qualified partial completion rather than treating delivery completion as task success", async () => {
   const { decodeCallerResponse } = await import('../scripts/caller-tools-acceptance.ts');
   const message = { model: 'gemini-neon', choices: [{ delta: {}, finish_reason: 'stop' }] };
   for (const evidence of [{ incomplete: true }, { error: { code: 'NATIVE_STREAM_RESET' } }, { incomplete_details: { reason: 'upstream_interrupted' } }]) {
@@ -299,12 +300,12 @@ test("acceptance decoder rejects qualified partial completion rather than treati
   assert.throws(() => decodeCallerResponse(JSON.stringify({ ...message, incomplete: true })), { code: 'CALLER_RESPONSE_INCOMPLETE' });
 });
 
-test("HTTP Chat and Responses accept 154 tools and report error.param on TOOL_SIZE_LIMIT", async (t) => {
+void test("HTTP Chat and Responses accept 154 tools and report error.param on TOOL_SIZE_LIMIT", async (t) => {
   const f = await fixture({
     allowFailover: false,
     turns: ["ok-chat", "ok-responses"],
   });
-  t.after(f.close);
+  t.after(() => f.close());
   const headers = {
     authorization: `Bearer ${f.key.key}`,
     "content-type": "application/json",
@@ -313,16 +314,16 @@ test("HTTP Chat and Responses accept 154 tools and report error.param on TOOL_SI
     Array.from({ length: n }, (_, i) => ({
       type: "function",
       function: {
-        name: `tool_${i}`,
-        description: `Tool ${i}`,
+        name: `tool_${textValue(i)}`,
+        description: `Tool ${textValue(i)}`,
         parameters: { type: "object", properties: { q: { type: "string" } } },
       },
     }));
   const responsesTools = (n: number) =>
     Array.from({ length: n }, (_, i) => ({
       type: "function",
-      name: `tool_${i}`,
-      description: `Tool ${i}`,
+      name: `tool_${textValue(i)}`,
+      description: `Tool ${textValue(i)}`,
       parameters: { type: "object", properties: { q: { type: "string" } } },
     }));
 

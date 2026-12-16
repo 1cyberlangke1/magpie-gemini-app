@@ -56,15 +56,16 @@ export function assertSourcePath(root: string, source: unknown): string {
 }
 
 export function createPrivateFileStore({ privateRoot, pauseSync }: PrivateFileStoreOptions): PrivateFileStore {
+  const IS_WIN32 = process.platform === "win32";
   const READ_FLAGS =
-    fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW;
+    fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW || 0);
   const exists = (file: string): boolean => { try { fs.lstatSync(file); return true; } catch (e) { if (errorField(e, 'code') === "ENOENT") return false; throw e; } };
   function safeAncestors(file: string): void {
     for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
       const s = fs.lstatSync(dir);
       if (!s.isDirectory() || s.isSymbolicLink()) failWithCode("UNSAFE_PRIVATE_PATH");
       if ((dir === privateRoot || dir.startsWith(privateRoot + path.sep)) &&
-          ((s.mode & 0o077) || (typeof process.getuid === "function" && s.uid !== process.getuid())))
+          ((!IS_WIN32 && (s.mode & 0o077) !== 0) || (typeof process.getuid === "function" && s.uid !== process.getuid())))
         failWithCode("UNSAFE_PRIVATE_PATH");
       if (path.dirname(dir) === dir) break;
     }
@@ -85,6 +86,10 @@ export function createPrivateFileStore({ privateRoot, pauseSync }: PrivateFileSt
       }
       let fd: number;
       try {
+        if (IS_WIN32) {
+          const linkStat = fs.lstatSync(file, { throwIfNoEntry: false });
+          if (linkStat?.isSymbolicLink()) failWithCode("UNSAFE_PRIVATE_FILE");
+        }
         fd = fs.openSync(file, READ_FLAGS);
       } catch (e) {
         if (errorField(e, 'code') === "ELOOP") failWithCode("UNSAFE_PRIVATE_FILE");
@@ -99,7 +104,7 @@ export function createPrivateFileStore({ privateRoot, pauseSync }: PrivateFileSt
         if (
           !stat.isFile() ||
           (typeof process.getuid === "function" && stat.uid !== process.getuid()) ||
-          (stat.mode & 0o077) ||
+          (!IS_WIN32 && (stat.mode & 0o077) !== 0) ||
           stat.nlink > 1
         ) {
           failWithCode("UNSAFE_PRIVATE_FILE");

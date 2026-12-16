@@ -1,35 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { parse, lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
-import {
-  buildRequestMetadata,
-  buildClientGenerate,
-  decodeGeneratedImagesDetailed,
-  decodeGeneratedImagesFromClientGenerateResponse,
-} from '../native-wire/robin-current.ts';
+
+
+
+import { parse } from '../native-wire/protobuf.ts';
+import { buildRequestMetadata, buildClientGenerate, decodeGeneratedImagesFromClientGenerateResponse } from '../native-wire/robin-current.ts';
 import { buildConsumerToolInitial } from '../native-wire/consumer-tool-codec.ts';
-import {
-  normalizeImageGenerationRequest,
-  validateGeneratedImageUrl,
-  downloadGeneratedImage,
-  runNativeImageGeneration,
-  classifyNativeTurnEnd,
-} from '../src/gateway/native-image-generation.ts';
-import { createImageBlobCache } from '../src/gateway/image-upload.ts';
-import { createMediaDiagnostics } from '../src/gateway/native-media-turn.ts';
-import { createMcpDispatcher } from '../src/gateway/mcp-core.ts';
-import { createGateway } from '../src/gateway/app.ts';
-import { StateStore } from '../src/gateway/state.ts';
-import { createMcpToolHandlers } from '../extensions/mcp/tools.ts';
-import { TINY_PNG, TINY_PNG_DATA_URL, SAMPLE_GG_DL_URL, decodePackedVarints, buildImageGenResponseFrame, makeFakeTurn, buildImageGenFrameVariant, makeControllableTurn } from './native-image-fixture.ts';
+import { normalizeImageGenerationRequest, validateGeneratedImageUrl, downloadGeneratedImage, classifyNativeTurnEnd } from '../src/gateway/native-image-generation.ts';
+
+
+
+
+
+
+import { TINY_PNG, TINY_PNG_DATA_URL, SAMPLE_GG_DL_URL, decodePackedVarints, buildImageGenResponseFrame } from './native-image-fixture.ts';
 import { asParam } from "./gateway-fixture-types.ts";
+import { must, runAsync } from './strict-helpers.ts';
 
 // Input: unknown thrown value. Output: fault fields asserted by validators.
 const faultInfo = (e: unknown) => e as { code?: string; status?: number; generationCommitted?: boolean };
-test('wire codec encodes pinned [1, 374, 579] capabilities, generate_message_tree in full initial envelope, and decodes MessageTree GeneratedImage', () => {
+void test('wire codec encodes pinned [1, 374, 579] capabilities, generate_message_tree in full initial envelope, and decodes MessageTree GeneratedImage', () => {
   const meta = buildRequestMetadata({
     clientType: 21,
     languageCode: 'en',
@@ -51,7 +41,7 @@ test('wire codec encodes pinned [1, 374, 579] capabilities, generate_message_tre
   const rendererPrefs = parse(cg).find((f) => f.number === 8 && f.wire === 2);
   assert.ok(rendererPrefs);
   const genTree = parse(rendererPrefs.payload).find((f) => f.number === 1 && f.wire === 0);
-  assert.equal(genTree?.payload?.[0], 1);
+  assert.equal(genTree?.payload[0], 1);
 
   // Parse the FULL buildConsumerToolInitial wire envelope to verify capabilities and renderer_preferences reach the final request.
   const initial = buildConsumerToolInitial({
@@ -67,13 +57,13 @@ test('wire codec encodes pinned [1, 374, 579] capabilities, generate_message_tre
   assert.ok(ext1000);
   const initFields = parse(ext1000.payload);
   const topMeta = initFields.find((f) => f.number === 1 && f.wire === 2);
-  const topCaps = parse(parse(topMeta!.payload).find((f) => f.number === 6)!.payload).find((f) => f.number === 2)!;
+  const topCaps = must(parse(must(parse(must(topMeta).payload).find((f) => f.number === 6)).payload).find((f) => f.number === 2));
   assert.deepEqual(decodePackedVarints(topCaps.payload), [1, 374, 579]);
   const ext1001 = initFields.find((f) => f.number === 1001 && f.wire === 2);
-  const innerCg = parse(ext1001!.payload).find((f) => f.number === 1 && f.wire === 2);
-  const innerCgFields = parse(innerCg!.payload);
+  const innerCg = parse(must(ext1001).payload).find((f) => f.number === 1 && f.wire === 2);
+  const innerCgFields = parse(must(innerCg).payload);
   const innerRendererPrefs = innerCgFields.find((f) => f.number === 8 && f.wire === 2);
-  assert.equal(parse(innerRendererPrefs!.payload).find((f) => f.number === 1)?.payload?.[0], 1);
+  assert.equal(parse(must(innerRendererPrefs).payload).find((f) => f.number === 1)?.payload[0], 1);
 
   assert.throws(
     () =>
@@ -91,18 +81,18 @@ test('wire codec encodes pinned [1, 374, 579] capabilities, generate_message_tre
 
   // Decode generated image from synthetic response
   const frame = buildImageGenResponseFrame();
-  const inner = parse(parse(frame)[0]!.payload)[0]!.payload;
+  const inner = must(parse(must(parse(frame)[0]).payload)[0]).payload;
   const decoded = decodeGeneratedImagesFromClientGenerateResponse(inner);
   assert.equal(decoded.length, 1);
-  assert.equal(decoded[0]!.url, SAMPLE_GG_DL_URL);
-  assert.equal(decoded[0]!.mimeType, 'image/png');
-  assert.equal(decoded[0]!.imageId, 'im_synthetic_1234');
-  assert.equal(decoded[0]!.generator, 'imagen_default.ultra');
-  assert.equal(decoded[0]!.width, 2048);
-  assert.equal(decoded[0]!.height, 2048);
+  assert.equal(must(decoded[0]).url, SAMPLE_GG_DL_URL);
+  assert.equal(must(decoded[0]).mimeType, 'image/png');
+  assert.equal(must(decoded[0]).imageId, 'im_synthetic_1234');
+  assert.equal(must(decoded[0]).generator, 'imagen_default.ultra');
+  assert.equal(must(decoded[0]).width, 2048);
+  assert.equal(must(decoded[0]).height, 2048);
 });
 
-test('normalizeImageGenerationRequest, classifyNativeTurnEnd, and validateGeneratedImageUrl enforce strict contracts', () => {
+void test('normalizeImageGenerationRequest, classifyNativeTurnEnd, and validateGeneratedImageUrl enforce strict contracts', () => {
   const req1 = normalizeImageGenerationRequest({
     prompt: 'A cute dragon icon',
     size: '1792x1024',
@@ -166,33 +156,34 @@ test('normalizeImageGenerationRequest, classifyNativeTurnEnd, and validateGenera
   }
 });
 
-test('downloadGeneratedImage validates Bearer, redirects, HTTP 200 HTML/spoofed MIME, oversized responses, and cancels unconsumed body', async () => {
+void test('downloadGeneratedImage validates Bearer, redirects, HTTP 200 HTML/spoofed MIME, oversized responses, and cancels unconsumed body', async () => {
   let seenInit: { redirect?: string; headers?: { authorization?: string } } | null = null;
   let seenUrl: string | null = null;
   const ok = await downloadGeneratedImage(SAMPLE_GG_DL_URL, 'tok-secret-123', {
-    fetchImpl: async (url, init) => {
+    fetchImpl: (url, init) => runAsync(() => {
       seenUrl = String(url);
       seenInit = asParam<{ redirect?: string; headers?: { authorization?: string } }>(init);
       return new Response(TINY_PNG, {
         status: 200,
         headers: { 'content-type': 'image/png', 'content-length': String(TINY_PNG.length) },
       });
-    },
+    }),
   });
   assert.equal(seenUrl, `${SAMPLE_GG_DL_URL}=s0`);
-  assert.equal(seenInit!.redirect, 'error');
-  assert.equal(seenInit!.headers!.authorization, 'Bearer tok-secret-123');
-  assert.equal(ok!.mimeType, 'image/png');
-  assert.equal(ok!.width, 1);
-  assert.equal(ok!.height, 1);
+  const seenInitValue = must<{ redirect?: string; headers?: { authorization?: string } }>(seenInit);
+  assert.equal(seenInitValue.redirect, 'error');
+  assert.equal(must(seenInitValue.headers).authorization, 'Bearer tok-secret-123');
+  assert.equal(must(ok).mimeType, 'image/png');
+  assert.equal(must(ok).width, 1);
+  assert.equal(must(ok).height, 1);
 
   // Simulated redirect failure (Fetch throws TypeError on redirect:'error')
   await assert.rejects(
     () =>
       downloadGeneratedImage(SAMPLE_GG_DL_URL, 'tok-secret-123', {
-        fetchImpl: async () => {
+        fetchImpl: () => runAsync(() => {
           throw new TypeError('Unexpected redirect');
-        },
+        }),
       }),
     (err) => faultInfo(err).code === 'GENERATED_IMAGE_DOWNLOAD_FAILED' && faultInfo(err).generationCommitted === true,
   );
@@ -202,7 +193,7 @@ test('downloadGeneratedImage validates Bearer, redirects, HTTP 200 HTML/spoofed 
   await assert.rejects(
     () =>
       downloadGeneratedImage(SAMPLE_GG_DL_URL, 'tok-secret-123', {
-        fetchImpl: async () => (asParam<Response>({
+        fetchImpl: () => Promise.resolve(asParam<Response>({
           status: 200,
           headers: new Headers({ 'content-type': 'text/html' }),
           bodyUsed: false,
@@ -210,9 +201,9 @@ test('downloadGeneratedImage validates Bearer, redirects, HTTP 200 HTML/spoofed 
             getReader() {
               throw new Error('should not read unsupported MIME');
             },
-            async cancel() {
+            cancel() { return runAsync(() => {
               htmlCancelled = true;
-            },
+            }); },
           },
         })),
       }),
@@ -224,11 +215,11 @@ test('downloadGeneratedImage validates Bearer, redirects, HTTP 200 HTML/spoofed 
   await assert.rejects(
     () =>
       downloadGeneratedImage(SAMPLE_GG_DL_URL, 'tok-secret-123', {
-        fetchImpl: async () =>
-          new Response(Buffer.from('<html>not a png</html>'), {
+        fetchImpl: () =>
+          runAsync(() => new Response(Buffer.from('<html>not a png</html>'), {
             status: 200,
             headers: { 'content-type': 'image/png' },
-          }),
+          })),
       }),
     (err) => faultInfo(err).code === 'UNSUPPORTED_IMAGE_FORMAT' && faultInfo(err).status === 502,
   );
@@ -239,7 +230,7 @@ test('downloadGeneratedImage validates Bearer, redirects, HTTP 200 HTML/spoofed 
     () =>
       downloadGeneratedImage(SAMPLE_GG_DL_URL, 'tok-secret-123', {
         maxBytes: 16,
-        fetchImpl: async () => (asParam<Response>({
+        fetchImpl: () => Promise.resolve(asParam<Response>({
           status: 200,
           headers: new Headers({ 'content-type': 'image/png', 'content-length': '999999' }),
           bodyUsed: false,
@@ -247,9 +238,9 @@ test('downloadGeneratedImage validates Bearer, redirects, HTTP 200 HTML/spoofed 
             getReader() {
               throw new Error('should not read oversized body');
             },
-            async cancel() {
+            cancel() { return runAsync(() => {
               oversizedCancelled = true;
-            },
+            }); },
           },
         })),
       }),
@@ -262,7 +253,7 @@ test('downloadGeneratedImage validates Bearer, redirects, HTTP 200 HTML/spoofed 
   await assert.rejects(
     () =>
       downloadGeneratedImage(SAMPLE_GG_DL_URL, 'tok-secret-123', {
-        fetchImpl: async () => (asParam<Response>({
+        fetchImpl: () => Promise.resolve(asParam<Response>({
           status: 403,
           headers: new Headers({ 'content-type': 'text/html' }),
           bodyUsed: false,
@@ -270,9 +261,9 @@ test('downloadGeneratedImage validates Bearer, redirects, HTTP 200 HTML/spoofed 
             getReader() {
               throw new Error('should not read 403');
             },
-            async cancel() {
+            cancel() { return runAsync(() => {
               authCancelled = true;
-            },
+            }); },
           },
         })),
       }),

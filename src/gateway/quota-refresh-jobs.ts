@@ -116,7 +116,7 @@ export class QuotaRefreshJobs {
   }
   summary(): { running: boolean; jobId: string | null } { return { running: this.active?.status === 'running', jobId: this.active?.status === 'running' ? this.active.id : null }; }
   async run(job: QuotaRefreshJobRecord): Promise<void> {
-    const refreshQuota = this.accounts.refreshQuota;
+    const refreshQuota = this.accounts.refreshQuota?.bind(this.accounts);
     if (typeof refreshQuota !== 'function') throw fault('QUOTA_REFRESH_UNAVAILABLE', 503);
     let next = 0;
     const abortReason = (): string => job.reason || 'QUOTA_CANCELLED';

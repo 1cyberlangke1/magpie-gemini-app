@@ -3,24 +3,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { PassThrough } from 'node:stream';
-import { deflateSync } from 'node:zlib';
-import { startLoopbackLogin as realStartLoopbackLogin, refreshNativeCredential as realRefreshNativeCredential } from '../native-wire/oauth-loopback.ts';
+
+
+
+
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
-import { createMcpAuthManager, writeStoredCredential } from '../extensions/mcp/auth.ts';
-import { createMcpFeatureSettingsStore } from '../extensions/mcp/settings.ts';
-import { createMcpToolHandlers, MCP_TOOL_DEFINITIONS } from '../extensions/mcp/tools.ts';
-import { createMcpServer } from '../extensions/mcp/server.ts';
-import { runMcpCli } from '../extensions/mcp/cli.ts';
-import {
-  ACCOUNT_APP_I18N,
-  ACCOUNT_APP_LOCALES,
-  renderAccountAppHtml,
-  resolveAccountAppLocale,
-} from '../extensions/mcp/account-app.ts';
-import { TINY_PNG, TINY_PNG_URL, TINY_GIF, TINY_GIF_URL, makeTinyPng } from './mcp-fixture.ts';
+
+
+import { createMcpToolHandlers } from '../extensions/mcp/tools.ts';
+
+
+
+import { makeTinyPng } from './mcp-fixture.ts';
 import { asParam } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, runAsync, textValue } from './strict-helpers.ts';
 
 // MCP handler shapes asserted below.
 interface McpToolResult { content: Array<{ type: string; text: string; [key: string]: unknown }>; isError?: boolean; _meta?: Record<string, unknown>; [key: string]: unknown }
@@ -31,9 +27,9 @@ interface McpHandlersLike {
   runAskGemini: (input: Record<string, unknown>) => Promise<{ content: string; [key: string]: unknown }>;
 }
 
-test('MCP async local image preload preserves symlink/regular-file guards, error precedence, and same-process cache handoff', async (t) => {
+void test('MCP async local image preload preserves symlink/regular-file guards, error precedence, and same-process cache handoff', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-async-img-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
   const pngPath = path.join(dir, 'pixel.png');
   fs.writeFileSync(pngPath, makeTinyPng());
@@ -45,18 +41,18 @@ test('MCP async local image preload preserves symlink/regular-file guards, error
   let uploadedCount = 0;
   const handlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager: {
-      getValidCredential: async () => ({ access: 'tok-async-img', accountEpoch: 1 }),
+      getValidCredential: () => runAsync(() => ({ access: 'tok-async-img', accountEpoch: 1 })),
     },
     env: {},
-    uploadImages: async (_tok: string, imgs: Array<{ mimeType: string }>) => {
+    uploadImages: (_tok: string, imgs: Array<{ mimeType: string }>) => runAsync(() => {
       uploadedCount += imgs.length;
-      return imgs.map((img, idx) => ({ blobId: `blob_async_${idx}`, mimeType: img.mimeType }));
-    },
+      return imgs.map((img, idx) => ({ blobId: `blob_async_${textValue(idx)}`, mimeType: img.mimeType }));
+    }),
     openTurn: (_tok: string, opts: { images?: Array<{ blobId?: string }> }) => ({
       cancel() {},
-      events: (async function* () {
-        assert.equal(opts.images!.length, 1);
-        assert.equal(opts.images![0]!.blobId, 'blob_async_0');
+      events: (function() { return asyncFromSync((function* () {
+        assert.equal(must(opts.images).length, 1);
+        assert.equal(must(must(opts.images)[0]).blobId, 'blob_async_0');
         yield {
           type: 'frame',
           bytes: m(1003, m(1, Buffer.concat([
@@ -66,7 +62,7 @@ test('MCP async local image preload preserves symlink/regular-file guards, error
           ]))),
         };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
     }),
   })));
 
@@ -75,7 +71,7 @@ test('MCP async local image preload preserves symlink/regular-file guards, error
   const parts = await handlers.loadLocalOrInlineImagePartsAsync([{ path: pngPath }], { imageCache: cache });
   assert.equal(parts.length, 1);
   assert.equal(cache.size, 1);
-  assert.match(parts[0]!.image_url.url, /^data:image\/png;base64,/);
+  assert.match(must(parts[0]).image_url.url, /^data:image\/png;base64,/);
 
   // 2. Symlink and directory are rejected asynchronously.
   await assert.rejects(() => handlers.loadLocalOrInlineImagePartsAsync([{ path: symPath }]), { code: 'INVALID_IMAGE_PATH' });
@@ -93,10 +89,10 @@ test('MCP async local image preload preserves symlink/regular-file guards, error
   assert.equal(uploadedCount, 1);
 });
 
-test('MCP/CLI surfaces sanitized nativeEvidence.upstreamMessage on NATIVE_PRECONDITION_REQUIRED with --accept-terms guidance', async () => {
+void test('MCP/CLI surfaces sanitized nativeEvidence.upstreamMessage on NATIVE_PRECONDITION_REQUIRED with --accept-terms guidance', async () => {
   const handlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager: {
-      getValidCredential: async () => ({ access: 'tok-mcp-precond', accountEpoch: 1 }),
+      getValidCredential: () => runAsync(() => ({ access: 'tok-mcp-precond', accountEpoch: 1 })),
     },
     loginCommand: 'npx gemini-app-cli login',
     env: {},
@@ -107,15 +103,15 @@ test('MCP/CLI surfaces sanitized nativeEvidence.upstreamMessage on NATIVE_PRECON
         grpcStatus: 9,
         grpcMessage: 'BardStatusException: TOS_NOT_ACCEPTED for bob@example.com\nBearer ya29.secret456',
       }),
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'end', httpStatus: 200, grpcStatus: 9 };
-      })(),
+      })()); })(),
     }),
   })));
 
   const out = await handlers.callTool('ask_gemini', { prompt: 'Reply only with OK.', model: 'gemini-hydrogen' });
   assert.equal(out.isError, true);
-  const msg = out.content[0]!.text;
+  const msg = must(out.content[0]).text;
   assert.match(msg, /NATIVE_PRECONDITION_REQUIRED/);
   assert.match(msg, /upstream: BardStatusException: TOS_NOT_ACCEPTED for \[email redacted\] \[credential redacted\]/);
   assert.match(msg, /npx gemini-app-cli login --accept-terms/);

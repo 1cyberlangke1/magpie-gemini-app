@@ -4,13 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import type { UntypedRecord } from "./gateway-fixture-types.ts";
+
+import { must, parseJson } from './strict-helpers.ts';
 const scratch = process.env.PI_SCRATCH_DIR;
 assert.ok(scratch && path.isAbsolute(scratch));
 const runner = path.resolve('scripts/run-current-contract.ts');
 const list = spawnSync(process.execPath, [runner, '--list'], { encoding: 'utf8' });
 assert.equal(list.status, 0);
-const manifest = JSON.parse(list.stdout); assert.equal(manifest.files.length, 6); assert.equal(manifest.fullReleaseAcceptance, false);
+const manifest = parseJson<{ files: string[]; fullReleaseAcceptance: boolean }>(list.stdout); assert.equal(manifest.files.length, 6); assert.equal(manifest.fullReleaseAcceptance, false);
 const root = fs.mkdtempSync(path.join(scratch, 'contract-runner-test-'));
 try {
   fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
@@ -28,14 +29,14 @@ try {
   let r=execute(['--run']);assert.equal(r.status,0,r.stderr);let summary: RunSummary=parseResult(r);
   assert.equal(summary.programsRun,6);assert.equal(summary.fullReleaseAcceptance,false);
   let report=JSON.parse(fs.readFileSync(summary.report, 'utf8')) as ReportBody;assert.equal(report.historicalSuiteExecuted,false);assert.equal(report.checks.length,6);
-  fs.writeFileSync(path.join(root,manifest.files[2]),program+'process.exitCode=7;\n');
+  fs.writeFileSync(path.join(root,must(manifest.files[2])),program+'process.exitCode=7;\n');
   r=execute(['--run']);assert.equal(r.status,1);summary=parseResult(r);assert.equal(summary.passed,false);assert.equal(summary.programsRun,3);
-  report=JSON.parse(fs.readFileSync(summary.report, 'utf8')) as ReportBody;assert.equal(report.checks[2]!.exitCode,7);assert.equal(report.checks.some((c)=>c.file===manifest.files[3]),false);
-  fs.writeFileSync(path.join(root,manifest.files[0]),program+"try { await fetch('https://example.invalid/'); } catch {}\n");
+  report=JSON.parse(fs.readFileSync(summary.report, 'utf8')) as ReportBody;assert.equal(must(report.checks[2]).exitCode,7);assert.equal(report.checks.some((c)=>c.file===manifest.files[3]),false);
+  fs.writeFileSync(path.join(root,must(manifest.files[0])),program+"try { await fetch('https://example.invalid/'); } catch {}\n");
   r=execute(['--run']);assert.equal(r.status,1);summary=parseResult(r);assert.equal(summary.programsRun,1);assert.match(r.stderr,/OFFLINE_NETWORK_DENIED/);
-  fs.writeFileSync(path.join(root,manifest.files[0]),program+"try { await fetch('https://example.invalid/'); } catch {}\nprocess.on('exit',()=>{process.exitCode=0});\n");
+  fs.writeFileSync(path.join(root,must(manifest.files[0])),program+"try { await fetch('https://example.invalid/'); } catch {}\nprocess.on('exit',()=>{process.exitCode=0});\n");
   r=execute(['--run']);assert.equal(r.status,1);summary=parseResult(r);assert.equal(summary.programsRun,1);
-  report=JSON.parse(fs.readFileSync(summary.report, 'utf8')) as ReportBody;assert.equal(report.checks[0]!.exitCode,0);assert.equal(report.checks[0]!.passed,false);
+  report=JSON.parse(fs.readFileSync(summary.report, 'utf8')) as ReportBody;assert.equal(must(report.checks[0]).exitCode,0);assert.equal(must(report.checks[0]).passed,false);
   r=execute(['--unknown']);assert.equal(r.status,2);
   console.log('PASS: runner fixed list, clean child environment, fail-fast/exit propagation, caught network denial still fails, invalid arguments rejected');
 } finally { fs.rmSync(root,{recursive:true,force:true}); }

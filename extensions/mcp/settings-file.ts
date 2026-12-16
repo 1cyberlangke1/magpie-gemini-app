@@ -126,6 +126,19 @@ export function withSettingsLock<T>(filePath: string, fn: () => T): T {
 // 输入：设置文件路径；输出：有界读取结果；预期：缺失/损坏/超限分别以 kind 区分而不抛错。
 export function readSettingsFileBounded(filePath: string): SettingsReadResult {
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+  if (process.platform === 'win32') {
+    const existing = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (existing?.isSymbolicLink()) {
+      return {
+        kind: 'non_regular',
+        exists: true,
+        data: null,
+        corrupt: true,
+        rawText: null,
+        error: 'Settings path is a symlink',
+      };
+    }
+  }
   let fd: number;
   const errMessage = (err: unknown, fallback: string): string => {
     const message = (err as { message?: unknown } | null)?.message;

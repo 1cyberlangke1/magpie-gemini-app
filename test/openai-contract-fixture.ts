@@ -2,9 +2,15 @@
 import assert from 'node:assert/strict';
 import OpenAI from 'openai';
 import { NativeDirectProvider, normalizeChatRequest as normalizeChatSource, normalizeResponsesRequest as normalizeResponsesSource, writeChatResponse, writeResponsesResponse } from '../src/native-provider.ts';
-import { buildCanonicalPrompt as buildCanonicalSource, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.ts';
+import { buildCanonicalPrompt as buildCanonicalSource } from '../src/openai-contract.ts';
+import type { CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.ts';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 import { asParam } from './gateway-fixture-types.ts';
+import { asyncFromSync, must, parseJson, runAsync, textValue } from './strict-helpers.ts';
+// 输入：fetch URL/请求；输出：字符串 URL；预期：支持字符串、URL 与 Request。
+function urlText(url: string | URL | Request): string {
+  return typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
+}
 
 export interface ChatMessage { role?: string; content?: unknown; tool_call_id?: string; tool_calls?: Array<{ id?: string; function: { name: string; arguments?: string } }>; [key: string]: unknown }
 export interface ChatBody {
@@ -32,15 +38,15 @@ export function buildCanonicalPrompt(body: unknown): { messages: Array<{ content
   return (asParam<(value: unknown) => { messages: Array<{ content: string }> }>(buildCanonicalSource))(body);
 }
 // Input: thunk expected to throw a fault. Output: assert.throws validation of status/code/type/message/param.
-export const invalid = (fn: () => unknown, code = 'UNSUPPORTED_PARAMETER', param: string | undefined = undefined) => assert.throws(fn, (e: unknown) => { const fault = e as { status?: number; code?: string; type?: string; message?: string; param?: string | null }; return fault.status !== undefined && fault.status >= 400 && fault.status < 500 && fault.code === code && fault.type === 'invalid_request_error' && !(fault.message ?? '').includes('secret') && (param === undefined || fault.param === param); });
+export const invalid = (fn: () => unknown, code = 'UNSUPPORTED_PARAMETER', param?: string) => { assert.throws(fn, (e: unknown) => { const fault = e as { status?: number; code?: string; type?: string; message?: string; param?: string | null }; return fault.status !== undefined && fault.status >= 400 && fault.status < 500 && fault.code === code && fault.type === 'invalid_request_error' && !(fault.message ?? '').includes('secret') && (param === undefined || fault.param === param); }); };
 export interface FakeResponse {
   status: number | null; headers: Record<string, string>; chunks: string[];
   writeHead(status: number, headers: Record<string, string>): void;
-  write(chunk: unknown): void; end(chunk?: unknown): void; text(): string;
+  write(chunk: string): void; end(chunk?: string): void; text(): string;
 }
 // Input: none. Output: in-memory HTTP response sink used by contract writers.
 export function response(): FakeResponse {
-  return { status: null, headers: {}, chunks: [], writeHead(status, headers) { this.status = status; this.headers = headers; }, write(chunk) { this.chunks.push(String(chunk)); }, end(chunk) { if (chunk !== undefined) this.chunks.push(String(chunk)); }, text() { return this.chunks.join(''); } };
+  return { status: null, headers: {}, chunks: [], writeHead(status, headers) { this.status = status; this.headers = headers; }, write(chunk) { this.chunks.push(chunk); }, end(chunk) { if (chunk !== undefined) this.chunks.push(chunk); }, text() { return this.chunks.join(''); } };
 }
 export interface SseEvent {
   type?: string; sequence_number?: number; output_index?: number; item_id?: string;
@@ -68,17 +74,17 @@ interface CanonicalBody { messages: Array<{ role?: string; content?: unknown }>;
 export function sdkFixture() {
   const records: Array<{ instructions?: string; [key: string]: unknown }> = [];
   let canonical: CanonicalBody = { messages: [] };
-  const provider = asParam<{ runTurn: (account: string, body: unknown) => Promise<Record<string, unknown>> }>(new NativeDirectProvider(asParam<ConstructorParameters<typeof NativeDirectProvider>[0]>({ getValidAccessToken: async () => 'fixture' }), asParam<ConstructorParameters<typeof NativeDirectProvider>[1]>({
+  const provider = asParam<{ runTurn: (account: string, body: unknown) => Promise<Record<string, unknown>> }>(new NativeDirectProvider(asParam<ConstructorParameters<typeof NativeDirectProvider>[0]>({ getValidAccessToken: () => runAsync(() => 'fixture') }), asParam<ConstructorParameters<typeof NativeDirectProvider>[1]>({
     openTurn: (_token: string, options: { modeCategory?: number; thinkingLevel?: number }) => {
-      const hasResult = canonical.messages.at(-1)!.role === 'tool';
-      const output = hasResult ? 'Based on caller: ' + canonical.messages.at(-1)!.content : canonical.tools!.length ? '```tool_call\n{"name":"lookup","arguments":{"key":"fixture"}}\n```' : 'Hello 世界';
-      const bytes = m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from(output)))), ...(options.modeCategory === 1 ? [m(30, Buffer.from('Used 4 Hydrogen High model'))] : options.modeCategory === 3 ? [m(30, Buffer.from('Used 4 Neon High model'))] : options.modeCategory === 8 ? [m(30, Buffer.from('Used 4 Carbon High model'))] : []), v(41, options.modeCategory!), v(42, options.thinkingLevel!), v(9, 1)])));
-      return { events: { async *[Symbol.asyncIterator]() { yield { type: 'frame', bytes }; yield { type: 'end', httpStatus: 200, grpcStatus: 0 }; } }, cancel() {} };
+      const hasResult = must(canonical.messages.at(-1)).role === 'tool';
+      const output = hasResult ? 'Based on caller: ' + textValue(must(canonical.messages.at(-1)).content) : must(canonical.tools).length ? '```tool_call\n{"name":"lookup","arguments":{"key":"fixture"}}\n```' : 'Hello 世界';
+      const bytes = m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from(output)))), ...(options.modeCategory === 1 ? [m(30, Buffer.from('Used 4 Hydrogen High model'))] : options.modeCategory === 3 ? [m(30, Buffer.from('Used 4 Neon High model'))] : options.modeCategory === 8 ? [m(30, Buffer.from('Used 4 Carbon High model'))] : []), v(41, must(options.modeCategory)), v(42, must(options.thinkingLevel)), v(9, 1)])));
+      return { events: { [Symbol.asyncIterator]() { return asyncFromSync((function* () { yield { type: 'frame', bytes }; yield { type: 'end', httpStatus: 200, grpcStatus: 0 }; })()); } }, cancel() {} };
     },
   })));
   const client = new OpenAI({ apiKey: 'fixture', baseURL: 'https://fixture.invalid/v1', maxRetries: 0, fetch: async (url, init) => {
-    const payload = JSON.parse(String(init?.body)) as { instructions?: string; [key: string]: unknown }; records.push(payload);
-    const responses = new URL(String(url)).pathname.endsWith('/responses');
+    const payload = parseJson<{ instructions?: string; [key: string]: unknown }>(init?.body as string); records.push(payload);
+    const responses = new URL(urlText(url)).pathname.endsWith('/responses');
     canonical = responses ? normalizeResponsesRequest(payload).body : normalizeChatRequest(payload);
     const result = await provider.runTurn('fixture', canonical);
     const res = response();
@@ -86,7 +92,7 @@ export function sdkFixture() {
     else writeChatResponse(res, result as never, { ...(canonical.stream === undefined ? {} : { stream: canonical.stream }), ...(canonical.stream_options?.include_usage === undefined ? {} : { includeUsage: canonical.stream_options.include_usage }) });
     const bytes = new TextEncoder().encode(res.text());
     const body = new ReadableStream({ start(controller) { for (let i = 0; i < bytes.length; i += 7) controller.enqueue(bytes.slice(i, i + 7)); controller.close(); } });
-    return new Response(body, { status: res.status!, headers: res.headers });
+    return new Response(body, { status: must(res.status), headers: res.headers });
   } });
   return { client, records };
 }

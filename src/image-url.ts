@@ -33,7 +33,7 @@ export function isPublicImageAddress(address: string): boolean {
 }
 export function parseRemoteImageUrl(value: unknown): URL {
   const fail = (): never => { throw protocolError('UNSAFE_IMAGE_URL', 400); };
-  if (typeof value !== 'string' || !value.length || Buffer.byteLength(value) > MAX_REMOTE_IMAGE_URL_BYTES || value.includes('#') || hasControlChars(value) || /\s/.test(value)) fail();
+  if (typeof value !== 'string' || !value.length || Buffer.byteLength(value) > MAX_REMOTE_IMAGE_URL_BYTES || value.includes('#') || value.includes('\\') || hasControlChars(value) || /\s/.test(value)) fail();
   let url: URL | undefined; try { url = new URL(value as string); } catch { fail(); }
   const parsedUrl = url as URL;
   if (!['http:', 'https:'].includes(parsedUrl.protocol) || !/^https?:\/\//i.test(value as string) || parsedUrl.username || parsedUrl.password || parsedUrl.hash || parsedUrl.port || !parsedUrl.hostname) fail();

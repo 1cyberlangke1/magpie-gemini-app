@@ -2,12 +2,13 @@
 import { test, expect, type Page } from "@playwright/test";
 import { fixture, PASSWORD } from "../gateway-fixture.ts";
 import { asGatewayFixture, type GatewayFixture } from "./fixture-types.ts";
-import fs from "node:fs/promises";
+
+import { must } from '../strict-helpers.ts';
 let f: GatewayFixture;
 let errors: string[] = [];
 test.beforeEach(async ({ page, context }) => {
   // Legacy explicit-action safety tests opt out; daily-admin.spec proves default auto.
-  await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   // Fulfill the first popup navigation locally: never connect to Google or inspect its pages.
   await context.route("https://accounts.google.com/**", route => route.fulfill({
     status: 200, contentType: "text/html", body: "<!doctype html><title>Synthetic OAuth fixture</title><p>Synthetic sign-in window. No Google connection.</p>",
@@ -44,10 +45,10 @@ test("account confirmation/cancel/removal, unknown quota, settings and sanitized
   );
   await toggle.click();
   await expect(toggle).toHaveText("Enable");
-  expect(f.store.data.accounts[0]!.enabled).toBe(false);
+  expect(must(f.store.data.accounts[0]).enabled).toBe(false);
   await toggle.click();
   await expect(toggle).toHaveText("Disable");
-  expect(f.store.data.accounts[0]!.enabled).toBe(true);
+  expect(must(f.store.data.accounts[0]).enabled).toBe(true);
   await page.locator('[data-account-card="acc-1"] [data-action="open-drawer"]').click();
   await expect(page.locator('#account-drawer')).toBeVisible();
   await page.locator('#account-drawer [data-action="remove-account"][data-id="acc-1"]').click();
@@ -62,7 +63,7 @@ test("account confirmation/cancel/removal, unknown quota, settings and sanitized
   ).toHaveCount(0);
   await expect(page.locator('#account-drawer')).toBeHidden();
   await expect(page).toHaveURL(/#accounts$/);
-  expect(await page.evaluate(() => document.getElementById('app')!.inert)).toBe(false);
+  expect(await page.evaluate(() => must(document.getElementById('app')).inert)).toBe(false);
   await expect(page.locator('#account-search')).toBeFocused();
   f.store.data.profile = null;
   const profilePopup = page.waitForEvent("popup");

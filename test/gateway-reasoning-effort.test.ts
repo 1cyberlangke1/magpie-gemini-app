@@ -13,8 +13,9 @@ import {
   responseTools,
   toolBlock,
 } from "./gateway-fixture.ts";
-import type { UntypedRecord } from "./gateway-fixture-types.ts";
+import type { UntypedRecord, ApiErrorBody } from "./gateway-fixture-types.ts";
 import { asParam } from "./gateway-fixture-types.ts";
+import { must, parseJson, responseJson } from './strict-helpers.ts';
 type ApiKind = string;
 const message = { role: "user" as const, content: "Answer the public test question." };
 const input = (api: ApiKind) =>
@@ -23,8 +24,8 @@ const effortInput = (api: ApiKind, effort: string) =>
   api === "chat" ? { reasoning_effort: effort } : { reasoning: { effort } };
 const normalize = (api: ApiKind, body: UntypedRecord): UntypedRecord =>
   api === "chat"
-    ? (normalizeChatRequest(body as Parameters<typeof normalizeChatRequest>[0]) as UntypedRecord)
-    : (normalizeResponsesRequest(body as Parameters<typeof normalizeResponsesRequest>[0]).body as UntypedRecord);
+    ? (normalizeChatRequest(body))
+    : (normalizeResponsesRequest(body).body);
 const endpoint = (api: ApiKind) =>
   api === "chat" ? "/v1/chat/completions" : "/v1/responses";
 function completed(raw: string, api: ApiKind, stream: boolean): UntypedRecord {
@@ -35,9 +36,9 @@ function completed(raw: string, api: ApiKind, stream: boolean): UntypedRecord {
     .map((line: string) => line.slice(6));
   if (api === "chat") {
     assert.equal(rows.at(-1), "[DONE]");
-    return JSON.parse(rows.at(-2)!) as UntypedRecord;
+    return JSON.parse(must(rows.at(-2))) as UntypedRecord;
   }
-  const last = JSON.parse(rows.at(-1)!) as UntypedRecord;
+  const last = JSON.parse(must(rows.at(-1))) as UntypedRecord;
   assert.equal(last.type, "response.completed");
   return last.response as UntypedRecord;
 }
@@ -48,7 +49,7 @@ function assertEcho(data: UntypedRecord, api: ApiKind, effort: string) {
   );
 }
 
-test("six effort names map explicitly and survive canonical re-normalization on both APIs/models", () => {
+void test("six effort names map explicitly and survive canonical re-normalization on both APIs/models", () => {
   assert.deepEqual(REASONING_EFFORT_LEVELS, {
     none: 0,
     minimal: 0,
@@ -79,7 +80,7 @@ test("six effort names map explicitly and survive canonical re-normalization on 
         );
       }
 });
-test("defaults, legacy no-summary configuration and explicit numeric levels stay unchanged", () => {
+void test("defaults, legacy no-summary configuration and explicit numeric levels stay unchanged", () => {
   for (const api of ["chat", "responses"]) {
     assert.equal(normalize(api, input(api)).thinking_level, 2);
     assert.equal(
@@ -114,7 +115,7 @@ test("defaults, legacy no-summary configuration and explicit numeric levels stay
     );
   }
 });
-test("invalid effort names/types, ambiguous controls and unsupported reasoning remain explicit failures", () => {
+void test("invalid effort names/types, ambiguous controls and unsupported reasoning remain explicit failures", () => {
   for (const api of ["chat", "responses"]) {
     for (const effort of [
       "",
@@ -170,7 +171,7 @@ test("invalid effort names/types, ambiguous controls and unsupported reasoning r
       );
   }
 });
-test("native search permits neon efforts resolving to levels 0, 1, or 2 while keeping thinking_level 4 rejected and native_youtube restricted to level 2", () => {
+void test("native search permits neon efforts resolving to levels 0, 1, or 2 while keeping thinking_level 4 rejected and native_youtube restricted to level 2", () => {
   for (const api of ["chat", "responses"]) {
     for (const [effort, level] of Object.entries(REASONING_EFFORT_LEVELS)) {
       assert.equal(
@@ -215,12 +216,12 @@ test("native search permits neon efforts resolving to levels 0, 1, or 2 while ke
       );
   }
 });
-test("all efforts reach actual provider options with honest JSON/SSE echoes and requested/resolved headers", async (t) => {
+void test("all efforts reach actual provider options with honest JSON/SSE echoes and requested/resolved headers", async (t) => {
   const f = await fixture({
-    turns: Array(24).fill("Synthetic effort answer"),
+    turns: Array.from({ length: 24 }, () => "Synthetic effort answer"),
     allowFailover: false,
   });
-  t.after(f.close);
+  t.after(() => f.close());
   let index = 0;
   for (const api of ["chat", "responses"])
     for (const stream of [false, true])
@@ -230,7 +231,7 @@ test("all efforts reach actual provider options with honest JSON/SSE echoes and 
           body: { ...input(api), ...effortInput(api, effort), stream },
         });
         assert.equal(r.status, 200);
-        assert.equal(f.seen[index++]!.thinkingLevel, level);
+        assert.equal(must(f.seen[index++]).thinkingLevel, level);
         assert.equal(r.headers.get("x-reasoning-effort"), effort);
         assert.equal(
           r.headers.get("x-requested-thinking-level"),
@@ -242,7 +243,7 @@ test("all efforts reach actual provider options with honest JSON/SSE echoes and 
         assert.equal(data.model, "gemini-neon");
       }
 });
-test("upstream mismatch remains resolved evidence, never relabelled as requested high", async (t) => {
+void test("upstream mismatch remains resolved evidence, never relabelled as requested high", async (t) => {
   const f = await fixture({
     turns: Array.from({ length: 4 }, () => ({
       text: "Synthetic lower resolved level",
@@ -250,7 +251,7 @@ test("upstream mismatch remains resolved evidence, never relabelled as requested
     })),
     allowFailover: false,
   });
-  t.after(f.close);
+  t.after(() => f.close());
   for (const api of ["chat", "responses"])
     for (const stream of [false, true]) {
       const r = await f.api(endpoint(api), {
@@ -265,9 +266,9 @@ test("upstream mismatch remains resolved evidence, never relabelled as requested
     }
   assert.ok(f.seen.every((options) => options.thinkingLevel === 2));
 });
-test("invalid and conflicting HTTP inputs fail before account/provider use", async (t) => {
+void test("invalid and conflicting HTTP inputs fail before account/provider use", async (t) => {
   const f = await fixture({ allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   for (const api of ["chat", "responses"])
     for (const fields of [
       { reasoning_effort: "unknown" },
@@ -282,7 +283,7 @@ test("invalid and conflicting HTTP inputs fail before account/provider use", asy
       assert.equal(r.status, 400);
       const raw = await r.text();
       assert.match(
-        JSON.parse(raw).error.code,
+        parseJson<ApiErrorBody>(raw).error.code,
         /INVALID_REASONING_EFFORT|CONFLICTING_THINKING_SETTINGS/,
       );
       assert.equal(r.headers.get("x-reasoning-effort"), null);
@@ -290,13 +291,13 @@ test("invalid and conflicting HTTP inputs fail before account/provider use", asy
     }
   assert.equal(f.seen.length, 0);
 });
-test("effort control and original function-call linkage survive full replay", async (t) => {
+void test("effort control and original function-call linkage survive full replay", async (t) => {
   for (const api of ["chat", "responses"]) {
     const f = await fixture({
       turns: [toolBlock, "Synthetic linked result used"],
       allowFailover: false,
     });
-    t.after(f.close);
+    t.after(() => f.close());
     const common = {
       ...effortInput(api, "high"),
       tools: api === "chat" ? tools : responseTools,
@@ -306,11 +307,14 @@ test("effort control and original function-call linkage survive full replay", as
       body: { ...input(api), ...common, tool_choice: "required" },
     });
     assert.equal(first.status, 200);
-    const data = await first.json();
+    const data = await responseJson<{
+      choices?: { message: { tool_calls: { id: string; function: unknown }[] } }[];
+      output?: { type: string; call_id?: string; [key: string]: unknown }[];
+    }>(first);
     let continuation;
     if (api === "chat") {
-      const assistant = ((data as { choices: { message: { tool_calls: { id: string; function: unknown }[] } }[] }).choices[0]!).message,
-        call = assistant.tool_calls[0]!;
+      const assistant = must(data.choices?.[0]).message,
+        call = must(assistant.tool_calls[0]);
       continuation = {
         messages: [
           message,
@@ -323,12 +327,12 @@ test("effort control and original function-call linkage survive full replay", as
         ],
       };
     } else {
-      const responsesData = data as { output: { type: string; call_id?: string; [key: string]: unknown }[] };
-      const call = responsesData.output.find((x) => x.type === "function_call")!;
+      const responseOutput = must(data.output);
+      const call = must(responseOutput.find((x) => x.type === "function_call"));
       continuation = {
         input: [
           message,
-          ...responsesData.output,
+          ...responseOutput,
           {
             type: "function_call_output",
             call_id: call.call_id,
@@ -346,18 +350,18 @@ test("effort control and original function-call linkage survive full replay", as
     assert.equal(f.seen.length, 2);
     assert.ok(f.seen.every((o) => o.thinkingLevel === 2));
     assert.match(
-      f.seen[1]!.messages![0]!.content as string,
+      must(must(must(f.seen[1]).messages)[0]).content as string,
       /Synthetic actual caller result/,
     );
   }
 });
 
-test("official OpenAI JS client uses native Chat and Responses effort fields without preprocessing", async (t) => {
+void test("official OpenAI JS client uses native Chat and Responses effort fields without preprocessing", async (t) => {
   const f = await fixture({
     turns: ["SDK chat answer", "SDK Responses answer"],
     allowFailover: false,
   });
-  t.after(f.close);
+  t.after(() => f.close());
   const client = new OpenAI({
     apiKey: f.key.key,
     baseURL: f.base + "/v1",
@@ -379,7 +383,7 @@ test("official OpenAI JS client uses native Chat and Responses effort fields wit
       reasoning: { effort: "xhigh" },
     })
     .withResponse();
-  assert.equal(responses.data.reasoning!.effort, "xhigh");
+  assert.equal(must(responses.data.reasoning).effort, "xhigh");
   assert.equal(
     responses.response.headers.get("x-requested-thinking-level"),
     "2",

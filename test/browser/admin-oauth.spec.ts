@@ -2,12 +2,14 @@
 import { test, expect, type Page } from "@playwright/test";
 import { fixture, PASSWORD } from "../gateway-fixture.ts";
 import { asGatewayFixture, type GatewayFixture } from "./fixture-types.ts";
+import type { AccountsBody, ApiErrorBody } from "../gateway-fixture-types.ts";
 import fs from "node:fs/promises";
+import { asyncFromSync, must, parseJson, responseJson, runAsync, textValue, throwingAsyncIterable } from '../strict-helpers.ts';
 let f: GatewayFixture;
 let errors: string[] = [];
 test.beforeEach(async ({ page, context }) => {
   // Legacy explicit-action safety tests opt out; daily-admin.spec proves default auto.
-  await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   // Fulfill the first popup navigation locally: never connect to Google or inspect its pages.
   await context.route("https://accounts.google.com/**", route => route.fulfill({
     status: 200, contentType: "text/html", body: "<!doctype html><title>Synthetic OAuth fixture</title><p>Synthetic sign-in window. No Google connection.</p>",
@@ -35,21 +37,24 @@ async function route(page: Page, name: string) {
 function syntheticOAuth() {
   let complete!: (value: { accessToken: string; refreshToken: string; expiresInSeconds: number; email: string; subject: string }) => void;
   let rejectLogin!: (error: unknown) => void;
-  f.app.accounts.identify = async () => ({ email: "synthetic@example.invalid", subject: "synthetic-subject" });
-  f.app.accounts.login = async () => ({
+  f.app.accounts.identify = () => runAsync(() => ({ email: "synthetic@example.invalid", subject: "synthetic-subject" }));
+  f.app.accounts.login = () => runAsync(() => ({
     authorizationUrl: "https://accounts.google.com/o/oauth2/auth?synthetic=1",
     done: new Promise<{ accessToken: string; refreshToken: string; expiresInSeconds: number; email: string; subject: string }>((resolve, reject) => { complete = resolve; rejectLogin = reject; }),
     close() { rejectLogin(Error("synthetic cancellation")); },
-  });
+  }));
   return {
-    complete: () => complete({ accessToken: "synthetic-new-access", refreshToken: "synthetic-new-refresh", expiresInSeconds: 3600, email: "synthetic@example.invalid", subject: "synthetic-subject" }),
-    fail: () => rejectLogin(Object.assign(Error("synthetic failed sign-in"), { code: "OAUTH_REJECTED" })),
+    complete: () => { complete({ accessToken: "synthetic-new-access", refreshToken: "synthetic-new-refresh", expiresInSeconds: 3600, email: "synthetic@example.invalid", subject: "synthetic-subject" }); },
+    fail: () => { rejectLogin(Object.assign(Error("synthetic failed sign-in"), { code: "OAUTH_REJECTED" })); },
   };
 }
 async function oneClickOAuth(page: Page) {
   await page.evaluate(() => {
-    const original = window.open;
-    window.open = function (...args: unknown[]) { window.__signInOpenArgs = args; return Reflect.apply(original, this, args); };
+    const original = window.open.bind(window);
+    window.open = function (...args: [url?: string | URL, target?: string, features?: string]) {
+      window.__signInOpenArgs = args;
+      return original(...args);
+    };
   });
   const popupPromise = page.waitForEvent("popup");
   const begin = page.waitForRequest(r => r.url() === f.base + "/admin/api/accounts/login" && r.method() === "POST");
@@ -88,9 +93,9 @@ test("one-click Google sign-in requests a new tab, cancels cleanly and shows ver
   await expect(page.locator("#action-dialog")).not.toBeVisible();
   await expect.poll(() => completedPopup.isClosed()).toBe(true);
   await expect(page.locator("#accounts-results")).toContainText("synthetic@example.invalid");
-  expect(f.store.data.accounts.at(-1)!.label).toBe("synthetic@example.invalid");
+  expect(must(f.store.data.accounts.at(-1)).label).toBe("synthetic@example.invalid");
   // Manual rename remains available after automatic identity labelling.
-  const createdId = f.store.data.accounts.at(-1)!.id;
+  const createdId = must(f.store.data.accounts.at(-1)).id;
   await page.locator(`[data-account-card="${createdId}"] [data-action="open-drawer"]`).click();
   await expect(page.locator('#account-drawer')).toBeVisible();
   await page.locator(`#account-drawer [data-action="rename-account"][data-id="${createdId}"]`).click();
@@ -132,7 +137,7 @@ test("OAuth failure and expiry are recoverable and do not invent account success
   await expect(page.locator("#oauth-retry")).toBeEnabled();
   await page.locator("#dialog-cancel").click();
   const expiredPopup = await oneClickOAuth(page);
-  [...f.app.accounts.flows.values()].at(-1)!.expiresAt = Date.now() - 1;
+  must([...f.app.accounts.flows.values()].at(-1)).expiresAt = Date.now() - 1;
   await expect(page.locator("#dialog-description")).toContainText("expired");
   await expect.poll(() => expiredPopup.isClosed()).toBe(true);
   await expect(page.locator("#oauth-retry")).toBeEnabled();
@@ -159,14 +164,14 @@ test("remote manual OAuth callback paste recovers from bad state and completes s
   let resolveDone!: (value: { accessToken: string; refreshToken: string; expiresInSeconds: number }) => void;
   let rejectDone!: (error: unknown) => void;
   let used = false;
-  f.app.accounts.identify = async () => ({ email: "remote-manual@example.invalid", subject: "remote-manual-subject" });
-  f.app.accounts.login = async () => ({
+  f.app.accounts.identify = () => runAsync(() => ({ email: "remote-manual@example.invalid", subject: "remote-manual-subject" }));
+  f.app.accounts.login = () => Promise.resolve({
     authorizationUrl: "https://accounts.google.com/o/oauth2/auth?synthetic=manual&state=valid-state",
     done: new Promise<{ accessToken: string; refreshToken: string; expiresInSeconds: number }>((resolve, reject) => { resolveDone = resolve; rejectDone = reject; }),
     close() { used = true; rejectDone(Error("synthetic cancellation")); },
-    async completeCallbackUrl(rawInput: string) {
+    completeCallbackUrl(rawInput: string) { return runAsync(() => {
       if (used) throw Object.assign(Error("already used"), { code: "LOGIN_ALREADY_USED" });
-      const trimmed = String(rawInput).trim();
+      const trimmed = rawInput.trim();
       const parsed = trimmed.startsWith("http://") || trimmed.startsWith("https://")
         ? new URL(trimmed)
         : new URL(trimmed.startsWith("?") ? trimmed : `?${trimmed}`, "http://127.0.0.1");
@@ -180,7 +185,7 @@ test("remote manual OAuth callback paste recovers from bad state and completes s
       const tokens = { accessToken: "synthetic-manual-access", refreshToken: "synthetic-manual-refresh", expiresInSeconds: 3600 };
       resolveDone(tokens);
       return tokens;
-    },
+    }); },
   });
   await login(page); await route(page, "accounts");
   const popup = await oneClickOAuth(page);
@@ -210,10 +215,10 @@ test("remote manual OAuth callback paste recovers from bad state and completes s
 
 test("OAuth rejects non-Google authorization URLs and permits an explicit retry", async ({ page }) => {
   syntheticOAuth();
-  f.app.accounts.login = async () => ({
+  f.app.accounts.login = () => runAsync(() => ({
     authorizationUrl: 'https://accounts.google.com.attacker.invalid/authorize',
     done: new Promise(() => {}), close() {},
-  });
+  }));
   await login(page); await route(page, 'accounts');
   const popupPromise = page.waitForEvent('popup');
   await page.locator('#add-account').click(); const popup = await popupPromise;
@@ -286,15 +291,15 @@ test("Google error original and HTTP/gRPC statuses are shown as text in accounts
   const markup=" <img src=x onerror=window.UPSTREAM_ERROR_EXECUTED=true>";
   let opened=0;
   f.app.provider.openTurn=()=>{opened++;return {
-    events:{async *[Symbol.asyncIterator](){yield {type:"end",httpStatus:200,grpcStatus:9};}},
+    events:{[Symbol.asyncIterator](){ return asyncFromSync((function* () {yield {type:"end",httpStatus:200,grpcStatus:9};})()); }},
     getSafeStatus:()=>({httpStatus:200,grpcStatus:9,grpcMessage:message+markup,ended:true,receivedBytes:123}),cancel(){},
   };};
   const r=await f.api("/v1/chat/completions",{method:"POST",body:{model:"gemini-neon",messages:[{role:"user",content:"private synthetic prompt"}]}});
   expect(r.status).toBe(502);const requestId=r.headers.get("x-request-id");await r.text();
   await login(page);await route(page,"accounts");
   await expect(page.locator('[data-account-upstream-error] [data-upstream-message]')).toHaveCount(0);
-  const erroredId=(await (await f.admin("accounts")).json()).accounts.find((a: { lastError?: unknown; id: string }) => a.lastError)!.id;
-  await page.locator(`[data-account-card="${erroredId}"] [data-action="open-drawer"]`).click();
+  const erroredId=must((await responseJson<AccountsBody>(await f.admin("accounts"))).accounts.find((a) => a.lastError)).id;
+  await page.locator(`[data-account-card="${textValue(erroredId)}"] [data-action="open-drawer"]`).click();
   await expect(page.locator('#account-drawer')).toBeVisible();
   await expect(page.locator('#account-drawer [data-account-upstream-error] [data-upstream-message]')).toBeVisible();
   await expect(page.locator("#account-drawer [data-account-upstream-error] [data-upstream-message]")).toHaveText(message+markup);
@@ -303,7 +308,7 @@ test("Google error original and HTTP/gRPC statuses are shown as text in accounts
   await page.keyboard.press('Escape');
   await expect(page.locator('#account-drawer')).toBeHidden();
   await route(page,"requests");
-  await page.locator(`[data-request-id="${requestId}"]`).click();
+  await page.locator(`[data-request-id="${textValue(requestId)}"]`).click();
   await page.locator('#request-provider-details-toggle').click();
   await expect(page.locator("#action-dialog [data-upstream-message]")).toHaveText(message+markup);
   await expect(page.locator("#action-dialog")).toContainText("Google HTTP 200 · gRPC 9");
@@ -319,7 +324,7 @@ test("new-user rejection remains observable without a local retry allowance or b
   await f.admin("accounts/acc-1",{method:"PATCH",body:{enabled:false}});
   const normal=f.app.provider.openTurn;let opened=0, fail=true;
   const message="com.google.assistant.boq.bard.application.utils.BardStatusException: Before proceeding, please accept our terms of service.";
-  f.app.provider.openTurn=(...args: unknown[])=>{opened++;return fail?{events:{async *[Symbol.asyncIterator](){yield {type:"end",httpStatus:200,grpcStatus:9};}},getSafeStatus:()=>({httpStatus:200,grpcStatus:9,ended:true,receivedBytes:123,grpcMessage:message}),cancel(){}}:normal(...args);};
+  f.app.provider.openTurn=(...args: unknown[])=>{opened++;return fail?{events:{[Symbol.asyncIterator](){ return asyncFromSync((function* () {yield {type:"end",httpStatus:200,grpcStatus:9};})()); }},getSafeStatus:()=>({httpStatus:200,grpcStatus:9,ended:true,receivedBytes:123,grpcMessage:message}),cancel(){}}:normal(...args);};
   await login(page);await route(page,"accounts");
   await page.locator('[data-account-card="acc-0"] [data-action="open-drawer"]').click();
   await expect(page.locator('#account-drawer')).toBeVisible();
@@ -356,20 +361,20 @@ test("new-user rejection remains observable without a local retry allowance or b
 test("HTTP2 reset code is distinct from gRPC status in admin and does not imply quota or tool execution", async ({page}) => {
   let opened=0;
   f.app.provider.openTurn=()=>{opened++;return {
-    events:{async *[Symbol.asyncIterator](){throw Object.assign(Error("SYNTHETIC_PRIVATE_TRANSPORT_DETAIL"),{code:"NATIVE_STREAM_RESET"});}},
+    events:{[Symbol.asyncIterator](){ return throwingAsyncIterable(() => Object.assign(Error("SYNTHETIC_PRIVATE_TRANSPORT_DETAIL"),{code:"NATIVE_STREAM_RESET"})); }},
     getSafeStatus:()=>({httpStatus:200,grpcStatus:null,http2ResetCode:8,ended:false,receivedBytes:100}),cancel(){},
   };};
   const response=await f.api("/v1/chat/completions",{method:"POST",body:{model:"gemini-neon",messages:[{role:"user",content:"Synthetic request"}],stream:true}});
-  expect(response.status).toBe(422);const requestId=response.headers.get("x-request-id");const error=(await response.json()).error;expect(error.code).toBe("GENERATION_FAILED");expect(error.upstream_code).toBe("NATIVE_STREAM_RESET");
+  expect(response.status).toBe(422);const requestId=response.headers.get("x-request-id");const error=(await responseJson<ApiErrorBody>(response)).error;expect(error.code).toBe("GENERATION_FAILED");expect(error.upstream_code).toBe("NATIVE_STREAM_RESET");
   await login(page);await route(page,"accounts");
-  const erroredId=(await (await f.admin("accounts")).json()).accounts.find((a: { lastError?: unknown; id: string }) => a.lastError)!.id;
-  await page.locator(`[data-account-card="${erroredId}"] [data-action="open-drawer"]`).click();
+  const erroredId=must((await responseJson<AccountsBody>(await f.admin("accounts"))).accounts.find((a) => a.lastError)).id;
+  await page.locator(`[data-account-card="${textValue(erroredId)}"] [data-action="open-drawer"]`).click();
   await expect(page.locator('#account-drawer [data-account-upstream-error] [data-http2-reset]')).toContainText('HTTP/2 RST_STREAM 8');
   await expect(page.locator('#account-drawer [data-account-upstream-error]')).toContainText('gRPC —');
   await expect(page.locator('#account-drawer [data-account-upstream-error]')).toContainText('Google did not return an error message.');
   await expect(page.locator('body')).not.toContainText('SYNTHETIC_PRIVATE_TRANSPORT_DETAIL');
   await page.keyboard.press('Escape');await expect(page.locator('#account-drawer')).toBeHidden();
-  await route(page,"requests");await page.locator(`[data-request-id="${requestId}"]`).click();
+  await route(page,"requests");await page.locator(`[data-request-id="${textValue(requestId)}"]`).click();
   await expect(page.locator('#action-dialog [data-http2-reset]')).toContainText('HTTP/2 RST_STREAM 8');
   await expect(page.locator('#action-dialog')).toContainText('not gRPC status');
   expect(opened).toBe(1);
@@ -390,7 +395,8 @@ test("local passwordless admin skips login but keeps session, CSRF and API-key b
   expect(cookie).toMatchObject({httpOnly:true,sameSite:"Strict"});
   const rejected = await page.evaluate(async () => {
     const response = await fetch("/admin/api/settings", {method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({timeoutMs:123000})});
-    return {status:response.status,code:(await response.json()).error.code};
+    const payload = await response.json() as { error: { code: string } };
+    return {status:response.status,code:payload.error.code};
   });
   expect(rejected).toEqual({status:403,code:"CSRF_REJECTED"});
   expect((await page.request.get(f.base + "/v1/models")).status()).toBe(401);
@@ -432,7 +438,7 @@ test("account reconnect sends target accountId with acceptTerms=false, preserves
   ];
   await page.route("**/admin/api/overview", async r => {
     const res = await r.fetch();
-    const data = await res.json();
+    const data = parseJson<Record<string, unknown>>(await res.text());
     await r.fulfill({ json: { ...data, accounts: makeAccounts() } });
   });
   await page.route("**/admin/api/accounts", async r => {
@@ -445,7 +451,7 @@ test("account reconnect sends target accountId with acceptTerms=false, preserves
     await r.fulfill({
       status: 201,
       json: {
-        flowId: `flow-${state.loginPosts.length}`,
+        flowId: `flow-${textValue(state.loginPosts.length)}`,
         authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?synthetic=1",
         expiresAt: new Date(Date.now() + 600000).toISOString(),
         acceptTerms: false,

@@ -437,7 +437,8 @@ export function createLocalController({
     const isSpawnError = (): boolean => spawnError;
     try {
       const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.nlink !== 1 || stat.mode & 0o077 ||
+      if (!stat.isFile() || stat.nlink !== 1 ||
+          (process.platform !== "win32" && (stat.mode & 0o077) !== 0) ||
           (typeof process.getuid === "function" && stat.uid !== process.getuid())) fail("UNSAFE_PRIVATE_FILE");
       child = spawn(
         process.execPath,

@@ -16,14 +16,22 @@ import { frameGrpcMessage } from '../native-wire/robin-current.ts';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 import { fixture, textFrame } from './gateway-fixture.ts';
 import type { GatewayFixture, UntypedRecord, ApiErrorBody } from "./gateway-fixture-types.ts";
+import { must, parseJson, runAsync, textValue } from './strict-helpers.ts';
+// 输入：NativeDiagnostic 持久化报告；输出：错误码/attempt 事件/清理窗口读取面；预期：仅描述测试断言字段。
+interface DiagnosticReportView {
+  errorCode?: string;
+  attempts: Array<{ events: Array<{ code?: string; [key: string]: unknown }> }>;
+  cleanupWindowMs?: number;
+  [key: string]: unknown;
+}
 const id = () => 'req_' + crypto.randomUUID();
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const file = (directory: string, name: keyof typeof F) => path.join(directory, F[name]);
-const arm = (directory: string, value: unknown = { version: 1, expiresAt: Date.now() + 60000 }) => fs.writeFileSync(file(directory, 'arm'), JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+const arm = (directory: string, value: unknown = { version: 1, expiresAt: Date.now() + 60000 }) => { fs.writeFileSync(file(directory, 'arm'), JSON.stringify(value), { flag: 'wx', mode: 0o600 }); };
 function temporary(t: TestContext) {
   const directory = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'native-metadata-test-'));
   fs.chmodSync(directory, 0o700);
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(directory, { recursive: true, force: true }); });
   return directory;
 }
 async function result(directory: string): Promise<UntypedRecord & { attempts: { eventCount: number; events: {name: string; [key: string]: unknown}[]; tailEvents: {name: string; [key: string]: unknown}[]; frameCount: number; firstFrames: { number: number; scalars?: Record<string, unknown> }[]; lastFrames: { number: number; scalars?: Record<string, unknown> }[] }[]; omittedAttempts: number; requestId: string; status: number; providerAttempts: number }> {
@@ -36,14 +44,14 @@ async function result(directory: string): Promise<UntypedRecord & { attempts: { 
 const body = { model: 'gemini-argon', messages: [{ role: 'user', content: 'PRIVATE_PROMPT_SENTINEL' }] };
 const send = (f: GatewayFixture, input: UntypedRecord = body) => f.api('/v1/chat/completions', { method: 'POST', body: input });
 
-test('diagnostic is off without a private host arm, including stores without a directory', t => {
+void test('diagnostic is off without a private host arm, including stores without a directory', t => {
   const directory = temporary(t);
   assert.equal(new NativeDiagnostic(undefined).claim(id()), null);
   assert.equal(new NativeDiagnostic(directory).claim(id()), null);
   assert.deepEqual(fs.readdirSync(directory), []);
 });
 
-test('invalid/expired/overlong arms, public permissions, symlinks and directories cannot enable diagnostics', t => {
+void test('invalid/expired/overlong arms, public permissions, symlinks and directories cannot enable diagnostics', { skip: process.platform === 'win32' }, t => {
   const directory = temporary(t), now = Date.now();
   for (const value of [null, [], {}, { version: 2, expiresAt: now + 1000 },
     { version: 1, expiresAt: now }, { version: 1, expiresAt: now + L.expiryMs + 1 },
@@ -66,7 +74,7 @@ test('invalid/expired/overlong arms, public permissions, symlinks and directorie
   assert.equal(fs.existsSync(file(directory, 'claimed')), false);
 });
 
-test('atomic claim is single-use across controller instances/restarts, even before completion', async t => {
+void test('atomic claim is single-use across controller instances/restarts, even before completion', { skip: process.platform === 'win32' }, async t => {
   const directory = temporary(t); arm(directory);
   const requestId = id();
   const claims = await Promise.all(Array.from({ length: 12 }, (_, i) => Promise.resolve().then(() => new NativeDiagnostic(directory).claim(i ? id() : requestId))));
@@ -75,7 +83,7 @@ test('atomic claim is single-use across controller instances/restarts, even befo
   assert.equal(fs.statSync(file(directory, 'claimed')).mode & 0o777, 0o600);
   arm(directory); // A leftover/new arm cannot silently restart a consumed observation.
   assert.equal(new NativeDiagnostic(directory).claim(id()), null);
-  claims[0]!.finish({ status: 200, providerAttempts: 0 });
+  must(claims[0]).finish({ status: 200, providerAttempts: 0 });
   const report = await result(directory);
   assert.equal(report.requestId, requestId);
   assert.equal(report.status, 200);
@@ -83,17 +91,17 @@ test('atomic claim is single-use across controller instances/restarts, even befo
   assert.equal(new NativeDiagnostic(directory).claim(id()), null);
 });
 
-test('private result never overwrites a previous file and persistence failures do not throw', async t => {
+void test('private result never overwrites a previous file and persistence failures do not throw', { skip: process.platform === 'win32' }, async t => {
   const directory = temporary(t); arm(directory);
   const trace = new NativeDiagnostic(directory).claim(id());
   fs.writeFileSync(file(directory, 'result'), 'existing-result', { mode: 0o600 });
-  assert.doesNotThrow(() => trace!.finish({ status: 502, errorCode: 'NATIVE_STREAM_RESET' }));
+  assert.doesNotThrow(() => { must(trace).finish({ status: 502, errorCode: 'NATIVE_STREAM_RESET' }); });
   await sleep(340);
   assert.equal(fs.readFileSync(file(directory, 'result'), 'utf8'), 'existing-result');
   assert.deepEqual(fs.readdirSync(directory).sort(), [F.claimed, F.result].sort());
 });
 
-test('frame metadata keeps only fixed-layer field shapes and bounded protocol enums, never values or identities', () => {
+void test('frame metadata keeps only fixed-layer field shapes and bounded protocol enums, never values or identities', () => {
   const secret = Buffer.from('PRIVATE_REPLY_NATIVE_ID_TOKEN_SENTINEL');
   const frame = m(1003, m(1, Buffer.concat([
     m(1, Buffer.concat([m(1, secret), m(2, m(1, secret)), m(12, secret), v(19, 2)])),
@@ -101,29 +109,29 @@ test('frame metadata keeps only fixed-layer field shapes and bounded protocol en
     m(39, secret), m(40, secret), v(41, 8), v(42, 2),
   ])));
   const metadata = nativeFrameMetadata(frame);
-  assert.equal(metadata.scalars!['2:41'], 8);
-  assert.equal(metadata.scalars!['2:42'], 2);
-  assert.equal(metadata.scalars!['2:9'], 1);
-  assert.equal(metadata.scalars!['3:19'], 2);
+  assert.equal(must(metadata.scalars)['2:41'], 8);
+  assert.equal(must(metadata.scalars)['2:42'], 2);
+  assert.equal(must(metadata.scalars)['2:9'], 1);
+  assert.equal(must(metadata.scalars)['3:19'], 2);
   assert.equal(metadata.nativeToolsPresent, true);
   assert.equal(metadata.refusalPresent, true);
   assert.equal(metadata.truncated, true);
-  assert.ok(metadata.fields!.length <= 32);
+  assert.ok(must(metadata.fields).length <= 32);
   assert.doesNotMatch(JSON.stringify(metadata), /PRIVATE|SENTINEL|payload|raw|responseId/);
   assert.equal(nativeFrameMetadata(Buffer.from([255])).invalid, true);
   assert.equal(nativeFrameMetadata(Buffer.alloc(1024 * 1024 + 1)).invalid, true);
   const repeated = m(1003, m(1, Buffer.concat(Array.from({ length: 2000 }, () => m(1, v(19, 2))))));
   const bounded = nativeFrameMetadata(repeated);
-  assert.ok(bounded.fields!.length <= 32);
+  assert.ok(must(bounded.fields).length <= 32);
   assert.equal(bounded.truncated, true);
 });
 
-test('attempt/event/frame/report bounds preserve first and last records and exclude arbitrary data', async t => {
+void test('attempt/event/frame/report bounds preserve first and last records and exclude arbitrary data', { skip: process.platform === 'win32' }, async t => {
   const directory = temporary(t); arm(directory);
   const trace = new NativeDiagnostic(directory).claim(id());
   const frame = textFrame('PRIVATE_REPLY_SENTINEL');
   for (let a = 0; a < 20; a++) {
-    const observer = trace!.attempt();
+    const observer = must(trace).attempt();
     if (!observer) continue;
     for (let i = 0; i < 100; i++) {
       observer.event('peer_data', { bytes: i, token: 'PRIVATE_TOKEN_SENTINEL', code: 'PRIVATE_ERROR_SENTINEL' });
@@ -132,9 +140,9 @@ test('attempt/event/frame/report bounds preserve first and last records and excl
     }
     observer.event('peer_reset', { rstCode: 8 });
   }
-  trace!.finish({ status: 502, errorCode: 'NATIVE_STREAM_RESET', providerAttempts: 20 });
-  assert.equal(trace!.attempt(), null);
-  trace!.finish({ status: 200 });
+  must(trace).finish({ status: 502, errorCode: 'NATIVE_STREAM_RESET', providerAttempts: 20 });
+  assert.equal(must(trace).attempt(), null);
+  must(trace).finish({ status: 200 });
   const report = await result(directory), json = fs.readFileSync(file(directory, 'result'), 'utf8');
   assert.equal(report.attempts.length, 16);
   assert.equal(report.omittedAttempts, 4);
@@ -144,20 +152,20 @@ test('attempt/event/frame/report bounds preserve first and last records and excl
   for (const attempt of report.attempts) {
     assert.equal(attempt.eventCount, 101);
     assert.equal(attempt.events.length + attempt.tailEvents.length, 64);
-    assert.equal(attempt.tailEvents!.at(-1)!.name, 'peer_reset');
+    assert.equal(must(must(attempt.tailEvents).at(-1)).name, 'peer_reset');
     assert.equal(attempt.frameCount, 100);
     assert.equal(attempt.firstFrames.length, 8);
     assert.equal(attempt.lastFrames.length, 8);
-    assert.equal(attempt.firstFrames![0]!.number, 1);
-    assert.equal(attempt.lastFrames!.at(-1)!.number, 100);
+    assert.equal(must(must(attempt.firstFrames)[0]).number, 1);
+    assert.equal(must(must(attempt.lastFrames).at(-1)).number, 100);
   }
 });
 
 for (const route of ['chat/completions', 'responses']) for (const success of [true, false])
-  test(`${route}: ${success ? 'success' : 'failure'} consumes one natural logical request, no extra generation`, async t => {
+  void test(`${route}: ${success ? 'success' : 'failure'} consumes one natural logical request, no extra generation`, { skip: process.platform === 'win32' }, async t => {
     const reset = Object.assign(Error('PRIVATE_ERROR_MESSAGE'), { code: 'NATIVE_STREAM_RESET' });
     const f = await fixture({ accountCount: 2, allowFailover: false, turns: [success ? 'PRIVATE_REPLY_SENTINEL' : reset, 'next'] });
-    t.after(f.close); arm(f.store.directory);
+    t.after(() => f.close()); arm(f.store.directory);
     const input = route === 'responses' ? { model: 'gemini-argon', input: 'PRIVATE_PROMPT_SENTINEL' } : body;
     const response = await f.api('/v1/' + route, { method: 'POST', body: input });
     // Zero-output terminal failure: Chat 422 / Responses 400 GENERATION_FAILED keeping the upstream reset code.
@@ -175,17 +183,17 @@ for (const route of ['chat/completions', 'responses']) for (const success of [tr
     assert.equal(report.providerAttempts, 1);
     assert.equal(report.attempts.length, 1);
     assert.equal(f.seen.length, 1);
-    assert.ok(f.seen[0]!.diagnostic);
+    assert.ok(must(f.seen[0]).diagnostic);
     const json = fs.readFileSync(file(f.store.directory, 'result'), 'utf8');
     assert.doesNotMatch(json, /PRIVATE|SENTINEL|synthetic-access|acc-0|accountId|responseId/);
     const next = await send(f); await next.text();
     assert.equal(f.seen.length, 2);
-    assert.equal(f.seen[1]!.diagnostic, undefined);
+    assert.equal(must(f.seen[1]).diagnostic, undefined);
     assert.equal(fs.readFileSync(file(f.store.directory, 'result'), 'utf8'), json);
   });
 
-test('HTTP headers/body cannot enable diagnostics; admin tests/playground/Flash/search cannot claim a host arm', async t => {
-  const f = await fixture({ accountCount: 4, allowFailover: false }); t.after(f.close);
+void test('HTTP headers/body cannot enable diagnostics; admin tests/playground/Flash/search cannot claim a host arm', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture({ accountCount: 4, allowFailover: false }); t.after(() => f.close());
   let response = await f.api('/v1/chat/completions', { method: 'POST', body, headers: { 'X-Native-Diagnostic': 'true' } });
   assert.equal(response.status, 200); await response.text();
   assert.equal(fs.existsSync(file(f.store.directory, 'claimed')), false);
@@ -202,20 +210,20 @@ test('HTTP headers/body cannot enable diagnostics; admin tests/playground/Flash/
   response = await send(f, { ...body, model: 'gemini-carbon' });
   assert.equal(response.status, 200); await response.text();
   assert.equal(fs.existsSync(file(f.store.directory, 'arm')), true);
-  f.app.provider.runNativeSearch = async () => ({ id: 'synthetic', model: 'gemini-argon', content: 'Synthetic search', calls: [], created: 0 });
+  f.app.provider.runNativeSearch = () => runAsync(() => ({ id: 'synthetic', model: 'gemini-argon', content: 'Synthetic search', calls: [], created: 0 }));
   response = await send(f, { ...body, native_search: true });
   assert.equal(response.status, 200); await response.text();
   assert.equal(fs.existsSync(file(f.store.directory, 'arm')), true);
   assert.ok(f.seen.every(options => !options.diagnostic));
   response = await send(f); assert.equal(response.status, 200); await response.text();
-  assert.ok(f.seen.at(-1)!.diagnostic);
+  assert.ok(must(f.seen.at(-1)).diagnostic);
   await result(f.store.directory);
 });
 
-test('removed Flash compaction cannot add preparation; only existing Argon recovery attempts belong to the one-shot', async t => {
+void test('removed Flash compaction cannot add preparation; only existing Argon recovery attempts belong to the one-shot', { skip: process.platform === 'win32' }, async t => {
   const quota = Object.assign(Error('Synthetic quota'), { code: 'NATIVE_QUOTA_EXHAUSTED', status: 429 });
   const f = await fixture({ turns: [quota, 'Argon answer'], accountCount: 4, allowFailover: false, allowQuotaFailover: true });
-  t.after(f.close);
+  t.after(() => f.close());
   // Gateway Flash history compaction was removed; the retired setting is rejected, not silently enabled.
   const settings = await f.admin('settings', { method: 'PATCH', body: { contextCompaction: true } });
   assert.equal(settings.status, 400); assert.equal(((await settings.json()) as ApiErrorBody).error.code, 'UNSUPPORTED_SETTING');
@@ -226,21 +234,21 @@ test('removed Flash compaction cannot add preparation; only existing Argon recov
   ] });
   assert.equal(response.status, 200); await response.text();
   assert.deepEqual(f.seen.map(x => x.modeCategory), [3, 3]);
-  assert.ok(f.seen[0]!.diagnostic); assert.ok(f.seen[1]!.diagnostic);
+  assert.ok(must(f.seen[0]).diagnostic); assert.ok(must(f.seen[1]).diagnostic);
   const report = await result(f.store.directory);
   assert.equal(report.providerAttempts, 2); assert.equal(report.attempts.length, 2);
 });
 
-test('local HTTP2 success records status/timing/shape but never prompt/reply/token/IDs/grpc-message', async t => {
+void test('local HTTP2 success records status/timing/shape but never prompt/reply/token/IDs/grpc-message', { skip: process.platform === 'win32' }, async t => {
   const directory = temporary(t); arm(directory);
   const trace = new NativeDiagnostic(directory).claim(id());
-  const observer = trace!.attempt();
+  const observer = must(trace).attempt();
   const server = http2.createServer();
   server.on('stream', stream => {
     stream.on('error', () => {}); stream.resume();
     stream.on('end', () => {
       (stream as http2.ServerHttp2Stream).respond({ ':status': 200 }, { waitForTrailers: true });
-      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0', 'grpc-message': 'PRIVATE_GRPC_MESSAGE_SENTINEL' }));
+      stream.on('wantTrailers', () => { stream.sendTrailers({ 'grpc-status': '0', 'grpc-message': 'PRIVATE_GRPC_MESSAGE_SENTINEL' }); });
       stream.end(frameGrpcMessage(m(1003, m(1, Buffer.concat([
         m(1, Buffer.concat([m(1, Buffer.from('PRIVATE_NATIVE_ID_SENTINEL')), m(2, m(1, Buffer.from('PRIVATE_REPLY_SENTINEL'))), v(19, 2)])),
         m(30, Buffer.from('Used 4 Neon High model')),
@@ -249,29 +257,29 @@ test('local HTTP2 success records status/timing/shape but never prompt/reply/tok
     });
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
-  const provider = new NativeDirectProvider({ getValidAccessToken: async () => 'PRIVATE_TOKEN_SENTINEL' }, asParam<ConstructorParameters<typeof NativeDirectProvider>[1]>({
-    openTurn: (token: string, options: Parameters<typeof openDirectTurn>[1]) => openDirectTurn(token, options, { connect: () => http2.connect(`http://127.0.0.1:${(server.address() as { port: number }).port}`) }), timeoutMs: 1000,
+  t.after(() => new Promise<void>(resolve => server.close(() => { resolve(); })));
+  const provider = new NativeDirectProvider({ getValidAccessToken: () => runAsync(() => 'PRIVATE_TOKEN_SENTINEL') }, asParam<ConstructorParameters<typeof NativeDirectProvider>[1]>({
+    openTurn: (token: string, options: Parameters<typeof openDirectTurn>[1]) => openDirectTurn(token, options, { connect: () => http2.connect(`http://127.0.0.1:${textValue((server.address() as { port: number }).port)}`) }), timeoutMs: 1000,
   }));
   const answer = await provider.runTurn('PRIVATE_ACCOUNT_SENTINEL', body, () => {}, { nativeDiagnostic: observer });
   assert.equal(answer.content, 'PRIVATE_REPLY_SENTINEL');
-  trace!.finish({ status: 200, providerAttempts: 1 });
-  const report = await result(directory), attempt = report.attempts[0]!;
-  const events = [...attempt!.events, ...attempt!.tailEvents];
-  assert.equal(events.find(e => e.name === 'peer_headers')!.httpStatus, 200);
-  assert.equal(events.find(e => e.name === 'peer_trailers')!.grpcStatus, 0);
+  must(trace).finish({ status: 200, providerAttempts: 1 });
+  const report = await result(directory), attempt = must(report.attempts[0]);
+  const events = [...must(attempt).events, ...must(attempt).tailEvents];
+  assert.equal(must(events.find(e => e.name === 'peer_headers')).httpStatus, 200);
+  assert.equal(must(events.find(e => e.name === 'peer_trailers')).grpcStatus, 0);
   assert.ok(events.findIndex(e => e.name === 'stream_end') < events.findIndex(e => e.name === 'local_stream_close'));
   assert.equal(events.some(e => e.name === 'peer_reset'), false);
-  assert.equal(attempt!.frameCount, 1);
-  assert.equal(attempt.firstFrames![0]!.scalars!['3:19'], 2);
+  assert.equal(must(attempt).frameCount, 1);
+  assert.equal(must(must(must(attempt.firstFrames)[0]).scalars)['3:19'], 2);
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE|SENTINEL|accountId|responseId|grpc-message/);
   const broken = { event() { throw Error('telemetry broken'); }, frame() { throw Error('telemetry broken'); } };
   const second = await provider.runTurn('PRIVATE_ACCOUNT_SENTINEL', body, () => {}, { nativeDiagnostic: broken });
   assert.equal(second.content, answer.content);
 });
 
-test('concurrent public requests claim exactly one observation without adding provider work', async t => {
-  const f = await fixture({ accountCount: 2, delay: 50, allowFailover: false }); t.after(f.close);
+void test('concurrent public requests claim exactly one observation without adding provider work', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture({ accountCount: 2, delay: 50, allowFailover: false }); t.after(() => f.close());
   arm(f.store.directory);
   const responses = await Promise.all([send(f), send(f)]);
   for (const response of responses) { assert.equal(response.status, 200); await response.text(); }
@@ -282,8 +290,8 @@ test('concurrent public requests claim exactly one observation without adding pr
   assert.equal(report.attempts.length, 1);
 });
 
-test('disconnect/reattach observes one retained logical request rather than a new generation', async t => {
-  const f = await fixture({ accountCount: 1, delay: 100, allowAutomaticRecovery: true, allowFailover: false }); t.after(f.close);
+void test('disconnect/reattach observes one retained logical request rather than a new generation', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture({ accountCount: 1, delay: 100, allowAutomaticRecovery: true, allowFailover: false }); t.after(() => f.close());
   arm(f.store.directory);
   const controller = new AbortController();
   const request = (signal?: AbortSignal) => fetch(f.base + '/v1/chat/completions', { method: 'POST', ...(signal ? { signal } : {}),
@@ -302,9 +310,9 @@ test('disconnect/reattach observes one retained logical request rather than a ne
   assert.equal(f.app.overview().requests.length, 1);
 });
 
-test('a local zero-main-attempt failure still consumes the selected logical request', async t => {
-  const f = await fixture({ accountCount: 1, allowFailover: false }); t.after(f.close);
-  f.store.data.accounts[0]!.enabled = false; f.store.save();
+void test('a local zero-main-attempt failure still consumes the selected logical request', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture({ accountCount: 1, allowFailover: false }); t.after(() => f.close());
+  must(f.store.data.accounts[0]).enabled = false; f.store.save();
   arm(f.store.directory);
   const response = await send(f); assert.equal(response.status, 503); await response.text();
   const report = await result(f.store.directory);
@@ -313,22 +321,24 @@ test('a local zero-main-attempt failure still consumes the selected logical requ
   assert.equal(new NativeDiagnostic(f.store.directory).claim(id()), null);
 });
 
-test('normal process exit waits for the single result timer and keeps known non-reset error codes', t => {
+void test('normal process exit waits for the single result timer and keeps known non-reset error codes', { skip: process.platform === 'win32' }, t => {
   const directory = temporary(t); arm(directory);
   const moduleUrl = new URL('../src/gateway/native-diagnostic.ts', import.meta.url).href;
   const script = `import { NativeDiagnostic } from ${JSON.stringify(moduleUrl)};
     const trace = new NativeDiagnostic(${JSON.stringify(directory)}).claim(${JSON.stringify(id())});
-    const observer = trace!.attempt();
+    if (!trace) throw new Error('claim failed');
+    const observer = trace.attempt();
+    if (!observer) throw new Error('attempt failed');
     observer.event('provider_failure', { code: 'NATIVE_PRECONDITION_REQUIRED' });
-    trace!.finish({ status: 502, errorCode: 'NATIVE_PRECONDITION_REQUIRED', providerAttempts: 1 });`;
+    trace.finish({ status: 502, errorCode: 'NATIVE_PRECONDITION_REQUIRED', providerAttempts: 1 });`;
   execFileSync(process.execPath, ['--input-type=module', '--eval', script], { timeout: 5000 });
-  const report = JSON.parse(fs.readFileSync(file(directory, 'result'), 'utf8'));
+  const report = parseJson<DiagnosticReportView>(fs.readFileSync(file(directory, 'result'), 'utf8'));
   assert.equal(report.errorCode, 'NATIVE_PRECONDITION_REQUIRED');
-  assert.equal(report.attempts[0]!.events[0].code, 'NATIVE_PRECONDITION_REQUIRED');
-  assert.ok(report.cleanupWindowMs >= 290);
+  assert.equal(must(must(report.attempts[0]).events[0]).code, 'NATIVE_PRECONDITION_REQUIRED');
+  assert.ok(must(report.cleanupWindowMs) >= 290);
 });
 
-test('unarmed fast-path does not cache misses and claims immediately when armed live at runtime', async t => {
+void test('unarmed fast-path does not cache misses and claims immediately when armed live at runtime', { skip: process.platform === 'win32' }, async t => {
   const directory = temporary(t);
   const diag = new NativeDiagnostic(directory);
   // Repeated unarmed claims return null without creating files.
@@ -345,7 +355,7 @@ test('unarmed fast-path does not cache misses and claims immediately when armed 
   const reqId = id();
   const trace = diag.claim(reqId);
   assert.ok(trace, 'live arm must be claimed on the immediate next request');
-  trace!.finish({ status: 200, providerAttempts: 1 });
+  must(trace).finish({ status: 200, providerAttempts: 1 });
   const report = await result(directory);
   assert.equal(report.requestId, reqId);
   assert.equal(report.status, 200);

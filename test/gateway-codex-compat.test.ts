@@ -9,7 +9,8 @@ import {
   varintField as v,
 } from "../native-wire/protobuf.ts";
 import { fixture } from "./gateway-fixture.ts";
-import type { SeenTurnOptions, UntypedRecord } from "./gateway-fixture-types.ts";
+import type { SeenTurnOptions, UntypedRecord, NativeSearchResponseBody, ResponsesStreamEventBody } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseJson, parseSseJson, runAsync } from './strict-helpers.ts';
 
 const tool = {
   type: "function",
@@ -28,7 +29,7 @@ const twoCalls =
   '```tool_call\n{"name":"lookup","arguments":{"key":"a"}}\n```\ntext\n```tool_call\n{"name":"lookup","arguments":{"key":"b"}}\n```';
 const providerFor = (output: string) =>
   new NativeDirectProvider(
-    { getValidAccessToken: async () => "synthetic" },
+    { getValidAccessToken: () => runAsync(() => "synthetic") },
     {
       openTurn: (_token: string, options: SeenTurnOptions) => {
         const bytes = m(
@@ -38,26 +39,26 @@ const providerFor = (output: string) =>
             Buffer.concat([
               m(1, m(2, m(1, Buffer.from(output)))),
               ...(options.modeCategory === 1 ? [m(30, Buffer.from("Used 4 Hydrogen High model"))] : options.modeCategory === 3 ? [m(30, Buffer.from("Used 4 Neon High model"))] : options.modeCategory === 8 ? [m(30, Buffer.from("Used 4 Carbon High model"))] : []),
-              v(41, options.modeCategory!),
-              v(42, options.thinkingLevel!),
+              v(41, must(options.modeCategory)),
+              v(42, must(options.thinkingLevel)),
               v(9, 1),
             ]),
           ),
         );
         return {
           events: {
-            async *[Symbol.asyncIterator]() {
+            [Symbol.asyncIterator]() { return asyncFromSync((function* () {
               yield { type: "frame", bytes };
               yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-            },
+            })()); },
           },
           cancel() {},
         };
       },
-    } as ConstructorParameters<typeof NativeDirectProvider>[1],
+    },
   );
 
-test("parallel_tool_calls false rejects multiple new calls before callbacks or JSON/SSE output", async () => {
+void test("parallel_tool_calls false rejects multiple new calls before callbacks or JSON/SSE output", async () => {
   for (const stream of [false, true]) {
     const body = normalizeChatRequest({
       messages: [{ role: "user", content: "hi" }],
@@ -74,7 +75,7 @@ test("parallel_tool_calls false rejects multiple new calls before callbacks or J
   }
 });
 
-test("parallel calls remain enabled by default and true; false only affects new calls, not replay history", async () => {
+void test("parallel calls remain enabled by default and true; false only affects new calls, not replay history", async () => {
   const result = await providerFor(twoCalls).runTurn(
     "fixture",
     normalizeChatRequest({
@@ -114,11 +115,11 @@ test("parallel calls remain enabled by default and true; false only affects new 
     { role: "tool", tool_call_id: "prior_b", content: "b" },
   ];
   assert.equal(
-    (normalizeChatRequest({
+    (must(normalizeChatRequest({
       messages: [...history, { role: "user", content: "next" }],
       tools: [tool],
       parallel_tool_calls: false,
-    }).messages[1]!.tool_calls as UntypedRecord).length,
+    }).messages[1]).tool_calls as UntypedRecord).length,
     2,
   );
 });
@@ -126,11 +127,11 @@ test("parallel calls remain enabled by default and true; false only affects new 
 // Ordinary HTTP output is incremental: the first validated call is committed to
 // the caller before the second block is parsed. The second call is never
 // released; the turn ends as an explicit incomplete partial (no retry/splice).
-test("real gateway releases at most one call with parallel_tool_calls false and marks the turn incomplete", async (t) => {
+void test("real gateway releases at most one call with parallel_tool_calls false and marks the turn incomplete", async (t) => {
   for (const api of ["chat", "responses"])
     for (const stream of [false, true]) {
       const f = await fixture({ turns: [twoCalls], allowFailover: false });
-      t.after(f.close);
+      t.after(() => f.close());
       const body = {
         model: "gemini-argon",
         thinking_level: 2,
@@ -159,46 +160,46 @@ test("real gateway releases at most one call with parallel_tool_calls false and 
       assert.doesNotMatch(text, /\\"key\\":\\"b\\"/); // second call never released
       assert.equal((text.match(/\\"key\\":\\"a\\"/g) ?? []).length >= 1, true);
       if (!stream) {
-        assert.match(response.headers.get("content-type")!, /application\/json/);
+        assert.match(must(response.headers.get("content-type")), /application\/json/);
         assert.equal(response.headers.get("x-gemini-incomplete"), "true");
-        const payload = JSON.parse(text);
+        const payload = parseJson<NativeSearchResponseBody>(text);
         assert.equal(payload.status, "incomplete");
-        assert.equal(payload.error.code, "PARALLEL_TOOL_CALLS_DISABLED");
+        assert.equal(payload.error?.code, "PARALLEL_TOOL_CALLS_DISABLED");
         assert.equal(payload.incomplete_details.code, "PARALLEL_TOOL_CALLS_DISABLED");
         if (api === "chat") {
-          assert.equal(payload.choices[0].finish_reason, null);
-          assert.equal(payload.choices[0].message.tool_calls.length, 1);
+          assert.equal(must(payload.choices[0]).finish_reason, null);
+          assert.equal(must(must(must(payload.choices[0]).message).tool_calls).length, 1);
         } else {
-          const calls = payload.output.filter((item: UntypedRecord) => item.type === "function_call");
+          const calls = payload.output.filter((item) => item.type === "function_call");
           assert.equal(calls.length, 1);
-          assert.ok(calls.every((item: UntypedRecord) => item.status === "incomplete"));
+          assert.ok(calls.every((item) => item.status === "incomplete"));
         }
       } else {
-        assert.match(response.headers.get("content-type")!, /text\/event-stream/);
-        const events = text.split("\n\n").filter((e) => e.includes("data: {")).map((e) => JSON.parse(e.slice(e.indexOf("data: ") + 6)));
+        assert.match(must(response.headers.get("content-type")), /text\/event-stream/);
+        const events = parseSseJson<ResponsesStreamEventBody>(text);
         if (api === "chat") {
           const calls = events.flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? []);
           assert.equal(calls.length, 1);
-          const final = events.at(-1);
-          assert.equal(final.choices[0].finish_reason, "tool_calls");
+          const final = must(events.at(-1));
+          assert.equal(must(final.choices?.[0]).finish_reason, "tool_calls");
           assert.equal(final.incomplete, true);
           assert.equal(final.incomplete_details.code, "PARALLEL_TOOL_CALLS_DISABLED");
           assert.match(text, /data: \[DONE\]\n\n$/);
         } else {
-          const final = events.at(-1);
+          const final = must(events.at(-1));
           assert.equal(final.type, "response.completed");
           assert.equal(final.incomplete, true);
           assert.equal(final.response.incomplete, true);
           assert.equal(final.response.error, null);
           assert.equal(final.response.incomplete_details.code, "PARALLEL_TOOL_CALLS_DISABLED");
           assert.equal(final.response.parallel_tool_calls, false);
-          assert.equal(final.response.output.filter((item: UntypedRecord) => item.type === "function_call").length, 1);
+          assert.equal(final.response.output.filter((item) => item.type === "function_call").length, 1);
           assert.equal(events.filter((e) => e.type === "response.function_call_arguments.done").length, 1);
         }
       }
       const row = f.app.overview().requests[0];
-      assert.equal(row!.errorCode, "PARALLEL_TOOL_CALLS_DISABLED");
-      assert.equal(row!.toolCalls, 1);
+      assert.equal(must(row).errorCode, "PARALLEL_TOOL_CALLS_DISABLED");
+      assert.equal(must(row).toolCalls, 1);
       assert.equal(f.seen.length, 1); // committed output never triggers another generation
     }
 });

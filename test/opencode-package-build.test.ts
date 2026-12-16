@@ -10,7 +10,7 @@ import {
 } from '../scripts/build-opencode-package.ts';
 import { verifyOpenCodePackageStaging } from '../scripts/check-opencode-package.ts';
 
-test('traceOpenCodeRuntimeClosure resolves zero-dependency ESM closure with no child_process or state.mjs', () => {
+void test('traceOpenCodeRuntimeClosure resolves zero-dependency ESM closure with no child_process or state.mjs', () => {
   const files: string[] = traceOpenCodeRuntimeClosure();
   assert.ok(files.includes('extensions/opencode/index.ts'));
   assert.ok(files.includes('extensions/opencode/v2.ts'));
@@ -24,7 +24,7 @@ test('traceOpenCodeRuntimeClosure resolves zero-dependency ESM closure with no c
   }
 });
 
-test('assertSafeOpenCodeOutDir rejects repository root, protected subdirs, and symlinks', () => {
+void test('assertSafeOpenCodeOutDir rejects repository root, protected subdirs, and symlinks', () => {
   const repoRoot = path.resolve(import.meta.dirname, '..');
   assert.throws(() => assertSafeOpenCodeOutDir(repoRoot, repoRoot), /Refusing repository root/);
   assert.throws(() => assertSafeOpenCodeOutDir(path.join(repoRoot, 'src'), repoRoot), /Refusing protected repository path/);
@@ -40,7 +40,7 @@ test('assertSafeOpenCodeOutDir rejects repository root, protected subdirs, and s
   }
 });
 
-test('verifyOpenCodePackageStaging packs, unpacks, and passes OpenCode plugin hook smoke test', async () => {
+void test('verifyOpenCodePackageStaging packs, unpacks, and passes OpenCode plugin hook smoke test', async () => {
   const result = await verifyOpenCodePackageStaging();
   assert.equal(result.verified, true);
   assert.equal(result.package, 'opencode-gemini-app');

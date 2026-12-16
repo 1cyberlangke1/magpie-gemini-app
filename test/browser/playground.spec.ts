@@ -2,11 +2,12 @@
 import { test, expect, type Page } from '@playwright/test';
 import { PASSWORD } from '../gateway-fixture.ts';
 import { typedFixture, type GatewayFixture } from './fixture-types.ts';
+import { must, textValue } from '../strict-helpers.ts';
 let f: GatewayFixture;
 let errors: string[];
 test.beforeEach(async ({ page, context }) => {
   // Preserve explicit-model-call accounting; default usage auto is separately tested.
-  await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   f = await typedFixture({ accountCount: 1, allowFailover: false }); errors = [];
   page.on('pageerror', e => errors.push(e.message));
   await context.route('https://**', r => r.abort());
@@ -17,7 +18,7 @@ async function open(page: Page) {
   await expect(page.locator('#overview-quickstart')).toBeVisible();
   await page.locator('#open-test-request').click(); await expect(page.locator('#playground-form')).toBeVisible();
 }
-for (const width of [390, 1440]) test(`advanced test request keeps confirmation and overview details collapsed at ${width}px`, async ({ page }, info) => {
+for (const width of [390, 1440]) test(`advanced test request keeps confirmation and overview details collapsed at ${textValue(width)}px`, async ({ page }, info) => {
   let quota = 0; page.on('request', r => { if (r.url().endsWith('/quota')) quota++; });
   await page.setViewportSize({ width, height: 900 });
   await open(page);
@@ -33,18 +34,18 @@ for (const width of [390, 1440]) test(`advanced test request keeps confirmation 
   await expect(page.locator('#playground-result')).toContainText('HTTP 200');
   await expect(page.locator('#playground-result')).toContainText('gemini-hydrogen');
   await expect(page.locator('#playground-result')).toContainText(/\d[\d,.]* ms/);
-  expect(f.seen).toHaveLength(1); expect(f.seen[0]!.modeCategory).toBe(1);
+  expect(f.seen).toHaveLength(1); expect(must(f.seen[0]).modeCategory).toBe(1);
   await page.locator('#test-response-details-toggle').click();
   await expect(page.locator('#test-response-details')).toContainText('Resolved thinking level2');
   await expect(page.locator('#test-response-details')).toContainText('Resolved native mode1');
-  expect(JSON.stringify(await page.evaluate(() => ({ ...localStorage, ...sessionStorage })))).not.toContain('Synthetic test message');
-  await page.screenshot({ path: info.outputPath(`test-request-${width}.png`), fullPage: true });
+  expect(JSON.stringify(await page.evaluate(() => Object.fromEntries([...Object.entries(localStorage), ...Object.entries(sessionStorage)])))).not.toContain('Synthetic test message');
+  await page.screenshot({ path: info.outputPath(`test-request-${textValue(width)}.png`), fullPage: true });
   await page.locator('#lang-zh-HK').click(); await expect(page.locator('#page-title')).toHaveText('測試請求');
   await page.evaluate(() => { location.hash = 'overview'; });
   for (const id of ['overview-setup', 'overview-accounts', 'overview-details']) await expect(page.locator('#' + id)).not.toHaveAttribute('open');
   await expect(page.locator('.shell-evidence')).toHaveCount(0);
   await expect(page.locator('#overview-evidence')).not.toBeVisible();
-  await page.screenshot({ path: info.outputPath(`overview-${width}.png`), fullPage: true });
+  await page.screenshot({ path: info.outputPath(`overview-${textValue(width)}.png`), fullPage: true });
   await page.locator('[data-route="accounts"]:visible').click();
   await expect(page.locator('[data-account-card] [data-action="open-drawer"]')).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('#account-drawer')).toBeHidden();

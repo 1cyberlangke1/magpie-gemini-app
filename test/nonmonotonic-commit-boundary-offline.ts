@@ -10,13 +10,14 @@ import { NativeDirectProvider } from '../src/native-provider.ts';
 import { createResponseDelivery as createResponseDeliverySource, type DeliveryMeta } from '../src/gateway/response-delivery.ts';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 import { asParam } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseJson, runAsync, textValue } from './strict-helpers.ts';
 const scratch = process.env.PI_SCRATCH_DIR; assert.ok(scratch && path.isAbsolute(scratch));
 const directory = fs.mkdtempSync(path.join(scratch, 'nonmonotonic-boundary-'));
-const state = Object.create(StateStore.prototype);
+const state = asParam<StateStore>(Object.create(StateStore.prototype));
 Object.assign(state, { directory, runtimeAdminRequired: false, runtimeAdmin: null, save() {},
   data: { version: 1, admin: null, settings: { ...defaults, host: '127.0.0.1', port: 0 }, accounts: [], keys: [], profile: {} } });
 const key = state.createKey('synthetic snapshot boundary');
-const accounts = { list: () => [{ id: 'synthetic', enabled: true, status: 'ready', authenticationStatus: 'signed_in' }], getValidAccessToken: async () => 'synthetic-only', recordProviderSuccess() {}, recordUpstreamError() {}, close() {} };
+const accounts = { list: () => [{ id: 'synthetic', enabled: true, status: 'ready', authenticationStatus: 'signed_in' }], getValidAccessToken: () => runAsync(() => 'synthetic-only'), recordProviderSuccess() {}, recordUpstreamError() {}, close() {} };
 const str = (n: number, s: string) => m(n, Buffer.from(s));
 // Input: one synthetic snapshot. Output: encoded native frame bytes.
 interface SnapshotInput { text: string; id?: string | null; complete?: boolean }
@@ -49,12 +50,12 @@ const cases: BoundaryCase[] = [
   { name: 'utf8_published_2049', snapshots: [{ text: '中'.repeat(683) }, { text: revised, complete: true }], text: revised, revisions: 1, streamingError: 'NON_MONOTONIC_NATIVE_RESPONSE', streamText: '中'.repeat(683), site: 'snapshot_stream' },
   { name: 'validated_call_replaced', tools: true, snapshots: [{ text: tool('old') }, { text: tool('new'), complete: true }], text: '\n', revisions: 1, callValue: 'new', streamCallValue: 'new' },
 ];
-let current: BoundaryCase = cases[0]!, attempts = 0, passed = 0;
-const openTurn = () => { attempts++; return { cancel() {}, events: { async *[Symbol.asyncIterator]() {
+let current: BoundaryCase = must(cases[0]), attempts = 0, passed = 0;
+const openTurn = () => { attempts++; return { cancel() {}, events: { [Symbol.asyncIterator]() { return asyncFromSync((function* () {
   yield { type: 'headers', httpStatus: 200 };
   for (const s of current.snapshots) yield { type: 'frame', bytes: frame(s) };
   yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-} } }; };
+})()); } } }; };
 const app = createGateway(asParam<Parameters<typeof createGateway>[0]>({ store: state, accounts, openTurn, allowFailover: false, allowQuotaFailover: false, allowEmptyResponseFailover: false, allowAutomaticRecovery: false }));
 // Input: raw HTTP/SSE body plus route/stream flags. Output: extracted text, calls, incomplete flag and error code.
 interface ParsedCall { function?: { arguments?: string }; arguments?: string; type?: string; [key: string]: unknown }
@@ -70,10 +71,10 @@ interface ParsedEvent {
 interface ParsedOutput { text: string | undefined; calls: ParsedCall[]; incomplete: boolean; code: string | undefined; events: ParsedEvent[] }
 function parsed(raw: string, route: string, stream: boolean): ParsedOutput {
   if (!stream) { const b = JSON.parse(raw) as ParsedBody; return { text: route === 'chat' ? b.choices?.[0]?.message?.content : (b.output ?? []).filter(i => i.type === 'message').flatMap(i => i.content ?? []).map(i => i.text).join(''),
-    calls: route === 'chat' ? b.choices?.[0]?.message?.tool_calls ?? [] : (b.output ?? []).filter(i => i.type === 'function_call') as ParsedCall[], incomplete: b.status === 'incomplete', code: b.error?.code, events: [] }; }
+    calls: route === 'chat' ? b.choices?.[0]?.message?.tool_calls ?? [] : (b.output ?? []).filter(i => i.type === 'function_call'), incomplete: b.status === 'incomplete', code: b.error?.code, events: [] }; }
   const events = raw.split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)) as ParsedEvent);
   return { events, text: route === 'chat' ? events.flatMap(e => e.choices ?? []).map(c => c.delta?.content ?? '').join('') : events.filter(e => e.type === 'response.output_text.delta').map(e => e.delta).join(''),
-    calls: route === 'chat' ? events.flatMap(e => e.choices ?? []).flatMap(c => c.delta?.tool_calls ?? []) : events.filter(e => e.type === 'response.output_item.added' && e.item?.type === 'function_call').map(e => e.item!),
+    calls: route === 'chat' ? events.flatMap(e => e.choices ?? []).flatMap(c => c.delta?.tool_calls ?? []) : events.filter(e => e.type === 'response.output_item.added' && e.item?.type === 'function_call').map(e => must(e.item)),
     incomplete: events.some(e => e.incomplete || e.type === 'response.incomplete'), code: events.find(e => e.error)?.error?.code ?? events.find(e => e.incomplete_details)?.incomplete_details?.code ?? events.at(-1)?.response?.error?.code ?? events.at(-1)?.response?.incomplete_details?.code };
 }
 class Sink extends EventEmitter {
@@ -100,11 +101,11 @@ try {
     const res=await fetch(base+'/v1/'+(route==='chat'?'chat/completions':'responses'),{method:'POST',headers:{Authorization:'Bearer '+key.key,'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(3000)});
     const out=parsed(await res.text(),route,stream),expectedError=stream&&spec.streamingError||spec.error;
     assert.equal(res.status,200,spec.name);assert.equal(attempts-before,1,'same attempt, no retry or splicing');
-    assert.equal(out.text,stream&&spec.streamText!==undefined?spec.streamText:spec.text,`${spec.name}/${route}/${stream}`);
+    assert.equal(out.text,stream&&spec.streamText!==undefined?spec.streamText:spec.text,`${spec.name}/${route}/${textValue(stream)}`);
     assert.equal(out.incomplete,!!expectedError,spec.name);assert.equal(out.code??null,expectedError??null,spec.name);
-    if(!expectedError)assert.equal(app.overview().requests[0]!.nativeResponseRevisions,spec.name==='anonymous_append'?undefined:spec.revisions);
-    if(expectedError&&spec.site){const e=app.overview().requests[0]!.nativeEvidence as { nonMonotonicSite?: string; publishedBytes?: number };assert.equal(e.nonMonotonicSite,spec.site);assert.equal(e.publishedBytes,stream&&spec.streamingError?Buffer.byteLength(spec.streamText!):0);}
-    if(spec.tools){assert.equal(out.calls.length,1);const args=route==='chat'?out.calls[0]!.function!.arguments:stream?out.events.filter(e=>e.type==='response.function_call_arguments.delta').map(e=>e.delta).join(''):out.calls[0]!.arguments;assert.equal(JSON.parse(args!).value,stream?spec.streamCallValue:spec.callValue);}
+    if(!expectedError)assert.equal(must(app.overview().requests[0]).nativeResponseRevisions,spec.name==='anonymous_append'?undefined:spec.revisions);
+    if(expectedError&&spec.site){const e=must(app.overview().requests[0]).nativeEvidence as { nonMonotonicSite?: string; publishedBytes?: number };assert.equal(e.nonMonotonicSite,spec.site);assert.equal(e.publishedBytes,stream&&spec.streamingError?Buffer.byteLength(must(spec.streamText)):0);}
+    if(spec.tools){assert.equal(out.calls.length,1);const args=route==='chat'?must(must(out.calls[0]).function).arguments:stream?out.events.filter(e=>e.type==='response.function_call_arguments.delta').map(e=>e.delta).join(''):must(out.calls[0]).arguments;assert.equal(parseJson<{ value?: unknown }>(must(args)).value, stream ? spec.streamCallValue : spec.callValue);}
     passed++;
   }
   // Sink reset: atomic, only explicitly same identity, and no committed output.
@@ -125,11 +126,11 @@ try {
     }
   }
   // Refused reset must not clear the provider's previous partial before the sink accepts.
-  current=cases[0]!;const provider=asParam<{ runTurn: (account: string, body: unknown, onDelta: (event: { reset?: boolean }) => void, options: Record<string, unknown>) => Promise<unknown> }>(new NativeDirectProvider(asParam<ConstructorParameters<typeof NativeDirectProvider>[0]>(accounts),asParam<ConstructorParameters<typeof NativeDirectProvider>[1]>({openTurn})));
+  current=must(cases[0]);const provider=asParam<{ runTurn: (account: string, body: unknown, onDelta: (event: { reset?: boolean }) => void, options: Record<string, unknown>) => Promise<unknown> }>(new NativeDirectProvider(asParam<ConstructorParameters<typeof NativeDirectProvider>[0]>(accounts),asParam<ConstructorParameters<typeof NativeDirectProvider>[1]>({openTurn})));
   await assert.rejects(provider.runTurn('synthetic',{model:'gemini-argon',messages:[{role:'user',content:'test'}]},event=>{if(event.reset)throw Object.assign(Error('synthetic sink rejection'),{code:'NATIVE_STREAM_FAILED'});},{incrementalOutput:true,outputMode:'stream',getOutputCommitState:()=>({publishedBytes:0,toolCallCount:0})}),e=>faultInfo(e).partialResult?.content===short);passed++;
   // Unknown commit feedback must remain conservative, never authorize stream rewrites.
   for(const callback of [undefined,()=>({publishedBytes:-1,toolCallCount:0}),()=>{throw Error('unavailable');}]) {
-    current=cases[0]!;await assert.rejects(provider.runTurn('synthetic',{model:'gemini-argon',messages:[{role:'user',content:'test'}]},()=>{}, {incrementalOutput:true,outputMode:'stream',...(callback?{getOutputCommitState:callback}:{})}),e=>faultInfo(e).code==='NON_MONOTONIC_NATIVE_RESPONSE'&&faultInfo(e).nativeEvidence?.nonMonotonicSite==='snapshot_stream');passed++;
+    current=must(cases[0]);await assert.rejects(provider.runTurn('synthetic',{model:'gemini-argon',messages:[{role:'user',content:'test'}]},()=>{}, {incrementalOutput:true,outputMode:'stream',...(callback?{getOutputCommitState:callback}:{})}),e=>faultInfo(e).code==='NON_MONOTONIC_NATIVE_RESPONSE'&&faultInfo(e).nativeEvidence?.nonMonotonicSite==='snapshot_stream');passed++;
   }
   console.log(JSON.stringify({passed:true,cases:passed,realUpstreamRequests:0,callerToolExecutions:0,oneAttemptPerHttp:true,identityAndCommittedOutputGuardsPreserved:true}));
-} finally {clearTimeout(timer);app.server.closeAllConnections?.();await app.close();fs.rmSync(directory,{recursive:true,force:true});}
+} finally {clearTimeout(timer);app.server.closeAllConnections();await app.close();fs.rmSync(directory,{recursive:true,force:true});}

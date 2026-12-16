@@ -11,7 +11,7 @@ import {
   parseBoundedJson,
   validateToolCall,
 } from "../src/tool-protocol.ts";
-import { decodeCallerResponse, type CallerAssistantMessage, type CallerResponseData, type CallerToolCall } from "./caller-tools-acceptance.ts";
+import { decodeCallerResponse, resolveBashExecutable, type CallerAssistantMessage, type CallerResponseData, type CallerToolCall } from "./caller-tools-acceptance.ts";
 
 export const WORKFLOW_STEPS: readonly string[] = ["read", "write", "bash", "search"];
 function fail(code: string): never {
@@ -380,7 +380,7 @@ export async function runCallerWorkflow({
           fail("WORKFLOW_UNSAFE_ARGUMENTS");
         safeFile(box.directory, "output.txt");
         actual = execFileSync(
-          "/bin/bash",
+          resolveBashExecutable(),
           ["--noprofile", "--norc", "-c", FIXED_COMMAND],
           {
             cwd: box.directory,

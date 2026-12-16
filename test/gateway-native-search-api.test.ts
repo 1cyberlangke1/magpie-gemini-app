@@ -25,8 +25,16 @@ import {
   extractNativeSearchSources,
 } from "../src/gateway/native-search-citations.ts";
 import { NativeDirectProvider } from "../src/native-provider.ts";
-import type { UntypedRecord, TestStateStore, ApiErrorBody, ChatCompletionBody, ResponsesBody, FixtureTurnEvent, FixtureOpenTurn, SeenTurnOptions } from "./gateway-fixture-types.ts";
+import type { UntypedRecord, TestStateStore, ApiErrorBody, ChatCompletionBody, ResponsesBody, FixtureTurnEvent, SeenTurnOptions, NativeTurnHandle, NativeSearchResponseBody, ResponsesStreamEventBody } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseJson, runAsync, textValue } from './strict-helpers.ts';
 const str = (n: number, value: string): Buffer => m(n, Buffer.from(value));
+// 输入：SSE 原始响应、是否保留 [DONE]、可选类型守卫；输出：解析后的 JSON 数据行；预期：逐行提取 data: 前缀并在边界收口类型。
+function parseDataRows<T>(raw: string, includeDone = false, guard?: (candidate: unknown) => candidate is T): T[] {
+  return raw
+    .split("\n")
+    .filter((x) => x.startsWith("data: ") && (includeDone || x !== "data: [DONE]"))
+    .map((x) => parseJson<T>(x.slice(6), guard));
+}
 interface CitationOptions { url?: string; start?: number; end?: number; title?: string }
 interface WebSourceOptions { url?: string; sourceTitle?: string; attributionTitle?: string; forceAccount?: boolean }
 interface FrameOptions { text?: string | null | undefined; tool?: string | null | undefined; complete?: boolean | undefined; mode?: number | undefined; thinking?: number | null | undefined; attribution?: string | null | undefined; id?: string | null | undefined; modelExtra?: Buffer[] | undefined; clientExtra?: Buffer[] | undefined }
@@ -49,7 +57,7 @@ const webSourceMsg = ({ url, sourceTitle, attributionTitle, forceAccount }: WebS
       m(
         8,
         Buffer.concat([
-          str(1, url!),
+          str(1, must(url)),
           ...(forceAccount !== undefined ? [v(2, Number(forceAccount))] : []),
         ]),
       ),
@@ -61,7 +69,7 @@ const frame = ({
   complete = true,
   mode = 3,
   thinking = 2,
-  attribution = undefined,
+  attribution,
   id = "synthetic-response",
   modelExtra = [],
   clientExtra = [],
@@ -131,24 +139,24 @@ async function setup(t: TestContext, events: Array<FixtureTurnEvent | Error> = [
     store,
     allowFailover: false,
     accounts: new Accounts(store, ({
-      refresh: async () => ({
+      refresh: () => runAsync(() => ({
         accessToken: "synthetic-token",
         expiresInSeconds: 3600,
-      }),
-    } as ConstructorParameters<typeof Accounts>[1])),
+      })),
+    })),
     openTurn: (_token: string, options: SeenTurnOptions) => {
       seen.push(options);
       return {
         cancel() {},
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           for (const event of events) {
             if (event instanceof Error) throw event;
             yield event;
           }
-        })(),
+        })()); })(),
       };
     },
-  } as Parameters<typeof createGateway>[0]));
+  }));
   const base = await app.listen({ host: "127.0.0.1", port: 0 }),
     key = store.createKey("synthetic");
   t.after(async () => {
@@ -189,22 +197,22 @@ const body = (api: string, stream = false, extra: UntypedRecord = {}) => ({
 });
 for (const api of ["chat", "responses"])
   for (const stream of [false, true])
-    test(`native search HTTP ${api} ${stream ? "SSE" : "JSON"} preserves validated answer and typed evidence`, async (t) => {
+    void test(`native search HTTP ${api} ${stream ? "SSE" : "JSON"} preserves validated answer and typed evidence`, async (t) => {
       const f = await setup(t),
         r = await f.request(api, body(api, stream));
       assert.equal(r.status, 200);
       assert.equal(f.seen.length, 1);
-      assert.equal(f.seen[0]!.allowNativeTools, true);
-      assert.equal(f.seen[0]!.modeCategory, 3);
-      assert.equal(f.seen[0]!.thinkingLevel, 2);
-      assert.match(f.seen[0]!.messages![0]!.content as string, /Keep source URLs/);
+      assert.equal(must(f.seen[0]).allowNativeTools, true);
+      assert.equal(must(f.seen[0]).modeCategory, 3);
+      assert.equal(must(f.seen[0]).thinkingLevel, 2);
+      assert.match(must(must(must(f.seen[0]).messages)[0]).content as string, /Keep source URLs/);
       const raw = await r.text();
       assert.doesNotMatch(
         raw,
         /synthetic-response|"tool_calls"|"function_call"|"web_search_call"/,
       );
-      let result;
-      if (!stream) result = JSON.parse(raw);
+      let result: NativeSearchResponseBody;
+      if (!stream) result = parseJson<NativeSearchResponseBody>(raw);
       else {
         const events = raw
           .split("\n")
@@ -212,13 +220,14 @@ for (const api of ["chat", "responses"])
           .map((x) => x.slice(6));
         if (api === "chat") {
           assert.equal(events.at(-1), "[DONE]");
-          const objects = events.slice(0, -1).map((x: string) => JSON.parse(x));
-          assert.equal(objects.filter((x) => x.native_search).length, 1);
-          result = objects.find((x) => x.native_search);
+          const objects = events.slice(0, -1).map((x: string) => parseJson<NativeSearchResponseBody>(x));
+          const withNativeSearch = objects.filter((x) => Object.hasOwn(x, "native_search"));
+          assert.equal(withNativeSearch.length, 1);
+          result = must(withNativeSearch[0]);
         } else {
-          const objects = events.map((x: string) => JSON.parse(x));
-          assert.equal(objects.at(-1).type, "response.completed");
-          result = objects.at(-1).response;
+          const objects = events.map((x: string) => parseJson<ResponsesStreamEventBody>(x));
+          assert.equal(must(objects.at(-1)).type, "response.completed");
+          result = must(must(objects.at(-1)).response);
         }
       }
       assert.equal(result.native_search.googleToolReported, true);
@@ -232,13 +241,13 @@ for (const api of ["chat", "responses"])
         "answer_text; no_public_web_annotations",
       );
       if (api === "chat" && !stream) {
-        assert.equal(result.choices[0].message.annotations, undefined);
+        assert.equal(must(result.choices[0]).message.annotations, undefined);
       } else if (api === "responses") {
-        assert.deepEqual(result.output[0].content[0].annotations, []);
+        assert.deepEqual(must(must(result.output[0]).content[0]).annotations, []);
       }
       assert.match(raw, /Final source https/);
     });
-test("native opt-in rejects mixed tools/history, invalid modes/types and oversize before transport", async (t) => {
+void test("native opt-in rejects mixed tools/history, invalid modes/types and oversize before transport", async (t) => {
   const f = await setup(t);
   for (const extra of [
     { native_search: "true" },
@@ -279,7 +288,7 @@ test("native opt-in rejects mixed tools/history, invalid modes/types and oversiz
     }),
   );
 });
-test("ordinary/default false requests retain original prompt and do not request native permission", async (t) => {
+void test("ordinary/default false requests retain original prompt and do not request native permission", async (t) => {
   const payload = { messages: [{ role: "user", content: "plain" }] };
   assert.deepEqual(
     normalizeChatRequest({ ...payload, native_search: false }),
@@ -294,10 +303,10 @@ test("ordinary/default false requests retain original prompt and do not request 
   const f = await setup(t, [frame({ tool: null }), end]);
   const r = await f.request("chat", { ...payload, native_search: false });
   assert.equal(r.status, 200);
-  assert.equal(f.seen[0]!.allowNativeTools, undefined);
+  assert.equal(must(f.seen[0]).allowNativeTools, undefined);
   assert.equal(((await r.json()) as ChatCompletionBody).native_search, undefined);
 });
-test("missing Google evidence, other tools and reset/permission failures withhold success JSON and SSE", async (t) => {
+void test("missing Google evidence, other tools and reset/permission failures withhold success JSON and SSE", async (t) => {
   const cases = [
     [[frame({ tool: null }), end], "NATIVE_SEARCH_NOT_OBSERVED"],
     [
@@ -319,9 +328,9 @@ test("missing Google evidence, other tools and reset/permission failures withhol
       const f = await setup(t, events),
         r = await f.request(api, body(api, true));
       assert.equal(r.status, 502);
-      assert.match(r.headers.get("content-type")!, /application\/json/);
+      assert.match(must(r.headers.get("content-type")), /application\/json/);
       const raw = await r.text();
-      assert.equal(JSON.parse(raw).error.code, code);
+      assert.equal(parseJson<ApiErrorBody>(raw).error.code, code);
       assert.doesNotMatch(
         raw,
         /Final source|other-private-tool|googleToolReported|response\.completed|data:/,
@@ -330,7 +339,7 @@ test("missing Google evidence, other tools and reset/permission failures withhol
     }
 });
 
-test("native search medium effort keeps requested echo and resolved level 2", async (t) => {
+void test("native search medium effort keeps requested echo and resolved level 2", async (t) => {
   for (const api of ["chat", "responses"]) {
     const f = await setup(t);
     const request = body(api);
@@ -346,17 +355,17 @@ test("native search medium effort keeps requested echo and resolved level 2", as
     assert.equal(response.headers.get("x-requested-thinking-level"), "2");
     assert.equal(response.headers.get("x-thinking-level"), "2");
     assert.equal(response.headers.get("x-reasoning-effort"), "medium");
-    assert.equal(f.seen[0]!.thinkingLevel, 2);
-    const data = await response.json();
+    assert.equal(must(f.seen[0]).thinkingLevel, 2);
+    const data: unknown = await response.json();
     assert.equal((data as ChatCompletionBody).native_search.googleToolReported, true);
     assert.equal(
-      api === "chat" ? (data as ChatCompletionBody).reasoning_effort : (data as ChatCompletionBody).reasoning!.effort,
+      api === "chat" ? (data as ChatCompletionBody).reasoning_effort : must((data as ChatCompletionBody).reasoning).effort,
       "medium",
     );
   }
 });
 
-test("mapNativeSearchAnnotations handles draft filtering, UTF-16 spans, sanitization, dedupe and 64 cap", () => {
+void test("mapNativeSearchAnnotations handles draft filtering, UTF-16 spans, sanitization, dedupe and 64 cap", () => {
   const multibyte = "🌍 你好 Example docs https://sub.example.org/page";
   const prefixBytes = Buffer.byteLength("🌍 你好 ");
   const spanBytes = Buffer.byteLength("Example");
@@ -416,11 +425,11 @@ test("mapNativeSearchAnnotations handles draft filtering, UTF-16 spans, sanitiza
     start_index: multibyte.length,
     end_index: multibyte.length,
   });
-  assert.equal(annotations[4]!.url, "https://extra.example.org/guide");
-  assert.equal(annotations[4]!.title.length, 512);
-  assert.ok(annotations[4]!.title.startsWith("Extra Guide "));
-  assert.equal(annotations[4]!.start_index, multibyte.length);
-  assert.equal(annotations[4]!.end_index, multibyte.length);
+  assert.equal(must(annotations[4]).url, "https://extra.example.org/guide");
+  assert.equal(must(annotations[4]).title.length, 512);
+  assert.ok(must(annotations[4]).title.startsWith("Extra Guide "));
+  assert.equal(must(annotations[4]).start_index, multibyte.length);
+  assert.equal(must(annotations[4]).end_index, multibyte.length);
 
   // HTML tag stripping when falling back to untrustedHtmlTitle (no plain sourceTitle)
   const htmlOnly = mapNativeSearchAnnotations("Answer", {
@@ -428,16 +437,16 @@ test("mapNativeSearchAnnotations handles draft filtering, UTF-16 spans, sanitiza
     citations: [{ frameIndex: 1, link: "https://docs.example.org/", untrustedHtmlTitle: "<b>Docs</b> &amp; Guide\n" }],
     webSources: [],
   });
-  assert.equal(htmlOnly[0]!.title, "Docs &amp; Guide");
-  assert.deepEqual([htmlOnly[0]!.start_index, htmlOnly[0]!.end_index], [6, 6]);
+  assert.equal(must(htmlOnly[0]).title, "Docs &amp; Guide");
+  assert.deepEqual([must(htmlOnly[0]).start_index, must(htmlOnly[0]).end_index], [6, 6]);
 
   // Bounded cap <= 64
   const manyCitations = Array.from({ length: 80 }, (_, i) => ({
     frameIndex: 1,
-    link: `https://example.org/p/${i}`,
+    link: `https://example.org/p/${textValue(i)}`,
     startIndex: 0,
     endIndex: 1,
-    untrustedHtmlTitle: `Title ${i}`,
+    untrustedHtmlTitle: `Title ${textValue(i)}`,
   }));
   const capped = mapNativeSearchAnnotations("Answer text", { lastTextFrameIndex: 1, citations: manyCitations, webSources: [] });
   assert.equal(capped.length, 64);
@@ -447,7 +456,7 @@ test("mapNativeSearchAnnotations handles draft filtering, UTF-16 spans, sanitiza
 
 for (const api of ["chat", "responses"])
   for (const stream of [false, true])
-    test(`native search HTTP ${api} ${stream ? "SSE" : "JSON"} emits url_citation annotations and sanitized sources`, async (t) => {
+    void test(`native search HTTP ${api} ${stream ? "SSE" : "JSON"} emits url_citation annotations and sanitized sources`, async (t) => {
       const finalText = "Node.js docs at https://nodejs.org/api/ and Guide.";
       const events = [
         frame({
@@ -481,7 +490,7 @@ for (const api of ["chat", "responses"])
       ];
 
       if (!stream) {
-        const result = JSON.parse(raw);
+        const result = parseJson<NativeSearchResponseBody>(raw);
         assert.equal(result.native_search.sourceFormat, "url_citation_annotations");
         assert.equal(result.native_search.mappedAnnotationCount, 2);
         assert.deepEqual(result.native_search.sources, [
@@ -490,26 +499,26 @@ for (const api of ["chat", "responses"])
         ]);
         if (api === "chat") {
           assert.deepEqual(
-            result.choices[0].message.annotations,
+            must(result.choices[0]).message.annotations,
             expected.map((a) => ({ type: "url_citation", url_citation: { url: a.url, title: a.title, start_index: a.start_index, end_index: a.end_index } })),
           );
         } else {
-          assert.deepEqual(result.output[0].content[0].annotations, expected);
+          assert.deepEqual(must(must(result.output[0]).content[0]).annotations, expected);
         }
       } else if (api === "chat") {
-        const objects = raw.split("\n").filter((x) => x.startsWith("data: ") && x !== "data: [DONE]").map((x) => JSON.parse(x.slice(6)));
-        const finishChunk = objects.find((x) => x.choices[0]?.finish_reason === "stop");
+        const objects = parseDataRows<NativeSearchResponseBody>(raw);
+        const finishChunk = must(objects.find((x) => x.choices[0]?.finish_reason === "stop"));
         assert.equal(finishChunk.native_search.sourceFormat, "url_citation_annotations");
         assert.equal(finishChunk.native_search.mappedAnnotationCount, 2);
         assert.deepEqual(
-          finishChunk.choices[0].delta.annotations,
+          must(must(finishChunk.choices[0]).delta).annotations,
           expected.map((a) => ({ type: "url_citation", url_citation: { url: a.url, title: a.title, start_index: a.start_index, end_index: a.end_index } })),
         );
       } else {
-        const objects = raw.split("\n").filter((x) => x.startsWith("data: ")).map((x) => JSON.parse(x.slice(6)));
+        const objects = parseDataRows<ResponsesStreamEventBody>(raw, true);
         const types = objects.map((e) => e.type);
-        const partAdded = objects.find((e) => e.type === "response.content_part.added");
-        assert.deepEqual(partAdded.part.annotations, []);
+        const partAdded = must(objects.find((e) => e.type === "response.content_part.added"));
+        assert.deepEqual(must(partAdded.part).annotations, []);
         const addedEvents = objects.filter((e) => e.type === "response.output_text.annotation.added");
         assert.equal(addedEvents.length, 2);
         assert.deepEqual(addedEvents.map((e) => e.annotation_index), [0, 1]);
@@ -518,14 +527,14 @@ for (const api of ["chat", "responses"])
         const lastAnnIdx = types.lastIndexOf("response.output_text.annotation.added");
         const textDoneIdx = types.indexOf("response.output_text.done");
         assert.ok(firstAnnIdx > types.indexOf("response.output_text.delta") && lastAnnIdx < textDoneIdx);
-        const completed = objects.at(-1);
+        const completed = must(objects.at(-1));
         assert.equal(completed.type, "response.completed");
-        assert.equal(completed.response.native_search.sourceFormat, "url_citation_annotations");
-        assert.deepEqual(completed.response.output[0].content[0].annotations, expected);
+        assert.equal(must(completed.response).native_search.sourceFormat, "url_citation_annotations");
+        assert.deepEqual(must(must(must(completed.response).output[0]).content[0]).annotations, expected);
       }
     });
 
-test("native search with only forceAccount webSource emits empty public annotations", async (t) => {
+void test("native search with only forceAccount webSource emits empty public annotations", async (t) => {
   const f = await setup(t, [
     frame({
       text: "Internal answer.",
@@ -536,14 +545,14 @@ test("native search with only forceAccount webSource emits empty public annotati
   ]);
   const r = await f.request("chat", body("chat", false));
   assert.equal(r.status, 200);
-  const data = await r.json();
-  assert.equal((data as ChatCompletionBody).choices[0]!.message.annotations, undefined);
+  const data: unknown = await r.json();
+  assert.equal(must((data as ChatCompletionBody).choices[0]).message.annotations, undefined);
   assert.equal((data as ChatCompletionBody).native_search.mappedAnnotationCount, 0);
   assert.deepEqual((data as ChatCompletionBody).native_search.sources, []);
   assert.equal((data as ChatCompletionBody).native_search.sourceFormat, "answer_text; no_public_web_annotations");
 });
 
-test("duplicate webSources and metadata frames apply deny-wins for forceAccount URLs across citations, sources, and titles", async (t) => {
+void test("duplicate webSources and metadata frames apply deny-wins for forceAccount URLs across citations, sources, and titles", async (t) => {
   const secretUrl = "https://private-dup.example.org/item";
   const secretTitle = "Account Bound Title";
 
@@ -639,21 +648,21 @@ test("duplicate webSources and metadata frames apply deny-wins for forceAccount 
       const f = await setup(t, events);
       const r = await f.request(kind, body(kind, false));
       assert.equal(r.status, 200);
-      const data = await r.json();
+      const data: unknown = await r.json();
       assert.equal((data as ChatCompletionBody).native_search.mappedAnnotationCount, 0);
       assert.deepEqual((data as ChatCompletionBody).native_search.sources, []);
       assert.equal((data as ChatCompletionBody).native_search.sourceFormat, "answer_text; no_public_web_annotations");
       if (kind === "chat") {
-        assert.equal((data as ChatCompletionBody).choices[0]!.message.annotations, undefined);
+        assert.equal(must((data as ChatCompletionBody).choices[0]).message.annotations, undefined);
       } else {
-        assert.deepEqual((data as ResponsesBody).output[0]!.content[0]!.annotations, []);
+        assert.deepEqual(must(must((data as ResponsesBody).output[0]).content[0]).annotations, []);
       }
       assert.doesNotMatch(JSON.stringify(data), /private-dup\.example\.org|Account Bound Title/);
     }
   }
 });
 
-test("canonical URL identity enforces forceAccount exclusion, source title lookup, and dedup across host casing and default ports", async (t) => {
+void test("canonical URL identity enforces forceAccount exclusion, source title lookup, and dedup across host casing and default ports", async (t) => {
   const answer = "Root https://example.org:443/ and distinct case.";
   const report = {
     lastTextFrameIndex: 1,
@@ -705,7 +714,7 @@ test("canonical URL identity enforces forceAccount exclusion, source title looku
     const f = await setup(t, events);
     const r = await f.request(kind, body(kind, false));
     assert.equal(r.status, 200);
-    const data = await r.json();
+    const data: unknown = await r.json();
     assert.deepEqual((data as ChatCompletionBody).native_search.sources, [
       { url: "https://example.org:443/", title: "Canonical Root" },
     ]);
@@ -714,7 +723,7 @@ test("canonical URL identity enforces forceAccount exclusion, source title looku
   }
 });
 
-test("decoder-through-HTTP deny-wins blocks citation when forceAccount webSource uses trailing-dot or credentialed URL across Chat/Responses JSON/SSE", async (t) => {
+void test("decoder-through-HTTP deny-wins blocks citation when forceAccount webSource uses trailing-dot or credentialed URL across Chat/Responses JSON/SSE", async (t) => {
   const answer = "Secret and Public docs.";
   const events = [
     frame({
@@ -745,22 +754,22 @@ test("decoder-through-HTTP deny-wins blocks citation when forceAccount webSource
       const raw = await res.text();
       assert.doesNotMatch(raw, /example\.org\/private|cross-frame-private|Secret Trailing Dot|Secret Cross Frame|Private Trailing Dot/);
       if (!stream) {
-        const data = JSON.parse(raw);
+        const data = parseJson<NativeSearchResponseBody>(raw);
         assert.deepEqual(data.native_search.sources, [{ url: "https://docs.example.org/public", title: "Public Doc" }]);
       } else if (kind === "chat") {
-        const chunks = raw.split("\n").filter((x) => x.startsWith("data: ") && x !== "data: [DONE]").map((x) => JSON.parse(x.slice(6)));
-        const finishChunk = chunks.find((x) => x.choices[0]?.finish_reason === "stop");
+        const chunks = parseDataRows<NativeSearchResponseBody>(raw);
+        const finishChunk = must(chunks.find((x) => x.choices[0]?.finish_reason === "stop"));
         assert.deepEqual(finishChunk.native_search.sources, [{ url: "https://docs.example.org/public", title: "Public Doc" }]);
       } else {
-        const eventsOut = raw.split("\n").filter((x) => x.startsWith("data: ")).map((x) => JSON.parse(x.slice(6)));
-        const completed = eventsOut.at(-1);
-        assert.deepEqual(completed.response.native_search.sources, [{ url: "https://docs.example.org/public", title: "Public Doc" }]);
+        const eventsOut = parseDataRows<ResponsesStreamEventBody>(raw, true);
+        const completed = must(eventsOut.at(-1));
+        assert.deepEqual(must(completed.response).native_search.sources, [{ url: "https://docs.example.org/public", title: "Public Doc" }]);
       }
     }
   }
 });
 
-test("gemini-hydrogen native_search works across Chat and Responses (JSON + SSE) for thinking levels 0/1/2, 0->1 promotion, and citations", async (t) => {
+void test("gemini-hydrogen native_search works across Chat and Responses (JSON + SSE) for thinking levels 0/1/2, 0->1 promotion, and citations", async (t) => {
   const answer = "Hydrogen docs answer";
   const citeMeta = [
     citationMsg({ url: "https://docs.example.org/hydrogen", start: 0, end: 13, title: "Hydrogen Docs" }),
@@ -790,43 +799,49 @@ test("gemini-hydrogen native_search works across Chat and Responses (JSON + SSE)
         if (!stream) {
           const raw = await res.text();
           assert.doesNotMatch(raw, /Used 4 Hydrogen model|"attribution"/);
-          const data = JSON.parse(raw);
+          const data = parseJson<NativeSearchResponseBody>(raw);
           assert.equal(data.model, "gemini-hydrogen");
           assert.equal(data.native_search.googleToolReported, true);
           assert.equal(data.native_search.mappedAnnotationCount, 1);
-          const annotations = kind === "chat"
-            ? data.choices[0].message.annotations
-            : data.output[0].content[0].annotations;
+          const annotations = must(kind === "chat"
+            ? must(data.choices[0]).message.annotations
+            : must(must(data.output[0]).content[0]).annotations);
           assert.equal(annotations.length, 1);
-          assert.equal(annotations[0].url_citation?.url ?? annotations[0].url, "https://docs.example.org/hydrogen");
+          const firstAnnotation = must(annotations[0]);
+          assert.equal(firstAnnotation.url_citation?.url ?? firstAnnotation.url, "https://docs.example.org/hydrogen");
         } else {
           const raw = await res.text();
           assert.doesNotMatch(raw, /Used 4 Hydrogen model|"attribution"/);
           if (kind === "chat") {
-            const chunks = raw.split("\n").filter((x) => x.startsWith("data: ") && x !== "data: [DONE]").map((x) => JSON.parse(x.slice(6)));
-            const annotatedDelta = chunks.find((x) => Array.isArray(x.choices[0]?.delta?.annotations) && x.choices[0].delta.annotations.length > 0);
+            const chunks = parseDataRows<NativeSearchResponseBody>(raw);
+            const annotatedDelta = chunks.find((x) => {
+              const delta = x.choices[0]?.delta;
+              const annotations = delta?.annotations;
+              return Array.isArray(annotations) && annotations.length > 0;
+            });
             assert.ok(annotatedDelta, "Chat SSE must emit delta.annotations");
-            assert.equal(annotatedDelta.choices[0].delta.annotations[0].url_citation.url, "https://docs.example.org/hydrogen");
-            const finishChunk = chunks.find((x) => x.choices[0]?.finish_reason === "stop");
+            const deltaAnnotations = must(must(must(annotatedDelta.choices[0]).delta).annotations);
+            assert.equal(must(must(deltaAnnotations[0]).url_citation).url, "https://docs.example.org/hydrogen");
+            const finishChunk = must(chunks.find((x) => x.choices[0]?.finish_reason === "stop"));
             assert.equal(finishChunk.model, "gemini-hydrogen");
             assert.equal(finishChunk.native_search.googleToolReported, true);
           } else {
-            const eventsOut = raw.split("\n").filter((x) => x.startsWith("data: ")).map((x) => JSON.parse(x.slice(6)));
+            const eventsOut = parseDataRows<ResponsesStreamEventBody>(raw, true);
             assert.ok(eventsOut.some((ev) => ev.type === "response.output_text.annotation.added" && ev.annotation?.url === "https://docs.example.org/hydrogen"));
-            const completed = eventsOut.at(-1);
-            assert.equal(completed.response.model, "gemini-hydrogen");
-            assert.equal(completed.response.native_search.googleToolReported, true);
+            const completed = must(eventsOut.at(-1));
+            assert.equal(must(completed.response).model, "gemini-hydrogen");
+            assert.equal(must(completed.response).native_search.googleToolReported, true);
           }
         }
-        assert.equal(f.seen.at(-1)!.modeCategory, 1);
-        assert.equal(f.seen.at(-1)!.thinkingLevel, reqLevel);
-        assert.equal(f.seen.at(-1)!.allowNativeTools, true);
+        assert.equal(must(f.seen.at(-1)).modeCategory, 1);
+        assert.equal(must(f.seen.at(-1)).thinkingLevel, reqLevel);
+        assert.equal(must(f.seen.at(-1)).allowNativeTools, true);
       }
     }
   }
 });
 
-test("gemini-neon (and gemini-argon alias) native_search works across Chat and Responses (JSON + SSE) for thinking levels 0/1/2, 0->1 promotion, and citations", async (t) => {
+void test("gemini-neon (and gemini-argon alias) native_search works across Chat and Responses (JSON + SSE) for thinking levels 0/1/2, 0->1 promotion, and citations", async (t) => {
   const answer = "Neon docs answer";
   const citeMeta = [
     citationMsg({ url: "https://docs.example.org/neon", start: 0, end: 9, title: "Neon Docs" }),
@@ -858,33 +873,39 @@ test("gemini-neon (and gemini-argon alias) native_search works across Chat and R
         const raw = await res.text();
         assert.doesNotMatch(raw, /Used 4 Neon(?: High)? model|"attribution"/);
         if (!stream) {
-          const data = JSON.parse(raw);
+          const data = parseJson<NativeSearchResponseBody>(raw);
           assert.equal(data.model, "gemini-neon");
           assert.equal(data.native_search.googleToolReported, true);
           assert.equal(data.native_search.mappedAnnotationCount, 1);
-          const annotations = kind === "chat"
-            ? data.choices[0].message.annotations
-            : data.output[0].content[0].annotations;
+          const annotations = must(kind === "chat"
+            ? must(data.choices[0]).message.annotations
+            : must(must(data.output[0]).content[0]).annotations);
           assert.equal(annotations.length, 1);
-          assert.equal(annotations[0].url_citation?.url ?? annotations[0].url, "https://docs.example.org/neon");
+          const firstAnnotation = must(annotations[0]);
+          assert.equal(firstAnnotation.url_citation?.url ?? firstAnnotation.url, "https://docs.example.org/neon");
         } else if (kind === "chat") {
-          const chunks = raw.split("\n").filter((x) => x.startsWith("data: ") && x !== "data: [DONE]").map((x) => JSON.parse(x.slice(6)));
-          const annotatedDelta = chunks.find((x) => Array.isArray(x.choices[0]?.delta?.annotations) && x.choices[0].delta.annotations.length > 0);
+          const chunks = parseDataRows<NativeSearchResponseBody>(raw);
+          const annotatedDelta = chunks.find((x) => {
+            const delta = x.choices[0]?.delta;
+            const annotations = delta?.annotations;
+            return Array.isArray(annotations) && annotations.length > 0;
+          });
           assert.ok(annotatedDelta, "Chat SSE must emit delta.annotations");
-          assert.equal(annotatedDelta.choices[0].delta.annotations[0].url_citation.url, "https://docs.example.org/neon");
-          const finishChunk = chunks.find((x) => x.choices[0]?.finish_reason === "stop");
+          const deltaAnnotations = must(must(must(annotatedDelta.choices[0]).delta).annotations);
+          assert.equal(must(must(deltaAnnotations[0]).url_citation).url, "https://docs.example.org/neon");
+          const finishChunk = must(chunks.find((x) => x.choices[0]?.finish_reason === "stop"));
           assert.equal(finishChunk.model, "gemini-neon");
           assert.equal(finishChunk.native_search.googleToolReported, true);
         } else {
-          const eventsOut = raw.split("\n").filter((x) => x.startsWith("data: ")).map((x) => JSON.parse(x.slice(6)));
+          const eventsOut = parseDataRows<ResponsesStreamEventBody>(raw, true);
           assert.ok(eventsOut.some((ev) => ev.type === "response.output_text.annotation.added" && ev.annotation?.url === "https://docs.example.org/neon"));
-          const completed = eventsOut.at(-1);
-          assert.equal(completed.response.model, "gemini-neon");
-          assert.equal(completed.response.native_search.googleToolReported, true);
+          const completed = must(eventsOut.at(-1));
+          assert.equal(must(completed.response).model, "gemini-neon");
+          assert.equal(must(completed.response).native_search.googleToolReported, true);
         }
-        assert.equal(f.seen.at(-1)!.modeCategory, 3);
-        assert.equal(f.seen.at(-1)!.thinkingLevel, reqLevel);
-        assert.equal(f.seen.at(-1)!.allowNativeTools, true);
+        assert.equal(must(f.seen.at(-1)).modeCategory, 3);
+        assert.equal(must(f.seen.at(-1)).thinkingLevel, reqLevel);
+        assert.equal(must(f.seen.at(-1)).allowNativeTools, true);
       }
     }
   }
@@ -901,14 +922,14 @@ test("gemini-neon (and gemini-argon alias) native_search works across Chat and R
       thinking_level: reqLevel,
       messages: [{ role: "user", content: "Check level mismatch" }],
     });
-    assert.equal(res.status, 502, `neon ${reqLevel}->${resolvedLevel}`);
+    assert.equal(res.status, 502, `neon ${textValue(reqLevel)}->${textValue(resolvedLevel)}`);
     const raw = await res.text();
-    assert.equal(JSON.parse(raw).error.code, "NATIVE_THINKING_MISMATCH");
+    assert.equal(parseJson<ApiErrorBody>(raw).error.code, "NATIVE_THINKING_MISMATCH");
     assert.doesNotMatch(raw, /Leaked neon mismatch/);
   }
 });
 
-test("gemini-hydrogen native_search fails closed on wrong mode, wrong attribution, or missing attribution across JSON and SSE", async (t) => {
+void test("gemini-hydrogen native_search fails closed on wrong mode, wrong attribution, or missing attribution across JSON and SSE", async (t) => {
   const cases = [
     { label: "wrong mode 3", frameOpts: { mode: 3, thinking: 2, attribution: "Used 4 Neon High model" } },
     { label: "mode 1 with Neon attribution", frameOpts: { mode: 1, thinking: 2, attribution: "Used 4 Neon High model" } },
@@ -932,16 +953,16 @@ test("gemini-hydrogen native_search fails closed on wrong mode, wrong attributio
           ? { model: "gemini-hydrogen", native_search: true, stream, messages: [{ role: "user", content: "Check attribution" }] }
           : { model: "gemini-hydrogen", native_search: true, stream, input: "Check attribution" };
         const res = await f.request(kind, payload);
-        assert.equal(res.status, 502, `${label} (${kind}, stream=${stream})`);
+        assert.equal(res.status, 502, `${label} (${kind}, stream=${textValue(stream)})`);
         const raw = await res.text();
-        assert.equal(JSON.parse(raw).error.code, "MODEL_DOWNGRADE_REJECTED", label);
+        assert.equal(parseJson<ApiErrorBody>(raw).error.code, "MODEL_DOWNGRADE_REJECTED", label);
         assert.doesNotMatch(raw, /Leaked hydrogen text|docs\.example\.org\/leaked/);
       }
     }
   }
 });
 
-test("native_search propagates internal attribution and passive quota without exposing attribution publicly, preserves 429/422 statuses, rotates on quota failover, and requires observed completion", async (t) => {
+void test("native_search propagates internal attribution and passive quota without exposing attribution publicly, preserves 429/422 statuses, rotates on quota failover, and requires observed completion", async (t) => {
   const floatField = (n: number, val: number) => { const b = Buffer.alloc(4); b.writeFloatLE(val); return Buffer.concat([Buffer.from([n * 8 + 5]), b]); };
   const passiveQuotaField = m(20, m(1, Buffer.concat([v(2, 1), v(4, 50), m(5, v(1, 1700000000)), floatField(7, 2), floatField(8, 8)])));
 
@@ -962,10 +983,10 @@ test("native_search propagates internal attribution and passive quota without ex
     const raw = await res.text();
     assert.doesNotMatch(raw, /Used 4 (Neon High|Hydrogen) model|"attribution"/);
     const saved = f.store.data.accounts[0] as { providerStates?: Record<string, { state?: string; mode?: number; attributionVerified?: boolean; [key: string]: unknown }>; quota?: { budgets?: Array<{ available?: number; [key: string]: unknown }>; [key: string]: unknown }; [key: string]: unknown };
-    assert.equal(saved!.providerStates?.[model]?.state, "verified");
-    assert.equal(saved!.providerStates?.[model]?.mode, mode);
-    assert.equal(saved!.providerStates?.[model]?.attributionVerified, true);
-    assert.equal(saved!.quota?.budgets?.[0]?.available, 2);
+    assert.equal(must(saved).providerStates?.[model]?.state, "verified");
+    assert.equal(must(saved).providerStates?.[model]?.mode, mode);
+    assert.equal(must(saved).providerStates?.[model]?.attributionVerified, true);
+    assert.equal(must(saved).quota?.budgets?.[0]?.available, 2);
   }
 
   // Quota downgrade reason 8 -> 429 NATIVE_QUOTA_INSUFFICIENT (relies on errorStatus propagation)
@@ -1028,15 +1049,15 @@ test("native_search propagates internal attribution and passive quota without ex
   });
   assert.equal(rDraftRefusal.status, 422);
   const draftRaw = await rDraftRefusal.text();
-  assert.equal(JSON.parse(draftRaw).error.code, "NATIVE_RESPONSE_REFUSED");
+  assert.equal(parseJson<ApiErrorBody>(draftRaw).error.code, "NATIVE_RESPONSE_REFUSED");
   assert.doesNotMatch(draftRaw, /Draft answer/);
-  assert.equal((fDraftRefusal.store.data.accounts[0]! as { providerStates?: Record<string, unknown>; [key: string]: unknown }).providerStates?.["gemini-hydrogen"], undefined);
+  assert.equal((must(fDraftRefusal.store.data.accounts[0]) as { providerStates?: Record<string, unknown>; [key: string]: unknown }).providerStates?.["gemini-hydrogen"], undefined);
 
   // Two-account pool with allowQuotaFailover: 429 NATIVE_QUOTA_INSUFFICIENT rotates, 422 NATIVE_RESPONSE_REFUSED stops
   for (const [firstFrame, expectStatus, expectAttempts] of [
     [frame({ mode: 1, thinking: 2, clientExtra: [v(31, 8)] }), 200, 2],
     [frame({ mode: 1, thinking: 2, clientExtra: [m(13, Buffer.from("refused"))] }), 422, 1],
-  ]) {
+  ] as Array<[FixtureTurnEvent, number, number]>) {
     const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir()), "native-api-pool-"));
     const store = (new StateStore({ directory: dir, adminPassword: "synthetic-pool-password" }) as TestStateStore);
     store.data.profile = asParam<NonNullable<TestStateStore["data"]["profile"]>>({ clientId: "synthetic-client", clientSecret: "synthetic-secret", scopes: [] });
@@ -1050,14 +1071,14 @@ test("native_search propagates internal attribution and passive quota without ex
       store,
       allowFailover: false,
       allowQuotaFailover: true,
-      accounts: new Accounts(store, ({ refresh: async () => ({ accessToken: "synthetic-token", expiresInSeconds: 3600 }) } as ConstructorParameters<typeof Accounts>[1])),
+      accounts: new Accounts(store, ({ refresh: () => runAsync(() => ({ accessToken: "synthetic-token", expiresInSeconds: 3600 })) })),
       openTurn: () => {
         const turnEvents = attempts++ === 0
           ? [firstFrame, end]
           : [frame({ text: "Failover hydrogen answer", mode: 1, thinking: 2 }), end];
-        return { cancel() {}, events: (async function* () { yield* turnEvents; })() };
+        return { cancel() {}, events: (function() { return asyncFromSync((function* () { yield* turnEvents; })()); })() };
       },
-    } as Parameters<typeof createGateway>[0]));
+    }));
     const base = await app.listen({ host: "127.0.0.1", port: 0 });
     const key = store.createKey("synthetic");
     t.after(async () => { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -1072,7 +1093,7 @@ test("native_search propagates internal attribution and passive quota without ex
   }
 });
 
-test("native_search supports static user images across Chat/Responses JSON/SSE with real wire encoding, blobCache reuse, remote opt-in, 16 KiB post-download cap, stale-blob retry, and fail-closed evidence", async (t) => {
+void test("native_search supports static user images across Chat/Responses JSON/SSE with real wire encoding, blobCache reuse, remote opt-in, 16 KiB post-download cap, stale-blob retry, and fail-closed evidence", async (t) => {
   const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082", "hex");
   const JPEG = Buffer.from("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z", "base64");
   const WEBP = Buffer.from("UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoBAAEAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=", "base64");
@@ -1090,40 +1111,40 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
   let downloadCalls = 0;
   let openCalls = 0;
   const seenOpen: SeenTurnOptions[] = [];
-  let nextOpenHandler: ((options: SeenTurnOptions) => ReturnType<FixtureOpenTurn>) | null = null;
+  let nextOpenHandler: ((options: SeenTurnOptions) => NativeTurnHandle) | null = null;
   let nextDownloadImage = { data: PNG, mimeType: "image/png", width: 1, height: 1 };
 
   const app = createGateway(({
     store,
     allowFailover: false,
-    accounts: new Accounts(store, ({ refresh: async () => ({ accessToken: "synthetic-access", expiresInSeconds: 3600 }) } as ConstructorParameters<typeof Accounts>[1])),
-    downloadImages: async (imgs: UntypedRecord[]) => {
+    accounts: new Accounts(store, ({ refresh: () => runAsync(() => ({ accessToken: "synthetic-access", expiresInSeconds: 3600 })) })),
+    downloadImages: (imgs: UntypedRecord[]) => runAsync(() => {
       downloadCalls++;
       return imgs.map((img: UntypedRecord) => (img.url ? { ...nextDownloadImage } : img));
-    },
-    uploadImages: async (_token: string, imgs: UntypedRecord[]) =>
-      imgs.map((img: UntypedRecord) => ({ blobId: `search_blob_${++uploadCalls}`, mimeType: img.mimeType })),
+    }),
+    uploadImages: (_token, imgs) =>
+      runAsync(() => imgs.map((img) => ({ blobId: `search_blob_${textValue(++uploadCalls)}`, mimeType: img.mimeType }))),
     openTurn: (_token: string, options: SeenTurnOptions) => {
       openCalls++;
       seenOpen.push(options);
       // Verify real wire codec accepts these exact options and encodes blobs + allowNativeTools together.
       const wire = buildConsumerToolInitial({
-        userText: options!.messages![0]!.content as string,
-        images: asParam<NonNullable<Parameters<typeof buildConsumerToolInitial>[0]>["images"]>(options!.images),
-        modeCategory: options!.modeCategory,
-        thinkingLevel: options!.thinkingLevel,
-        temporaryChat: options!.temporaryChat,
-        allowNativeTools: options!.allowNativeTools,
-        nativeToolMode: options!.nativeToolMode as string | null | undefined,
+        userText: must(must(must(options).messages)[0]).content as string,
+        images: asParam<NonNullable<Parameters<typeof buildConsumerToolInitial>[0]>["images"]>(must(options).images),
+        modeCategory: must(options).modeCategory,
+        thinkingLevel: must(options).thinkingLevel,
+        temporaryChat: must(options).temporaryChat,
+        allowNativeTools: must(options).allowNativeTools,
+        nativeToolMode: must(options).nativeToolMode as string | null | undefined,
       });
-      const template = fieldOf(fieldOf(fieldOf(wire, 1000)!, 1001)!, 1)!;
+      const template = must(fieldOf(must(fieldOf(must(fieldOf(wire, 1000)), 1001)), 1));
       assert.deepEqual(fieldOf(template, 15), Buffer.from([0]), "native tools must encode disableNativeTools=0 on wire");
-      const encodedAtts = parse(fieldOf(template, 1)!).filter((x) => x.number === 3);
-      assert.equal(encodedAtts.length, options!.images!.length);
+      const encodedAtts = parse(must(fieldOf(template, 1))).filter((x) => x.number === 3);
+      assert.equal(encodedAtts.length, must(must(options).images).length);
       encodedAtts.forEach((att, idx) => {
-        const blob = fieldOf(att.payload, 1)!;
-        assert.equal(fieldOf(blob, 1)!.toString(), (options!.images![idx]! as { blobId?: unknown }).blobId);
-        assert.equal(fieldOf(blob, 3)!.toString(), (options!.images![idx]! as { mimeType?: unknown }).mimeType);
+        const blob = must(fieldOf(att.payload, 1));
+        assert.equal(must(fieldOf(blob, 1)).toString(), (must(must(must(options).images)[idx]) as { blobId?: unknown }).blobId);
+        assert.equal(must(fieldOf(blob, 3)).toString(), (must(must(must(options).images)[idx]) as { mimeType?: unknown }).mimeType);
       });
       if (nextOpenHandler) return nextOpenHandler(options);
       const citeMeta = [
@@ -1132,19 +1153,19 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
       ];
       return {
         cancel() {},
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield frame({
             text: "Found match from image search.",
-            mode: options!.modeCategory,
-            thinking: options!.thinkingLevel,
-            attribution: options!.modeCategory === 3 ? "Used 4 Neon model" : "Used 4 Hydrogen model",
+            mode: must(options).modeCategory,
+            thinking: must(options).thinkingLevel,
+            attribution: must(options).modeCategory === 3 ? "Used 4 Neon model" : "Used 4 Hydrogen model",
             modelExtra: citeMeta,
           });
           yield end;
-        })(),
+        })()); })(),
       };
     },
-  } as Parameters<typeof createGateway>[0]));
+  }));
   const base = await app.listen({ host: "127.0.0.1", port: 0 });
   const key = store.createKey("synthetic");
   t.after(async () => { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -1170,20 +1191,20 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
     }],
   });
   assert.equal(r1.status, 200);
-  const d1 = await r1.json();
+  const d1: unknown = await r1.json();
   assert.equal((d1 as ChatCompletionBody).native_search.googleToolReported, true);
   assert.equal((d1 as ChatCompletionBody).native_search.mappedAnnotationCount, 1);
-  assert.equal((d1 as ChatCompletionBody).choices[0]!.message.annotations![0]!.url_citation!.url, "https://docs.example.org/img-search");
-  assert.ok((d1 as ChatCompletionBody).usage.prompt_tokens! >= 2 * 258, "prompt_tokens must include 258 per image");
+  assert.equal(must(must(must(must((d1 as ChatCompletionBody).choices[0]).message.annotations)[0]).url_citation).url, "https://docs.example.org/img-search");
+  assert.ok(must((d1 as ChatCompletionBody).usage.prompt_tokens) >= 2 * 258, "prompt_tokens must include 258 per image");
   assert.equal(uploadCalls, 2);
-  assert.equal(seenOpen.at(-1)!.allowNativeTools, true);
-  assert.equal(seenOpen.at(-1)!.nativeToolMode, "google");
-  assert.equal(seenOpen.at(-1)!.temporaryChat, true);
-  assert.deepEqual(seenOpen.at(-1)!.images, [
+  assert.equal(must(seenOpen.at(-1)).allowNativeTools, true);
+  assert.equal(must(seenOpen.at(-1)).nativeToolMode, "google");
+  assert.equal(must(seenOpen.at(-1)).temporaryChat, true);
+  assert.deepEqual(must(seenOpen.at(-1)).images, [
     { blobId: "search_blob_1", mimeType: "image/png" },
     { blobId: "search_blob_2", mimeType: "image/jpeg" },
   ]);
-  assert.match(seenOpen.at(-1)!.messages![0]!.content as string, /Google Search[\s\S]*image-1\.png[\s\S]*image-2\.jpg/);
+  assert.match(must(must(must(seenOpen.at(-1)).messages)[0]).content as string, /Google Search[\s\S]*image-1\.png[\s\S]*image-2\.jpg/);
 
   // 2. Responses SSE with same PNG reuses provider's per-account blobCache (0 new uploads!).
   const r2 = await callApi("responses", {
@@ -1203,26 +1224,26 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
   const raw2 = await r2.text();
   assert.match(raw2, /response\.output_text\.annotation\.added/);
   assert.equal(uploadCalls, 2, "must reuse cached blob on same account instead of re-uploading");
-  assert.deepEqual(seenOpen.at(-1)!.images, [{ blobId: "search_blob_1", mimeType: "image/png" }]);
+  assert.deepEqual(must(seenOpen.at(-1)).images, [{ blobId: "search_blob_1", mimeType: "image/png" }]);
 
   // 3. Stale cached blob retries ONCE with fresh upload and resets diagnosticTransport counters cleanly.
   let staleAttempts = 0;
-  nextOpenHandler = (options) => {
+  nextOpenHandler = () => {
     staleAttempts++;
     if (staleAttempts === 1) {
       return {
         cancel() {},
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield { type: "end", httpStatus: 400, grpcStatus: 3 };
-        })(),
+        })()); })(),
       };
     }
     return {
       cancel() {},
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield frame({ text: "Recovered after stale blob.", mode: 3, thinking: 1, attribution: "Used 4 Neon model" });
         yield end;
-      })(),
+      })()); })(),
     };
   };
   const rStale = await callApi("chat", {
@@ -1233,11 +1254,11 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
   });
   nextOpenHandler = null;
   assert.equal(rStale.status, 200);
-  const dStale = await rStale.json();
+  const dStale: unknown = await rStale.json();
   assert.equal(staleAttempts, 2);
   assert.equal(uploadCalls, 3, "evicted stale blob must be re-uploaded once");
   assert.equal((dStale as ChatCompletionBody).native_search.googleFinalInvocationCount, 1, "diagnostic counters must reset cleanly between retries");
-  assert.deepEqual(seenOpen.at(-1)!.images, [{ blobId: "search_blob_3", mimeType: "image/png" }]);
+  assert.deepEqual(must(seenOpen.at(-1)).images, [{ blobId: "search_blob_3", mimeType: "image/png" }]);
 
   // 4. Missing Google evidence with image fails closed (502) in JSON & SSE without triggering stale-blob retry or leaking output.
   for (const stream of [false, true]) {
@@ -1245,10 +1266,10 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
     const opensBefore = openCalls;
     nextOpenHandler = () => ({
       cancel() {},
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield frame({ text: "Unverified search leak", tool: null, mode: 3, thinking: 1, attribution: "Used 4 Neon model" });
         yield end;
-      })(),
+      })()); })(),
     });
     const rNoGoogle = await callApi("chat", {
       model: "gemini-neon",
@@ -1260,7 +1281,7 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
     nextOpenHandler = null;
     assert.equal(rNoGoogle.status, 502);
     const errRaw = await rNoGoogle.text();
-    assert.equal(JSON.parse(errRaw).error.code, "NATIVE_SEARCH_NOT_OBSERVED");
+    assert.equal(parseJson<ApiErrorBody>(errRaw).error.code, "NATIVE_SEARCH_NOT_OBSERVED");
     assert.doesNotMatch(errRaw, /Unverified search leak/);
     assert.equal(uploadCalls, uploadsBefore, "missing Google evidence is NOT a stale blob");
     assert.equal(openCalls, opensBefore + 1);
@@ -1273,7 +1294,7 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
     const opensBefore = openCalls;
     nextOpenHandler = () => ({
       cancel() {},
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         // Frame 1 has foreign tool ("gmail") + malformed citation field (wire type 0 instead of 2 on field 6 -> INVALID_NATIVE_RESPONSE).
         yield frame({
           text: "Foreign tool frame leak",
@@ -1284,7 +1305,7 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
           modelExtra: [v(6, 1)],
         });
         yield end;
-      })(),
+      })()); })(),
     });
     const rForeignFrame = await callApi("chat", {
       model: "gemini-neon",
@@ -1296,7 +1317,7 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
     nextOpenHandler = null;
     assert.equal(rForeignFrame.status, 502);
     const foreignRaw = await rForeignFrame.text();
-    assert.equal(JSON.parse(foreignRaw).error.code, "UNSUPPORTED_NATIVE_TOOL_REPORT");
+    assert.equal(parseJson<ApiErrorBody>(foreignRaw).error.code, "UNSUPPORTED_NATIVE_TOOL_REPORT");
     assert.doesNotMatch(foreignRaw, /Foreign tool frame leak/);
     assert.equal(uploadCalls, uploadsBefore, "diagnostic frame rejection must NOT trigger blob re-upload");
     assert.equal(openCalls, opensBefore + 1, "diagnostic frame rejection must NOT retry a second turn");
@@ -1328,9 +1349,9 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
   });
   assert.equal(rRemoteOn.status, 200);
   assert.equal(downloadCalls, dlBefore + 1);
-  assert.match(seenOpen.at(-1)!.messages![0]!.content as string, /Google Search[\s\S]*image-1\.webp/);
-  assert.equal((seenOpen.at(-1)!.messages![0]!.content as string).includes("https://example.org/pic"), false, "never leak source URL into query");
-  assert.equal((seenOpen.at(-1)!.images![0]! as { mimeType?: unknown }).mimeType, "image/webp");
+  assert.match(must(must(must(seenOpen.at(-1)).messages)[0]).content as string, /Google Search[\s\S]*image-1\.webp/);
+  assert.equal((must(must(must(seenOpen.at(-1)).messages)[0]).content as string).includes("https://example.org/pic"), false, "never leak source URL into query");
+  assert.equal((must(must(must(seenOpen.at(-1)).images)[0]) as { mimeType?: unknown }).mimeType, "image/webp");
 
   // Multi-byte UTF-8 prompt right above 16 KiB with image rejects 413 before transport.
   const oversizeUtf8 = "中".repeat(5462); // 16,386 UTF-8 bytes > 16 KiB
@@ -1346,7 +1367,7 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
   assert.equal(openCalls, opBeforeOver);
 });
 
-test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] stripping, url_citation remapping, and incremental NativeDirectProvider monotonicity", async (t) => {
+void test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] stripping, url_citation remapping, and incremental NativeDirectProvider monotonicity", async (t) => {
   const thoughtSummaryStatus = (text: string) => {
     const buf = Buffer.from(text, "utf8");
     return m(8, Buffer.concat([m(1, buf), m(6, m(1, buf))]));
@@ -1405,12 +1426,12 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   const app = createGateway(({
     store,
     allowFailover: false,
-    accounts: new Accounts(store, ({ refresh: async () => ({ accessToken: "synthetic-access", expiresInSeconds: 3600 }) } as ConstructorParameters<typeof Accounts>[1])),
+    accounts: new Accounts(store, ({ refresh: () => runAsync(() => ({ accessToken: "synthetic-access", expiresInSeconds: 3600 })) })),
     openTurn: () => {
       if (scenario === "neon_thought_only") {
         return {
           cancel() {},
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield {
               type: "frame",
               bytes: buildCustomFrame({
@@ -1419,13 +1440,13 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
               }),
             };
             yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-          })(),
+          })()); })(),
         };
       }
       if (scenario === "neon_thought_plus_google") {
         return {
           cancel() {},
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield {
               type: "frame",
               bytes: buildCustomFrame({
@@ -1434,13 +1455,13 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
               }),
             };
             yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-          })(),
+          })()); })(),
         };
       }
       if (scenario === "neon_unclassified_field8") {
         return {
           cancel() {},
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield {
               type: "frame",
               bytes: buildCustomFrame({
@@ -1449,13 +1470,13 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
               }),
             };
             yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-          })(),
+          })()); })(),
         };
       }
       // scenario === "hydrogen_span_markers"
       return {
         cancel() {},
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield {
             type: "frame",
             bytes: buildCustomFrame({
@@ -1471,10 +1492,10 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
             }),
           };
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        })(),
+        })()); })(),
       };
     },
-  } as Parameters<typeof createGateway>[0]));
+  }));
   const base = await app.listen({ host: "127.0.0.1", port: 0 });
   const key = store.createKey("synthetic");
   t.after(async () => { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -1497,7 +1518,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
     });
     assert.equal(res.status, 502);
     const bodyText = await res.text();
-    assert.equal(JSON.parse(bodyText).error.code, "NATIVE_SEARCH_NOT_OBSERVED");
+    assert.equal(parseJson<ApiErrorBody>(bodyText).error.code, "NATIVE_SEARCH_NOT_OBSERVED");
     assert.doesNotMatch(bodyText, /Secret unsearched answer/);
   }
 
@@ -1510,7 +1531,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
     messages: [{ role: "user", content: "Search something" }],
   });
   assert.equal(okRes.status, 200);
-  assert.equal(((await okRes.json()) as ChatCompletionBody).choices[0]!.message.content, "Verified searched answer");
+  assert.equal(must(((await okRes.json()) as ChatCompletionBody).choices[0]).message.content, "Verified searched answer");
 
   // #30c: unclassified field-8 stays 502 UNSUPPORTED_NATIVE_TOOL_REPORT
   scenario = "neon_unclassified_field8";
@@ -1535,9 +1556,9 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
     messages: [{ role: "user", content: "Summarize release notes" }],
   });
   assert.equal(chatJsonRes.status, 200);
-  const chatJson = await chatJsonRes.json();
-  assert.equal((chatJson as ChatCompletionBody).choices[0]!.message.content, expectedCleanText);
-  assert.deepEqual((chatJson as ChatCompletionBody).choices[0]!.message.annotations, [{
+  const chatJson: unknown = await chatJsonRes.json();
+  assert.equal(must((chatJson as ChatCompletionBody).choices[0]).message.content, expectedCleanText);
+  assert.deepEqual(must((chatJson as ChatCompletionBody).choices[0]).message.annotations, [{
     type: "url_citation",
     url_citation: {
       url: "https://example.org/release",
@@ -1546,7 +1567,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
       end_index: expectedCiteEnd,
     },
   }]);
-  assert.equal(((chatJson as ChatCompletionBody).choices[0]!.message.content as string).slice(expectedCiteStart, expectedCiteEnd), "updated API.");
+  assert.equal((must((chatJson as ChatCompletionBody).choices[0]).message.content as string).slice(expectedCiteStart, expectedCiteEnd), "updated API.");
 
   const respJsonRes = await callApi("responses", {
     model: "gemini-hydrogen",
@@ -1555,10 +1576,10 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
     input: "Summarize release notes",
   });
   assert.equal(respJsonRes.status, 200);
-  const respJson = await respJsonRes.json();
-  const respPart = (respJson as ResponsesBody).output[0]!.content[0];
-  assert.equal(respPart!.text, expectedCleanText);
-  assert.deepEqual(respPart!.annotations, [{
+  const respJson: unknown = await respJsonRes.json();
+  const respPart = must((respJson as ResponsesBody).output[0]).content[0];
+  assert.equal(must(respPart).text, expectedCleanText);
+  assert.deepEqual(must(respPart).annotations, [{
     type: "url_citation",
     url: "https://example.org/release",
     title: "Release Notes",
@@ -1578,7 +1599,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   assert.doesNotMatch(chatSseText, /\[span_0\]/);
   assert.doesNotMatch(chatSseText, /\[span_1\]/);
   assert.match(chatSseText, /`\[span_9\]\(start_span\)`/);
-  assert.match(chatSseText, new RegExp(`"start_index":${expectedCiteStart},"end_index":${expectedCiteEnd}`));
+  assert.match(chatSseText, new RegExp(`"start_index":${textValue(expectedCiteStart)},"end_index":${textValue(expectedCiteEnd)}`));
 
   const respSseRes = await callApi("responses", {
     model: "gemini-hydrogen",
@@ -1592,7 +1613,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   assert.doesNotMatch(respSseText, /\[span_0\]/);
   assert.doesNotMatch(respSseText, /\[span_1\]/);
   assert.match(respSseText, /response\.output_text\.annotation\.added/);
-  assert.match(respSseText, new RegExp(`"start_index":${expectedCiteStart},"end_index":${expectedCiteEnd}`));
+  assert.match(respSseText, new RegExp(`"start_index":${textValue(expectedCiteStart)},"end_index":${textValue(expectedCiteEnd)}`));
 
   // 2b. BOM-prefixed raw answer preserves exact byte offsets when mapping citations
   const bomRaw = "\ufeff[span_0](start_span)abcdef";
@@ -1610,11 +1631,11 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   // 3. Structured Outputs (response_format: json_object) preserves literal [span_N] inside bare JSON strings
   const jsonText = '{"markdown":"[span_0](start_span)Release notes[span_0](end_span)"}';
   const structProvider = new NativeDirectProvider(
-    { getValidAccessToken: async () => "tok" },
+    { getValidAccessToken: () => runAsync(() => "tok") },
     {
       openTurn: () => ({
         cancel() {},
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield {
             type: "frame",
             bytes: buildCustomFrame({
@@ -1626,7 +1647,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
             }),
           };
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        })(),
+        })()); })(),
       }),
     },
   );
@@ -1651,16 +1672,16 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
     "[span_0](start_span)Hello world[span_0](end_span) and `[span_1](start_span)` done.",
   ];
   const provider = new NativeDirectProvider(
-    { getValidAccessToken: async () => "tok" },
+    { getValidAccessToken: () => runAsync(() => "tok") },
     {
       openTurn: () => ({
         cancel() {},
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           for (let i = 0; i < cumulativeSnapshots.length; i++) {
             yield {
               type: "frame",
               bytes: buildCustomFrame({
-                text: cumulativeSnapshots[i]!,
+                text: must(cumulativeSnapshots[i]),
                 mode: 1,
                 thinking: 1,
                 attribution: "Used 4 Hydrogen model",
@@ -1669,7 +1690,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
             };
           }
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        })(),
+        })()); })(),
       }),
     },
   );
@@ -1677,7 +1698,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   const incResult = await provider.runTurn(
     "acc-inc",
     { model: "gemini-hydrogen", thinking_level: 1, messages: [{ role: "user", content: "hi" }] },
-    (delta: UntypedRecord) => { if (typeof delta?.content === "string" && delta.content) deltas.push(delta.content); },
+    (delta: UntypedRecord) => { if (typeof delta.content === "string" && delta.content) deltas.push(delta.content); },
     { incrementalOutput: true },
   );
   assert.equal(incResult.content, "Hello world and `[span_1](start_span)` done.");

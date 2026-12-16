@@ -3,20 +3,21 @@ import assert from 'node:assert/strict';
 import { createToolCallSplitter, compileToolPolicy, validateToolCompletion } from '../src/tool-protocol.ts';
 import { safeNativeEvidence } from '../src/gateway/native-evidence.ts';
 import { fixture, tools, responseTools } from './gateway-fixture.ts';
-import type { UntypedRecord, ApiErrorBody, ChatCompletionBody, ResponsesBody, UnknownFunction } from "./gateway-fixture-types.ts";
+import type { UntypedRecord, ApiErrorBody, ChatCompletionBody, ResponsesBody, ResponsesStreamEventBody, ChatStreamEventBody } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseSseJson, responseJson } from './strict-helpers.ts';
 const policy = compileToolPolicy(tools);
 const object = JSON.stringify({ name: 'fixture_lookup', arguments: { key: 'sample' } });
 const fence = '```tool_call\n' + object + '\n```';
 interface SplitEvent { type: string; text?: string; call: { function: { name: string; arguments: string } }; [key: string]: unknown }
 function split(source: string, fragmented = false, selectedPolicy = policy): SplitEvent[] {
   const parser = createToolCallSplitter({ policy: selectedPolicy }), events: SplitEvent[] = [];
-  for (const part of fragmented ? [...source] : [source]) events.push(...(parser.push(part) as SplitEvent[]));
+  for (const part of fragmented ? Array.from(source) : [source]) events.push(...(parser.push(part) as SplitEvent[]));
   events.push(...(parser.flush() as SplitEvent[])); return events;
 }
 const content = (events: SplitEvent[]) => events.filter((e) => e.type === 'content').map((e) => e.text).join('');
 const calls = (events: SplitEvent[]) => events.filter((e) => e.type === 'call');
 
-test('inline, escaped, quoted and indented tool fence mentions are literal text', () => {
+void test('inline, escaped, quoted and indented tool fence mentions are literal text', () => {
   for (const source of ['Review the ` ```tool_call` marker, not a tool request.', 'A literal ```tool_call mention.', '````tool_call```', '\\```tool_call\n' + object + '\n```', '    ' + fence.replaceAll('\n', '\n    '), '> ' + fence.replaceAll('\n', '\n> ')]) {
     for (const fragmented of [false, true]) {
       const events = split(source, fragmented); assert.equal(calls(events).length, 0); assert.equal(content(events), source);
@@ -24,74 +25,84 @@ test('inline, escaped, quoted and indented tool fence mentions are literal text'
   }
 });
 
-test('ordinary backtick and tilde fences keep nested tool examples non-executable', () => {
+void test('ordinary backtick and tilde fences keep nested tool examples non-executable', () => {
   for (const source of ['````markdown\n' + fence + '\n````', '~~~text\n' + fence + '\n~~~', '```json\n{"example":"```tool_call"}\n```']) {
     for (const fragmented of [false, true]) { const events = split(source, fragmented); assert.equal(calls(events).length, 0); assert.equal(content(events), source); }
   }
 });
 
-test('standalone tool blocks accept harmless Markdown whitespace and matching longer fences', () => {
+void test('standalone tool blocks accept harmless Markdown whitespace and matching longer fences', () => {
   for (const source of ['```tool_call \t\n' + object + '\n``` \t', '  ``` tool_call \r\n' + object + '\r\n  ```\t\r\n', '````tool_call\n' + object + '\n````']) {
     for (const fragmented of [false, true]) {
       const events = split(source, fragmented); assert.equal(calls(events).length, 1);
-      assert.equal(calls(events)[0]!.call.function.name, 'fixture_lookup'); assert.equal(calls(events)[0]!.call.function.arguments, '{"key":"sample"}');
+      assert.equal(must(calls(events)[0]).call.function.name, 'fixture_lookup'); assert.equal(must(calls(events)[0]).call.function.arguments, '{"key":"sample"}');
     }
   }
 });
 
-test('a real top-level request after a literal sample remains callable', () => {
+void test('a real top-level request after a literal sample remains callable', () => {
   const sample = '````text\n' + fence + '\n````\n';
   const events = split(sample + fence, true); assert.equal(calls(events).length, 1); assert.equal(content(events), sample);
 });
 
-test('genuinely malformed fence layouts have bounded explicit failure stages', () => {
+void test('genuinely malformed fence layouts have bounded explicit failure stages', () => {
   for (const [source, reason] of [['```tool_call unexpected\n{}\n```', 'opening_fence'], ['````tool_call\n' + object + '\n```suffix', 'closing_fence']] as [string, string][]) {
     assert.throws(() => split(source, true), e => (e as UntypedRecord).code === 'MALFORMED_TOOL_CALL' && (e as UntypedRecord).toolProtocolReason === reason);
   }
   assert.throws(() => split('````tool_call\n' + object + '\n```'), { code: 'TRUNCATED_TOOL_CALL' });
-  assert.equal(safeNativeEvidence({ toolProtocolReason: 'PRIVATE_BODY' })!.toolProtocolReason, undefined);
+  assert.equal(must(safeNativeEvidence({ toolProtocolReason: 'PRIVATE_BODY' })).toolProtocolReason, undefined);
 });
 
-test('Markdown handling never repairs JSON or bypasses declaration, permission, schema or choice checks', () => {
+void test('Markdown handling never repairs JSON or bypasses declaration, permission, schema or choice checks', () => {
   for (const [source, code] of [[fence.replace(object, 'not json'), 'INVALID_TOOL_JSON'], [fence.replace('fixture_lookup', 'undeclared'), 'UNDECLARED_TOOL'], [fence.replace('"sample"', '4'), 'TOOL_ARGUMENT_SCHEMA_MISMATCH'], [fence.replace(object, '{"name":"fixture_lookup","arguments":{},"arguments":{}}'), 'INVALID_TOOL_JSON']] as [string, string][]) assert.throws(() => split(source), { code });
   assert.throws(() => split(fence, false, compileToolPolicy(tools, 'none')), { code: 'TOOL_CALL_NOT_ALLOWED' });
   const literal = split('Mention ` ```tool_call` only.');
-  assert.throws(() => validateToolCompletion(calls(literal), compileToolPolicy(tools, 'required')), { code: 'TOOL_CHOICE_NOT_SATISFIED' });
+  assert.throws(() => { validateToolCompletion(calls(literal), compileToolPolicy(tools, 'required')); }, { code: 'TOOL_CHOICE_NOT_SATISFIED' });
 });
 
-test('Chat/Responses JSON and SSE keep review text with literal fence mentions as text', async t => {
+void test('Chat/Responses JSON and SSE keep review text with literal fence mentions as text', async t => {
   const source = 'Review the ` ```tool_call` marker.\n````markdown\n' + fence + '\n````';
-  const f = await fixture({ turns: Array(4).fill(source), allowFailover: false }); t.after(f.close);
+  const f = await fixture({ turns: Array.from({ length: 4 }, () => source), allowFailover: false }); t.after(() => f.close());
   for (const route of ['chat/completions', 'responses']) for (const stream of [false, true]) {
     const body = route === 'responses' ? { model: 'gemini-argon', input: 'Review the protocol.', tools: responseTools, stream } : { model: 'gemini-argon', messages: [{ role: 'user', content: 'Review the protocol.' }], tools, stream };
     const response = await f.api('/v1/' + route, { method: 'POST', body }); assert.equal(response.status, 200);
     if (!stream) {
-      const result = await response.json();
-      if (route === 'responses') { assert.equal((result as ResponsesBody).output.some((x) => x.type === 'function_call'), false); assert.equal(((result as ResponsesBody).output as UntypedRecord[]).flatMap((x) => x.content || []).map((x) => (x as UntypedRecord).text || '').join(''), source); }
-      else { assert.equal((result as ChatCompletionBody).choices[0]!.message.content, source); assert.equal((result as ChatCompletionBody).choices[0]!.message.tool_calls, undefined); }
+      if (route === 'responses') {
+        const result = await responseJson<ResponsesBody>(response);
+        assert.equal(result.output.some((x) => x.type === 'function_call'), false);
+        assert.equal(result.output.filter((entry) => entry.type !== 'function_call').flatMap((entry) => entry.content).map((part) => part.text).join(''), source);
+      } else {
+        const result = await responseJson<ChatCompletionBody>(response);
+        assert.equal(must(result.choices[0]).message.content, source);
+        assert.equal(must(result.choices[0]).message.tool_calls, undefined);
+      }
+    } else if (route === 'responses') {
+      const payloads = parseSseJson<ResponsesStreamEventBody>(await response.text());
+      assert.equal(payloads.some((x) => x.item?.type === 'function_call'), false);
+      assert.equal(payloads.filter((x) => x.type === 'response.output_text.delta').map((x) => x.delta).join(''), source);
     } else {
-      const payloads = (await response.text()).split('\n').filter(l => l.startsWith('data: ') && l !== 'data: [DONE]').map(l => JSON.parse(l.slice(6)));
-      if (route === 'responses') { assert.equal(payloads.some(x => x.item?.type === 'function_call'), false); assert.equal(payloads.filter(x => x.type === 'response.output_text.delta').map(x => x.delta).join(''), source); }
-      else { assert.equal(payloads.some(x => x.choices?.[0]?.delta?.tool_calls), false); assert.equal(payloads.map(x => x.choices?.[0]?.delta?.content || '').join(''), source); }
+      const payloads = parseSseJson<ChatStreamEventBody>(await response.text());
+      assert.equal(payloads.some((x) => x.choices?.[0]?.delta?.tool_calls), false);
+      assert.equal(payloads.map((x) => x.choices?.[0]?.delta?.content ?? '').join(''), source);
     }
   }
 });
 
-test('a valid whitespace-formatted actual request still produces validated caller tool output', async t => {
-  const f = await fixture({ turns: ['```tool_call \t\n' + object + '\n```\t'], allowFailover: false }); t.after(f.close);
+void test('a valid whitespace-formatted actual request still produces validated caller tool output', async t => {
+  const f = await fixture({ turns: ['```tool_call \t\n' + object + '\n```\t'], allowFailover: false }); t.after(() => f.close());
   const response = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-argon', messages: [{ role: 'user', content: 'Look up sample.' }], tools, tool_choice: 'required' } });
-  assert.equal(response.status, 200); const result = await response.json();
-  assert.equal((result as ChatCompletionBody).choices[0]!.finish_reason, 'tool_calls'); assert.equal((result as ChatCompletionBody).choices[0]!.message.tool_calls![0]!.function!.name, 'fixture_lookup');
+  assert.equal(response.status, 200); const result = await responseJson<ChatCompletionBody>(response);
+  assert.equal(must(result.choices[0]).finish_reason, 'tool_calls'); assert.equal(must(must(must(must(result.choices[0]).message.tool_calls)[0]).function).name, 'fixture_lookup');
 });
 
-test('real malformed layout reason survives native validation without extra attempts; no local replay block', async t => {
+void test('real malformed layout reason survives native validation without extra attempts; no local replay block', async t => {
   const f = await fixture({ turns: ['````tool_call\n' + object + '\n```suffix', 'Explicit later request'], allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   const body = { model: 'gemini-argon', messages: [{ role: 'user', content: 'Fixture request.' }], tools }, headers = { 'X-Session-ID': 'tool_fence_failure' };
   const first = await f.api('/v1/chat/completions', { method: 'POST', body, headers }); assert.equal(first.status, 502);
   const error = ((await first.json()) as ApiErrorBody).error; assert.equal((error as UntypedRecord).code, 'MALFORMED_TOOL_CALL'); assert.equal((error as UntypedRecord).tool_protocol_reason, 'closing_fence');
   assert.match(error.message, /closing_fence/); assert.match(error.message, /No tool call was released/);
-  assert.equal((f.app.overview().requests[0]!.nativeEvidence as UntypedRecord).toolProtocolReason, 'closing_fence');
+  assert.equal((must(f.app.overview().requests[0]).nativeEvidence as UntypedRecord).toolProtocolReason, 'closing_fence');
   assert.equal(f.seen.length, 1); // no extra attempt inside the failed request
   // A previous failure is diagnostic evidence, not permission to refuse identical later input.
   const replay = await f.api('/v1/chat/completions', { method: 'POST', body, headers }); assert.equal(replay.status, 200);
@@ -99,7 +110,7 @@ test('real malformed layout reason survives native validation without extra atte
   assert.equal(f.seen.length, 2);
 });
 
-test('legacy prose-prefixed actual blocks remain callable without interpreting quoted spans', () => {
+void test('legacy prose-prefixed actual blocks remain callable without interpreting quoted spans', () => {
   const prefix = 'I will check `file.js` first. ';
   for (const fragmented of [false, true]) {
     const events = split(prefix + fence, fragmented);
@@ -107,24 +118,24 @@ test('legacy prose-prefixed actual blocks remain callable without interpreting q
   }
 });
 
-test('inline code references across text lines cannot become legacy inline requests', () => {
+void test('inline code references across text lines cannot become legacy inline requests', () => {
   const reference = 'A `quoted span\nwith ```tool_call` reference.\n';
   const events = split(reference + fence, true);
   assert.equal(calls(events).length, 1); assert.equal(content(events), reference);
 });
 
-test('validated calls preserve closing-line suffix text without recursively executing it', () => {
+void test('validated calls preserve closing-line suffix text without recursively executing it', () => {
   for (const suffix of ['Done.', '完成，等待工具結果。', ' \tDone.', 'tool_call', ' ```tool_call', '{"name":"undeclared","arguments":{}}']) {
     for (const fragmented of [false, true]) {
       const events = split(fence + suffix + '\n', fragmented);
       assert.equal(calls(events).length, 1);
       assert.equal(content(events), suffix + '\n');
-      assert.equal(calls(events)[0]!.call.function.arguments, '{"key":"sample"}');
+      assert.equal(must(calls(events)[0]).call.function.arguments, '{"key":"sample"}');
     }
   }
 });
 
-test('closing suffix compatibility cannot repair JSON or bypass tool validation', () => {
+void test('closing suffix compatibility cannot repair JSON or bypass tool validation', () => {
   for (const [source, code] of [
     [fence.replace(object, 'not json') + 'Done.', 'INVALID_TOOL_JSON'],
     [fence.replace(object, object.slice(0, -1)) + '}', 'INVALID_TOOL_JSON'],
@@ -134,33 +145,33 @@ test('closing suffix compatibility cannot repair JSON or bypass tool validation'
   assert.throws(() => split(fence + 'Done.', true, compileToolPolicy(tools, 'none')), { code: 'TOOL_CALL_NOT_ALLOWED' });
 });
 
-test('both APIs deliver verified calls and preserve trailing prose in JSON and buffered SSE', async t => {
-  const suffix = '完成。', f = await fixture({ turns: Array(4).fill(fence + suffix), allowFailover: false }); t.after(f.close);
+void test('both APIs deliver verified calls and preserve trailing prose in JSON and buffered SSE', async t => {
+  const suffix = '完成。', f = await fixture({ turns: Array.from({ length: 4 }, () => fence + suffix), allowFailover: false }); t.after(() => f.close());
   for (const route of ['chat/completions', 'responses']) for (const stream of [false, true]) {
     const body = route === 'responses' ? { input: 'Lookup sample.', tools: responseTools, stream } : { messages: [{ role: 'user', content: 'Lookup sample.' }], tools, stream };
     const response = await f.api('/v1/' + route, { method: 'POST', body }); assert.equal(response.status, 200);
     if (!stream) {
-      const result = await response.json();
       if (route === 'responses') {
-        assert.equal((result as ResponsesBody).output.filter((x: UntypedRecord) => x.type === 'function_call').length, 1);
-        assert.equal(((result as ResponsesBody).output as UntypedRecord[]).flatMap((x) => x.content || []).map((x) => (x as UntypedRecord).text || '').join(''), suffix);
+        const result = await responseJson<ResponsesBody>(response);
+        assert.equal(result.output.filter(x => x.type === 'function_call').length, 1);
+        assert.equal(result.output.filter(x => x.type !== 'function_call').flatMap(x => x.content).map(part => part.text).join(''), suffix);
       } else {
-        assert.equal((result as ChatCompletionBody).choices[0]!.message.tool_calls!.length, 1); assert.equal((result as ChatCompletionBody).choices[0]!.message.content, suffix);
+        const result = await responseJson<ChatCompletionBody>(response);
+        assert.equal(must(must(result.choices[0]).message.tool_calls).length, 1); assert.equal(must(result.choices[0]).message.content, suffix);
       }
+    } else if (route === 'responses') {
+      const payloads = parseSseJson<ResponsesStreamEventBody>(await response.text());
+      assert.equal(payloads.filter(x => x.type === 'response.output_item.added' && x.item?.type === 'function_call').length, 1);
+      assert.equal(payloads.filter(x => x.type === 'response.output_text.delta').map(x => x.delta).join(''), suffix);
     } else {
-      const payloads = (await response.text()).split('\n').filter(l => l.startsWith('data: ') && l !== 'data: [DONE]').map(l => JSON.parse(l.slice(6)));
-      if (route === 'responses') {
-        assert.equal(payloads.filter(x => x.type === 'response.output_item.added' && x.item?.type === 'function_call').length, 1);
-        assert.equal(payloads.filter(x => x.type === 'response.output_text.delta').map(x => x.delta).join(''), suffix);
-      } else {
-        assert.equal(payloads.filter(x => x.choices?.[0]?.delta?.tool_calls?.some((c: { function?: { name?: string } }) => c.function?.name === 'fixture_lookup')).length, 1);
-        assert.equal(payloads.map(x => x.choices?.[0]?.delta?.content || '').join(''), suffix);
-      }
+      const payloads = parseSseJson<ChatStreamEventBody>(await response.text());
+      assert.equal(payloads.filter(x => x.choices?.[0]?.delta?.tool_calls?.some(c => c.function?.name === 'fixture_lookup')).length, 1);
+      assert.equal(payloads.map(x => x.choices?.[0]?.delta?.content ?? '').join(''), suffix);
     }
   }
 });
 
-test('zero-call hallucinated [Caller tool result] wire blocks are rejected when leading, suppressed when trailing, and ignored in prose/fences', async t => {
+void test('zero-call hallucinated [Caller tool result] wire blocks are rejected when leading, suppressed when trailing, and ignored in prose/fences', async t => {
   const inlineFake = '[Caller tool result] {"tool_call_id":"call_4428ef6e09544348b0a1a5f4","content":"fake"}';
   const twoLineFake = '[Caller tool result]\n{"tool_call_id":"call_4428ef6e09544348b0a1a5f4","content":"fake"}\n';
 
@@ -168,7 +179,7 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
   //    with ZERO emitted content events and ZERO leaked preview characters across any chunking (including leading whitespace).
   const crlfFake = '[Caller tool result]\r\n{"tool_call_id":"call_4428ef6e09544348b0a1a5f4","content":"fake"}\r\n';
   for (const source of [inlineFake, inlineFake + '\n', '  ' + inlineFake, '\n\n' + inlineFake, twoLineFake, crlfFake]) {
-    for (const chunks of [[source], [...source], source.includes('\r\n') ? ['[Caller tool result]\r', '\n', '{"tool_call_id":"call_1","content":"fake"}\r\n'] : ['\n', source]]) {
+    for (const chunks of [[source], Array.from(source), source.includes('\r\n') ? ['[Caller tool result]\r', '\n', '{"tool_call_id":"call_1","content":"fake"}\r\n'] : ['\n', source]]) {
       const splitter = createToolCallSplitter({ policy: compileToolPolicy(tools) });
       let emitted = '';
       let previewSeen = '';
@@ -329,7 +340,7 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
 
   // 4. Gateway without automaticRecovery returns 502 MALFORMED_TOOL_CALL (hallucinated_caller_result).
   const fNoRec = await fixture({ turns: [inlineFake], allowFailover: false, allowAutomaticRecovery: false });
-  t.after(fNoRec.close);
+  t.after(() => fNoRec.close());
   const r502 = await fNoRec.api('/v1/chat/completions', {
     method: 'POST',
     body: { model: 'gemini-neon', messages: [{ role: 'user', content: 'Continue.' }], tools, stream: false },
@@ -338,7 +349,7 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
   const errBody = ((await r502.json()) as ApiErrorBody).error;
   assert.equal((errBody as UntypedRecord).code, 'MALFORMED_TOOL_CALL');
   assert.equal((errBody as UntypedRecord).tool_protocol_reason, 'hallucinated_caller_result');
-  assert.equal((fNoRec.app.overview().requests[0]!.nativeEvidence as UntypedRecord).toolProtocolReason, 'hallucinated_caller_result');
+  assert.equal((must(fNoRec.app.overview().requests[0]).nativeEvidence as UntypedRecord).toolProtocolReason, 'hallucinated_caller_result');
 
   // 5. Gateway with automaticRecovery early-stops leading hallucination and regenerates a clean tool_call on attempt 2.
   const fRec = await fixture({
@@ -346,7 +357,7 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
     allowFailover: false,
     allowAutomaticRecovery: true,
   });
-  t.after(fRec.close);
+  t.after(() => fRec.close());
   const r200 = await fRec.api('/v1/chat/completions', {
     method: 'POST',
     body: { model: 'gemini-neon', messages: [{ role: 'user', content: 'Continue.' }], tools, stream: true },
@@ -356,11 +367,11 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
   assert.match(wire, /fixture_lookup/);
   assert.doesNotMatch(wire, /Caller tool result|call_4428ef6e09544348b0a1a5f4/);
   assert.equal(fRec.seen.length, 2);
-  assert.match(fRec.seen[1]!.messages!.at(-1)!.content as string, /never emit \[Caller tool result\]/);
+  assert.match(must(must(must(fRec.seen[1]).messages).at(-1)).content as string, /never emit \[Caller tool result\]/);
 
   // 6. Trailing hallucination after visible text suppresses the marker and delivers only the clean text.
   const fTrail = await fixture({ turns: ['Clean reply.\n' + inlineFake], allowFailover: false });
-  t.after(fTrail.close);
+  t.after(() => fTrail.close());
   const rTrail = await fTrail.api('/v1/chat/completions', {
     method: 'POST',
     body: { model: 'gemini-neon', messages: [{ role: 'user', content: 'Summarize.' }], tools, stream: true },
@@ -372,7 +383,7 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
 
   // 7. Non-incremental (response_format) early-stops leading hallucination immediately and recovers on attempt 2.
   const fNonInc = await fixture({ accountCount: 2, allowFailover: false, allowAutomaticRecovery: true });
-  t.after(fNonInc.close);
+  t.after(() => fNonInc.close());
   let nonIncAttempts = 0;
   let nonIncCancelled = false;
   const { textFrame } = await import('./gateway-fixture.ts');
@@ -388,10 +399,10 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
       };
     }
     return {
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: textFrame('{"ok":true}', 3, 2) };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
       cancel() {},
     };
   };
@@ -407,13 +418,13 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
   assert.equal(rNonInc.status, 200);
   assert.equal(nonIncAttempts, 2);
   assert.equal(nonIncCancelled, true, 'non-incremental leading hallucination must cancel upstream immediately');
-  const nonIncJson = await rNonInc.json();
-  assert.equal((nonIncJson as ChatCompletionBody).choices[0]!.message.content, '{"ok":true}');
+  const nonIncJson = await responseJson<ChatCompletionBody>(rNonInc);
+  assert.equal(must(nonIncJson.choices[0]).message.content, '{"ok":true}');
 
   // 8. Non-incremental stall mid-marker (`[Caller tool result]\n{"tool_ca`, complete=false) MUST NOT be classified
   //    as clean_output or flushed into partialResult on idle timeout.
   const fNonIncMid = await fixture({ accountCount: 1, allowFailover: false, allowAutomaticRecovery: false });
-  t.after(fNonIncMid.close);
+  t.after(() => fNonIncMid.close());
   fNonIncMid.app.provider.postOutputIdleMs = 60;
   fNonIncMid.app.provider.postOutputToolIdleMs = 60;
   const { lengthDelimited: m, varintField: v } = await import('../native-wire/protobuf.ts');
@@ -438,7 +449,7 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
       () => {},
       { incrementalOutput: false, timeoutMs: 220 },
     ),
-    (err: UntypedRecord) => (err as UntypedRecord).code === 'NATIVE_TURN_TIMEOUT' && !(err as UntypedRecord).postOutputIdleStall && !(err as UntypedRecord).partialResult,
+    (err: UntypedRecord) => (err).code === 'NATIVE_TURN_TIMEOUT' && !(err).postOutputIdleStall && !(err).partialResult,
   );
 
   // 9. Non-incremental late attribution (frame 1 has text without attribution, frame 2 repeats same text with attribution):
@@ -451,11 +462,11 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
     v(42, 2),
   ])));
   fNonIncMid.app.provider.openTurn = () => ({
-    events: (async function* () {
+    events: (function() { return asyncFromSync((function* () {
       yield { type: 'frame', bytes: incompleteFrameWithAttr(inlineFake, false) };
       yield { type: 'frame', bytes: incompleteFrameWithAttr(inlineFake, true) };
       yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-    })(),
+    })()); })(),
     cancel() {},
   });
   await assert.rejects(
@@ -465,14 +476,14 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
       () => {},
       { incrementalOutput: false, timeoutMs: 500 },
     ),
-    (err: UntypedRecord) => (err as UntypedRecord).code === 'MALFORMED_TOOL_CALL' && (err as UntypedRecord).toolProtocolReason === 'hallucinated_caller_result',
+    (err: UntypedRecord) => (err).code === 'MALFORMED_TOOL_CALL' && (err).toolProtocolReason === 'hallucinated_caller_result',
   );
   fNonIncMid.app.provider.openTurn = () => ({
-    events: (async function* () {
+    events: (function() { return asyncFromSync((function* () {
       yield { type: 'frame', bytes: incompleteFrameWithAttr('Answer.\n' + inlineFake, false) };
       yield { type: 'frame', bytes: incompleteFrameWithAttr('Answer.\n' + inlineFake, true) };
       yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-    })(),
+    })()); })(),
     cancel() {},
   });
   const lateTrailResult = (await (fNonIncMid.app.provider.runTurn as (...args: unknown[]) => Promise<unknown>)(
@@ -484,7 +495,7 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
   assert.equal(lateTrailResult.content, 'Answer.\n');
 });
 
-test('preview() streams ordinary inline code without holding trailing line until flush while preserving strict monotonicity (#10)', () => {
+void test('preview() streams ordinary inline code without holding trailing line until flush while preserving strict monotonicity (#10)', () => {
   // Direct repro from Issue #10: single/double backtick inline code on trailing line without LF.
   for (const line of [
     'You can reduce concurrency from `12` to `6-8` without losing progress.',
@@ -554,7 +565,7 @@ test('preview() streams ordinary inline code without holding trailing line until
   }
 });
 
-test('preview() holds unfinished trailing URLs monotonically until newline or clean EOF (#23)', () => {
+void test('preview() holds unfinished trailing URLs monotonically until newline or clean EOF (#23)', () => {
   const policy = compileToolPolicy([{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {}, additionalProperties: false } } }]);
 
   // 1. Both Markdown link and temporary auto-linked rewrite share the exact same safe preview prefix.

@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
-import type { UntypedRecord, UnknownFunction } from "./gateway-fixture-types.ts";
+import { stripTypeScriptTypes } from 'node:module';
+import type { UntypedRecord } from "./gateway-fixture-types.ts";
+import { must, parseJson, runAsync, textValue } from './strict-helpers.ts';
+interface McpSnippet { mcpServers: Record<string, { url?: string; command?: string; args?: string[]; [key: string]: unknown }>; [key: string]: unknown }
 
 const root = new URL('../src/admin-v2/', import.meta.url);
-const source = await readFile(new URL('app.js', root), 'utf8');
+const source = stripTypeScriptTypes(await readFile(new URL('app.ts', root), 'utf8'));
 const html = await readFile(new URL('index.html', root), 'utf8');
 const css = await readFile(new URL('styles.css', root), 'utf8');
 
@@ -138,12 +141,12 @@ function fixture(demo: boolean = false, fetchImpl: FetchImpl = () => { throw Err
     window: { addEventListener() {} }, localStorage: { getItem: () => null, setItem() {} }, fetch: fetchImpl,
   };
   const context = vm.createContext(sandbox);
-  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession };', context, { timeout: 2000 });
-  return { ...(sandbox.subject as SubjectView), nodesById, createdTexts, location: sandbox.location } as FixtureView;
+  vm.runInContext(source.replace(/\nvoid boot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession };', context, { timeout: 2000 });
+  return { ...(sandbox.subject as SubjectView), nodesById, createdTexts, location: sandbox.location };
 }
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value)) as unknown;
 
-test('entry point has local assets, dialog semantics, viewport and no external dependency', () => {
+void test('entry point has local assets, dialog semantics, viewport and no external dependency', () => {
   assert.match(html, /name="viewport"/);
   assert.match(html, /type="module"/);
   assert.match(html, /aria-labelledby="dialog-title"/);
@@ -153,7 +156,7 @@ test('entry point has local assets, dialog semantics, viewport and no external d
   assert.doesNotMatch(source, /\.innerHTML\s*=|eval\(|new Function\(/);
 });
 
-test('motion, themes, stable tracks and keyboard focus are explicit', () => {
+void test('motion, themes, stable tracks and keyboard focus are explicit', () => {
   assert.match(css, /prefers-reduced-motion:reduce/);
   assert.match(css, /:focus-visible/);
   assert.match(css, /data-theme=light/);
@@ -161,7 +164,7 @@ test('motion, themes, stable tracks and keyboard focus are explicit', () => {
   assert.doesNotMatch(css, /transition:\s*all\b|0\.3s ease\b/);
 });
 
-test('all reusable core labels have English, Traditional Chinese (HK), and Simplified Chinese (CN)', () => {
+void test('all reusable core labels have English, Traditional Chinese (HK), and Simplified Chinese (CN)', () => {
   const { words, I18N, toZhCN } = fixture();
   for (const [key, triple] of Object.entries(words)) {
     assert.equal(triple.length, 3, key);
@@ -178,7 +181,7 @@ test('all reusable core labels have English, Traditional Chinese (HK), and Simpl
   assert.equal(toZhCN('Bearer 金鑰同時驗證 /v1/* 與 /mcp 客戶端請求，可隨時在此複製或撤銷。'), 'Bearer 密钥同时验证 /v1/* 与 /mcp 客户端请求，可随时在此复制或撤销。');
 });
 
-test('request exports use a field allowlist and redact URL, email and arbitrary errors', () => {
+void test('request exports use a field allowlist and redact URL, email and arbitrary errors', () => {
   const { requestMetadata } = fixture();
   const result = requestMetadata({ id: 'req_1', at: '2026-10-22T10:00:00Z', path: '/v1/chat/completions?token=private', model: 'gemini-argon', accountId: 'private@example.invalid', status: 429, durationMs: 123, errorCode: 'https://oauth.invalid/private', toolCalls: 1, continued: true, prompt: 'PRIVATE_PROMPT', messages: [{ content: 'PRIVATE_MESSAGE' }], authorizationUrl: 'PRIVATE_OAUTH', token: 'PRIVATE_TOKEN' });
   assert.deepEqual(Object.keys(result), ['id', 'at', 'path', 'model', 'accountId', 'status', 'durationMs', 'errorCode', 'toolCalls', 'continued']);
@@ -188,7 +191,7 @@ test('request exports use a field allowlist and redact URL, email and arbitrary 
   assert.equal(result.accountId, '[redacted]');
 });
 
-test('diagnostics defense removes sensitive named fields and nested secrets', () => {
+void test('diagnostics defense removes sensitive named fields and nested secrets', () => {
   const { sanitizeDiagnostics } = fixture();
   const report = sanitizeDiagnostics({ version: '1.0', ready: true, metrics: { requests: 4 }, token: 'PRIVATE', oauthUrl: 'PRIVATE', nested: { email: 'PRIVATE', prompt: 'PRIVATE', refreshToken: 'PRIVATE', safe: 2, text: 'https://oauth.invalid/private' }, rawLogs: ['PRIVATE'] });
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE|oauth\.invalid/);
@@ -196,7 +199,7 @@ test('diagnostics defense removes sensitive named fields and nested secrets', ()
   assert.equal(report.nested.text, '[redacted]');
 });
 
-test('demo API actions are synthetic and never call fetch', async () => {
+void test('demo API actions are synthetic and never call fetch', async () => {
   let calls = 0;
   const f = fixture(true, () => { calls++; throw Error('Network forbidden'); });
   const overview = await f.api('/overview') as UntypedRecord & { mode?: unknown; toolProtocol?: unknown; models?: unknown; accounts: Array<UntypedRecord> };
@@ -207,7 +210,7 @@ test('demo API actions are synthetic and never call fetch', async () => {
   assert.equal(calls, 0);
   await f.api('/accounts/acct_primary', { method: 'PATCH', data: { enabled: false } });
   const accounts = await f.api('/accounts') as { accounts: Array<{ enabled?: unknown }> };
-  assert.equal(accounts.accounts[0]!.enabled, false);
+  assert.equal(must(accounts.accounts[0]).enabled, false);
   const key = await f.api('/keys', { method: 'POST', data: { label: 'Test client' } }) as { key: string; id: string };
   assert.match(key.key, /^DEMO_ONLY_/);
   assert.ok(((await f.api('/keys')) as { keys: Array<UntypedRecord> }).keys.every((k: UntypedRecord) => !('key' in k) && !('secret' in k) && k.copyable === true && typeof k.preview === 'string'));
@@ -221,36 +224,36 @@ test('demo API actions are synthetic and never call fetch', async () => {
   assert.ok(remainingKeys.every((k: UntypedRecord) => !k.revokedAt));
   assert.doesNotMatch(source, /Key ID|金鑰識別碼/);
   const completion = await f.api('/playground', { method: 'POST', data: { model: 'gemini-argon', messages: [{ role: 'user', content: 'Synthetic test' }], thinking_level: 2 } }) as { choices: Array<{ message: { content: string } }> };
-  assert.match(completion.choices[0]!.message.content, /synthetic/);
+  assert.match(must(completion.choices[0]).message.content, /synthetic/);
   assert.equal(calls, 0);
 });
 
-test('real API uses exact same-origin contract and CSRF on every protected mutation', async () => {
+void test('real API uses exact same-origin contract and CSRF on every protected mutation', async () => {
   const calls: Array<{ url: string; options: { headers?: Record<string, string>; credentials?: string; redirect?: string; body?: string; method?: string } }> = [];
-  const f = fixture(false, async (url: string, options?: { headers?: Record<string, string>; credentials?: string; redirect?: string; body?: string; method?: string }) => { calls.push({ url, options: options ?? {} }); return { ok: true, status: 200, json: async () => ({ csrf: 'fixture-csrf' }) }; });
+  const f = fixture(false, (url: string, options?: { headers?: Record<string, string>; credentials?: string; redirect?: string; body?: string; method?: string }) => { calls.push({ url, options: options ?? {} }); return Promise.resolve({ ok: true, status: 200, json: () => runAsync(() => ({ csrf: 'fixture-csrf' })) }); });
   await f.api('/login', { method: 'POST', data: { password: 'SYNTHETIC_TEST_PASSWORD' } });
   f.S.authenticated = true; f.S.csrf = 'fixture-csrf';
   for (const [path, method, data] of [['/accounts/login', 'POST', {}], ['/accounts/login/flow_1', 'DELETE'], ['/accounts/account_1', 'PATCH', { enabled: false }], ['/accounts/account_1', 'DELETE'], ['/keys', 'POST', { label: 'Test' }], ['/keys/key_1/reveal', 'POST', {}], ['/keys/key_1', 'DELETE'], ['/settings', 'PATCH', { maxConcurrent: 2 }], ['/playground', 'POST', { model: 'gemini-argon', messages: [{ role: 'user', content: 'Test' }], thinking_level: 2 }], ['/logout', 'POST']] as Array<[string, string, unknown]>) await f.api(path, { method, data });
-  assert.equal(calls[0]!.url, '/admin/api/login');
-  assert.ok(!('X-CSRF-Token' in (calls[0]!.options.headers as Record<string, string>)));
+  assert.equal(must(calls[0]).url, '/admin/api/login');
+  assert.ok(!('X-CSRF-Token' in (must(calls[0]).options.headers as Record<string, string>)));
   for (const { url, options } of calls.slice(1)) {
     assert.match(url, /^\/admin\/api\//);
     assert.equal(options.credentials, 'same-origin');
-    assert.equal(options.headers!['X-CSRF-Token'], 'fixture-csrf');
+    assert.equal(must(options.headers)['X-CSRF-Token'], 'fixture-csrf');
     assert.equal(options.redirect, 'error');
   }
-  assert.deepEqual(JSON.parse(calls[1]!.options.body as string), {});
+  assert.deepEqual(JSON.parse(must(calls[1]).options.body as string), {});
 });
 
-test('real mutations cannot run without authenticated session and csrf', async () => {
+void test('real mutations cannot run without authenticated session and csrf', async () => {
   let calls = 0;
   const f = fixture(false, () => { calls++; throw Error('Must not fetch'); });
   await assert.rejects(f.api('/keys', { method: 'POST', data: { label: 'Test' } }), error => (error as UntypedRecord).code === 'UNAUTHORIZED');
   assert.equal(calls, 0);
 });
 
-test('API errors preserve drafts and discard untrusted message payloads', async () => {
-  const f = fixture(false, async () => ({ ok: false, status: 403, json: async () => ({ error: { code: 'CSRF_REJECTED', message: 'PRIVATE_OAUTH https://private.invalid' } }) }));
+void test('API errors preserve drafts and discard untrusted message payloads', async () => {
+  const f = fixture(false, () => runAsync(() => ({ ok: false, status: 403, json: () => runAsync(() => ({ error: { code: 'CSRF_REJECTED', message: 'PRIVATE_OAUTH https://private.invalid' } })) })));
   f.S.authenticated = true; f.S.csrf = 'fixture'; f.S.draft = { maxConcurrent: 8 }; f.S.prompt = 'Synthetic draft';
   await assert.rejects(f.api('/settings', { method: 'PATCH', data: { maxConcurrent: 8 } }), error => {
     assert.doesNotMatch(f.safeError(error), /PRIVATE|private.invalid/);
@@ -261,27 +264,27 @@ test('API errors preserve drafts and discard untrusted message payloads', async 
   assert.equal(f.S.authenticated, true);
 });
 
-test('playground has a single explicit call site, no startup or refresh generation', () => {
+void test('playground has a single explicit call site, no startup or refresh generation', () => {
   assert.equal((source.match(/api\('\/playground'/g) || []).length, 1);
   assert.match(source, /confirmDialog\(L\('Send a model request\?/);
   assert.match(source, /thinking_level: 2/);
-  assert.match(source, /if \(DEMO\) return demoApi\(path, method, data\)/);
-  assert.match(source, /const demo = DEMO \? makeDemo\(\) : null/);
+  assert.match(source, /if \(DEMO\)[^\n]*demoApi\(path, method, data/);
+  assert.match(source, /const demo\s*= DEMO \? makeDemo\(\) : null/);
 });
 
-test('Google sign-in requests a normal new tab with one synchronous trusted-click callsite', () => {
+void test('Google sign-in requests a normal new tab with one synchronous trusted-click callsite', () => {
   assert.equal((source.match(/window\.open\(/g) || []).length, 1);
-  const handler = source.slice(source.indexOf('async function addAccount(event)'), source.indexOf('\nfunction createKey()'));
+  const handler = source.slice(source.indexOf('async function addAccount('), source.indexOf('\nfunction createKey()'));
   assert.match(handler, /if \(!event\?\.isTrusted \|\| !S\.authenticated \|\| OAuth\.attempt\) return/);
   const demoBranch = handler.slice(handler.indexOf('if (DEMO)'), handler.indexOf('// This synchronous call'));
   assert.doesNotMatch(demoBranch, /window\.open\(|\bapi\(/);
   assert.match(demoBranch, /return;/);
-  assert.ok(handler.indexOf("window.open('about:blank'") < handler.indexOf('await api('));
+  assert.ok(handler.indexOf("window.open('about:blank'") < handler.indexOf('await api'));
   assert.match(handler, /window\.open\('about:blank', '_blank'\)/);
   assert.doesNotMatch(handler, /window\.open\([^;\n]*(?:['"]popup|width=|height=)/);
-  assert.match(handler, /api\('\/accounts\/login', \{ method: 'POST', data: \{ acceptTerms: attempt\.acceptTerms, \.\.\.\(attempt\.targetAccountId \? \{ accountId: attempt\.targetAccountId \} : \{\}\)/);
+  assert.match(handler, /api\s*\(\s*'\/accounts\/login', \{ method: 'POST', data: \{ acceptTerms: attempt\.acceptTerms, \.\.\.\(attempt\.targetAccountId \? \{ accountId: attempt\.targetAccountId \} : \{\}\)/);
   assert.ok(handler.indexOf('oauthWaiting(attempt)') < handler.indexOf('setOAuthControlsDisabled(true)'), 'capture live trigger focus before disabling controls');
-  assert.match(handler, /acceptTerms: !targetAccountId && S\.loginAcceptTerms === true/);
+  assert.match(handler, /acceptTerms: !targetAccountId && S\.loginAcceptTerms(?: === true)?/);
   assert.match(handler, /url\.origin !== 'https:\/\/accounts\.google\.com'/);
   assert.doesNotMatch(handler, /labelDialog|dialog-label|popup\.document|popup\.location\.href\s*[^=]/);
   assert.doesNotMatch(source.slice(source.indexOf('async function boot()')), /addAccount\(|window\.open\(/);
@@ -307,7 +310,7 @@ test('Google sign-in requests a normal new tab with one synchronous trusted-clic
   assert.match(source, /id: 'oauth-callback-submit', type: 'button'/);
 });
 
-test('OAuth completion alone closes waiting state and refreshes; polling and cancellation are bounded', () => {
+void test('OAuth completion alone closes waiting state and refreshes; polling and cancellation are bounded', () => {
   const poll = source.slice(source.indexOf('async function pollOAuth('), source.indexOf('async function addAccount('));
   assert.match(poll, /result\.status === 'completed'[\s\S]*stopOAuth\(attempt, false\); D\.cleanup = null; closeDialog\(\)/);
   assert.match(poll, /await refresh\(\)/);
@@ -318,10 +321,10 @@ test('OAuth completion alone closes waiting state and refreshes; polling and can
   assert.match(source, /attempt\.pollController\?\.abort\(\); if \(closeTab\) closeOAuthPopup\(attempt\)/);
   assert.match(source, /stopOAuth\(attempt, true, !isTerms\)/);
   assert.match(source, /method: 'DELETE', signal: controller.signal/);
-  assert.match(source, /D\.cleanup = \(\) => stopOAuth\(attempt\)/);
+  assert.match(source, /D\.cleanup = \(\) => \{ stopOAuth\(attempt\); \}/);
 });
 
-test('programmatic or unauthenticated sign-in cannot open a popup or call the API', async () => {
+void test('programmatic or unauthenticated sign-in cannot open a popup or call the API', async () => {
   let calls = 0;
   const f = fixture(false, () => { calls++; throw Error('Forbidden request'); });
   await f.addAccount({ isTrusted: true }); // unauthenticated
@@ -331,7 +334,7 @@ test('programmatic or unauthenticated sign-in cannot open a popup or call the AP
   assert.equal(calls, 0);
 });
 
-test('routing and observed model evidence stay separate; absent readiness is unknown', () => {
+void test('routing and observed model evidence stay separate; absent readiness is unknown', () => {
   const f = fixture();
   assert.equal(f.localRoutingState().ready, null);
   assert.equal(f.localRoutingState().label, 'Local routing not supplied');
@@ -343,14 +346,14 @@ test('routing and observed model evidence stay separate; absent readiness is unk
   assert.equal(f.modelEvidence([{ modelStates: { model: { state: 'verified' } } }]).latestVerifiedAt, null);
 });
 
-test('human-readable units never replace or round the original millisecond value', () => {
+void test('human-readable units never replace or round the original millisecond value', () => {
   const f = fixture();
   assert.match(f.readableMilliseconds(92000), /^92000 ms = 92 s/);
   assert.match(f.readableMilliseconds(1234), /^1234 ms = 1\.234 s/);
   assert.equal(f.readableMilliseconds(''), 'Enter whole milliseconds.');
 });
 
-test('daily quota identity uses normalized labels only, never array order or paths', () => {
+void test('daily quota identity uses normalized labels only, never array order or paths', () => {
   const { quotaRowIdentity } = fixture();
   const rows = [{ label: 'Weekly limit', sourcePath: 'getUsageInfo.3[0]' }, { label: 'Current usage', sourcePath: 'getUsageInfo.3[1]' }];
   assert.deepEqual(rows.map(quotaRowIdentity), ['weekly', 'current']);
@@ -360,7 +363,7 @@ test('daily quota identity uses normalized labels only, never array order or pat
   assert.equal(quotaRowIdentity({ sourcePath: 'getUsageInfo.3[1]' }), null);
 });
 
-test('demo bulk refresh is explicit synthetic work and network-free', async () => {
+void test('demo bulk refresh is explicit synthetic work and network-free', async () => {
   let calls = 0;
   const f = fixture(true, () => { calls++; throw Error('Network forbidden'); });
   let { job } = await f.api('/accounts/quota-refresh', { method: 'POST', data: { trigger: 'manual' } }) as { job: { status: string; id: string; completed: number; total: number; updated: number } };
@@ -371,37 +374,37 @@ test('demo bulk refresh is explicit synthetic work and network-free', async () =
   assert.equal(calls, 0);
 });
 
-test('rejected technical status labels and age-based warning badges are removed, not merely hidden', () => {
+void test('rejected technical status labels and age-based warning badges are removed, not merely hidden', () => {
   assert.doesNotMatch(source, /Google reported|\bCached\b|\bStale\b|快取|過時/);
   assert.doesNotMatch(source, /quotaStale/);
   assert.doesNotMatch(css, /data-state=stale/);
   assert.match(source, /Showing previous values/);
 });
 
-test('terms consent defaults off, stays transient and demo acceptance is network-free', async () => {
+void test('terms consent defaults off, stays transient and demo acceptance is network-free', async () => {
   let calls = 0;
   const f = fixture(true, () => { calls++; throw Error('Network forbidden'); });
   assert.equal(f.S.loginAcceptTerms, false);
   await assert.rejects(f.api('/accounts/acct_primary/terms/accept', { method: 'POST', data: { confirmed: false } }), e => (e as UntypedRecord).code === 'CONFIRMATION_REQUIRED');
   const receipt = await f.api('/accounts/acct_primary/terms/accept', { method: 'POST', data: { confirmed: true } }) as { terms: { status: unknown }; generationRequests: unknown };
   assert.equal(receipt.terms.status, 'accepted'); assert.equal(receipt.generationRequests, 0);
-  assert.equal(((await f.api('/accounts')) as { accounts: Array<{ terms: { status: unknown } }> }).accounts[0]!.terms.status, 'accepted');
+  assert.equal(must(((await f.api('/accounts')) as { accounts: Array<{ terms: { status: unknown } }> }).accounts[0]).terms.status, 'accepted');
   assert.equal(calls, 0);
   assert.doesNotMatch(source, /savePref\([^\n]*[Tt]erms/);
-  assert.match(source, /acceptTerms: !targetAccountId && S\.loginAcceptTerms === true/);
+  assert.match(source, /acceptTerms: !targetAccountId && S\.loginAcceptTerms(?: === true)?/);
   assert.match(source, /data: \{ confirmed: true \}/);
 });
 
-test('HTTP 401 expires admin session only on ADMIN_LOGIN_REQUIRED and retains state on upstream account 401s', async () => {
+void test('HTTP 401 expires admin session only on ADMIN_LOGIN_REQUIRED and retains state on upstream account 401s', async () => {
   let nextPayload: unknown = null;
-  const f = fixture(false, async () => ({
+  const f = fixture(false, () => runAsync(() => ({
     ok: false,
     status: 401,
-    json: async () => {
+    json: () => runAsync(() => {
       if (nextPayload instanceof Error) throw nextPayload;
       return nextPayload;
-    },
-  }));
+    }),
+  })));
   f.S.authenticated = true;
   f.S.csrf = 'fixture-csrf';
   f.S.draft = { timeoutMs: 91000 };
@@ -429,7 +432,7 @@ test('HTTP 401 expires admin session only on ADMIN_LOGIN_REQUIRED and retains st
   clearInterval(f.S.timer);
 });
 
-test('cooldown attention category and Sign-in needed filter stay consistent with account status', () => {
+void test('cooldown attention category and Sign-in needed filter stay consistent with account status', () => {
   const f = fixture();
   const future = new Date(Date.now() + 60000).toISOString();
   const past = new Date(Date.now() - 60000).toISOString();
@@ -442,14 +445,14 @@ test('cooldown attention category and Sign-in needed filter stay consistent with
     { id: 'acc-disabled-auth', label: 'Disabled auth', enabled: false, status: 'disabled', authenticationStatus: 'auth_error', cooldownUntil: future },
   ];
 
-  assert.equal(f.accountCoolingDown(accounts[0]!), false);
-  assert.equal(f.accountCoolingDown(accounts[1]!), true);
-  assert.equal(f.accountCoolingDown(accounts[2]!), true);
-  assert.equal(f.accountCoolingDown(accounts[5]!), false);
+  assert.equal(f.accountCoolingDown(must(accounts[0])), false);
+  assert.equal(f.accountCoolingDown(must(accounts[1])), true);
+  assert.equal(f.accountCoolingDown(must(accounts[2])), true);
+  assert.equal(f.accountCoolingDown(must(accounts[5])), false);
 
-  assert.ok(f.accountAttentionReasons(accounts[1]!).some((r: UntypedRecord) => r.key === 'cooldown' && r.category === 'pause'));
-  assert.ok(f.accountAttentionReasons(accounts[2]!).some((r: UntypedRecord) => r.key === 'cooldown' && r.category === 'pause'));
-  assert.equal(f.accountAttentionReasons(accounts[0]!).some((r: UntypedRecord) => r.category === 'pause'), false);
+  assert.ok(f.accountAttentionReasons(must(accounts[1])).some((r: UntypedRecord) => r.key === 'cooldown' && r.category === 'pause'));
+  assert.ok(f.accountAttentionReasons(must(accounts[2])).some((r: UntypedRecord) => r.key === 'cooldown' && r.category === 'pause'));
+  assert.equal(f.accountAttentionReasons(must(accounts[0])).some((r: UntypedRecord) => r.category === 'pause'), false);
 
   f.S.accounts = accounts;
   f.S.accountCategory = 'pause';
@@ -473,15 +476,15 @@ test('cooldown attention category and Sign-in needed filter stay consistent with
   assert.deepEqual(f.filteredAccounts().map((a: UntypedRecord) => a.id), ['ready-1', 'ready-2', 'freshness']);
   f.S.accountQuickFilter = 'attention';
   assert.deepEqual(f.filteredAccounts().map((a: UntypedRecord) => a.id), ['paused', 'freshness', 'disabled-login']);
-  assert.equal(f.accountHasAttention(f.S.accounts[4]!), false);
+  assert.equal(f.accountHasAttention(must(f.S.accounts[4])), false);
   const summary = f.poolCurrentWindowSummary();
   assert.equal(summary.avgUsed, 25);
   assert.deepEqual([...summary.usages], [16, 25, 34]);
-  f.S.accounts = [f.S.accounts[4]!];
+  f.S.accounts = [must(f.S.accounts[4])];
   assert.equal(f.poolCurrentWindowSummary().avgUsed, 90);
 });
 
-test('I18N covers cooldown, signed_in and all gateway failover reasons in en and zh-HK', () => {
+void test('I18N covers cooldown, signed_in and all gateway failover reasons in en and zh-HK', () => {
   const f = fixture();
   const requiredKeys = [
     'ready', 'signed_in', 'cooldown', 'auth_error', 'login_required', 'disabled', 'unknown',
@@ -491,9 +494,9 @@ test('I18N covers cooldown, signed_in and all gateway failover reasons in en and
   ];
   for (const key of requiredKeys) {
     assert.equal(typeof f.I18N.en[key], 'string', `missing I18N.en.${key}`);
-    assert.ok(f.I18N.en[key]!.length > 0 && f.I18N.en[key] !== key, `untranslated I18N.en.${key}`);
+    assert.ok(must(f.I18N.en[key]).length > 0 && f.I18N.en[key] !== key, `untranslated I18N.en.${key}`);
     assert.equal(typeof f.I18N['zh-HK'][key], 'string', `missing I18N['zh-HK'].${key}`);
-    assert.ok(f.I18N['zh-HK'][key]!.length > 0 && f.I18N['zh-HK'][key] !== key, `untranslated I18N['zh-HK'].${key}`);
+    assert.ok(must(f.I18N['zh-HK'][key]).length > 0 && f.I18N['zh-HK'][key] !== key, `untranslated I18N['zh-HK'].${key}`);
   }
   f.S.lang = 'en';
   assert.equal(f.t('cooldown'), 'Cooldown');
@@ -503,14 +506,14 @@ test('I18N covers cooldown, signed_in and all gateway failover reasons in en and
   assert.equal(f.reasonLabel('precondition'), '上游前置條件被拒');
 });
 
-test('primary button tokens meet WCAG AA 4.5:1 contrast with white text in dark and light themes', () => {
+void test('primary button tokens meet WCAG AA 4.5:1 contrast with white text in dark and light themes', () => {
   const luminance = (hex: string) => {
     const n = Number.parseInt(hex.slice(1), 16);
     const channels = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(v => {
       const s = v / 255;
       return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
     });
-    return 0.2126 * channels[0]! + 0.7152 * channels[1]! + 0.0722 * channels[2]!;
+    return 0.2126 * must(channels[0]) + 0.7152 * must(channels[1]) + 0.0722 * must(channels[2]);
   };
   const contrast = (fg: string, bg: string) => {
     const a = luminance(fg), b = luminance(bg);
@@ -519,15 +522,15 @@ test('primary button tokens meet WCAG AA 4.5:1 contrast with white text in dark 
   const darkBlock = css.slice(css.indexOf(':root {'), css.indexOf(':root[data-theme=light]'));
   const lightBlock = css.slice(css.indexOf(':root[data-theme=light]'), css.indexOf('* { box-sizing: border-box; }'));
   for (const [theme, block] of [['dark', darkBlock], ['light', lightBlock]]) {
-    const vars = Object.fromEntries([...block!.matchAll(/--([a-z-]+):\s*(#[0-9a-fA-F]{6})/g)].map(m => [m[1], m[2]]));
-    assert.ok(vars.primary && vars['primary-hover'] && vars['primary-text'], `missing primary tokens in ${theme}`);
-    assert.ok(contrast(vars['primary-text'], vars.primary) >= 4.5, `${theme} --primary (${vars.primary}) contrast < 4.5`);
-    assert.ok(contrast(vars['primary-text'], vars['primary-hover']) >= 4.5, `${theme} --primary-hover (${vars['primary-hover']}) contrast < 4.5`);
+    const vars: Record<string, string> = Object.fromEntries([...must(block).matchAll(/--([a-z-]+):\s*(#[0-9a-fA-F]{6})/g)].map(m => [must(m[1]), must(m[2])] as const));
+    assert.ok(vars.primary && vars['primary-hover'] && vars['primary-text'], `missing primary tokens in ${textValue(theme)}`);
+    assert.ok(contrast(must(vars['primary-text']), must(vars.primary)) >= 4.5, `${textValue(theme)} --primary (${textValue(vars.primary)}) contrast < 4.5`);
+    assert.ok(contrast(must(vars['primary-text']), must(vars['primary-hover'])) >= 4.5, `${textValue(theme)} --primary-hover (${textValue(vars['primary-hover'])}) contrast < 4.5`);
     for (const fg of ['text', 'muted', 'subtle', 'violet', 'teal', 'cyan', 'amber', 'rose']) {
-      assert.ok(vars[fg], `missing --${fg} in ${theme}`);
+      assert.ok(vars[fg], `missing --${fg} in ${textValue(theme)}`);
       for (const bg of ['canvas', 'surface', 'surface-elevated', 'inset', 'code-bg', 'hover']) {
-        assert.ok(vars[bg], `missing --${bg} in ${theme}`);
-        assert.ok(contrast(vars[fg], vars[bg]) >= 4.5, `${theme} --${fg} (${vars[fg]}) on --${bg} (${vars[bg]}) contrast < 4.5`);
+        assert.ok(vars[bg], `missing --${bg} in ${textValue(theme)}`);
+        assert.ok(contrast(must(vars[fg]), must(vars[bg])) >= 4.5, `${textValue(theme)} --${fg} (${textValue(vars[fg])}) on --${bg} (${textValue(vars[bg])}) contrast < 4.5`);
       }
     }
   }
@@ -535,7 +538,7 @@ test('primary button tokens meet WCAG AA 4.5:1 contrast with white text in dark 
   assert.doesNotMatch(primaryRule, /color-mix\([^)]*#fff/i, 'primary button gradient must not lighten --primary below WCAG AA');
 });
 
-test('copyApiKey and toggleRevealKey discard delayed reveal responses after logout or away-and-back route navigation', async () => {
+void test('copyApiKey and toggleRevealKey discard delayed reveal responses after logout or away-and-back route navigation', async () => {
   const syntheticKey = 'gsk_' + 'delayed_secret_fixture_value';
   for (const mode of ['logout', 'route_roundtrip']) {
     const resolvers: Array<() => void> = [];
@@ -548,22 +551,22 @@ test('copyApiKey and toggleRevealKey discard delayed reveal responses after logo
     const f = fixture(false, async (url: string) => {
       assert.equal(url, '/admin/api/keys/key_1/reveal');
       return new Promise<FetchResponseLike>(resolve => {
-        resolvers.push(() => resolve({ ok: true, status: 200, json: async () => ({ id: 'key_1', label: 'Client', key: syntheticKey }) }));
+        resolvers.push(() => { resolve({ ok: true, status: 200, json: () => runAsync(() => ({ id: 'key_1', label: 'Client', key: syntheticKey })) }); });
       });
     }, {
       ClipboardItem: StubClipboardItem,
       clipboard: {
-        write: async (items: Array<{ items: Record<string, string> }>) => {
+        write: (items: Array<{ items: Record<string, string> }>) => runAsync(() => {
           void Promise.resolve(items[0]?.items['text/plain']).then(
             () => writeItemOutcomes.push('resolved'),
             () => writeItemOutcomes.push('rejected'),
           );
           throw Error('Clipboard write blocked');
-        },
-        writeText: async (value: string) => {
+        }),
+        writeText: (value: string) => runAsync(() => {
           clipboardWrites.push(value);
           throw Error('Clipboard unavailable');
-        },
+        }),
       },
     });
     f.S.authenticated = true;
@@ -597,7 +600,7 @@ test('copyApiKey and toggleRevealKey discard delayed reveal responses after logo
     assert.equal(f.nodesById.get('action-dialog')?.open ?? false, false, mode);
     const collectChildren = (node: StubNode | string): string[] => {
       if (typeof node === 'string') return [node];
-      if (!node || !Array.isArray(node.children)) return [];
+      if (!Array.isArray(node.children)) return [];
       return node.children.flatMap(collectChildren);
     };
     assert.equal(f.createdTexts.includes(syntheticKey), false, mode);
@@ -607,7 +610,7 @@ test('copyApiKey and toggleRevealKey discard delayed reveal responses after logo
   }
 });
 
-test('modelStateLabel localizes all model verification states in English and Traditional Chinese', () => {
+void test('modelStateLabel localizes all model verification states in English and Traditional Chinese', () => {
   const f = fixture();
   f.S.lang = 'en';
   assert.equal(f.modelStateLabel('unverified'), 'Not verified');
@@ -621,7 +624,7 @@ test('modelStateLabel localizes all model verification states in English and Tra
   assert.equal(f.modelStateLabel('blocked'), '過往帳戶拒絕紀錄');
 });
 
-test('account drawer-only contract removes inline detail remnants and syncs hash deep links', () => {
+void test('account drawer-only contract removes inline detail remnants and syncs hash deep links', () => {
   for (const legacy of ['data-account-details', 'daily-details', 'data-quota-scope', 'Inspect →', '側欄檢視 →']) {
     assert.equal(source.includes(legacy), false, `source still contains ${legacy}`);
     assert.equal(css.includes(legacy), false, `css still contains ${legacy}`);
@@ -681,18 +684,18 @@ test('account drawer-only contract removes inline detail remnants and syncs hash
   assert.equal(f.nodesById.get('app')?.inert, false);
 });
 
-test('account deep-link lookup survives prior errors, failed older refreshes, and failed lookup retries until authoritative response', async () => {
+void test('account deep-link lookup survives prior errors, failed older refreshes, and failed lookup retries until authoritative response', async () => {
   let overviewHandler: (() => Promise<FetchResponseLike>) | undefined;
   let accountsHandler: (() => Promise<FetchResponseLike>) | undefined;
   const f = fixture(false, async (url: string) => {
-    if (url === '/admin/api/overview') return overviewHandler!();
-    if (url === '/admin/api/accounts') return accountsHandler!();
+    if (url === '/admin/api/overview') return must(overviewHandler)();
+    if (url === '/admin/api/accounts') return must(accountsHandler)();
     throw Error(`Unexpected URL ${url}`);
   });
   const okOverview = (accounts: UntypedRecord[]) => ({
     ok: true,
     status: 200,
-    json: async () => ({
+    json: () => runAsync(() => ({
       version: '1.0.0',
       models: ['gemini-argon', 'gemini-hydrogen', 'gemini-flash-lite'],
       accounts,
@@ -702,10 +705,10 @@ test('account deep-link lookup survives prior errors, failed older refreshes, an
       audit: [],
       metrics: { requests: 0, errors: 0, active: 0, successRate: null, p50Ms: null, p95Ms: null },
       settings: {},
-    }),
+    })),
   });
-  const okAccounts = (accounts: UntypedRecord[]) => ({ ok: true, status: 200, json: async () => ({ accounts }) });
-  const fail503 = () => ({ ok: false, status: 503, json: async () => ({ error: { code: 'UPSTREAM_UNAVAILABLE' } }) });
+  const okAccounts = (accounts: UntypedRecord[]) => ({ ok: true, status: 200, json: () => runAsync(() => ({ accounts })) });
+  const fail503 = () => ({ ok: false, status: 503, json: () => runAsync(() => ({ error: { code: 'UPSTREAM_UNAVAILABLE' } })) });
 
   try {
     f.S.authenticated = true;
@@ -727,10 +730,10 @@ test('account deep-link lookup survives prior errors, failed older refreshes, an
     // 1. Older in-flight refresh fails after navigating to a new account deep link queued a successor refresh.
     let releaseFirstOverview: (() => void) | undefined;
     let firstOverviewSeen: (() => void) | undefined;
-    const firstOverviewGate = new Promise<void>(resolve => { releaseFirstOverview = () => resolve(undefined); });
-    const firstOverviewReached = new Promise<void>(resolve => { firstOverviewSeen = () => resolve(undefined); });
+    const firstOverviewGate = new Promise<void>(resolve => { releaseFirstOverview = () => { resolve(undefined); }; });
+    const firstOverviewReached = new Promise<void>(resolve => { firstOverviewSeen = () => { resolve(undefined); }; });
     let queuedDone: (() => void) | undefined;
-    const queuedFinished = new Promise<void>(resolve => { queuedDone = () => resolve(undefined); });
+    const queuedFinished = new Promise<void>(resolve => { queuedDone = () => { resolve(undefined); }; });
     let overviewCalls = 0;
     const accountsWithNew = [{ id: 'acc_1' }, { id: 'acc_new', modelStates: { 'gemini-argon': { state: 'unverified' } } }];
     overviewHandler = async () => {
@@ -742,9 +745,9 @@ test('account deep-link lookup survives prior errors, failed older refreshes, an
       }
       return okOverview(accountsWithNew);
     };
-    accountsHandler = async () => {
+    accountsHandler = () => runAsync(() => {
       try { return okAccounts(accountsWithNew); } finally { setImmediate(() => queuedDone?.()); }
-    };
+    });
 
     const inFlight = f.refresh();
     await firstOverviewReached;
@@ -765,8 +768,8 @@ test('account deep-link lookup survives prior errors, failed older refreshes, an
 
     // 2. Prior S.error exists when a new deep link is applied before refresh() runs.
     const accountsWithPrior = [...accountsWithNew, { id: 'acc_prior', modelStates: { 'gemini-argon': { state: 'unverified' } } }];
-    overviewHandler = async () => okOverview(accountsWithPrior);
-    accountsHandler = async () => okAccounts(accountsWithPrior);
+    overviewHandler = () => runAsync(() => okOverview(accountsWithPrior));
+    accountsHandler = () => runAsync(() => okAccounts(accountsWithPrior));
     f.S.error = 'Prior refresh error';
     f.location.hash = '#accounts?account=acc_prior&model=gemini-argon';
     f.applyRouteFromHash();
@@ -784,7 +787,7 @@ test('account deep-link lookup survives prior errors, failed older refreshes, an
     const accountsWithRetry = [...accountsWithPrior, { id: 'acc_retry', modelStates: { 'gemini-argon': { state: 'unverified' } } }];
     f.location.hash = '#accounts?account=acc_retry&model=gemini-argon';
     f.applyRouteFromHash();
-    overviewHandler = async () => fail503();
+    overviewHandler = () => runAsync(() => fail503());
     await f.refresh();
     assert.ok(f.S.error);
     assert.equal(f.S.selectedAccountId, 'acc_retry');
@@ -794,8 +797,8 @@ test('account deep-link lookup survives prior errors, failed older refreshes, an
     assert.equal(f.nodesById.get('account-drawer')?.hidden, true);
     assert.equal(f.nodesById.get('app')?.inert, false);
 
-    overviewHandler = async () => okOverview(accountsWithRetry);
-    accountsHandler = async () => okAccounts(accountsWithRetry);
+    overviewHandler = () => runAsync(() => okOverview(accountsWithRetry));
+    accountsHandler = () => runAsync(() => okAccounts(accountsWithRetry));
     await f.refresh();
     assert.equal(f.S.error, '');
     assert.equal(f.S.pendingAccountLookup, '');
@@ -806,8 +809,8 @@ test('account deep-link lookup survives prior errors, failed older refreshes, an
     // 4. Authoritative absence clears selection and hash.
     f.location.hash = '#accounts?account=acc_absent';
     f.applyRouteFromHash();
-    overviewHandler = async () => okOverview([{ id: 'acc_1' }]);
-    accountsHandler = async () => okAccounts([{ id: 'acc_1' }]);
+    overviewHandler = () => runAsync(() => okOverview([{ id: 'acc_1' }]));
+    accountsHandler = () => runAsync(() => okAccounts([{ id: 'acc_1' }]));
     await f.refresh();
     assert.equal(f.S.pendingAccountLookup, '');
     assert.equal(f.S.selectedAccountId, '');
@@ -819,7 +822,7 @@ test('account deep-link lookup survives prior errors, failed older refreshes, an
   }
 });
 
-test('accountRoutingLabel distinguishes concurrency saturation, sign-in required, policy exclusion, cooldown, and unexplained ineligibility in en and zh-HK', () => {
+void test('accountRoutingLabel distinguishes concurrency saturation, sign-in required, policy exclusion, cooldown, and unexplained ineligibility in en and zh-HK', () => {
   const f = fixture();
   const cases = [
     {
@@ -896,15 +899,15 @@ test('accountRoutingLabel distinguishes concurrency saturation, sign-in required
   }
 
   const demoOverview = f.makeDemo();
-  assert.equal(demoOverview.accounts[0]!.id, 'acct_primary');
-  assert.equal(demoOverview.accounts[0]!.inFlight, 2);
-  assert.equal(demoOverview.accounts[0]!.routingEligible, false);
-  assert.equal(demoOverview.accounts[1]!.routingEligible, true);
-  assert.equal(demoOverview.accounts[2]!.routingEligible, true);
-  assert.equal(demoOverview.accounts[3]!.routingEligible, false);
+  assert.equal(must(demoOverview.accounts[0]).id, 'acct_primary');
+  assert.equal(must(demoOverview.accounts[0]).inFlight, 2);
+  assert.equal(must(demoOverview.accounts[0]).routingEligible, false);
+  assert.equal(must(demoOverview.accounts[1]).routingEligible, true);
+  assert.equal(must(demoOverview.accounts[2]).routingEligible, true);
+  assert.equal(must(demoOverview.accounts[3]).routingEligible, false);
 });
 
-test('demo.ready derives dynamically from eligible accounts across makeDemo, setDemoScenario and demoApi mutations', async (t) => {
+void test('demo.ready derives dynamically from eligible accounts across makeDemo, setDemoScenario and demoApi mutations', async (t) => {
   const f = fixture(true);
   f.S.authenticated = true;
   t.after(() => {
@@ -918,9 +921,9 @@ test('demo.ready derives dynamically from eligible accounts across makeDemo, set
   assert.equal(overview.ready, true);
   assert.equal(diag.ready, true);
   assert.equal(overview.modelTelemetry.zeroPromptLogging, true);
-  assert.ok(overview.modelTelemetry.byModel['gemini-hydrogen']!.requests > 0);
-  assert.ok(overview.accounts[0]!.modelTelemetry['gemini-hydrogen']!.requests > 0);
-  assert.equal(diag.modelTelemetry.byModel['gemini-hydrogen']!.requests, overview.modelTelemetry.byModel['gemini-hydrogen']!.requests);
+  assert.ok(must(overview.modelTelemetry.byModel['gemini-hydrogen']).requests > 0);
+  assert.ok(must(must(overview.accounts[0]).modelTelemetry['gemini-hydrogen']).requests > 0);
+  assert.equal(must(diag.modelTelemetry.byModel['gemini-hydrogen']).requests, must(overview.modelTelemetry.byModel['gemini-hydrogen']).requests);
 
   // Disabling the two routing-eligible accounts flips ready to false on both overview & diagnostics.
   await f.demoApi('/accounts/acct_secondary', 'PATCH', { enabled: false });
@@ -944,7 +947,7 @@ test('demo.ready derives dynamically from eligible accounts across makeDemo, set
   const emptyDiag = await f.demoApi('/diagnostics', 'GET');
   assert.equal(emptyOverview.ready, false);
   assert.equal(emptyDiag.ready, false);
-  assert.equal(emptyOverview.modelTelemetry.byModel['gemini-hydrogen']!.requests, 0);
+  assert.equal(must(emptyOverview.modelTelemetry.byModel['gemini-hydrogen']).requests, 0);
 
   // Auth scenario derives ready from remaining eligible reserve account, then flips to false when disabled.
   f.setDemoScenario('auth');
@@ -959,10 +962,10 @@ test('demo.ready derives dynamically from eligible accounts across makeDemo, set
   clearInterval(f.S.timer);
 });
 
-test('overviewModelTelemetry and accountModelTelemetryView render bilingual metadata-only telemetry', () => {
+void test('overviewModelTelemetry and accountModelTelemetryView render bilingual metadata-only telemetry', () => {
   const f = fixture(true);
   f.S.overview = f.makeDemo();
-  f.S.accounts = f.S.overview!.accounts!;
+  f.S.accounts = must(must(f.S.overview).accounts);
 
   assert.equal(f.formatBytes(0), '0 B');
   assert.equal(f.formatBytes(512), '512 B');
@@ -992,7 +995,7 @@ test('overviewModelTelemetry and accountModelTelemetryView render bilingual meta
   assert.match(zhJoined, /軟錯誤/);
 });
 
-test('versionTag reads overview.version dynamically without stale hardcoded fallback', () => {
+void test('versionTag reads overview.version dynamically without stale hardcoded fallback', () => {
   const f = fixture(false);
   f.S.overview = null;
   assert.equal(f.versionTag(), '');
@@ -1003,7 +1006,7 @@ test('versionTag reads overview.version dynamically without stale hardcoded fall
   assert.doesNotMatch(source, /1\.5\.3/);
 });
 
-test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP_DISABLED error copy', () => {
+void test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP_DISABLED error copy', () => {
   const f = fixture(true);
   assert.equal(f.requestMetadata({ path: '/mcp' }).path, '/mcp');
   assert.equal(f.requestMetadata({ path: '/mcp?token=secret' }).path, '[other endpoint]');
@@ -1021,8 +1024,8 @@ test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP
   assert.equal(f.makeDemo().settings.queueMaxPending, 16);
   assert.equal(f.makeDemo().settings.downgradeBackoffRetries, 0);
   assert.equal(f.makeDemo().settings.prefixCacheEnabled, false);
-  assert.match(source, /Object\.keys\(S\.draft\)\.filter\(key => editableSettings\.includes\(key\)/);
-  assert.match(source, /const updated = await api\('\/settings'/);
+  assert.match(source, /Object\.keys\((?:S\.draft|draft)\)\.filter\(key => editableSettings\.includes\(key\)/);
+  assert.match(source, /const updated = await api\s*\(\s*'\/settings'/);
   assert.match(source, /id: 'native-youtube-risk'/);
   assert.match(source, /aria-describedby': 'native-youtube-help native-youtube-risk'/);
   f.S.lang = 'en';
@@ -1038,22 +1041,22 @@ test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP
 
   // Strict JSON MCP snippets (no // comments, no untrusted npx -y gemini-app2api), MCP onboarding, and zh-CN preset semantics
   assert.equal(f.isNormalRequest({ path: '/mcp' }), true);
-  const quickMcp = JSON.parse(f.presetSnippetText('mcp'));
-  assert.equal(quickMcp.mcpServers['gemini-app'].url, 'http://fixture.invalid/mcp');
+  const quickMcp = parseJson<McpSnippet>(f.presetSnippetText('mcp'));
+  assert.equal(must(quickMcp.mcpServers['gemini-app']).url, 'http://fixture.invalid/mcp');
   f.S.snippet = 'mcp-http';
-  const httpMcp = JSON.parse(f.snippet());
-  assert.equal(httpMcp.mcpServers['gemini-app'].url, 'http://fixture.invalid/mcp');
+  const httpMcp = parseJson<McpSnippet>(f.snippet());
+  assert.equal(must(httpMcp.mcpServers['gemini-app']).url, 'http://fixture.invalid/mcp');
   f.S.snippet = 'mcp-stdio';
   const stdioMcpText = f.snippet();
   assert.doesNotMatch(stdioMcpText, /npx/);
-  const stdioMcp = JSON.parse(stdioMcpText);
-  assert.equal(stdioMcp.mcpServers['gemini-app'].command, 'node');
-  assert.equal(stdioMcp.mcpServers['gemini-app'].args[1], 'mcp');
+  const stdioMcp = parseJson<McpSnippet>(stdioMcpText);
+  assert.equal(must(stdioMcp.mcpServers['gemini-app']).command, 'node');
+  assert.equal(must(must(stdioMcp.mcpServers['gemini-app']).args)[1], 'mcp');
   assert.match(source, /推荐双模型配置预设：/);
   assert.match(source, /客户端预设/);
 });
 
-test('GitHub star prompt shows only for real active workspaces and stays permanently dismissed', () => {
+void test('GitHub star prompt shows only for real active workspaces and stays permanently dismissed', () => {
   const f = fixture(false);
   assert.equal(f.GITHUB_REPO_URL, 'https://github.com/ShawTim/gemini-app2api');
   // Hidden before overview loads or on empty workspace with no signed-in accounts / activity
@@ -1076,24 +1079,24 @@ test('GitHub star prompt shows only for real active workspaces and stays permane
   // Demo mode never shows the star prompt banner
   const demo = fixture(true);
   demo.S.overview = demo.makeDemo();
-  demo.S.accounts = demo.S.overview!.accounts!;
+  demo.S.accounts = must(must(demo.S.overview).accounts);
   assert.equal(demo.shouldShowStarPrompt(), false);
 });
 
-test('Carbon is the fourth model: demo lists it, plan-gated on Free/Plus with its own wording, short chip label, snippets keep Neon as default', () => {
+void test('Carbon is the fourth model: demo lists it, plan-gated on Free/Plus with its own wording, short chip label, snippets keep Neon as default', () => {
   const f = fixture(true);
   f.S.overview = f.makeDemo();
-  f.S.accounts = f.S.overview!.accounts!;
-  assert.deepEqual(plain(f.S.overview!.models), ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
-  assert.deepEqual(Object.keys(f.S.overview!.modelTelemetry!.byModel), plain(f.S.overview!.models));
+  f.S.accounts = must(must(f.S.overview).accounts);
+  assert.deepEqual(plain(must(f.S.overview).models), ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
+  assert.deepEqual(Object.keys(must(must(f.S.overview).modelTelemetry).byModel), plain(must(f.S.overview).models));
   const [primary, secondary, reserve] = f.S.accounts;
   // Demo Pro and unknown accounts are not plan-excluded; Plus demo account is excluded from both Neon and Carbon.
-  assert.equal(f.modelExcludedByPlan(primary!, 'gemini-carbon'), false);
-  assert.equal(f.modelExcludedByPlan(primary!, 'gemini-neon'), false);
-  assert.equal(f.modelExcludedByPlan(secondary!, 'gemini-carbon'), false);
-  assert.deepEqual(plain(reserve!.planExcludedModels), ['gemini-neon', 'gemini-carbon']);
-  assert.equal(f.modelExcludedByPlan(reserve!, 'gemini-carbon'), true);
-  assert.equal(f.modelExcludedByPlan(reserve!, 'gemini-neon'), true);
+  assert.equal(f.modelExcludedByPlan(must(primary), 'gemini-carbon'), false);
+  assert.equal(f.modelExcludedByPlan(must(primary), 'gemini-neon'), false);
+  assert.equal(f.modelExcludedByPlan(must(secondary), 'gemini-carbon'), false);
+  assert.deepEqual(plain(must(reserve).planExcludedModels), ['gemini-neon', 'gemini-carbon']);
+  assert.equal(f.modelExcludedByPlan(must(reserve), 'gemini-carbon'), true);
+  assert.equal(f.modelExcludedByPlan(must(reserve), 'gemini-neon'), true);
   // Both Neon and Carbon use unified Pro/Ultra wording across every language.
   f.S.lang = 'en';
   assert.equal(f.planExcludedLabel('gemini-carbon'), 'Requires Pro / Ultra · not routed');
@@ -1107,13 +1110,13 @@ test('Carbon is the fourth model: demo lists it, plan-gated on Free/Plus with it
   // Short chip label is "carbon"; model ids from outside (__proto__, constructor, prototype) never hit an inherited property.
   f.S.lang = 'en';
   f.createdTexts.length = 0;
-  f.accountModelChips(reserve!);
+  f.accountModelChips(must(reserve));
   for (const label of ['neon', 'carbon', 'hydrogen', 'lite']) assert.ok(f.createdTexts.includes(label), `chip ${label}`);
   const hostile = ['__proto__', 'constructor', 'prototype'];
-  f.S.overview!.models = [...hostile, 'gemini-carbon'];
+  must(f.S.overview).models = [...hostile, 'gemini-carbon'];
   f.createdTexts.length = 0;
-  f.accountModelChips(reserve!);
-  for (const id of hostile) { assert.ok(f.createdTexts.includes(id), `chip ${id}`); assert.equal(f.modelExcludedByPlan(reserve!, id), false); }
+  f.accountModelChips(must(reserve));
+  for (const id of hostile) { assert.ok(f.createdTexts.includes(id), `chip ${id}`); assert.equal(f.modelExcludedByPlan(must(reserve), id), false); }
   assert.ok(f.createdTexts.includes('carbon'));
   // Client examples: Neon stays the default and Carbon is only mentioned in one comment line, with no figures.
   const cline = f.presetSnippetText('cline');

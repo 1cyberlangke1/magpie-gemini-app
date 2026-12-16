@@ -5,22 +5,25 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { PassThrough } from 'node:stream';
-import { deflateSync } from 'node:zlib';
-import { startLoopbackLogin as realStartLoopbackLogin, refreshNativeCredential as realRefreshNativeCredential } from '../native-wire/oauth-loopback.ts';
+
+
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 import { createMcpAuthManager, writeStoredCredential } from '../extensions/mcp/auth.ts';
 import { createMcpFeatureSettingsStore } from '../extensions/mcp/settings.ts';
-import { createMcpToolHandlers, MCP_TOOL_DEFINITIONS } from '../extensions/mcp/tools.ts';
+import { createMcpToolHandlers } from '../extensions/mcp/tools.ts';
 import { createMcpServer } from '../extensions/mcp/server.ts';
-import { runMcpCli } from '../extensions/mcp/cli.ts';
-import {
-  ACCOUNT_APP_I18N,
-  ACCOUNT_APP_LOCALES,
-  renderAccountAppHtml,
-  resolveAccountAppLocale,
-} from '../extensions/mcp/account-app.ts';
-import { TINY_PNG, TINY_PNG_URL, TINY_GIF, TINY_GIF_URL } from './mcp-fixture.ts';
+
+
+
 import { asParam } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseJson, runAsync, textValue } from './strict-helpers.ts';
+
+// 输入：MCP 功能设置文件 JSON；输出：profile 功能开关读取面；预期：仅描述测试断言字段。
+interface SettingsProfileView { features: Record<string, unknown>; [key: string]: unknown }
+interface SettingsFileView {
+  profiles: { default: SettingsProfileView; antigravity: SettingsProfileView; [key: string]: SettingsProfileView };
+  [key: string]: unknown;
+}
 
 // JSON-RPC + handler shapes asserted below.
 interface StructuredContent {
@@ -54,9 +57,9 @@ async function handleMessageTyped(server: ReturnType<typeof createMcpServer>, ms
   return asParam<Promise<JsonRpcMessage>>(server.handleMessage(asParam<Parameters<ReturnType<typeof createMcpServer>['handleMessage']>[0]>(msg)));
 }
 
-test('MCP profile-scoped feature settings store, dynamic tools/list, notifications/tools/list_changed, and [FEATURE_DISABLED] gate work end-to-end', async (t) => {
+void test('MCP profile-scoped feature settings store, dynamic tools/list, notifications/tools/list_changed, and [FEATURE_DISABLED] gate work end-to-end', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-feature-settings-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
   const settingsPath = path.join(tmpDir, 'settings.json');
 
   // 1. Store defaults, profile isolation, 0600 atomic persistence, and cross-instance reload
@@ -74,7 +77,7 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   agyStore.setFeature('image', false);
   agyStore.setFeature('youtube', true);
   agyStore.setDefaultModel('gemini-hydrogen');
-  assert.equal(fs.statSync(settingsPath).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(settingsPath).mode & 0o777, 0o600);
   // Separate profile stays at defaults
   assert.deepEqual(defaultStore.readState().features, {
     image: true,
@@ -98,7 +101,7 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   assert.throws(() => agyStore.setDefaultModel('not-a-model'), { code: 'INVALID_MODEL' });
 
   // 2. Legacy unknown key (e.g. removed `worker` toggle) is ignored safely; corrupt flag fails closed
-  const raw = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  const raw = parseJson<SettingsFileView>(fs.readFileSync(settingsPath, 'utf8'));
   raw.profiles.default = { features: { image: false, search: true, youtube: false, worker: false } };
   fs.writeFileSync(settingsPath, JSON.stringify(raw, null, 2), { mode: 0o600 });
   assert.equal(defaultStore.readState().corrupt, false);
@@ -129,7 +132,7 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   assert.equal(resetAfterCorrupt.corrupt, false);
   assert.ok(resetAfterCorrupt.backupPath && fs.existsSync(resetAfterCorrupt.backupPath));
   assert.equal(fs.readFileSync(resetAfterCorrupt.backupPath, 'utf8'), corruptPayload);
-  assert.equal(fs.statSync(resetAfterCorrupt.backupPath).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(resetAfterCorrupt.backupPath).mode & 0o777, 0o600);
 
   // Unsupported settings version fails closed and refuses reset without overwriting
   const v2Payload = JSON.stringify({ version: 2, profiles: { antigravity: { features: { image: false } } } });
@@ -143,7 +146,7 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   // Transient youtubeDefault (--enable-youtube) must NOT be persisted when toggling another switch
   const ytFlagStore = createMcpFeatureSettingsStore({ settingsPath, profile: 'antigravity', youtubeDefault: true });
   ytFlagStore.setFeature('image', false);
-  const persistedJson = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  const persistedJson = parseJson<SettingsFileView>(fs.readFileSync(settingsPath, 'utf8'));
   assert.deepEqual(persistedJson.profiles.antigravity.features, { image: false });
   assert.equal(Object.hasOwn(persistedJson.profiles.antigravity.features, 'youtube'), false);
   const noFlagStore = createMcpFeatureSettingsStore({ settingsPath, profile: 'antigravity', youtubeDefault: false });
@@ -162,9 +165,9 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
       ].join('\n');
       const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'pipe' });
       let stderr = '';
-      child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+      child.stderr.on('data', (d: Buffer | string) => { stderr += d.toString('utf8'); });
       child.on('error', reject);
-      child.on('exit', (code) => { if (code === 0) resolve(); else reject(new Error(`Child exited ${code}: ${stderr}`)); });
+      child.on('exit', (code) => { if (code === 0) resolve(); else reject(new Error(`Child exited ${textValue(code)}: ${stderr}`)); });
     });
   await Promise.all([
     runChildToggle('antigravity', 'image', false),
@@ -190,10 +193,10 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   let authCalls = 0;
   const handlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager: {
-      getValidCredential: async () => {
+      getValidCredential: () => runAsync(() => {
         authCalls += 1;
         return { access: 'tok', accountEpoch: 1 };
-      },
+      }),
       getStatus: () => ({
         signedIn: false,
         authPath: path.join(tmpDir, 'auth.json'),
@@ -208,16 +211,16 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
     featureSettings: agyStore,
     env: {},
   })));
-  t.after(() => handlers.dispose());
+  t.after(() => { handlers.dispose(); });
 
   const input = new PassThrough();
   const output = new PassThrough();
   let stdoutText = '';
-  output.on('data', (chunk) => { stdoutText += chunk.toString('utf8'); });
+  output.on('data', (chunk: Buffer | string) => { stdoutText += chunk.toString('utf8'); });
 
   const server = createMcpServer(asParam<Parameters<typeof createMcpServer>[0]>({ toolHandlers: handlers, version: '0.1.17' }));
   const running = server.startStdio(asParam<Parameters<ReturnType<typeof createMcpServer>['startStdio']>[0]>({ input, output }));
-  t.after(() => running.stop());
+  t.after(() => { running.stop(); });
 
   const send = (obj: Record<string, unknown>) => input.write(JSON.stringify(obj) + '\n');
   send({
@@ -267,37 +270,37 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   const messages: JsonRpcMessage[] = stdoutText.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as JsonRpcMessage);
   const byId = (id: number) => messages.find((msg) => msg.id === id);
 
-  assert.deepEqual(byId(1)!.result!.capabilities, { tools: { listChanged: true }, resources: {} });
+  assert.deepEqual(must(must(byId(1)).result).capabilities, { tools: { listChanged: true }, resources: {} });
   assert.deepEqual(
-    byId(2)!.result!.tools!.map((tool) => tool.name),
+    must(must(must(byId(2)).result).tools).map((tool) => tool.name),
     ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_generate_music', 'gemini_generate_video', 'gemini_quota', 'gemini_account', 'gemini_account_ui_action'],
   );
-  assert.equal(byId(3)!.result!.isError, undefined);
-  assert.equal(byId(3)!.result!.structuredContent!.features!.items!.find((f) => f.id === 'image')!.enabled, false);
-  assert.equal(byId(4)!.result!.structuredContent!.features!.items!.find((f) => f.id === 'youtube')!.enabled, true);
+  assert.equal(must(must(byId(3)).result).isError, undefined);
+  assert.equal(must(must(must(must(must(must(byId(3)).result).structuredContent).features).items).find((f) => f.id === 'image')).enabled, false);
+  assert.equal(must(must(must(must(must(must(byId(4)).result).structuredContent).features).items).find((f) => f.id === 'youtube')).enabled, true);
   assert.deepEqual(
-    byId(5)!.result!.tools!.map((tool) => tool.name),
+    must(must(must(byId(5)).result).tools).map((tool) => tool.name),
     ['ask_gemini', 'gemini_search', 'gemini_youtube', 'gemini_generate_music', 'gemini_generate_video', 'gemini_quota', 'gemini_account', 'gemini_account_ui_action'],
   );
 
   // Disabled tool returns [FEATURE_DISABLED] immediately without touching auth
-  assert.equal(byId(6)!.result!.isError, true);
-  assert.match(byId(6)!.result!.content![0]!.text, /^\[FEATURE_DISABLED\]/);
+  assert.equal(must(must(byId(6)).result).isError, true);
+  assert.match(must(must(must(must(byId(6)).result).content)[0]).text, /^\[FEATURE_DISABLED\]/);
   assert.equal(authCalls, 0);
 
   // reset_features restores defaults (youtube back OFF) and gemini_youtube keeps NATIVE_YOUTUBE_DISABLED + [FEATURE_DISABLED]
-  assert.equal(byId(7)!.result!.structuredContent!.features!.items!.find((f) => f.id === 'image')!.enabled, true);
-  assert.equal(byId(7)!.result!.structuredContent!.features!.items!.find((f) => f.id === 'youtube')!.enabled, false);
-  assert.equal(byId(8)!.result!.isError, true);
-  assert.match(byId(8)!.result!.content![0]!.text, /^\[FEATURE_DISABLED\].*NATIVE_YOUTUBE_DISABLED/);
+  assert.equal(must(must(must(must(must(must(byId(7)).result).structuredContent).features).items).find((f) => f.id === 'image')).enabled, true);
+  assert.equal(must(must(must(must(must(must(byId(7)).result).structuredContent).features).items).find((f) => f.id === 'youtube')).enabled, false);
+  assert.equal(must(must(byId(8)).result).isError, true);
+  assert.match(must(must(must(must(byId(8)).result).content)[0]).text, /^\[FEATURE_DISABLED\].*NATIVE_YOUTUBE_DISABLED/);
   assert.equal(authCalls, 0);
 
   const listChangedCount = messages.filter((msg) => msg.method === 'notifications/tools/list_changed').length;
   assert.equal(listChangedCount, 3, 'Expected 3 notifications/tools/list_changed events (image off, youtube on, reset)');
 
   // 5. Settings HTML includes Tool Routing + Worker Subagent defaultModel selector, no Switch Account, no unsafe DOM patterns
-  const html = (await handleMessageTyped(server, { jsonrpc: '2.0', id: 99, method: 'resources/read', params: { uri: 'ui://gemini-app/account.html' } }))
-    .result!.contents![0]!.text;
+  const html = must(must(must((await handleMessageTyped(server, { jsonrpc: '2.0', id: 99, method: 'resources/read', params: { uri: 'ui://gemini-app/account.html' } }))
+    .result).contents)[0]).text;
   assert.match(html, /featuresCard/);
   assert.match(html, /workerCard/);
   assert.match(html, /set_feature/);
@@ -327,12 +330,12 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   defaultModelStore.resetFeatures();
   const dmHandlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager: {
-      getValidCredential: async () => ({
+      getValidCredential: () => runAsync(() => ({
         access: 'tok-dm',
         subscriptionTier: activeTier,
         subscriptionRpc: 'GetUserStatus',
         accountEpoch: 1,
-      }),
+      })),
       status: () => ({
         signedIn: true,
         subscriptionTier: activeTier,
@@ -347,7 +350,7 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
       return {
         cancel() {},
         getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 0, ended: true }),
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield {
             type: 'frame',
             bytes: m(1003, m(1, Buffer.concat([
@@ -357,11 +360,11 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
             ]))),
           };
           yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-        })(),
+        })()); })(),
       };
     },
   })));
-  t.after(() => dmHandlers.dispose());
+  t.after(() => { dmHandlers.dispose(); });
 
   // Set defaultModel = gemini-hydrogen on Pro -> omitted model routes to Hydrogen (mode 1)
   const setDmRes = await dmHandlers.callTool(
@@ -370,9 +373,9 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
     { clientSupportsMcpApps: true },
   );
   assert.equal(setDmRes.isError, undefined);
-  assert.equal(setDmRes.structuredContent!.features!.defaultModel, 'gemini-hydrogen');
+  assert.equal(must(must(setDmRes.structuredContent).features).defaultModel, 'gemini-hydrogen');
   await dmHandlers.callTool('ask_gemini', { prompt: 'hello' });
-  assert.equal(seenModes.at(-1)!.modeCategory, 1);
+  assert.equal(must(seenModes.at(-1)).modeCategory, 1);
 
   // Set defaultModel = gemini-neon, then switch tier to Plus -> safely falls back to Hydrogen (mode 1)
   await dmHandlers.callTool(
@@ -382,18 +385,18 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   );
   activeTier = 'plus';
   await dmHandlers.callTool('ask_gemini', { prompt: 'hello on plus' });
-  assert.equal(seenModes.at(-1)!.modeCategory, 1);
+  assert.equal(must(seenModes.at(-1)).modeCategory, 1);
 
   // Switch tier to Free -> safely falls back to gemini-auto (smartModelSelection: true)
   activeTier = 'free';
   await dmHandlers.callTool('ask_gemini', { prompt: 'hello on free' });
-  assert.equal(seenModes.at(-1)!.smartModelSelection, true);
+  assert.equal(must(seenModes.at(-1)).smartModelSelection, true);
 });
 
 
-test('Review regressions: quota preservation, verified tier sync, logout/login CAS, and strict model validation', async (t) => {
+void test('Review regressions: quota preservation, verified tier sync, logout/login CAS, and strict model validation', async (t) => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-mcp-review-reg-')));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
   const authPath = path.join(dir, 'auth.json');
   const settingsPath = path.join(dir, 'settings.json');
 
@@ -413,10 +416,10 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
   const auth = createMcpAuthManager({
     authPath,
     env: {},
-    fetchGoogleSubscription: async () => ({ payload: Buffer.from('mock-sub') }),
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.from('mock-sub') })),
     decodeSubscription: () => ({ tier: liveTier }),
   });
-  t.after(() => auth.dispose());
+  t.after(() => { auth.dispose(); });
   const settingsStore = createMcpFeatureSettingsStore({
     settingsPath,
     profile: 'antigravity',
@@ -425,22 +428,22 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
   const handlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager: auth,
     featureSettings: settingsStore,
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.from('mock-usage') }),
-    fetchGoogleSubscription: async () => ({ payload: Buffer.from('mock-sub') }),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.from('mock-usage') })),
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.from('mock-sub') })),
     decodeUsageInfo: () => ({ usageRows: [{ label: 'Rolling Window', providerPercent: 30, percentMeaning: 'used' }] }),
     decodeSubscription: () => ({ tier: liveTier }),
     openTurn: (_token: string, opts: { modeCategory?: number }) => {
       capturedOpenTurnCount += 1;
       capturedModeCategory = opts.modeCategory;
       return {
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield { type: 'end', grpcStatus: '0', httpStatus: 200 };
-        })(),
+        })()); })(),
         cancel() {},
       };
     },
   })));
-  t.after(() => handlers.dispose());
+  t.after(() => { handlers.dispose(); });
   const server = createMcpServer(asParam<Parameters<typeof createMcpServer>[0]>({ toolHandlers: handlers, version: '0.1.17' }));
   await handleMessageTyped(server, {
     jsonrpc: '2.0',
@@ -459,15 +462,15 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
     method: 'tools/call',
     params: { name: 'gemini_account_ui_action', arguments: { action: 'refresh_quota' } },
   });
-  const s1 = refreshRes.result!.structuredContent!;
+  const s1 = must(must(refreshRes.result).structuredContent);
   assert.equal(s1.quotaIncluded, true);
-  assert.equal(s1.quotaRows!.length, 1);
+  assert.equal(must(s1.quotaRows).length, 1);
   assert.equal(s1.subscriptionTier, 'plus');
   assert.equal(s1.autoResolvedModel, 'gemini-hydrogen');
   assert.ok(Array.isArray(s1.availableModels) && s1.availableModels.includes('gemini-neon'));
   assert.equal(typeof s1.stateSeq, 'number');
   assert.equal(typeof s1.serverInstanceId, 'string');
-  assert.equal(JSON.parse(fs.readFileSync(authPath, 'utf8')).subscriptionTier, 'plus');
+  assert.equal(parseJson<{ subscriptionTier?: string }>(fs.readFileSync(authPath, 'utf8')).subscriptionTier, 'plus');
 
   // Settings toggle does NOT claim quotaIncluded and increments stateSeq monotonically; tier stays Plus
   const toggleRes = await handleMessageTyped(server, {
@@ -476,9 +479,9 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
     method: 'tools/call',
     params: { name: 'gemini_account_ui_action', arguments: { action: 'set_feature', feature: 'search', enabled: false } },
   });
-  const s2 = toggleRes.result!.structuredContent!;
+  const s2 = must(must(toggleRes.result).structuredContent);
   assert.equal(s2.quotaIncluded, false);
-  assert.ok(s2.stateSeq! > s1.stateSeq!);
+  assert.ok(must(s2.stateSeq) > must(s1.stateSeq));
   assert.equal(s2.subscriptionTier, 'plus');
   assert.equal(s2.autoResolvedModel, 'gemini-hydrogen');
 
@@ -514,8 +517,8 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
     method: 'tools/call',
     params: { name: 'gemini_account_ui_action', arguments: { action: 'set_default_model' } },
   });
-  assert.equal(badModelRes.result!.isError, true);
-  assert.match(badModelRes.result!.content![0]!.text, /INVALID_MODEL/);
+  assert.equal(must(badModelRes.result).isError, true);
+  assert.match(must(must(must(badModelRes.result).content)[0]).text, /INVALID_MODEL/);
   assert.equal(settingsStore.readState().defaultModel, 'gemini-carbon');
 
   // 3. logout rejects stale expected_server_instance_id or stale expected_account_epoch without deleting Account B
@@ -532,8 +535,8 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
       },
     },
   });
-  assert.equal(staleServerLogout.result!.isError, true);
-  assert.match(staleServerLogout.result!.content![0]!.text, /OAUTH_ACCOUNT_CHANGED/);
+  assert.equal(must(staleServerLogout.result).isError, true);
+  assert.match(must(must(must(staleServerLogout.result).content)[0]).text, /OAUTH_ACCOUNT_CHANGED/);
   assert.equal(fs.existsSync(authPath), true);
 
   const epochBeforeExternalSwitch = auth.status().accountEpoch;
@@ -558,9 +561,9 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
       },
     },
   });
-  assert.equal(staleEpochLogout.result!.isError, true);
-  assert.match(staleEpochLogout.result!.content![0]!.text, /OAUTH_ACCOUNT_CHANGED/);
-  assert.equal(JSON.parse(fs.readFileSync(authPath, 'utf8')).accountEmail, 'b@example.com');
+  assert.equal(must(staleEpochLogout.result).isError, true);
+  assert.match(must(must(must(staleEpochLogout.result).content)[0]).text, /OAUTH_ACCOUNT_CHANGED/);
+  assert.equal(parseJson<{ accountEmail?: string }>(fs.readFileSync(authPath, 'utf8')).accountEmail, 'b@example.com');
 
   // 4. Cross-process pending OAuth login CAS: Process A must NOT overwrite Process B's newer login
   const casAuthPath = path.join(dir, 'cas-auth.json');
@@ -568,23 +571,23 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
   const authA = createMcpAuthManager(asParam<Parameters<typeof createMcpAuthManager>[0]>({
     authPath: casAuthPath,
     env: {},
-    startLoopbackLogin: async () => ({
+    startLoopbackLogin: () => runAsync(() => ({
       authorizationUrl: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=test&state=flowA',
       done: new Promise<{ refreshToken: string; expiresInSeconds: number }>((resolve) => { resolveFlowA = resolve; }),
       completeCallbackUrl: async () => {},
       close() {},
-    }),
-    refreshNativeCredential: async (_cfg: unknown, refresh: string) => ({
+    })),
+    refreshNativeCredential: (_cfg: unknown, refresh: string) => runAsync(() => ({
       accessToken: `access-${refresh}`,
       refreshToken: refresh,
       expiresInSeconds: 3600,
-    }),
-    fetchGoogleSubscription: async () => ({ payload: Buffer.from('mock') }),
+    })),
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.from('mock') })),
     decodeSubscription: () => ({ tier: 'pro' }),
   }));
-  t.after(() => authA.dispose());
+  t.after(() => { authA.dispose(); });
   const flowA = asParam<{ state: string; flowId: string } | null>(await authA.beginLogin());
-  assert.equal(flowA!.state, 'pending');
+  assert.equal(must(flowA).state, 'pending');
   // Process B completes a fresh login on the same authPath while Flow A is still pending
   writeStoredCredential(casAuthPath, {
     refresh: 'ref-process-b',
@@ -597,12 +600,12 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
   });
   resolveFlowA({ refreshToken: 'ref-process-a', expiresInSeconds: 3600 });
   // Wait for flowA completion handler to finish
-  for (let i = 0; i < 50 && authA.getLoginFlow(flowA!.flowId)?.state !== 'failed'; i++) {
+  for (let i = 0; i < 50 && authA.getLoginFlow(must(flowA).flowId)?.state !== 'failed'; i++) {
     await new Promise((r) => setTimeout(r, 10));
   }
-  assert.equal(authA.getLoginFlow(flowA!.flowId)?.state, 'failed');
-  assert.equal(authA.getLoginFlow(flowA!.flowId)?.errorCode, 'OAUTH_ACCOUNT_CHANGED');
-  assert.equal(JSON.parse(fs.readFileSync(casAuthPath, 'utf8')).accountEmail, 'process.b@example.com');
+  assert.equal(authA.getLoginFlow(must(flowA).flowId)?.state, 'failed');
+  assert.equal(authA.getLoginFlow(must(flowA).flowId)?.errorCode, 'OAUTH_ACCOUNT_CHANGED');
+  assert.equal(parseJson<{ accountEmail?: string }>(fs.readFileSync(casAuthPath, 'utf8')).accountEmail, 'process.b@example.com');
 
   // 5. External auth file verified subscription stays memory-only (never touches disk or creates .lock)
   const extPath = path.join(dir, 'external-pi-auth.json');
@@ -615,7 +618,7 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
   });
   fs.writeFileSync(extPath, extInitial, { mode: 0o600 });
   const extAuth = createMcpAuthManager({ authPath: extPath, env: {} });
-  t.after(() => extAuth.dispose());
+  t.after(() => { extAuth.dispose(); });
   const extEpoch = extAuth.status().accountEpoch;
   assert.equal(extAuth.recordVerifiedSubscription('plus', { expectedAccountEpoch: extEpoch }), true);
   assert.equal(extAuth.status().subscriptionTier, 'plus');
@@ -624,8 +627,8 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
   assert.equal(fs.existsSync(`${extPath}.lock`), false);
 
   // 6. UI HTML uses server-driven models/snapshots without duplicated model tables
-  const html = (await handleMessageTyped(server, { jsonrpc: '2.0', id: 99, method: 'resources/read', params: { uri: 'ui://gemini-app/account.html' } }))
-    .result!.contents![0]!.text;
+  const html = must(must(must((await handleMessageTyped(server, { jsonrpc: '2.0', id: 99, method: 'resources/read', params: { uri: 'ui://gemini-app/account.html' } }))
+    .result).contents)[0]).text;
   assert.match(html, /stateSeq/);
   assert.match(html, /quotaIncluded/);
   assert.match(html, /confirmTermsSnapshot/);

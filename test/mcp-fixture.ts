@@ -1,5 +1,6 @@
 // Shared synthetic fixtures for MCP extension tests (tiny encoded images).
 import { deflateSync } from 'node:zlib';
+import { must } from './strict-helpers.ts';
 
 export function makeTinyPng(): Buffer {
   const crcTable = Uint32Array.from({ length: 256 }, (_, v) => {
@@ -8,7 +9,7 @@ export function makeTinyPng(): Buffer {
   });
   const crc32 = (buf: Uint8Array) => {
     let v = 0xffffffff;
-    for (const byte of buf) v = crcTable[(v ^ byte) & 255]! ^ (v >>> 8);
+    for (const byte of buf) v = must(crcTable[(v ^ byte) & 255]) ^ (v >>> 8);
     return (v ^ 0xffffffff) >>> 0;
   };
   const chunk = (type: string, data: Uint8Array) => {

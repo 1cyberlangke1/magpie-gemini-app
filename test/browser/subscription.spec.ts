@@ -2,10 +2,11 @@
 import { test, expect } from '@playwright/test';
 import { typedFixture } from './fixture-types.ts';
 import { varintField as v } from '../../native-wire/protobuf.ts';
+import { must, runAsync } from '../strict-helpers.ts';
 const snapshot = (tier = 2) => v(21, tier);
 test.beforeEach(async ({ context }) => {
   // Isolate explicit subscription lookups from the separately tested usage scheduler.
-  await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
 });
 
 test('subscription lookup is explicit, account scoped, bilingual and clear about failed cached data', async ({ page }) => {
@@ -66,7 +67,7 @@ test('subscription lookup is explicit, account scoped, bilingual and clear about
 });
 
 test('unrecognized Google subscription enum remains unknown rather than guessed from access', async ({ page }) => {
-  const f = await typedFixture({ adminPassword: '', subscriptionFetch: async () => ({ payload: snapshot(99) }) });
+  const f = await typedFixture({ adminPassword: '', subscriptionFetch: () => runAsync(() => ({ payload: snapshot(99) })) });
   try {
     await page.goto(f.base + '/admin/#accounts');
     await page.locator('[data-account-card="acc-0"] [data-action="open-drawer"]').click();
@@ -80,8 +81,8 @@ test('unrecognized Google subscription enum remains unknown rather than guessed 
 
 test('confirmed Free subscription clears stale pre-Free Neon access badge on card and drawer while keeping Hydrogen', async ({ page }) => {
   const preFreeAt = Date.parse('2026-10-25T12:00:00.000Z');
-  const f = await typedFixture({ adminPassword: '', subscriptionFetch: async () => ({ payload: snapshot(1), observedAt: '2026-10-28T12:00:00.000Z' }) });
-  f.store.data.accounts[0]!.providerStates = {
+  const f = await typedFixture({ adminPassword: '', subscriptionFetch: () => runAsync(() => ({ payload: snapshot(1), observedAt: '2026-10-28T12:00:00.000Z' })) });
+  must(f.store.data.accounts[0]).providerStates = {
     'gemini-neon': { state: 'verified', checkedAt: preFreeAt, mode: 3, attributionVerified: true },
     'gemini-hydrogen': { state: 'verified', checkedAt: preFreeAt, mode: 1, attributionVerified: true },
   };

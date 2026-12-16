@@ -3,29 +3,30 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { PassThrough } from 'node:stream';
-import { deflateSync } from 'node:zlib';
-import { startLoopbackLogin as realStartLoopbackLogin, refreshNativeCredential as realRefreshNativeCredential } from '../native-wire/oauth-loopback.ts';
-import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
+
+
+
+
+
 import { createMcpAuthManager, writeStoredCredential } from '../extensions/mcp/auth.ts';
-import { createMcpFeatureSettingsStore } from '../extensions/mcp/settings.ts';
-import { createMcpToolHandlers, MCP_TOOL_DEFINITIONS } from '../extensions/mcp/tools.ts';
-import { createMcpServer } from '../extensions/mcp/server.ts';
-import { runMcpCli } from '../extensions/mcp/cli.ts';
+
+import { createMcpToolHandlers } from '../extensions/mcp/tools.ts';
+
+
 import {
   ACCOUNT_APP_I18N,
   ACCOUNT_APP_LOCALES,
   renderAccountAppHtml,
   resolveAccountAppLocale,
 } from '../extensions/mcp/account-app.ts';
-import { TINY_PNG, TINY_PNG_URL, TINY_GIF, TINY_GIF_URL } from './mcp-fixture.ts';
-import { asParam } from "./gateway-fixture-types.ts";
 
-test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 ToS UX & termsEvidence preservation)', async (t) => {
+import { asParam } from "./gateway-fixture-types.ts";
+import { must, runAsync, textValue } from './strict-helpers.ts';
+
+void test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 ToS UX & termsEvidence preservation)', async (t) => {
   // 1. Backend authManager.acceptTermsNow preserves termsEvidence (operation + rstCode) and reassures user sign-in stays active (#35)
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-tos-ev-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
   const authPath = path.join(tmpDir, 'auth.json');
   fs.writeFileSync(
     authPath,
@@ -40,23 +41,24 @@ test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 To
   );
   const auth = createMcpAuthManager({
     authPath,
-    acceptGoogleMainTerms: async () => {
+    acceptGoogleMainTerms: () => runAsync(() => {
       const err = Object.assign(new Error('TOS_STREAM_RESET'), {
         code: 'TOS_STREAM_RESET',
         termsEvidence: { operation: 'version', upstreamHttpStatus: null, grpcStatus: null, upstreamMessage: null, rstCode: 8 },
       });
       throw err;
-    },
+    }),
   });
   await assert.rejects(
     () => auth.acceptTermsNow({ expectedAccountEpoch: auth.status().accountEpoch }),
     (err) => {
       const fault = err as { code?: string; message?: string; termsEvidence?: { operation?: string; rstCode?: number } };
       assert.equal(fault.code, 'TOS_STREAM_RESET');
-      assert.equal(fault.termsEvidence?.operation, 'version');
-      assert.equal(fault.termsEvidence?.rstCode, 8);
-      assert.match(fault.message!, /during version, rstCode=8/);
-      assert.match(fault.message!, /sign-in is still active/i);
+      const evidence = must(fault.termsEvidence);
+      assert.equal(evidence.operation, 'version');
+      assert.equal(evidence.rstCode, 8);
+      assert.match(must(fault.message), /during version, rstCode=8/);
+      assert.match(must(fault.message), /sign-in is still active/i);
       return true;
     },
   );
@@ -75,7 +77,7 @@ test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 To
       children: Array<FakeNode | { nodeType: number; textContent: string }> = [];
       listeners = new Map<string, FakeListener[]>();
       parentNode: FakeNode | null = null;
-      style = { setProperty: (_k: string, _v: string) => {} };
+      style = { setProperty: () => undefined };
       value = '';
       className = '';
       disabled = false;
@@ -90,7 +92,7 @@ test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 To
         this.tagName = tag.toUpperCase();
       }
       set textContent(v: string) {
-        this.children = v ? [{ nodeType: 3, textContent: String(v) }] : [];
+        this.children = v ? [{ nodeType: 3, textContent: v }] : [];
       }
       get textContent() {
         return this.children.map((c) => c.textContent || '').join('');
@@ -140,7 +142,7 @@ test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 To
       querySelectorAll(sel: string): FakeNode[] {
         const out: FakeNode[] = [];
         const walk = (n: FakeNode) => {
-          for (const c of n.children || []) {
+          for (const c of n.children) {
             if (!(c instanceof FakeNode)) continue;
             const roleMatch = sel.match(/^\[data-role="([^"]+)"\]$/);
             if (roleMatch && c.getAttribute('data-role') === roleMatch[1]) out.push(c);
@@ -164,7 +166,7 @@ test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 To
       activeElement: null as FakeNode | null,
       getElementById: (id: string) => (id === 'root' ? rootEl : null),
       createElement: (tag: string) => new FakeNode(tag),
-      createTextNode: (t: string) => ({ nodeType: 3, textContent: String(t) }),
+      createTextNode: (t: string) => ({ nodeType: 3, textContent: t }),
       execCommand: execCommandImpl,
     };
 
@@ -176,11 +178,11 @@ test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 To
       postMessage(payload: PostedPayload) {
         posted.push(payload);
         if (payload.method === 'ui/initialize') {
-          queueMicrotask(() => dispatchMessage({ jsonrpc: '2.0', id: payload.id, result: { hostContext: {} } }));
+          queueMicrotask(() => { dispatchMessage({ jsonrpc: '2.0', id: payload.id, result: { hostContext: {} } }); });
         } else if (payload.method === 'ui/open-link') {
-          queueMicrotask(() => dispatchMessage({ jsonrpc: '2.0', id: payload.id, result: openLinkResult }));
+          queueMicrotask(() => { dispatchMessage({ jsonrpc: '2.0', id: payload.id, result: openLinkResult }); });
         } else if (payload.method === 'tools/call' && toolHandler) {
-          Promise.resolve(toolHandler(payload.params!)).then((result) => {
+          void Promise.resolve(toolHandler(must(payload.params))).then((result) => {
             dispatchMessage({ jsonrpc: '2.0', id: payload.id, result });
           });
         }
@@ -207,12 +209,12 @@ test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 To
       clearTimeout,
       crypto: globalThis.crypto,
     };
-    vm.runInNewContext(scriptMatch[1]!, ctx);
+    vm.runInNewContext(must(scriptMatch[1]), ctx);
     return {
       rootEl,
       posted,
       setToolHandler: (fn: (params: { arguments?: Record<string, unknown> }) => unknown) => { toolHandler = fn; },
-      sendNotification: (method: string, params: Record<string, unknown>) => dispatchMessage({ jsonrpc: '2.0', method, params }),
+      sendNotification: (method: string, params: Record<string, unknown>) => { dispatchMessage({ jsonrpc: '2.0', method, params }); },
       teardown: () => {
         for (const fn of windowListeners.get('pagehide') || []) fn();
       },
@@ -224,11 +226,11 @@ test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 To
 
   // Case A (#32 + #31 dual-failure -> manual-copy-url input persists across samePendingFlow poll and clears on cancel)
   const h1 = createHarness({
-    writeTextImpl: async () => { throw Object.assign(new Error('blocked'), { name: 'NotAllowedError' }); },
+    writeTextImpl: () => runAsync(() => { throw Object.assign(new Error('blocked'), { name: 'NotAllowedError' }); }),
     execCommandImpl: () => false,
     openLinkResult: { isError: true },
   });
-  t.after(() => h1.teardown());
+  t.after(() => { h1.teardown(); });
   const pendingState = {
     signedIn: false,
     pendingLogin: { flowId: 'flow-1', state: 'pending', authorizationUrl: TRUSTED_AUTH_URL },
@@ -257,7 +259,7 @@ test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 To
   await flush();
   const openCalls = h1.posted.filter((p) => p.method === 'ui/open-link');
   assert.equal(openCalls.length, 1);
-  assert.equal(openCalls[0]!.params!.url, TRUSTED_AUTH_URL);
+  assert.equal(must(must(openCalls[0]).params).url, TRUSTED_AUTH_URL);
   assert.match(h1.rootEl.querySelector('[data-role="banner"]')?.textContent || '', /Copy Link/i);
 
   // #31: Copy Link dual failure renders [data-role="manual-copy-url"] and persists across samePendingFlow poll
@@ -277,24 +279,24 @@ test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 To
 
   // Cancelling clears manual copy input
   const cancelBtn = h1.rootEl.querySelectorAll('button').find((b) => b.textContent === 'Cancel');
-  await cancelBtn!.trigger('click');
+  await must(cancelBtn).trigger('click');
   await flush();
   assert.equal(h1.rootEl.querySelector('[data-role="manual-copy-url"]'), null);
 
   // Case B (#31 execCommand fallback succeeds + #35 collapsed ToS troubleshooting when signedIn & termsAccepted=false)
   let execCopied = false;
   const h2 = createHarness({
-    writeTextImpl: async () => { throw Object.assign(new Error('blocked'), { name: 'NotAllowedError' }); },
+    writeTextImpl: () => runAsync(() => { throw Object.assign(new Error('blocked'), { name: 'NotAllowedError' }); }),
     execCommandImpl: (cmd) => { if (cmd === 'copy') { execCopied = true; return true; } return false; },
   });
-  t.after(() => h2.teardown());
+  t.after(() => { h2.teardown(); });
   h2.sendNotification('ui/notifications/tool-result', { structuredContent: pendingState });
   await flush();
   const copyBtn2 = h2.rootEl.querySelector('[data-role="copy-link-btn"]');
-  await copyBtn2!.trigger('click');
+  await must(copyBtn2).trigger('click');
   await flush();
   assert.equal(execCopied, true);
-  assert.equal(copyBtn2!.textContent, 'Copied');
+  assert.equal(must(copyBtn2).textContent, 'Copied');
   assert.equal(h2.rootEl.querySelector('[data-role="manual-copy-url"]'), null);
 
   // Signed-in account with termsAccepted: false renders collapsed <details data-role="terms-status">
@@ -307,19 +309,19 @@ test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 To
   assert.equal(termsNode.open, false);
 });
 
-test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, manual pin, live banner, DOM preservation, zero localStorage)', async (t) => {
+void test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, manual pin, live banner, DOM preservation, zero localStorage)', async (t) => {
   // 1. Dictionary parity & placeholder parity across en / zh-HK / zh-CN
   const keys = Object.keys(ACCOUNT_APP_I18N);
-  assert.ok(keys.length >= 60, `expected >= 60 i18n keys, got ${keys.length}`);
-  const extractPlaceholders = (str: string) => [...new Set([...str.matchAll(/\{([A-Za-z0-9_]+)\}/g)].map((m) => m[1]!))].sort();
+  assert.ok(keys.length >= 60, `expected >= 60 i18n keys, got ${textValue(keys.length)}`);
+  const extractPlaceholders = (str: string) => [...new Set([...str.matchAll(/\{([A-Za-z0-9_]+)\}/g)].map((m) => must(m[1])))].sort();
   for (const key of keys) {
     const entry: Record<string, string> = ACCOUNT_APP_I18N[key as keyof typeof ACCOUNT_APP_I18N];
-    const enPlaceholders = extractPlaceholders(entry.en!);
+    const enPlaceholders = extractPlaceholders(must(entry.en));
     for (const loc of ACCOUNT_APP_LOCALES) {
       assert.equal(typeof entry[loc], 'string', `missing ${loc} for key "${key}"`);
-      assert.ok(entry[loc]!.trim().length > 0, `empty ${loc} for key "${key}"`);
+      assert.ok(must(entry[loc]).trim().length > 0, `empty ${loc} for key "${key}"`);
       assert.deepEqual(
-        extractPlaceholders(entry[loc]!),
+        extractPlaceholders(must(entry[loc])),
         enPlaceholders,
         `placeholder mismatch for key "${key}" (${loc})`,
       );
@@ -379,7 +381,7 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
     lang = '';
     tagName: string;
     constructor(tag: string) {
-      this.tagName = String(tag).toUpperCase();
+      this.tagName = tag.toUpperCase();
     }
     setAttribute(k: string, v: unknown) {
       this.attrs.set(k, String(v));
@@ -392,12 +394,12 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
       this.listeners.set(ev, list);
     }
     appendChild(child: FakeNode | FakeTextNode2) {
-      if (child && typeof child === 'object') child.parentNode = this;
+      child.parentNode = this;
       this.children.push(child);
       return child;
     }
     insertBefore(child: FakeNode | FakeTextNode2, ref: FakeNode | string | FakeTextNode2) {
-      if (child && typeof child === 'object') child.parentNode = this;
+      child.parentNode = this;
       const idx = this.children.indexOf(ref);
       if (idx === -1) this.children.push(child);
       else this.children.splice(idx, 0, child);
@@ -421,7 +423,7 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
       return this.children.map((c) => (typeof c === 'string' ? c : c.textContent || '')).join('');
     }
     set textContent(v: string) {
-      this.children = v ? [{ nodeType: 3, textContent: String(v) }] : [];
+      this.children = v ? [{ nodeType: 3, textContent: v }] : [];
     }
     focus() { this.focused = true; }
     select() {}
@@ -433,12 +435,12 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
       const matches = (node: FakeNode) => {
         if (tagOnly) return node.tagName === tagOnly;
         if (attrMatches.length) {
-          return attrMatches.every(([, attr, val]) => node.getAttribute(attr!) === val);
+          return attrMatches.every(([, attr, val]) => node.getAttribute(must(attr)) === val);
         }
         return false;
       };
       const walk = (node: FakeNode) => {
-        for (const c of node.children || []) {
+        for (const c of node.children) {
           if (c instanceof FakeNode) {
             if (matches(c)) out.push(c);
             walk(c);
@@ -466,13 +468,13 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
       body: bodyEl,
       getElementById: (id: string) => (id === 'root' ? rootEl : null),
       createElement: (tag: string) => new FakeNode(tag),
-      createTextNode: (txt: string) => ({ nodeType: 3, textContent: String(txt) }),
+      createTextNode: (txt: string) => ({ nodeType: 3, textContent: txt }),
     };
     const windowListeners = new Map<string, Array<(ev?: { source?: unknown; origin?: string; data?: unknown }) => void>>();
     const parentObj = {
       postMessage(payload: { method?: string; id?: string | number }) {
         if (payload.method === 'ui/initialize') {
-          queueMicrotask(() => dispatchMessage({ jsonrpc: '2.0', id: payload.id, result: { hostContext: initHostContext } }));
+          queueMicrotask(() => { dispatchMessage({ jsonrpc: '2.0', id: payload.id, result: { hostContext: initHostContext } }); });
         }
       },
     };
@@ -504,11 +506,11 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
     Object.defineProperty(ctx, 'localStorage', {
       get() { throw new Error('SecurityError: sandboxed opaque origin'); },
     });
-    vm.runInNewContext(scriptMatch[1]!, ctx);
+    vm.runInNewContext(must(scriptMatch[1]), ctx);
     return {
       rootEl,
       docEl,
-      sendNotification: (method: string, params: Record<string, unknown>) => dispatchMessage({ jsonrpc: '2.0', method, params }),
+      sendNotification: (method: string, params: Record<string, unknown>) => { dispatchMessage({ jsonrpc: '2.0', method, params }); },
       teardown: () => { for (const fn of windowListeners.get('pagehide') || []) fn(); },
     };
   };
@@ -518,7 +520,7 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
 
   // Case A: Missing hostContext.locale -> deterministic English default even with navigator.language = 'zh-CN'
   const hEn = createI18nHarness({ initHostContext: {}, navigatorLanguage: 'zh-CN' });
-  t.after(() => hEn.teardown());
+  t.after(() => { hEn.teardown(); });
   hEn.sendNotification('ui/notifications/tool-result', { structuredContent: { signedIn: false } });
   await flush();
   assert.equal(hEn.docEl.lang, 'en');
@@ -527,7 +529,7 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
 
   // Case B: ui/initialize hostContext.locale = 'zh-TW' -> Traditional Chinese (zh-HK) + partial theme update preserves locale
   const hZh = createI18nHarness({ initHostContext: { locale: 'zh-TW', theme: 'light' }, navigatorLanguage: 'en-US' });
-  t.after(() => hZh.teardown());
+  t.after(() => { hZh.teardown(); });
   hZh.sendNotification('ui/notifications/tool-result', {
     structuredContent: {
       signedIn: false,
@@ -550,10 +552,10 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
   pendingDetails.open = true;
   await pendingDetails.trigger('toggle');
   const cbInput = pendingDetails.querySelector('input');
-  cbInput!.value = 'http://localhost:43123/callback?code=abc';
-  await cbInput!.trigger('input');
+  must(cbInput).value = 'http://localhost:43123/callback?code=abc';
+  await must(cbInput).trigger('input');
   const copyBtn = hZh.rootEl.querySelector('[data-role="copy-link-btn"]');
-  await copyBtn!.trigger('click');
+  await must(copyBtn).trigger('click');
   await flush();
   assert.match(hZh.rootEl.querySelector('[data-role="banner"]')?.textContent || '', /已複製登入連結/);
 
@@ -565,11 +567,11 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
   assert.match(hZh.rootEl.querySelector('[data-role="banner"]')?.textContent || '', /已复制登录链接/);
   const pendingDetailsAfter = hZh.rootEl.querySelector('[data-role="pending-callback-details"]');
   assert.equal(pendingDetailsAfter?.open, true);
-  assert.equal(pendingDetailsAfter?.querySelector('input')?.value, 'http://localhost:43123/callback?code=abc');
+  assert.equal(pendingDetailsAfter.querySelector('input')?.value, 'http://localhost:43123/callback?code=abc');
 
   // Manual pin to zh-CN -> subsequent host-context-changed({ locale: 'en-US', theme: 'light' }) updates theme ONLY, keeps zh-CN!
   const zhCnBtn = hZh.rootEl.querySelector('[data-role="lang-toggle"][data-lang="zh-CN"]');
-  await zhCnBtn!.trigger('click');
+  await must(zhCnBtn).trigger('click');
   await flush();
   hZh.sendNotification('ui/notifications/host-context-changed', { locale: 'en-US', theme: 'light' });
   await flush();
@@ -593,14 +595,14 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
   });
   await flush();
   const modelsDetails = hZh.rootEl.querySelector('[data-role="models-details"]');
-  modelsDetails!.open = true;
-  await modelsDetails!.trigger('toggle');
+  must(modelsDetails).open = true;
+  await must(modelsDetails).trigger('toggle');
   const termsDetails = hZh.rootEl.querySelector('[data-role="terms-status"]');
-  termsDetails!.open = true;
-  await termsDetails!.trigger('toggle');
+  must(termsDetails).open = true;
+  await must(termsDetails).trigger('toggle');
 
   const enBtn = hZh.rootEl.querySelector('[data-role="lang-toggle"][data-lang="en"]');
-  await enBtn!.trigger('click');
+  await must(enBtn).trigger('click');
   await flush();
   assert.equal(hZh.docEl.lang, 'en');
   assert.equal(hZh.rootEl.querySelector('[data-role="banner"]')?.textContent, 'Upstream HTTP 503 raw server error');
@@ -609,10 +611,10 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
   assert.equal(hZh.rootEl.querySelector('[data-role="lang-toggle"][data-lang="en"]')?.focused, true);
 });
 
-test('Quota ordering stays deterministic (Current usage -> Weekly limit) across MCP tools, formatQuotaDisplay, and MCP App UI with silent auto-refresh', async (t) => {
+void test('Quota ordering stays deterministic (Current usage -> Weekly limit) across MCP tools, formatQuotaDisplay, and MCP App UI with silent auto-refresh', async (t) => {
   // 1. Backend tools + formatQuotaDisplay sort reversed upstream rows deterministically
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-quota-order-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
   const authPath = path.join(dir, 'auth.json');
   writeStoredCredential(authPath, {
     refresh: 'ref-quota-order',
@@ -624,13 +626,13 @@ test('Quota ordering stays deterministic (Current usage -> Weekly limit) across 
   });
   let fetchCount = 0;
   const auth = createMcpAuthManager({ authPath, env: {} });
-  t.after(() => auth.dispose());
+  t.after(() => { auth.dispose(); });
   const handlers = asParam<{ callTool: (name: string, args: Record<string, unknown>) => Promise<{ structuredContent?: { quotaRows?: Array<{ label: string }> }; content: Array<{ text: string }> }> }>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager: auth,
-    fetchGoogleUsageInfo: async () => {
+    fetchGoogleUsageInfo: () => runAsync(() => {
       fetchCount++;
-      return { payload: Buffer.from(`mock-${fetchCount}`) };
-    },
+      return { payload: Buffer.from(`mock-${textValue(fetchCount)}`) };
+    }),
     decodeUsageInfo: () => ({
       // Alternate upstream row order on every fetch to simulate Google's nondeterministic GetUsageInfo ordering
       usageRows: fetchCount % 2 === 1
@@ -645,22 +647,22 @@ test('Quota ordering stays deterministic (Current usage -> Weekly limit) across 
             { label: 'Bonus bucket', providerPercent: 10, providerTimestamp: null },
           ],
     }),
-    fetchGoogleSubscription: async () => ({ payload: Buffer.from('sub') }),
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.from('sub') })),
     decodeSubscription: () => ({ tier: 'pro' }),
   })));
 
   const q1 = await handlers.callTool('gemini_quota', {});
   assert.deepEqual(
-    q1.structuredContent!.quotaRows!.map((r) => r.label),
+    must(must(q1.structuredContent).quotaRows).map((r) => r.label),
     ['Current usage', 'Weekly limit', 'Bonus bucket'],
   );
-  const idxCurrent1 = q1.content[0]!.text.indexOf('Current usage');
-  const idxWeekly1 = q1.content[0]!.text.indexOf('Weekly limit');
+  const idxCurrent1 = must(q1.content[0]).text.indexOf('Current usage');
+  const idxWeekly1 = must(q1.content[0]).text.indexOf('Weekly limit');
   assert.ok(idxCurrent1 > 0 && idxWeekly1 > idxCurrent1, 'text output must place Current usage before Weekly limit');
 
   const q2 = await handlers.callTool('gemini_quota', {});
   assert.deepEqual(
-    q2.structuredContent!.quotaRows!.map((r) => r.label),
+    must(must(q2.structuredContent).quotaRows).map((r) => r.label),
     ['Current usage', 'Weekly limit', 'Bonus bucket'],
   );
 
@@ -676,12 +678,12 @@ test('Quota ordering stays deterministic (Current usage -> Weekly limit) across 
     listeners = new Map<string, Array<(ev: unknown) => void>>();
     _text = '';
     className = '';
-    style = { setProperty: (_k: string, _v: string) => {} };
+    style = { setProperty: () => undefined };
     scrollWidth = 400;
     scrollHeight = 600;
     tagName: string;
     constructor(tag?: string) {
-      this.tagName = String(tag || 'DIV').toUpperCase();
+      this.tagName = (tag || 'DIV').toUpperCase();
     }
     getBoundingClientRect() { return { width: 400, height: 600 }; }
     setAttribute(k: string, v: unknown) { this.attributes.set(k, String(v)); }
@@ -689,16 +691,16 @@ test('Quota ordering stays deterministic (Current usage -> Weekly limit) across 
     appendChild(child: FakeEl): FakeEl { this.children.push(child); return child; }
     addEventListener(type: string, fn: (ev: unknown) => void) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type)!.push(fn);
+      must(this.listeners.get(type)).push(fn);
     }
     set innerHTML(v: string) { if (v === '') this.children = []; }
     get textContent(): string { return this.children.length ? this.children.map((c) => c.textContent).join('') : this._text; }
-    set textContent(v: string) { this.children = []; this._text = String(v); }
+    set textContent(v: string) { this.children = []; this._text = v; }
     querySelectorAll(sel: string): FakeEl[] {
       const out: FakeEl[] = [];
       const walk = (node: FakeEl) => {
-        for (const c of node.children || []) {
-          if (sel === '.quota-label' && String(c.className || '').split(/\s+/).includes('quota-label')) out.push(c);
+        for (const c of node.children) {
+          if (sel === '.quota-label' && (c.className || '').split(/\s+/).includes('quota-label')) out.push(c);
           walk(c);
         }
       };
@@ -722,7 +724,7 @@ test('Quota ordering stays deterministic (Current usage -> Weekly limit) across 
     for (let guard = 0; guard < 20; guard++) {
       const due = [...timers.entries()].filter(([, t]) => t.runAt <= fakeNow).sort((a, b) => a[1].runAt - b[1].runAt);
       if (!due.length) break;
-      const [id, tObj] = due[0]!;
+      const [id, tObj] = must(due[0]);
       timers.delete(id);
       tObj.fn();
       await flushMicrotasks();
@@ -742,10 +744,10 @@ test('Quota ordering stays deterministic (Current usage -> Weekly limit) across 
     get hidden() { return docHidden; },
     getElementById: (id: string) => (id === 'root' ? rootEl : null),
     createElement: (tag: string) => new FakeEl(tag),
-    createTextNode: (txt: string) => ({ textContent: String(txt), children: [] as FakeEl[] }),
+    createTextNode: (txt: string) => ({ textContent: txt, children: [] as FakeEl[] }),
     addEventListener: (type: string, fn: (ev?: unknown) => void) => {
       if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type)!.add(fn);
+      must(docListeners.get(type)).add(fn);
     },
     removeEventListener: (type: string, fn: (ev?: unknown) => void) => { docListeners.get(type)?.delete(fn); },
   };
@@ -759,11 +761,11 @@ test('Quota ordering stays deterministic (Current usage -> Weekly limit) across 
     parent: {
       postMessage: (msg: { method?: string; id?: string | number; params?: { name?: string; arguments?: { action?: string } } } | undefined) => {
         if (msg?.method === 'ui/initialize') {
-          Promise.resolve().then(() => dispatchHostMessage({ jsonrpc: '2.0', id: msg.id, result: { hostContext: { locale: 'en' } } }));
-        } else if (msg?.method === 'tools/call' && msg.params?.name === 'gemini_account_ui_action' && msg.params?.arguments?.action === 'refresh_quota') {
+          void Promise.resolve().then(() => { dispatchHostMessage({ jsonrpc: '2.0', id: msg.id, result: { hostContext: { locale: 'en' } } }); });
+        } else if (msg?.method === 'tools/call' && msg.params?.name === 'gemini_account_ui_action' && msg.params.arguments?.action === 'refresh_quota') {
           refreshCalls.push(fakeNow);
           const n = refreshCalls.length;
-          Promise.resolve().then(() => dispatchHostMessage({
+          void Promise.resolve().then(() => { dispatchHostMessage({
             jsonrpc: '2.0',
             id: msg.id,
             result: {
@@ -785,13 +787,13 @@ test('Quota ordering stays deterministic (Current usage -> Weekly limit) across 
                 ],
               },
             },
-          }));
+          }); });
         }
       },
     },
     addEventListener: (type: string, fn: (ev?: unknown) => void) => {
       if (!winListeners.has(type)) winListeners.set(type, new Set());
-      winListeners.get(type)!.add(fn);
+      must(winListeners.get(type)).add(fn);
     },
     removeEventListener: (type: string, fn: (ev?: unknown) => void) => { winListeners.get(type)?.delete(fn); },
   };
@@ -799,7 +801,7 @@ test('Quota ordering stays deterministic (Current usage -> Weekly limit) across 
     static override now(): number { return fakeNow; }
   };
 
-  vm.runInNewContext(scriptMatch[1]!, {
+  vm.runInNewContext(must(scriptMatch[1]), {
     window: windowMock,
     document: documentMock,
     navigator: { language: 'en-US' },

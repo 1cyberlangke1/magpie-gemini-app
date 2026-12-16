@@ -7,6 +7,7 @@ import {
   varintField as v,
 } from "../native-wire/protobuf.ts";
 import type { FixtureTurnEvent, UntypedRecord } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, runAsync } from './strict-helpers.ts';
 const s = (n: number, text: string) => m(n, Buffer.from(text));
 const frame = ({
   id = "synthetic-private-response-id",
@@ -46,12 +47,12 @@ const end: FixtureTurnEvent = { type: "end", httpStatus: 200, grpcStatus: 0 };
 function turn(events: (FixtureTurnEvent | Error)[]): { events: AsyncIterable<FixtureTurnEvent>; cancel(): void } {
   return {
     cancel() {},
-    events: (async function* () {
+    events: (function() { return asyncFromSync((function* () {
       for (const e of events) {
         if (e instanceof Error) throw e;
         yield e;
       }
-    })(),
+    })()); })(),
   };
 }
 const body = {
@@ -61,19 +62,19 @@ const body = {
 };
 function provider(events: (FixtureTurnEvent | Error)[], enabled: boolean) {
   return new NativeDirectProvider(
-    { getValidAccessToken: async () => "synthetic" },
-    { openTurn: () => turn(events), allowTextSnapshotReplacement: enabled } as ConstructorParameters<typeof NativeDirectProvider>[1],
+    { getValidAccessToken: () => runAsync(() => "synthetic") },
+    { openTurn: () => turn(events), allowTextSnapshotReplacement: enabled },
   );
 }
 const diag = (events: (FixtureTurnEvent | Error)[]) =>
   runNativeSearchDiagnostic({
-    getAccessToken: async () => "synthetic",
+    getAccessToken: () => runAsync(() => "synthetic"),
     openTurn: () => turn(events),
     query: "public query",
     allowNativeTools: true,
   });
 
-test("same-ID whole-text revisions are buffered by default until validated terminal", async () => {
+void test("same-ID whole-text revisions are buffered by default until validated terminal", async () => {
   const events = [
     frame({ text: "draft" }),
     frame({ text: "final answer" }),
@@ -93,7 +94,7 @@ test("same-ID whole-text revisions are buffered by default until validated termi
     /synthetic-private-response-id|draft/,
   );
 });
-test("snapshot mode rejects missing, changed or duplicate response identity and missing terminal", async () => {
+void test("snapshot mode rejects missing, changed or duplicate response identity and missing terminal", async () => {
   for (const events of [
     [frame({ id: null }), end],
     [frame(), frame({ id: "changed" }), end],
@@ -107,7 +108,7 @@ test("snapshot mode rejects missing, changed or duplicate response identity and 
     assert.equal(emitted, 0);
   }
 });
-test("snapshot mode requires explicit model completion, rejects downgrade and reset after revision", async () => {
+void test("snapshot mode requires explicit model completion, rejects downgrade and reset after revision", async () => {
   for (const [events, code] of [
     [[frame({ complete: false }), end], "INCOMPLETE_NATIVE_RESPONSE"],
     [
@@ -131,14 +132,14 @@ test("snapshot mode requires explicit model completion, rejects downgrade and re
     assert.equal(report.googleToolReported, undefined);
   }
 });
-test("snapshot opt-in rejects caller declarations before auth; no executable text accepted", async () => {
+void test("snapshot opt-in rejects caller declarations before auth; no executable text accepted", async () => {
   let auth = 0;
   const p = new NativeDirectProvider(
     {
-      getValidAccessToken: async () => {
+      getValidAccessToken: () => runAsync(() => {
         auth++;
         return "synthetic";
-      },
+      }),
     },
     {
       openTurn: () => turn([]),
@@ -169,7 +170,7 @@ test("snapshot opt-in rejects caller declarations before auth; no executable tex
   assert.equal(report.ok, false);
   assert.equal(report.answer, undefined);
 });
-test("typed Google final invocation is reported only with a fully validated answer", async () => {
+void test("typed Google final invocation is reported only with a fully validated answer", async () => {
   const report = await diag([
     frame({ text: "draft", googleStatus: true }),
     frame({ text: "final answer", googleFinal: true }),
@@ -181,7 +182,7 @@ test("typed Google final invocation is reported only with a fully validated answ
   assert.equal(report.googleToolReported, true);
   assert.equal(report.googleToolStatusCount, 2);
   assert.equal(report.googleFinalInvocationCount, 1);
-  assert.equal(report.googleToolEvents[1]!.stateEnum, 4);
+  assert.equal(must(report.googleToolEvents[1]).stateEnum, 4);
   assert.equal(report.searchExecuted, null);
   const statusOnly = await diag([frame({ googleStatus: true }), end]);
   assert.equal(statusOnly.ok, true);
@@ -194,11 +195,11 @@ test("typed Google final invocation is reported only with a fully validated answ
   assert.equal(rejected.googleToolReported, undefined);
   assert.equal(rejected.answer, undefined);
 });
-test("Google status parsing rejects duplicate IDs, malformed wire and status-budget overflow", async () => {
+void test("Google status parsing rejects duplicate IDs, malformed wire and status-budget overflow", async () => {
   for (const extra of [
     [m(8, m(2, Buffer.concat([s(1, "google"), s(1, "other")])))],
     [v(8, 1)],
-    Array(257).fill(m(8, m(2, s(1, "google")))),
+    Array.from({ length: 257 }, () => m(8, m(2, s(1, "google")))),
   ]) {
     const report = await diag([frame({ extra }), end]);
     assert.equal(report.ok, false);

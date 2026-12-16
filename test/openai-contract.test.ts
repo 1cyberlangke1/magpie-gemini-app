@@ -1,26 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import OpenAI from 'openai';
-import { NativeDirectProvider, writeChatResponse, writeResponsesResponse } from '../src/native-provider.ts';
-import { errorPayload } from '../src/gateway/app.ts';
-import { PROMPT_MAX_BYTES, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.ts';
-import { estimateUsage } from '../src/openai-usage.ts';
-import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
-import { tool, flatTool, user, call, history, invalid, response, events, verified, sdkFixture, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt } from './openai-contract-fixture.ts';
 
-test('Chat canonical normalization preserves model, system/developer, text blocks, null assistant and linked results', () => {
+
+import { errorPayload } from '../src/gateway/app.ts';
+
+
+
+import { tool, user, call, history, invalid, normalizeChatRequest, normalizeResponsesRequest } from './openai-contract-fixture.ts';
+import { must } from './strict-helpers.ts';
+
+void test('Chat canonical normalization preserves model, system/developer, text blocks, null assistant and linked results', () => {
   const input = { model: 'models/gemini-flash-lite', thinking_level: 4, tools: [tool], tool_choice: 'none', stream: true, stream_options: { include_usage: true }, messages: [{ role: 'system', content: 'instruction' }, { role: 'developer', content: 'developer' }, ...history] };
   const result = normalizeChatRequest(input);
   assert.equal(result.model, 'gemini-flash-lite'); assert.equal(result.thinking_level, 4); assert.equal(result.tool_choice, 'none');
   assert.deepEqual(result.messages.slice(2), history); assert.deepEqual(result.stream_options, { include_usage: true });
   const parts = normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }] }] });
-  assert.equal(parts.messages[0]!.content, 'ab'); assert.equal(parts.thinking_level, 2);
+  assert.equal(must(parts.messages[0]).content, 'ab'); assert.equal(parts.thinking_level, 2);
   assert.deepEqual(normalizeChatRequest(result), result, 'canonical normalization is idempotent');
-  result.messages[0]!.content = 'changed'; result.tools[0]!.function.description = 'changed';
-  assert.equal(input.messages[0]!.content, 'instruction'); assert.equal(input.tools[0]!.function.description, 'Caller lookup');
+  must(result.messages[0]).content = 'changed'; must(result.tools[0]).function.description = 'changed';
+  assert.equal(must(input.messages[0]).content, 'instruction'); assert.equal(must(input.tools[0]).function.description, 'Caller lookup');
 });
 
-test('gemini-carbon is a native model on Chat and Responses, the unsupported-model error names it, and prototype-like ids stay rejected', () => {
+void test('gemini-carbon is a native model on Chat and Responses, the unsupported-model error names it, and prototype-like ids stay rejected', () => {
   for (const model of ['gemini-carbon', 'models/gemini-carbon']) {
     const chat = normalizeChatRequest({ model, messages: [user] });
     assert.equal(chat.model, 'gemini-carbon'); assert.equal(chat.thinking_level, 2);
@@ -37,7 +38,7 @@ test('gemini-carbon is a native model on Chat and Responses, the unsupported-mod
   assert.match(errorPayload({ code: 'UNSUPPORTED_MODEL', status: 400 }).error.message, /supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite \(alias: gemini-argon -> gemini-neon\)/);
 });
 
-test('Chat rejects unsupported keys, invalid images/roles/types/settings and ambiguous tool results', () => {
+void test('Chat rejects unsupported keys, invalid images/roles/types/settings and ambiguous tool results', () => {
   for (const key of ['session_id', 'continuation', 'unexpected_vendor_flag']) invalid(() => normalizeChatRequest({ messages: [user], [key]: 'secret' }), 'UNSUPPORTED_PARAMETER', key);
   for (const badN of [0, 2, 'secret']) invalid(() => normalizeChatRequest({ messages: [user], n: badN }), 'UNSUPPORTED_PARAMETER', 'n');
   invalid(() => normalizeChatRequest({ messages: [user], modalities: ['audio'] }), 'UNSUPPORTED_PARAMETER', 'modalities');

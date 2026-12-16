@@ -7,6 +7,7 @@ import {
   METADATA_ERROR_CODES,
   NativeSearchMetadataError,
 } from "../src/gateway/native-search-metadata.ts";
+import { must } from './strict-helpers.ts';
 
 const str = (n: number, value: string | Buffer) => lengthDelimited(n, Buffer.from(value));
 const msg = (...fields: Buffer[]) => Buffer.concat(fields);
@@ -24,7 +25,7 @@ function expectCode(fn: () => unknown, code: string) {
   );
 }
 
-test("decodes citation and renderable web-source descriptor mappings", () => {
+void test("decodes citation and renderable web-source descriptor mappings", () => {
   const data = msg(
     citation(
       varintField(1, 0),
@@ -47,18 +48,18 @@ test("decodes citation and renderable web-source descriptor mappings", () => {
     ),
   );
   const result = decodeNativeSearchMetadata(data);
-  assert.equal(result.citations[0]!.startIndex, 0);
-  assert.equal(result.citations[0]!.endIndex, 8);
-  assert.equal(result.citations[0]!.indexUnits, "unknown");
-  assert.equal(result.citations[0]!.untrustedHtmlTitle, "<b>untrusted</b>");
-  assert.equal(result.webSources[0]!.url, "https://public.box/result");
-  assert.equal(result.webSources[0]!.forceAccount, true);
-  assert.equal(result.webSources[0]!.snippet, "Snippet");
+  assert.equal(must(result.citations[0]).startIndex, 0);
+  assert.equal(must(result.citations[0]).endIndex, 8);
+  assert.equal(must(result.citations[0]).indexUnits, "unknown");
+  assert.equal(must(result.citations[0]).untrustedHtmlTitle, "<b>untrusted</b>");
+  assert.equal(must(result.webSources[0]).url, "https://public.box/result");
+  assert.equal(must(result.webSources[0]).forceAccount, true);
+  assert.equal(must(result.webSources[0]).snippet, "Snippet");
   assert.equal(result.searchEvidence.searchExecuted, null);
   assert.equal(result.searchEvidence.executionProof, false);
 });
 
-test("empty and unrelated/thought fields are ignored", () => {
+void test("empty and unrelated/thought fields are ignored", () => {
   const result = decodeNativeSearchMetadata(
     msg(str(12, "thought"), str(3, "unrelated")),
   );
@@ -67,14 +68,14 @@ test("empty and unrelated/thought fields are ignored", () => {
   assert.equal(result.searchEvidence.metadataPresent, false);
 });
 
-test("preserves absent offsets separately from explicit zero and validates ranges", () => {
+void test("preserves absent offsets separately from explicit zero and validates ranges", () => {
   assert.equal(
-    decodeNativeSearchMetadata(citation(varintField(2, 0))).citations[0]!
+    must(decodeNativeSearchMetadata(citation(varintField(2, 0))).citations[0])
       .startIndex,
     null,
   );
   assert.equal(
-    decodeNativeSearchMetadata(citation(varintField(1, 0))).citations[0]!
+    must(decodeNativeSearchMetadata(citation(varintField(1, 0))).citations[0])
       .startIndex,
     0,
   );
@@ -95,7 +96,7 @@ test("preserves absent offsets separately from explicit zero and validates range
   );
 });
 
-test("rejects known wrong wire types and duplicate singular fields, including nested action fields", () => {
+void test("rejects known wrong wire types and duplicate singular fields, including nested action fields", () => {
   expectCode(
     () => decodeNativeSearchMetadata(msg(varintField(6, 1))),
     METADATA_ERROR_CODES.INVALID_WIRE_TYPE,
@@ -122,7 +123,7 @@ test("rejects known wrong wire types and duplicate singular fields, including ne
   );
 });
 
-test("rejects malformed wire data and invalid UTF-8", () => {
+void test("rejects malformed wire data and invalid UTF-8", () => {
   expectCode(
     () => decodeNativeSearchMetadata(Buffer.from([0x80])),
     METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
@@ -133,7 +134,7 @@ test("rejects malformed wire data and invalid UTF-8", () => {
   );
 });
 
-test("bounds size and repeated descriptors before metadata decoding", () => {
+void test("bounds size and repeated descriptors before metadata decoding", () => {
   expectCode(
     () => decodeNativeSearchMetadata(Buffer.alloc(1024 * 1024 + 1)),
     METADATA_ERROR_CODES.INPUT_TOO_LARGE,
@@ -156,7 +157,7 @@ test("bounds size and repeated descriptors before metadata decoding", () => {
   );
 });
 
-test("rejects invalid custom bounds with a fixed safe error", () => {
+void test("rejects invalid custom bounds with a fixed safe error", () => {
   for (const options of [
     { maxInputBytes: Infinity },
     { maxCitations: NaN },
@@ -168,7 +169,7 @@ test("rejects invalid custom bounds with a fixed safe error", () => {
     { maxSources: undefined },
   ]) {
     expectCode(
-      () => decodeNativeSearchMetadata(Buffer.alloc(0), options as Parameters<typeof decodeNativeSearchMetadata>[1]),
+      () => decodeNativeSearchMetadata(Buffer.alloc(0), options),
       METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
     );
   }
@@ -178,7 +179,7 @@ test("rejects invalid custom bounds with a fixed safe error", () => {
   );
 });
 
-test("filters unsafe URL forms while allowing syntactic public-looking domains", () => {
+void test("filters unsafe URL forms while allowing syntactic public-looking domains", () => {
   assert.equal(isSafeWebUrl("https://public.box/path"), true);
   for (const value of [
     " https://example.com",
@@ -195,10 +196,10 @@ test("filters unsafe URL forms while allowing syntactic public-looking domains",
   const result = decodeNativeSearchMetadata(
     citation(str(3, "https://127.0.0.1")),
   );
-  assert.equal(result.citations[0]!.link, null);
+  assert.equal(must(result.citations[0]).link, null);
 });
 
-test("excludes non-web and mixed-action sources", () => {
+void test("excludes non-web and mixed-action sources", () => {
   const result = decodeNativeSearchMetadata(
     msg(
       source(str(5, "nonweb"), str(9, "opaque")),
@@ -212,7 +213,7 @@ test("excludes non-web and mixed-action sources", () => {
   assert.equal(result.counts.totalRawSources, 2);
 });
 
-test("accepts Buffer and Uint8Array, rejects other input types", () => {
+void test("accepts Buffer and Uint8Array, rejects other input types", () => {
   const bytes = citation(varintField(1, 0));
   assert.equal(decodeNativeSearchMetadata(bytes).citations.length, 1);
   assert.equal(
@@ -225,7 +226,7 @@ test("accepts Buffer and Uint8Array, rejects other input types", () => {
   );
 });
 
-test("isSafeWebUrl rejects internal/reserved host suffixes and non-alphabetic TLDs while keeping public and .example hosts", () => {
+void test("isSafeWebUrl rejects internal/reserved host suffixes and non-alphabetic TLDs while keeping public and .example hosts", () => {
   for (const publicUrl of [
     "https://public.box/path",
     "https://example.org/doc",
@@ -254,7 +255,7 @@ test("isSafeWebUrl rejects internal/reserved host suffixes and non-alphabetic TL
   }
 });
 
-test("decodeNativeSearchMetadata preserves canonical forceAccount exclusions even when webAction URL fails isSafeWebUrl", () => {
+void test("decodeNativeSearchMetadata preserves canonical forceAccount exclusions even when webAction URL fails isSafeWebUrl", () => {
   const direct = decodeNativeSearchMetadata(
     msg(
       citation(str(3, "https://example.org/private"), varintField(1, 0), varintField(2, 5)),

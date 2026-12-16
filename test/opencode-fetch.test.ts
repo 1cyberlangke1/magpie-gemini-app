@@ -1,27 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { startLoopbackLogin as realStartLoopbackLogin, refreshNativeCredential as realRefreshNativeCredential } from '../native-wire/oauth-loopback.ts';
+
+
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 import { createOpenCodeFetch } from '../extensions/opencode/fetch.ts';
-import {
-  createGeminiAppOpenCodeV2Plugin,
-  OPENCODE_V2_PLUGIN_ID,
-  OPENCODE_V2_OAUTH_METHOD_ID,
-  BRIDGE_TOKEN_HEADER,
-} from '../extensions/opencode/v2.ts';
-import { PROVIDER_ID, VIRTUAL_BASE_URL, OPENCODE_MODELS, buildOpenCodeV2Models, mergeOpenCodeConfig, filterOpenCodeModels } from '../extensions/opencode/models.ts';
-import { MODEL_SPECS } from '../src/openai-contract.ts';
-import { MODEL_IDS_FOR_PLUS, makeFrame, createMockOpenCodeV2Context } from './opencode-fixture.ts';
+
+import { VIRTUAL_BASE_URL } from '../extensions/opencode/models.ts';
+
+import { makeFrame } from './opencode-fixture.ts';
 import { asParam } from "./gateway-fixture-types.ts";
+// 输入：响应错误文本；输出：是否包含控制字符；预期行为：覆盖 C0 与 DEL/C1，等价原正则范围。
+function hasResponseControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+import { asyncFromSync, must, runAsync, textValue } from './strict-helpers.ts';
 
 // Fetch payload shapes asserted below.
 interface ChatCompletionBody { choices: Array<{ message: { tool_calls?: Array<{ function: { name: string } }> } }>; [key: string]: unknown }
 interface ErrorJsonBody { error: { code?: string; message?: string } }
 type TurnOpts = { messages?: Array<{ content?: string }>; [key: string]: unknown };
 
-test('OpenCode fetch: post_tool stall delivers validated tool_calls cleanly, salvages valid Call #1 on Call #2 INVALID_TOOL_JSON, and caps uncommitted tool_protocol recovery at 2 retries', async () => {
+void test('OpenCode fetch: post_tool stall delivers validated tool_calls cleanly, salvages valid Call #1 on Call #2 INVALID_TOOL_JSON, and caps uncommitted tool_protocol recovery at 2 retries', async () => {
   const toolDef = [{
     type: 'function',
     function: {
@@ -32,29 +36,29 @@ test('OpenCode fetch: post_tool stall delivers validated tool_calls cleanly, sal
   }];
   const validCall = '```tool_call\n{"name":"lookup","arguments":{"key":"ok"}}\n```\n';
   const badCall = '```tool_call\n{"name":"lookup","arguments":{"key":"line1\nline2"}}\n```\n';
-  const validAuth = async () => ({
+  const validAuth = () => runAsync(() => ({
     type: 'oauth',
     refresh: 'r-tool',
     access: 'a-tool',
     expires: Date.now() + 600_000,
-  });
+  }));
 
   // 1. post_tool stall (NATIVE_TURN_TIMEOUT after valid toolCallCount > 0, postOutputIdleStall not set)
   //    MUST finish cleanly with finish_reason: 'tool_calls' and NOT drop the validated call.
   const stallPlugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
-    refreshNativeCredential: async () => ({ accessToken: 'a-tool', expiresInSeconds: 3600 }),
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+    refreshNativeCredential: () => runAsync(() => ({ accessToken: 'a-tool', expiresInSeconds: 3600 })),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
     decodeSubscription: () => ({ tier: 'pro' }),
     openTurn: () => ({
       cancel() {},
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: makeFrame(validCall) };
         throw Object.assign(new Error('post_tool timeout'), { code: 'NATIVE_TURN_TIMEOUT', status: 504 });
-      })(),
+      })()); })(),
     }),
   }));
   const stallLoaded = await (await stallPlugin({})).auth.loader(validAuth);
-  const stallRes = await stallLoaded.fetch!(`${VIRTUAL_BASE_URL}/chat/completions`, {
+  const stallRes = await must(stallLoaded.fetch)(`${VIRTUAL_BASE_URL}/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'gemini-neon', stream: true, tools: toolDef, messages: [{ role: 'user', content: 'Run lookup' }] }),
@@ -68,20 +72,20 @@ test('OpenCode fetch: post_tool stall delivers validated tool_calls cleanly, sal
   // 2. Multi-call tail salvage: Frame 1 commits valid Call #1, Frame 2 appends broken Call #2 (INVALID_TOOL_JSON);
   //    must finish cleanly with Call #1 delivered rather than crashing the turn.
   const salvagePlugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
-    refreshNativeCredential: async () => ({ accessToken: 'a-tool', expiresInSeconds: 3600 }),
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+    refreshNativeCredential: () => runAsync(() => ({ accessToken: 'a-tool', expiresInSeconds: 3600 })),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
     decodeSubscription: () => ({ tier: 'pro' }),
     openTurn: () => ({
       cancel() {},
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: makeFrame(validCall) };
         yield { type: 'frame', bytes: makeFrame(validCall + badCall) };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
     }),
   }));
   const salvageLoaded = await (await salvagePlugin({})).auth.loader(validAuth);
-  const salvageRes = await salvageLoaded.fetch!(`${VIRTUAL_BASE_URL}/chat/completions`, {
+  const salvageRes = await must(salvageLoaded.fetch)(`${VIRTUAL_BASE_URL}/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'gemini-neon', stream: true, tools: toolDef, messages: [{ role: 'user', content: 'Run two lookups' }] }),
@@ -96,47 +100,47 @@ test('OpenCode fetch: post_tool stall delivers validated tool_calls cleanly, sal
   let attempts = 0;
   const seenPrompts: string[] = [];
   const recoverPlugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
-    refreshNativeCredential: async () => ({ accessToken: 'a-tool', expiresInSeconds: 3600 }),
-    fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+    refreshNativeCredential: () => runAsync(() => ({ accessToken: 'a-tool', expiresInSeconds: 3600 })),
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
     decodeSubscription: () => ({ tier: 'pro' }),
     openTurn: (_tok: string, opts: TurnOpts) => {
       attempts++;
-      seenPrompts.push(opts.messages!.map((m) => m.content).join('\n'));
+      seenPrompts.push(must(opts.messages).map((m) => m.content).join('\n'));
       const reply = attempts < 3 ? badCall : validCall;
       return {
         cancel() {},
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield { type: 'frame', bytes: makeFrame(reply) };
           yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-        })(),
+        })()); })(),
       };
     },
   }));
   const recoverLoaded = await (await recoverPlugin({})).auth.loader(validAuth);
-  const recoverRes = await recoverLoaded.fetch!(`${VIRTUAL_BASE_URL}/chat/completions`, {
+  const recoverRes = await must(recoverLoaded.fetch)(`${VIRTUAL_BASE_URL}/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'gemini-neon', stream: false, tools: toolDef, messages: [{ role: 'user', content: 'Run lookup' }] }),
   });
   assert.equal(recoverRes.status, 200);
   assert.equal(attempts, 3);
-  assert.match(seenPrompts[1]!, /encode all newlines.*\\n/i);
+  assert.match(must(seenPrompts[1]), /encode all newlines.*\\n/i);
   const recoverJson = await recoverRes.json() as ChatCompletionBody;
-  assert.equal(recoverJson.choices[0]!.message.tool_calls![0]!.function.name, 'lookup');
+  assert.equal(must(must(must(recoverJson.choices[0]).message.tool_calls)[0]).function.name, 'lookup');
 });
 
 
-test('OpenCode fetch: byte-bounded SSE backpressure pauses slow consumer without dropping data, coalesces keepalives, delivers [DONE], and wakes on cancel', async () => {
+void test('OpenCode fetch: byte-bounded SSE backpressure pauses slow consumer without dropping data, coalesces keepalives, delivers [DONE], and wakes on cancel', async () => {
   // 1. Slow reader pauses upstream producer after high-water mark, skips keepalive spam, then receives 100% data + [DONE].
   let producedFrames = 0;
   const customFetch = createOpenCodeFetch(asParam<Parameters<typeof createOpenCodeFetch>[0]>({
-    resolveAccessToken: async () => ({ accessToken: 'tok-bp', subscriptionTier: 'pro' }),
+    resolveAccessToken: () => runAsync(() => ({ accessToken: 'tok-bp', subscriptionTier: 'pro' })),
     keepaliveMs: 5,
     sseHighWaterBytes: 300,
     sseMaxBufferedBytes: 64 * 1024,
     openTurn: () => ({
       cancel() {},
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         let acc = '';
         for (let i = 0; i < 12; i++) {
           producedFrames = i + 1;
@@ -144,7 +148,7 @@ test('OpenCode fetch: byte-bounded SSE backpressure pauses slow consumer without
           yield { type: 'frame', bytes: makeFrame(acc, { mode: 3, thinking: 2 }) };
         }
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
     }),
   }));
 
@@ -160,10 +164,10 @@ test('OpenCode fetch: byte-bounded SSE backpressure pauses slow consumer without
   // Without coalescing under backpressure, >10 keepalive comments would accumulate.
   await new Promise(r => setTimeout(r, 80));
   const pausedCount = producedFrames;
-  assert.ok(pausedCount < 12, `expected backpressure to pause upstream before frame 12, got ${pausedCount}`);
+  assert.ok(pausedCount < 12, `expected backpressure to pause upstream before frame 12, got ${textValue(pausedCount)}`);
 
   // Now drain the stream completely: every single chunk and [DONE] must arrive intact.
-  const reader = res.body!.getReader();
+  const reader = must(res.body).getReader();
   const decoder = new TextDecoder();
   let wire = '';
   for (;;) {
@@ -174,29 +178,29 @@ test('OpenCode fetch: byte-bounded SSE backpressure pauses slow consumer without
   wire += decoder.decode();
   assert.equal(producedFrames, 12);
   for (let i = 0; i < 12; i++) {
-    assert.ok(wire.includes(`CHUNK_${String(i).padStart(2, '0')}_`), `missing chunk ${i}`);
+    assert.ok(wire.includes(`CHUNK_${String(i).padStart(2, '0')}_`), `missing chunk ${textValue(i)}`);
   }
   assert.match(wire, /data: \[DONE\]/);
   const keepaliveCount = (wire.match(/: keepalive/g) || []).length;
-  assert.ok(keepaliveCount <= 2, `expected keepalive coalescing under backpressure, got ${keepaliveCount}`);
+  assert.ok(keepaliveCount <= 2, `expected keepalive coalescing under backpressure, got ${textValue(keepaliveCount)}`);
 
   // 2. Cancelling a paused slow consumer wakes blocked onDelta and cancels upstream immediately.
-  let cancelledUpstream = false;
+  let cancelledUpstream = false; const isCancelledUpstream = () => cancelledUpstream;
   const cancelFetch = createOpenCodeFetch(asParam<Parameters<typeof createOpenCodeFetch>[0]>({
-    resolveAccessToken: async () => ({ accessToken: 'tok-bp-cancel', subscriptionTier: 'pro' }),
+    resolveAccessToken: () => runAsync(() => ({ accessToken: 'tok-bp-cancel', subscriptionTier: 'pro' })),
     keepaliveMs: 0,
     sseHighWaterBytes: 256,
     sseMaxBufferedBytes: 64 * 1024,
     openTurn: () => ({
       cancel() { cancelledUpstream = true; },
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         let acc = '';
         for (let i = 0; i < 50; i++) {
-          acc += `CANCEL_${i}_${'Y'.repeat(200)}\n`;
+          acc += `CANCEL_${textValue(i)}_${'Y'.repeat(200)}\n`;
           yield { type: 'frame', bytes: makeFrame(acc, { mode: 3, thinking: 2 }) };
         }
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
     }),
   }));
   const cancelRes = await cancelFetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
@@ -206,22 +210,22 @@ test('OpenCode fetch: byte-bounded SSE backpressure pauses slow consumer without
   });
   assert.equal(cancelRes.status, 200);
   await new Promise(r => setTimeout(r, 20));
-  await cancelRes.body!.cancel(new Error('consumer gave up'));
-  for (let i = 0; i < 40 && !cancelledUpstream; i++) await new Promise(r => setTimeout(r, 5));
+  await must(cancelRes.body).cancel(new Error('consumer gave up'));
+  for (let i = 0; i < 40 && !isCancelledUpstream(); i++) await new Promise(r => setTimeout(r, 5));
   assert.equal(cancelledUpstream, true, 'cancelling paused slow consumer must wake producer and cancel upstream');
 
   // 3. Pre-start hard-cap overflow when role chunk itself exceeds maxBufferedBytes returns 503 JSON (never hangs startGate).
   const roleOverflowFetch = createOpenCodeFetch(asParam<Parameters<typeof createOpenCodeFetch>[0]>({
-    resolveAccessToken: async () => ({ accessToken: 'tok-role-over', subscriptionTier: 'pro' }),
+    resolveAccessToken: () => runAsync(() => ({ accessToken: 'tok-role-over', subscriptionTier: 'pro' })),
     keepaliveMs: 0,
     sseHighWaterBytes: 32,
     sseMaxBufferedBytes: 64,
     openTurn: () => ({
       cancel() {},
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: makeFrame('hello', { mode: 3, thinking: 2 }) };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
     }),
   }));
   const roleOverflowRes = await roleOverflowFetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
@@ -235,16 +239,16 @@ test('OpenCode fetch: byte-bounded SSE backpressure pauses slow consumer without
   // 4. Pre-start overflow when role fits (startGate resolves) but first content chunk exceeds maxBufferedBytes
   //    must propagate SLOW_CONSUMER_BUFFER_LIMIT to ReadableStream.start(controller) instead of hanging.
   const firstChunkOverflowFetch = createOpenCodeFetch(asParam<Parameters<typeof createOpenCodeFetch>[0]>({
-    resolveAccessToken: async () => ({ accessToken: 'tok-first-over', subscriptionTier: 'pro' }),
+    resolveAccessToken: () => runAsync(() => ({ accessToken: 'tok-first-over', subscriptionTier: 'pro' })),
     keepaliveMs: 0,
     sseHighWaterBytes: 256,
     sseMaxBufferedBytes: 300,
     openTurn: () => ({
       cancel() {},
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: makeFrame('Z'.repeat(400), { mode: 3, thinking: 2 }) };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
     }),
   }));
   const firstOverRes = await firstChunkOverflowFetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
@@ -255,30 +259,33 @@ test('OpenCode fetch: byte-bounded SSE backpressure pauses slow consumer without
   assert.equal(firstOverRes.status, 200);
   await assert.rejects(
     async () => {
-      const r = firstOverRes.body!.getReader();
-      while (!(await r.read()).done) {}
+      const r = must(firstOverRes.body).getReader();
+      for (;;) {
+        const chunk = await r.read();
+        if (chunk.done) break;
+      }
     },
     err => (err as { code?: string }).code === 'SLOW_CONSUMER_BUFFER_LIMIT',
   );
 
   // 5. Stream timeout wakes a paused consumer without pull() or cancel() and cancels upstream cleanly.
-  let timedOutCancel = false;
+  let timedOutCancel = false; const isTimedOutCancel = () => timedOutCancel;
   const timeoutFetch = createOpenCodeFetch(asParam<Parameters<typeof createOpenCodeFetch>[0]>({
-    resolveAccessToken: async () => ({ accessToken: 'tok-bp-timeout', subscriptionTier: 'pro' }),
+    resolveAccessToken: () => runAsync(() => ({ accessToken: 'tok-bp-timeout', subscriptionTier: 'pro' })),
     keepaliveMs: 10,
     timeoutMs: 60,
     sseHighWaterBytes: 256,
     sseMaxBufferedBytes: 64 * 1024,
     openTurn: () => ({
       cancel() { timedOutCancel = true; },
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         let acc = '';
         for (let i = 0; i < 40; i++) {
-          acc += `TO_${i}_${'T'.repeat(200)}\n`;
+          acc += `TO_${textValue(i)}_${'T'.repeat(200)}\n`;
           yield { type: 'frame', bytes: makeFrame(acc, { mode: 3, thinking: 2 }) };
         }
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
     }),
   }));
   const timeoutRes = await timeoutFetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
@@ -288,14 +295,14 @@ test('OpenCode fetch: byte-bounded SSE backpressure pauses slow consumer without
   });
   assert.equal(timeoutRes.status, 200);
   // Deliberately never call reader.read() or cancel(): timeoutMs must wake waitForDrain and cancel upstream.
-  for (let i = 0; i < 50 && !timedOutCancel; i++) await new Promise(r => setTimeout(r, 10));
+  for (let i = 0; i < 50 && !isTimedOutCancel(); i++) await new Promise(r => setTimeout(r, 10));
   assert.equal(timedOutCancel, true, 'stream timeout must wake paused onDelta and cancel upstream without consumer pull/cancel');
   // Draining afterwards must still terminate cleanly (no hang).
   const timeoutWire = await timeoutRes.text();
   assert.match(timeoutWire, /data: \[DONE\]/);
 });
 
-test('OpenCode surfaces sanitized upstream grpc-message on NATIVE_PRECONDITION_REQUIRED (JSON + pre-output stream + mid-stream SSE), returns 412 + x-should-retry: false, and never retries internally', async () => {
+void test('OpenCode surfaces sanitized upstream grpc-message on NATIVE_PRECONDITION_REQUIRED (JSON + pre-output stream + mid-stream SSE), returns 412 + x-should-retry: false, and never retries internally', async () => {
   const { extractSafeUpstreamMessage } = await import('../src/gateway/native-evidence.ts');
   assert.equal(
     extractSafeUpstreamMessage(
@@ -313,16 +320,16 @@ test('OpenCode surfaces sanitized upstream grpc-message on NATIVE_PRECONDITION_R
   ]) {
     let calls = 0;
     const fn = createOpenCodeFetch(asParam<Parameters<typeof createOpenCodeFetch>[0]>({
-      resolveAccessToken: async () => ({ accessToken: 'tok-precond', subscriptionTier: 'pro' }),
+      resolveAccessToken: () => runAsync(() => ({ accessToken: 'tok-precond', subscriptionTier: 'pro' })),
       keepaliveMs: 0,
       openTurn: () => {
         calls++;
         return {
           cancel() {},
           getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 9, ...(grpcMessage ? { grpcMessage } : {}) }),
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield { type: 'end', httpStatus: 200, grpcStatus: 9 };
-          })(),
+          })()); })(),
         };
       },
     }));
@@ -331,9 +338,9 @@ test('OpenCode surfaces sanitized upstream grpc-message on NATIVE_PRECONDITION_R
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'gemini-hydrogen', stream, messages: [{ role: 'user', content: 'Reply only with OK.' }] }),
     });
-    assert.equal(calls, 1, `${label}: must not retry NATIVE_PRECONDITION_REQUIRED`);
-    assert.equal(res.status, 412, `${label}: standalone bridge maps precondition to 412`);
-    assert.equal(res.headers.get('x-should-retry'), 'false', `${label}: emits x-should-retry: false`);
+    assert.equal(calls, 1, `${textValue(label)}: must not retry NATIVE_PRECONDITION_REQUIRED`);
+    assert.equal(res.status, 412, `${textValue(label)}: standalone bridge maps precondition to 412`);
+    assert.equal(res.headers.get('x-should-retry'), 'false', `${textValue(label)}: emits x-should-retry: false`);
     const body = await res.json() as { error: { code?: string; message: string } };
     assert.equal(body.error.code, 'NATIVE_PRECONDITION_REQUIRED');
     assert.match(body.error.message, /run \/connect again/);
@@ -341,7 +348,8 @@ test('OpenCode surfaces sanitized upstream grpc-message on NATIVE_PRECONDITION_R
     assert.match(body.error.message, /gemini-app\/gemini-auto/);
     if (grpcMessage) {
       assert.match(body.error.message, /upstream:/);
-      assert.doesNotMatch(body.error.message, /user@example\.com|ya29\.secret|[\x00-\x1f\x7f-\x9f]/);
+      assert.doesNotMatch(body.error.message, /user@example\.com|ya29\.secret/);
+      assert.equal(hasResponseControlChars(body.error.message), false);
     } else {
       assert.doesNotMatch(body.error.message, /upstream:/);
     }
@@ -349,12 +357,12 @@ test('OpenCode surfaces sanitized upstream grpc-message on NATIVE_PRECONDITION_R
 
   // 2. Mid-stream SSE error after initial output also surfaces sanitized nativeEvidence.upstreamMessage.
   const midStreamFetch = createOpenCodeFetch(asParam<Parameters<typeof createOpenCodeFetch>[0]>({
-    resolveAccessToken: async () => ({ accessToken: 'tok-mid', subscriptionTier: 'pro' }),
+    resolveAccessToken: () => runAsync(() => ({ accessToken: 'tok-mid', subscriptionTier: 'pro' })),
     keepaliveMs: 0,
     openTurn: () => ({
       cancel() {},
       getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 9, grpcMessage: 'Midstream precondition for alice@example.com' }),
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield {
           type: 'frame',
           bytes: m(
@@ -372,7 +380,7 @@ test('OpenCode surfaces sanitized upstream grpc-message on NATIVE_PRECONDITION_R
           ),
         };
         yield { type: 'end', httpStatus: 200, grpcStatus: 9 };
-      })(),
+      })()); })(),
     }),
   }));
   const midRes = await midStreamFetch(`${VIRTUAL_BASE_URL}/chat/completions`, {

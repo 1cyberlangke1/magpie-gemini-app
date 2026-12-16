@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import OpenAI from 'openai';
-import { NativeDirectProvider, writeChatResponse, writeResponsesResponse } from '../src/native-provider.ts';
-import { errorPayload } from '../src/gateway/app.ts';
-import { PROMPT_MAX_BYTES, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.ts';
-import { estimateUsage } from '../src/openai-usage.ts';
-import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
-import { tool, flatTool, user, call, history, invalid, response, events, verified, sdkFixture, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt } from './openai-contract-fixture.ts';
 
-test('Responses uses flat tools, instructions and standard function_call/function_call_output with public call_id', () => {
+
+
+import { PROMPT_MAX_BYTES } from '../src/openai-contract.ts';
+
+
+import { tool, flatTool, user, history, invalid, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt } from './openai-contract-fixture.ts';
+import { must, textValue } from './strict-helpers.ts';
+
+void test('Responses uses flat tools, instructions and standard function_call/function_call_output with public call_id', () => {
   const normalized = normalizeResponsesRequest({ model: 'gemini-flash-lite', thinking_level: 0, stream: true, instructions: 'system instruction', tools: [flatTool], tool_choice: { type: 'function', name: 'lookup' }, input: [
     { type: 'message', role: 'developer', content: 'developer instruction' },
     { role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
@@ -20,22 +21,22 @@ test('Responses uses flat tools, instructions and standard function_call/functio
   assert.equal(normalized.body.stream, true); assert.deepEqual(normalized.body.tools, [tool]);
   assert.deepEqual(normalized.body.tool_choice, { type: 'function', function: { name: 'lookup' } });
   assert.equal(normalized.systemPrompt, 'system instruction\ndeveloper instruction'); assert.equal(normalized.userPrompt, 'hello');
-  assert.equal(normalized.body.messages.at(-1)!.tool_call_id, 'call_one');
-  assert.equal(normalized.body.messages.at(-2)!.content, 'checking');
-  const prompt = buildCanonicalPrompt(normalized.body).messages[0]!.content;
+  assert.equal(must(normalized.body.messages.at(-1)).tool_call_id, 'call_one');
+  assert.equal(must(normalized.body.messages.at(-2)).content, 'checking');
+  const prompt = must(buildCanonicalPrompt(normalized.body).messages[0]).content;
   assert.match(prompt, /system instruction/); assert.match(prompt, /CALLER_OUTPUT/); assert.match(prompt, /call_one/);
   assert.equal(normalizeResponsesRequest({ input: 'plain' }).userPrompt, 'plain');
   assert.equal(normalizeResponsesRequest({ input: [{ type: 'input_text', text: 'plain' }] }).userPrompt, 'plain');
 });
 
-test('Responses supports consecutive function calls with separate results and rejects missing/duplicate results', () => {
+void test('Responses supports consecutive function calls with separate results and rejects missing/duplicate results', () => {
   const input = [user, ...['call_a', 'call_b'].map(call_id => ({ type: 'function_call', call_id, name: 'lookup', arguments: '{"key":"fixture"}' })), ...['call_b', 'call_a'].map(call_id => ({ type: 'function_call_output', call_id, output: 'provided' }))];
   const body = normalizeResponsesRequest({ input, tools: [flatTool] }).body;
-  assert.equal(body.messages[1]!.tool_calls!.length, 2); assert.equal(body.messages[2]!.tool_call_id, 'call_b');
+  assert.equal(must(must(body.messages[1]).tool_calls).length, 2); assert.equal(must(body.messages[2]).tool_call_id, 'call_b');
   invalid(() => normalizeResponsesRequest({ input: input.slice(0, -1), tools: [flatTool] }), 'PENDING_TOOL_CALLS');
   invalid(() => normalizeResponsesRequest({ input: [...input, input.at(-1)], tools: [flatTool] }), 'INVALID_TOOL_RESULT');
 });
-test('Responses rejects unsupported keys/types/legacy shapes rather than dropping them', () => {
+void test('Responses rejects unsupported keys/types/legacy shapes rather than dropping them', () => {
   for (const key of ['messages', 'previous_response_id', 'conversation', 'response_format', 'stream_options']) invalid(() => normalizeResponsesRequest({ input: 'hi', [key]: 'secret' }), 'UNSUPPORTED_PARAMETER', key);
   invalid(() => normalizeResponsesRequest({ input: 'hi', truncation: 'secret' }), 'UNSUPPORTED_PARAMETER', 'truncation');
   assert.equal(normalizeResponsesRequest({ input: 'hi', user: 'u1', metadata: { k: 'v' }, service_tier: 'auto', truncation: 'auto', store: null }).userPrompt, 'hi');
@@ -49,20 +50,20 @@ test('Responses rejects unsupported keys/types/legacy shapes rather than droppin
   invalid(() => normalizeResponsesRequest({ input: 'hi', tool_choice: { type: 'function', function: { name: 'lookup' } }, tools: [flatTool] }));
 });
 
-test('Codex inert compatibility subset validates and preserves safe intent only', () => {
+void test('Codex inert compatibility subset validates and preserves safe intent only', () => {
   const accepted = normalizeChatRequest({ messages: [user], store: false, parallel_tool_calls: false, reasoning: {}, prompt_cache_key: 'optimization hint', client_metadata: { label: 'fixture' } });
   assert.equal(accepted.store, false); assert.equal(accepted.parallel_tool_calls, false); assert.deepEqual(accepted.reasoning, {});
   assert.equal(accepted.prompt_cache_key, 'optimization hint'); assert.deepEqual(accepted.client_metadata, { label: 'fixture' });
-  assert.equal(buildCanonicalPrompt(accepted).messages[0]!.content.includes('optimization hint'), false);
-  assert.equal(buildCanonicalPrompt(accepted).messages[0]!.content.includes('label'), false);
+  assert.equal(must(buildCanonicalPrompt(accepted).messages[0]).content.includes('optimization hint'), false);
+  assert.equal(must(buildCanonicalPrompt(accepted).messages[0]).content.includes('label'), false);
   const maxValue = normalizeChatRequest({ messages: [user], client_metadata: { x: 'x'.repeat(2048) } });
   assert.equal((maxValue.client_metadata as { x: string }).x.length, 2048);
   invalid(() => normalizeChatRequest({ messages: [user], client_metadata: { x: 'x'.repeat(2049) } }), 'INVALID_CLIENT_METADATA');
-  const totalLimit = Object.fromEntries(Array.from({ length: 4 }, (_, i) => ['k'.repeat(64 - String(i).length) + i, 'v'.repeat(1984)]));
-  assert.equal(((normalizeChatRequest({ messages: [user], client_metadata: totalLimit }).client_metadata as Record<string, string>)['k'.repeat(63) + '0']!).length, 1984);
+  const totalLimit = Object.fromEntries(Array.from({ length: 4 }, (_, i) => ['k'.repeat(64 - String(i).length) + String(i), 'v'.repeat(1984)]));
+  assert.equal((must((normalizeChatRequest({ messages: [user], client_metadata: totalLimit }).client_metadata as Record<string, string>)['k'.repeat(63) + '0'])).length, 1984);
   const overTotalLimit = { ...totalLimit, ['k'.repeat(63) + '0']: 'v'.repeat(1985) };
   invalid(() => normalizeChatRequest({ messages: [user], client_metadata: overTotalLimit }), 'INVALID_CLIENT_METADATA');
-  invalid(() => normalizeChatRequest({ messages: [user], client_metadata: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${i}`, 'v'])) }), 'INVALID_CLIENT_METADATA');
+  invalid(() => normalizeChatRequest({ messages: [user], client_metadata: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${textValue(i)}`, 'v'])) }), 'INVALID_CLIENT_METADATA');
   for (const client_metadata of [{ x: { nested: 'v' } }, { x: null }, { x: 1 }, null, []]) invalid(() => normalizeChatRequest({ messages: [user], client_metadata }), 'INVALID_CLIENT_METADATA');
   invalid(() => normalizeChatRequest({ messages: [user], thinking_level: 3 }), 'NATIVE_DEEP_THINK_UNSUPPORTED');
   const responseBody = normalizeResponsesRequest({ input: 'hi', reasoning: { summary: 'none' }, include: ['reasoning.encrypted_content'], store: false, parallel_tool_calls: true }).body;
@@ -71,9 +72,9 @@ test('Codex inert compatibility subset validates and preserves safe intent only'
   for (const include of [['reasoning.encrypted_content', 'reasoning.encrypted_content'], ['other'], 'reasoning.encrypted_content']) invalid(() => normalizeResponsesRequest({ input: 'hi', include }), 'UNSUPPORTED_INCLUDE');
   invalid(() => normalizeResponsesRequest({ input: 'hi', previous_response_id: 'resp_x' }));
   const oldCalls = normalizeChatRequest({ messages: history, tools: [tool], parallel_tool_calls: false });
-  assert.equal(oldCalls.messages[1]!.tool_calls!.length, 1);
+  assert.equal(must(must(oldCalls.messages[1]).tool_calls).length, 1);
 });
-test('prompt budgets include system, tool declarations and transcript; no history is silently dropped', () => {
+void test('prompt budgets include system, tool declarations and transcript; no history is silently dropped', () => {
   invalid(() => normalizeChatRequest({ messages: [{ role: 'system', content: 's'.repeat(PROMPT_MAX_BYTES - 100) }, user] }), 'PROMPT_TOO_LARGE');
   invalid(() => normalizeResponsesRequest({ instructions: '系'.repeat(Math.floor((PROMPT_MAX_BYTES - 200) / 3)), input: 'x' }), 'PROMPT_TOO_LARGE');
   invalid(() => normalizeChatRequest({ messages: [{ role: 'system', content: 'x'.repeat(PROMPT_MAX_BYTES - 200) }, user], tools: [tool] }), 'PROMPT_TOO_LARGE');

@@ -2,6 +2,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { PASSWORD } from '../gateway-fixture.ts';
 import { typedFixture, type GatewayFixture } from './fixture-types.ts';
+import { must, runAsync, textValue } from '../strict-helpers.ts';
 
 async function signIn(page: Page, f: GatewayFixture, lang: string = 'en') {
   await page.addInitScript((l: string) => { localStorage.setItem('gemini_quota_auto', 'false'); localStorage.setItem('gemini_lang', l); }, lang);
@@ -12,11 +13,11 @@ async function signIn(page: Page, f: GatewayFixture, lang: string = 'en') {
 const row = (page: Page, id: string = 'acc-0') => page.locator(`[data-account-terms="${id}"]`);
 const accept = (page: Page, id: string = 'acc-0') => row(page, id).locator('[data-action="accept-terms"]');
 
-for (const optedIn of [false, true]) test(`login consent ${optedIn}: exact payload, captured choice, receipt and reset`, async ({ page }) => {
+for (const optedIn of [false, true]) test(`login consent ${textValue(optedIn)}: exact payload, captured choice, receipt and reset`, async ({ page }) => {
   let calls = 0;
   let complete!: (value: { accessToken: string; refreshToken: string; expiresInSeconds: number }) => void;
-  const f = await typedFixture({ termsAccept: async () => { calls++; return { status: 'accepted', version: 9, acceptedAt: new Date().toISOString() }; } } as never);
-  f.app.accounts.login = async () => ({ authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?synthetic', done: new Promise<{ accessToken: string; refreshToken: string; expiresInSeconds: number }>(resolve => { complete = resolve; }), close() {} });
+  const f = await typedFixture({ termsAccept: () => runAsync(() => { calls++; return { status: 'accepted', version: 9, acceptedAt: new Date().toISOString() }; }) } as never);
+  f.app.accounts.login = () => runAsync(() => ({ authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?synthetic', done: new Promise<{ accessToken: string; refreshToken: string; expiresInSeconds: number }>(resolve => { complete = resolve; }), close() {} }));
   try {
     await signIn(page, f); await page.evaluate(() => { window.open = () => null; });
     await expect(page.locator('#login-accept-terms')).not.toBeChecked();
@@ -33,7 +34,7 @@ for (const optedIn of [false, true]) test(`login consent ${optedIn}: exact paylo
     expect(calls).toBe(optedIn ? 1 : 0);
     await expect(page.locator('#account-onboarding-note')).toContainText(optedIn ? 'terms completed' : 'No terms acceptance was requested');
     await expect(page.locator('#login-accept-terms')).not.toBeChecked();
-    const id = f.store.data.accounts.at(-1)!.id;
+    const id = must(f.store.data.accounts.at(-1)).id;
     await expect(row(page, id)).toContainText(optedIn ? 'Acceptance recorded' : 'Not confirmed');
     expect(f.seen).toHaveLength(0);
   } finally { await f.close(); }
@@ -41,8 +42,8 @@ for (const optedIn of [false, true]) test(`login consent ${optedIn}: exact paylo
 
 test('pending login cancellation resets consent without any legal operation', async ({ page }) => {
   let calls = 0;
-  const f = await typedFixture({ termsAccept: async () => { calls++; throw Error('must not run'); } });
-  f.app.accounts.login = async () => ({ authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?synthetic', done: new Promise(() => {}), close() {} });
+  const f = await typedFixture({ termsAccept: () => runAsync(() => { calls++; throw Error('must not run'); }) });
+  f.app.accounts.login = () => runAsync(() => ({ authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?synthetic', done: new Promise(() => {}), close() {} }));
   try {
     await signIn(page, f); await page.evaluate(() => { window.open = () => null; });
     await page.locator('#login-accept-terms').check(); await page.locator('#add-account').click();
@@ -55,7 +56,7 @@ test('pending login cancellation resets consent without any legal operation', as
 
 test('manual acceptance requires separate confirmation, is selected-only, persists and sends no generation', async ({ page }) => {
   let calls = 0; const posts: unknown[] = [];
-  const f = await typedFixture({ termsAccept: async () => { calls++; return { status: 'accepted', version: 9, acceptedAt: new Date().toISOString() }; } } as never);
+  const f = await typedFixture({ termsAccept: () => runAsync(() => { calls++; return { status: 'accepted', version: 9, acceptedAt: new Date().toISOString() }; }) } as never);
   page.on('request', r => { if (r.url().endsWith('/terms/accept')) posts.push(r.postDataJSON()); });
   try {
     await signIn(page, f); await expect(row(page)).toContainText('Not confirmed');
@@ -65,7 +66,7 @@ test('manual acceptance requires separate confirmation, is selected-only, persis
     await accept(page).click(); await page.locator('#dialog-confirm').click();
     await expect(row(page)).toContainText('Acceptance recorded');
     expect(posts).toEqual([{ confirmed: true }]); expect(calls).toBe(1);
-    expect(f.store.data.accounts[0]!.terms!.status).toBe('accepted'); expect(f.store.data.accounts[1]!.terms).toBeUndefined();
+    expect(must(must(f.store.data.accounts[0]).terms).status).toBe('accepted'); expect(must(f.store.data.accounts[1]).terms).toBeUndefined();
     await page.reload(); await expect(row(page)).toContainText('Acceptance recorded');
     await expect(accept(page)).toHaveCount(0); expect(calls).toBe(1); expect(f.seen).toHaveLength(0);
   } finally { await f.close(); }
@@ -73,7 +74,7 @@ test('manual acceptance requires separate confirmation, is selected-only, persis
 
 test('manual failure shows a non-accepted status and can be retried explicitly', async ({ page }) => {
   let calls = 0;
-  const f = await typedFixture({ termsAccept: async () => { if (++calls === 1) throw Object.assign(Error('synthetic only'), { code: 'TOS_UPSTREAM_REJECTED', status: 502 }); return { status: 'accepted', version: 9, acceptedAt: new Date().toISOString() }; } } as never);
+  const f = await typedFixture({ termsAccept: () => runAsync(() => { if (++calls === 1) throw Object.assign(Error('synthetic only'), { code: 'TOS_UPSTREAM_REJECTED', status: 502 }); return { status: 'accepted', version: 9, acceptedAt: new Date().toISOString() }; }) } as never);
   try {
     await signIn(page, f); await accept(page).click(); await page.locator('#dialog-confirm').click();
     await expect(page.locator('#dialog-error')).toContainText('TOS_UPSTREAM_REJECTED');
@@ -89,13 +90,13 @@ for (const lang of ['en', 'zh-HK']) test(`terms controls at 390px in ${lang}: to
     await page.setViewportSize({ width: 390, height: 844 }); await signIn(page, f, lang);
     await page.locator('.terms-help').focus(); await expect(page.locator('[role="tooltip"]')).toBeVisible();
     await expect(page.locator('[role="tooltip"]')).toContainText(lang === 'en' ? 'requires accepted terms' : '未接受 Gemini 條款就無法使用');
-    const tip = await page.locator('[role="tooltip"]').boundingBox(); expect(tip!.x).toBeGreaterThanOrEqual(0); expect(tip!.x + tip!.width).toBeLessThanOrEqual(390);
+    const tip = await page.locator('[role="tooltip"]').boundingBox(); expect(must(tip).x).toBeGreaterThanOrEqual(0); expect(must(tip).x + must(tip).width).toBeLessThanOrEqual(390);
     await expect(row(page)).toContainText(lang === 'en' ? 'Not confirmed' : '未確認');
     await accept(page).click(); await expect(page.locator('#dialog-description')).toContainText(lang === 'en' ? 'not a model request' : '不會發送模型請求');
     await page.locator('#dialog-cancel').click(); await page.locator('#theme-toggle').click();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     const termsBox = await row(page).boundingBox(), detailsBox = await page.locator('[data-account-card="acc-0"] [data-action="open-drawer"]').boundingBox();
-    expect(detailsBox!.y).toBeGreaterThanOrEqual(termsBox!.y + termsBox!.height - 1);
+    expect(must(detailsBox).y).toBeGreaterThanOrEqual(must(termsBox).y + must(termsBox).height - 1);
     expect(errors).toEqual([]); expect(f.seen).toHaveLength(0);
   } finally { await f.close(); }
 });

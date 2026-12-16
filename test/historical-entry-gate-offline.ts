@@ -7,6 +7,20 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { classify } from '../scripts/run-historical-tests.ts';
 import { productTests } from '../scripts/offline-product-tests.ts';
+import { parseJson } from './strict-helpers.ts';
+
+// 输入：historical gate --list JSON；输出：清单与门禁统计读取面；预期：仅描述测试断言字段。
+interface HistoricalReportView {
+  scope?: string;
+  trackedTests?: number;
+  reviewedManifest?: number;
+  unreviewedTracked?: unknown[];
+  manifestNotTracked?: unknown[];
+  manifestNotOnDisk?: unknown[];
+  manifestDuplicates?: number;
+  fullReleaseAcceptance?: boolean;
+  [key: string]: unknown;
+}
 
 // Pure classification rules, including the cases a naive implementation misses.
 const manifest = ['test/a.test.mjs', 'native-wire/test/b.test.mjs'];
@@ -29,7 +43,7 @@ assert.deepEqual(classify({ tracked: [], visible: [], manifest: [] }).untracked,
 
 // Repository-level claims: the npm entry uses the gate and no script globs test files.
 const repo = path.resolve(import.meta.dirname, '..');
-const pkg: { scripts: Record<string, string> } = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
+const pkg = parseJson<{ scripts: Record<string, string> }>(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
 assert.equal(pkg.scripts['test:historical'], 'node scripts/run-historical-tests.ts --run');
 for (const [name, command] of Object.entries(pkg.scripts))
   assert.equal(command.includes('*'), false, `${name} must not glob or wildcard test discovery`);
@@ -39,7 +53,7 @@ const scratch = process.env.PI_SCRATCH_DIR;
 assert.ok(scratch && path.isAbsolute(scratch));
 const root = fs.mkdtempSync(path.join(scratch, 'historical-gate-test-'));
 const marker = (name: string) => path.join(root, name);
-const write = (relative: string, content: string) => fs.writeFileSync(path.join(root, relative), content);
+const write = (relative: string, content: string) => { fs.writeFileSync(path.join(root, relative), content); };
 const instrumented = (name: string) => `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(marker(name))}, '1');\n`;
 const run = (args: string[], cwd = root) =>
   spawnSync(process.execPath, [path.join(root, 'scripts/run-historical-tests.ts'), ...args], {
@@ -53,7 +67,7 @@ try {
   fs.mkdirSync(path.join(root, 'scripts'));
   fs.mkdirSync(path.join(root, 'test'));
   fs.copyFileSync(path.join(repo, 'scripts/run-historical-tests.ts'), path.join(root, 'scripts/run-historical-tests.ts'));
-  const setManifest = (entries: string[]) => write('scripts/offline-product-tests.ts', `export const productTests = Object.freeze(${JSON.stringify(entries)});\n`);
+  const setManifest = (entries: string[]) => { write('scripts/offline-product-tests.ts', `export const productTests = Object.freeze(${JSON.stringify(entries)});\n`); };
   setManifest(['test/a.test.mjs']);
   write('scripts/run-offline-product.ts', instrumented('delegate-ran') + "console.log('delegate ran');\n");
   write('test/a.test.mjs', instrumented('reviewed-ran'));
@@ -63,13 +77,13 @@ try {
 
   let result = run(['--list']);
   assert.equal(result.status, 0, result.stderr);
-  assert.ok(JSON.parse(result.stdout).untrackedExcluded.includes('test/zzz-canary.test.mjs'));
+  assert.ok(parseJson<{ untrackedExcluded: string[] }>(result.stdout).untrackedExcluded.includes('test/zzz-canary.test.mjs'));
   assert.equal(fs.existsSync(marker('canary-ran')), false);
   assert.equal(fs.existsSync(marker('reviewed-ran')), false);
 
   result = run(['--list'], path.join(root, 'test'));
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(JSON.parse(result.stdout).trackedTests, 1, 'must resolve the repository, not the caller directory');
+  assert.equal(parseJson<{ trackedTests: number }>(result.stdout).trackedTests, 1, 'must resolve the repository, not the caller directory');
 
   result = run(['--run']);
   assert.equal(result.status, 0, result.stderr);
@@ -114,7 +128,7 @@ const live = spawnSync(process.execPath, [path.join(repo, 'scripts/run-historica
   timeout: 60000,
 });
 assert.equal(live.status, 0, live.stderr);
-const report = JSON.parse(live.stdout);
+const report = parseJson<HistoricalReportView>(live.stdout);
 assert.equal(report.scope, 'historical-entrypoint-gate');
 assert.equal(report.trackedTests, productTests.length);
 assert.equal(report.reviewedManifest, productTests.length);

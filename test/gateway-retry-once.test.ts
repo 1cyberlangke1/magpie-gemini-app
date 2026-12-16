@@ -6,16 +6,17 @@ import * as identity from '../src/gateway/request-identity.ts';
 import { protocolError } from '../src/tool-protocol.ts';
 import { fixture } from './gateway-fixture.ts';
 import type { ApiErrorBody, FixtureTurnCandidate, GatewayFixture, OverviewRequestBody, UntypedRecord } from "./gateway-fixture-types.ts";
+import { must, textValue } from './strict-helpers.ts';
 const input = { model: 'gemini-argon', messages: [{ role: 'user', content: 'Continue the synthetic review.' }] };
 const headers = { 'X-Session-ID': 'reset_retry_policy' };
 const send = (f: GatewayFixture) => f.api('/v1/chat/completions', { method: 'POST', body: input, headers });
 const reset = () => Object.assign(Error('Synthetic peer reset'), { code: 'NATIVE_STREAM_RESET', status: 502 });
-const grant = (f: GatewayFixture, id: string | null, body: { confirmed?: boolean; allowFailover?: boolean } = { confirmed: true }) => f.admin(`requests/${id}/retry-once`, { method: 'POST', body });
+const grant = (f: GatewayFixture, id: string | null, body: { confirmed?: boolean; allowFailover?: boolean } = { confirmed: true }) => f.admin(`requests/${textValue(id)}/retry-once`, { method: 'POST', body });
 const recovery = { accountCount: 6, allowFailover: false, allowAutomaticRecovery: true };
 function noGrant(row: OverviewRequestBody) { assert.equal(Object.hasOwn(row, 'manualRetryAvailable'), false); }
 
 // Reset errors are synthetic: no Google requests or replay of operator work.
-test('identity exports no failure replay guard or mutable grant state', () => {
+void test('identity exports no failure replay guard or mutable grant state', () => {
   assert.equal(Object.hasOwn(identity, 'FailureReplayGuard'), false);
   assert.equal(typeof identity.describeRequest, 'function'); assert.equal(typeof identity.resolveSessionIdentity, 'function');
 });
@@ -26,16 +27,16 @@ for (const [failure, status, code] of [
   [() => Object.assign(Error('Synthetic quota'), { code: 'NATIVE_QUOTA_EXHAUSTED', status: 429 }), 429, 'NATIVE_QUOTA_EXHAUSTED'],
   // The runtime only produces NATIVE_QUOTA_INSUFFICIENT as a verified ProtocolError (downgrade reason 8).
   [() => protocolError('NATIVE_QUOTA_INSUFFICIENT', 429), 429, 'NATIVE_QUOTA_INSUFFICIENT'],
-] as [() => FixtureTurnCandidate, number, string][]) test(`${code}: no later request is locally forbidden by the failed request`, async t => {
-  const f = await fixture({ accountCount: 1, turns: [failure(), 'Recovered'], allowFailover: false }); t.after(f.close);
+] as [() => FixtureTurnCandidate, number, string][]) void test(`${code}: no later request is locally forbidden by the failed request`, async t => {
+  const f = await fixture({ accountCount: 1, turns: [failure(), 'Recovered'], allowFailover: false }); t.after(() => f.close());
   const failed = await send(f); assert.equal(failed.status, status); assert.equal(((await failed.json()) as ApiErrorBody).error.code, code);
-  assert.equal(failed.headers.get('x-should-retry'), null); noGrant(f.app.overview().requests[0]!);
+  assert.equal(failed.headers.get('x-should-retry'), null); noGrant(must(f.app.overview().requests[0]));
   const recovered = await send(f); assert.equal(recovered.status, 200); assert.match(await recovered.text(), /Recovered/);
   assert.equal(f.seen.length, 2);
 });
 
-test('identical reset requests can retry immediately without admin grants; each keeps its four-attempt budget', async t => {
-  const f = await fixture({ ...recovery, turns: Array.from({ length: 8 }, reset) }); t.after(f.close);
+void test('identical reset requests can retry immediately without admin grants; each keeps its four-attempt budget', async t => {
+  const f = await fixture({ ...recovery, turns: Array.from({ length: 8 }, reset) }); t.after(() => f.close());
   const originalSettings = f.store.settings();
   for (let request = 0; request < 2; request++) {
     const response = await send(f);
@@ -45,22 +46,22 @@ test('identical reset requests can retry immediately without admin grants; each 
     assert.equal(response.headers.get('x-gemini-provider-attempts'), '4'); assert.equal(response.headers.get('x-should-retry'), 'false');
     assert.equal(f.seen.length, (request + 1) * 4);
     const row = f.app.overview().requests[0];
-    assert.equal(new Set(row!.providerFailures.map((x: UntypedRecord) => x.accountId)).size, 4); noGrant(row!);
+    assert.equal(new Set(must(row).providerFailures.map((x: UntypedRecord) => x.accountId)).size, 4); noGrant(must(row));
     const removed = await grant(f, response.headers.get('x-request-id'));
     assert.equal(removed.status, 404); assert.equal(((await removed.json()) as ApiErrorBody).error.code, 'ENDPOINT_NOT_FOUND');
     assert.equal(f.seen.length, (request + 1) * 4);
-    assert.ok(f.app.overview().accounts!.every((a: UntypedRecord) => !Object.hasOwn(a, 'cooldownUntil')));
+    assert.ok(must(f.app.overview().accounts).every((a: UntypedRecord) => !Object.hasOwn(a, 'cooldownUntil')));
   }
   assert.deepEqual(f.store.settings(), originalSettings); assert.ok(f.app.pool.listSessions().every((s: UntypedRecord) => !s.inFlight));
 });
 
 for (const route of ['chat', 'responses']) for (const stream of [false, true]) {
-  test(`${route} stream=${stream}: exhausted zero-output failure is terminal, but a deliberate later request needs no cooldown`, async t => {
-    const f = await fixture({ ...recovery, accountCount: 4, turns: [...Array.from({ length: 4 }, reset), 'Recovered'] }); t.after(f.close);
-    const body = route === 'responses' ? { model: input.model, input: input.messages[0]!.content, stream } : { ...input, stream };
+  void test(`${route} stream=${textValue(stream)}: exhausted zero-output failure is terminal, but a deliberate later request needs no cooldown`, async t => {
+    const f = await fixture({ ...recovery, accountCount: 4, turns: [...Array.from({ length: 4 }, reset), 'Recovered'] }); t.after(() => f.close());
+    const body = route === 'responses' ? { model: input.model, input: must(input.messages[0]).content, stream } : { ...input, stream };
     const post = () => f.api(route === 'responses' ? '/v1/responses' : '/v1/chat/completions', { method: 'POST', body, headers });
     const first = await post(); assert.equal(first.status, route === 'responses' ? 400 : 422);
-    assert.match(first.headers.get('content-type')!, /application\/json/);
+    assert.match(must(first.headers.get('content-type')), /application\/json/);
     const error = ((await first.json()) as ApiErrorBody).error;
     assert.equal((error as UntypedRecord).code, 'GENERATION_FAILED'); assert.equal((error as UntypedRecord).upstream_code, 'NATIVE_STREAM_RESET'); assert.equal((error as UntypedRecord).upstream_status, 502);
     assert.equal((error as UntypedRecord).terminal, true); assert.equal((error as UntypedRecord).retryable, false); assert.equal((error as UntypedRecord).client_action, 'stop_turn');
@@ -73,39 +74,39 @@ for (const route of ['chat', 'responses']) for (const stream of [false, true]) {
   });
 }
 
-test('a reset followed by terminal model downgrade is not regenerated in that request and creates no future lock', async t => {
-  const f = await fixture({ ...recovery, turns: [reset(), { text: 'Wrong model', mode: 6 }, 'Explicit later request'] }); t.after(f.close);
+void test('a reset followed by terminal model downgrade is not regenerated in that request and creates no future lock', async t => {
+  const f = await fixture({ ...recovery, turns: [reset(), { text: 'Wrong model', mode: 6 }, 'Explicit later request'] }); t.after(() => f.close());
   const failed = await send(f); assert.equal(failed.status, 502);
   assert.equal(((await failed.json()) as ApiErrorBody).error.code, 'MODEL_DOWNGRADE_REJECTED'); assert.equal(f.seen.length, 2);
   const next = await send(f); assert.equal(next.status, 200); assert.match(await next.text(), /Explicit later request/); assert.equal(f.seen.length, 3);
 });
 
-test('changed input and then identical input remain allowed after exhausted recovery; no terminal lock is overwritten or consulted', async t => {
-  const f = await fixture({ ...recovery, turns: [...Array.from({ length: 3 }, reset), { text: 'Wrong model', mode: 6 }, 'Changed response', 'Original response'] }); t.after(f.close);
+void test('changed input and then identical input remain allowed after exhausted recovery; no terminal lock is overwritten or consulted', async t => {
+  const f = await fixture({ ...recovery, turns: [...Array.from({ length: 3 }, reset), { text: 'Wrong model', mode: 6 }, 'Changed response', 'Original response'] }); t.after(() => f.close());
   const failed = await send(f); assert.equal(failed.status, 502); await failed.text(); assert.equal(f.seen.length, 4);
   const changed = await f.api('/v1/chat/completions', { method: 'POST', headers, body: { ...input, messages: [{ role: 'user', content: 'Different input' }] } });
   assert.equal(changed.status, 200); assert.match(await changed.text(), /Changed response/);
   const original = await send(f); assert.equal(original.status, 200); assert.match(await original.text(), /Original response/); assert.equal(f.seen.length, 6);
 });
 
-test('removed grant endpoint still sits behind admin authentication/Origin/CSRF, never generates, and accepts no confirmation variants', async t => {
-  const f = await fixture({ turns: [reset()], allowFailover: false }); t.after(f.close);
+void test('removed grant endpoint still sits behind admin authentication/Origin/CSRF, never generates, and accepts no confirmation variants', async t => {
+  const f = await fixture({ turns: [reset()], allowFailover: false }); t.after(() => f.close());
   const failed = await send(f); const id = failed.headers.get('x-request-id'); await failed.text();
   for (const request of [
-    () => f.api(`/admin/api/requests/${id}/retry-once`, { method: 'POST', body: { confirmed: true } }),
-    () => f.request(`/admin/api/requests/${id}/retry-once`, { method: 'POST', body: { confirmed: true } }),
-    () => f.admin(`requests/${id}/retry-once`, { method: 'POST', body: { confirmed: true }, headers: { Origin: 'https://evil.invalid' } }),
-    () => f.admin(`requests/${id}/retry-once`, { method: 'POST', body: { confirmed: true }, headers: { 'X-CSRF-Token': 'wrong' } }),
+    () => f.api(`/admin/api/requests/${textValue(id)}/retry-once`, { method: 'POST', body: { confirmed: true } }),
+    () => f.request(`/admin/api/requests/${textValue(id)}/retry-once`, { method: 'POST', body: { confirmed: true } }),
+    () => f.admin(`requests/${textValue(id)}/retry-once`, { method: 'POST', body: { confirmed: true }, headers: { Origin: 'https://evil.invalid' } }),
+    () => f.admin(`requests/${textValue(id)}/retry-once`, { method: 'POST', body: { confirmed: true }, headers: { 'X-CSRF-Token': 'wrong' } }),
   ]) { const r = await request(); assert.ok([401, 403].includes(r.status)); await r.text(); }
   for (const value of [{}, { confirmed: true }, { confirmed: true, allowFailover: true }]) {
     const r = await grant(f, id, value); assert.equal(r.status, 404); assert.equal(((await r.json()) as ApiErrorBody).error.code, 'ENDPOINT_NOT_FOUND');
   }
-  noGrant(f.app.overview().requests[0]!); assert.equal(f.seen.length, 1);
+  noGrant(must(f.app.overview().requests[0])); assert.equal(f.seen.length, 1);
 });
 
 for (const scenario of ['sole preferred disabled', 'all disabled']) {
-  test(`${scenario}: zero-attempt admission failure never poisons identical later requests`, async t => {
-    const f = await fixture({ ...recovery, accountCount: scenario === 'sole preferred disabled' ? 1 : 6, turns: ['Seed', 'Recovered'] }); t.after(f.close);
+  void test(`${scenario}: zero-attempt admission failure never poisons identical later requests`, async t => {
+    const f = await fixture({ ...recovery, accountCount: scenario === 'sole preferred disabled' ? 1 : 6, turns: ['Seed', 'Recovered'] }); t.after(() => f.close());
     const seed = await send(f); assert.equal(seed.status, 200); await seed.text();
     f.store.data.accounts.forEach(a => { a.enabled = false; });
     for (let retry = 0; retry < 2; retry++) {

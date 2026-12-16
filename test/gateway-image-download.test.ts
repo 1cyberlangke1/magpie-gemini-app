@@ -14,17 +14,18 @@ import { decodeImageBytes, MAX_TOTAL_IMAGE_BYTES } from '../src/image-input.ts';
 import { normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt } from '../src/openai-contract.ts';
 import { fixture } from './gateway-fixture.ts';
 import type { UntypedRecord, TestStateStore, TestAccounts, TestPool, ApiErrorBody } from "./gateway-fixture-types.ts";
+import { must, runAsync } from './strict-helpers.ts';
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
 const remote = 'https://images.example.com/a.png?private-signature=synthetic';
-const publicLookup = async () => [{ address: '93.184.215.14', family: 4 }];
+const publicLookup = () => runAsync(() => [{ address: '93.184.215.14', family: 4 }]);
 const rejected = (promise: Promise<unknown>, code: string, status?: number) => assert.rejects(promise, (error: unknown) => (error as { code?: unknown }).code === code && (status === undefined || (error as { status?: unknown }).status === status) && !(error as { message: string }).message.includes('signature') && !(error as { message: string }).message.includes('127.0.0.1'));
 async function harness(t: TestContext, handler: http.RequestListener): Promise<{ seen: UntypedRecord[]; request: ImageDownloadRequest; lookup: ImageDnsLookup }> {
   const seen: UntypedRecord[] = [], server = http.createServer(handler);
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve(undefined)));
-  t.after(() => new Promise<void>(resolve => { server.close(() => resolve(undefined)); server.closeAllConnections(); }));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => { resolve(undefined); }));
+  t.after(() => new Promise<void>(resolve => { server.close(() => { resolve(undefined); }); server.closeAllConnections(); }));
   const request: ImageDownloadRequest = (url, options, callback) => {
     seen.push({ url: url.href, options });
-    options.lookup!(url.hostname, { all: true } as { all: true; verbatim: true }, (error: unknown, addresses: unknown) => {
+    must(options.lookup)(url.hostname, { all: true }, (error: unknown, addresses: unknown) => {
       assert.equal(error, null); assert.deepEqual(addresses, [{ address: '93.184.215.14', family: 4 }]);
     });
     // Only this test seam substitutes loopback AFTER asserting the pinned lookup.
@@ -34,29 +35,29 @@ async function harness(t: TestContext, handler: http.RequestListener): Promise<{
 }
 const imageResponse = (_req: http.IncomingMessage, res: http.ServerResponse) => { res.writeHead(200, { 'content-type': 'image/png', 'content-length': PNG.length }); res.end(PNG); };
 
-test('URL and IP checks block local, metadata, reserved, mapped and alternate numeric forms', () => {
+void test('URL and IP checks block local, metadata, reserved, mapped and alternate numeric forms', () => {
   for (const value of ['http://127.1/a', 'http://2130706433/a', 'http://0x7f000001/a', 'http://169.254.169.254/a', 'http://[::1]/a', 'http://[::ffff:127.0.0.1]/a', 'http://localhost/a', 'http://foo.local/a', 'https://synthetic@example.com/a', 'https://example.com:444/a', 'https://example.com/a#x', 'https://example.com/\\a', 'https://example.com/a\n']) assert.throws(() => parseRemoteImageUrl(value), { code: 'UNSAFE_IMAGE_URL' });
   for (const ip of ['0.0.0.0', '10.1.2.3', '100.64.0.1', '172.16.0.1', '192.168.1.1', '192.0.0.9', '198.18.0.1', '203.0.113.1', '224.0.0.1', '255.255.255.255', 'fc00::1', 'fe80::1', '2001::1', '2002:7f00:1::', '2001:db8::1', '3fff::1']) assert.equal(isPublicImageAddress(ip), false, ip);
   for (const ip of ['8.8.8.8', '93.184.215.14', '2606:4700::1111']) assert.equal(isPublicImageAddress(ip), true, ip);
   assert.equal(parseRemoteImageUrl('http://example.com:80/a').port, '');
 });
 
-test('public download pins DNS, validates bytes and sends only fixed noncredential headers', async t => {
+void test('public download pins DNS, validates bytes and sends only fixed noncredential headers', async t => {
   const prevUa = process.env.GEMINI_USER_AGENT;
   process.env.GEMINI_USER_AGENT = 'custom-google-only/9.9';
   t.after(() => { if (prevUa === undefined) delete process.env.GEMINI_USER_AGENT; else process.env.GEMINI_USER_AGENT = prevUa; });
   const h = await harness(t, imageResponse);
   const images = await downloadRemoteImages([{ url: remote }], {}, h);
   assert.deepEqual(images, [decodeImageBytes(PNG, 'image/png')]);
-  assert.equal(h.seen.length, 1); assert.equal(h.seen[0]!.url, remote);
-  assert.deepEqual(Object.keys(((h.seen[0]!.options as UntypedRecord).headers as UntypedRecord)).sort(), ['accept', 'accept-encoding', 'user-agent']);
-  assert.equal(((h.seen[0]!.options as UntypedRecord).headers as Record<string, string>)['user-agent'], 'node', 'third-party image download must stay isolated from GEMINI_USER_AGENT');
-  assert.equal((h.seen[0]!.options as UntypedRecord).agent, false); assert.equal(JSON.stringify(images).includes('signature'), false);
+  assert.equal(h.seen.length, 1); assert.equal(must(h.seen[0]).url, remote);
+  assert.deepEqual(Object.keys(((must(h.seen[0]).options as UntypedRecord).headers as UntypedRecord)).sort(), ['accept', 'accept-encoding', 'user-agent']);
+  assert.equal(((must(h.seen[0]).options as UntypedRecord).headers as Record<string, string>)['user-agent'], 'node', 'third-party image download must stay isolated from GEMINI_USER_AGENT');
+  assert.equal((must(h.seen[0]).options as UntypedRecord).agent, false); assert.equal(JSON.stringify(images).includes('signature'), false);
 });
 
-test('private/mixed DNS and rebinding on redirect fail before an unsafe connection', async t => {
+void test('private/mixed DNS and rebinding on redirect fail before an unsafe connection', async t => {
   let connections = 0;
-  for (const addresses of [[{ address: '127.0.0.1', family: 4 }], [{ address: '93.184.215.14', family: 4 }, { address: '::1', family: 6 }]]) await rejected(downloadRemoteImages([{ url: remote }], {}, { lookup: async () => addresses, request: asParam<ImageDownloadRequest>(() => { connections++; }) }), 'UNSAFE_IMAGE_URL');
+  for (const addresses of [[{ address: '127.0.0.1', family: 4 }], [{ address: '93.184.215.14', family: 4 }, { address: '::1', family: 6 }]]) await rejected(downloadRemoteImages([{ url: remote }], {}, { lookup: () => runAsync(() => addresses), request: asParam<ImageDownloadRequest>(() => { connections++; }) }), 'UNSAFE_IMAGE_URL');
   assert.equal(connections, 0);
   const h = await harness(t, (_req: http.IncomingMessage, res: http.ServerResponse) => { res.writeHead(302, { location: '/again' }); res.end(); });
   let lookups = 0;
@@ -64,10 +65,10 @@ test('private/mixed DNS and rebinding on redirect fail before an unsafe connecti
   assert.equal(h.seen.length, 1); assert.equal(lookups, 2);
 });
 
-test('redirects revalidate every hop, allow relative targets, block private/downgrade and stop at three', async t => {
+void test('redirects revalidate every hop, allow relative targets, block private/downgrade and stop at three', async t => {
   let location = '/final';
-  const h = await harness(t, (req: http.IncomingMessage, res: http.ServerResponse) => { if (req.url === '/final') return imageResponse(req, res); res.writeHead(302, { location }); res.end(); });
-  assert.deepEqual((await downloadRemoteImages([{ url: remote }], {}, h))[0]!.data, PNG);
+  const h = await harness(t, (req: http.IncomingMessage, res: http.ServerResponse) => { if (req.url === '/final') { imageResponse(req, res); return; } res.writeHead(302, { location }); res.end(); });
+  assert.deepEqual(must((await downloadRemoteImages([{ url: remote }], {}, h))[0]).data, PNG);
   assert.equal(h.seen.length, 2);
   for (const target of ['http://127.0.0.1/a', 'http://images.example.com/a', 'file:///a', 'https://synthetic@example.com/a']) {
     location = target; const before: number = h.seen.length;
@@ -79,7 +80,7 @@ test('redirects revalidate every hop, allow relative targets, block private/down
   assert.equal(h.seen.length - before, 4);
 });
 
-test('byte budget includes all inline and remote images; header and streaming overflow stop download', async t => {
+void test('byte budget includes all inline and remote images; header and streaming overflow stop download', async t => {
   let mode: string = 'header';
   const h = await harness(t, (_req: http.IncomingMessage, res: http.ServerResponse) => {
     res.writeHead(200, { 'content-type': 'image/png', ...(mode === 'header' ? { 'content-length': MAX_TOTAL_IMAGE_BYTES + 1 } : {}) });
@@ -90,7 +91,7 @@ test('byte budget includes all inline and remote images; header and streaming ov
   await rejected(downloadRemoteImages([{ url: remote }, { data: { length: MAX_TOTAL_IMAGE_BYTES - 10 } }], {}, h), 'IMAGES_TOO_LARGE', 413);
 });
 
-test('HTTP failures, wrong MIME/bytes, compression and truncated bodies fail without retry', async t => {
+void test('HTTP failures, wrong MIME/bytes, compression and truncated bodies fail without retry', async t => {
   let mode: string = 'status';
   const h = await harness(t, (_req: http.IncomingMessage, res: http.ServerResponse) => {
     if (mode === 'status') { res.writeHead(404); res.end(); }
@@ -105,45 +106,45 @@ test('HTTP failures, wrong MIME/bytes, compression and truncated bodies fail wit
   }
 });
 
-test('deadline covers stalled DNS/body and cancellation tears down the request', async t => {
+void test('deadline covers stalled DNS/body and cancellation tears down the request', async t => {
   await rejected(downloadRemoteImages([{ url: remote }], { timeoutMs: 20 }, { lookup: () => new Promise(() => {}) }), 'IMAGE_DOWNLOAD_TIMEOUT', 504);
   const h = await harness(t, (_req: http.IncomingMessage, res: http.ServerResponse) => { res.writeHead(200, { 'content-type': 'image/png' }); res.flushHeaders(); });
   await rejected(downloadRemoteImages([{ url: remote }], { timeoutMs: 20 }, h), 'IMAGE_DOWNLOAD_TIMEOUT', 504);
   const controller = new AbortController();
   const pending = downloadRemoteImages([{ url: remote }], { signal: controller.signal }, h);
-  setTimeout(() => controller.abort(), 10);
+  setTimeout(() => { controller.abort(); }, 10);
   await rejected(pending, 'IMAGE_DOWNLOAD_ABORTED', 499);
   assert.equal(h.seen.length, 2);
 });
 
-test('Chat and Responses use downloaded bytes through the existing upload/Blob path; failure never generates', async t => {
+void test('Chat and Responses use downloaded bytes through the existing upload/Blob path; failure never generates', async t => {
   const h = await harness(t, imageResponse);
   const f = await fixture({ accountCount: 1, allowFailover: false, downloadImages: (images, options) => downloadRemoteImages(images as RemoteImageInput[], options, h) });
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.updateSettings({ allowRemoteImages: true });
   const messages = [{ role: 'user', content: [{ type: 'text', text: 'Look' }, { type: 'image_url', image_url: { url: remote } }] }];
   assert.deepEqual(normalizeChatRequest(normalizeChatRequest({ messages })), normalizeChatRequest({ messages }));
-  assert.equal((buildCanonicalPrompt(normalizeChatRequest({ messages })).messages[0]!.content as string).includes('signature'), false);
-  assert.equal(normalizeResponsesRequest({ input: [{ type: 'input_image', image_url: remote }] }).userPrompt!.includes('signature'), false);
+  assert.equal((must(buildCanonicalPrompt(normalizeChatRequest({ messages })).messages[0]).content as string).includes('signature'), false);
+  assert.equal(must(normalizeResponsesRequest({ input: [{ type: 'input_image', image_url: remote }] }).userPrompt).includes('signature'), false);
   for (const [endpoint, body] of [['/v1/chat/completions', { messages }], ['/v1/responses', { input: [{ type: 'input_image', image_url: remote }], stream: true }]] as Array<[string, unknown]>) {
     const response = await f.api(endpoint, { method: 'POST', body }); assert.equal(response.status, 200, await response.text());
   }
   assert.equal(f.seen.length, 2);
   for (const turn of f.seen) {
     assert.deepEqual(turn.images, [{ mimeType: 'image/png', blobId: 'synthetic_blob_0' }]);
-    assert.match(turn.messages![0]!.content as string, /image-1\.png/); assert.equal((turn.messages![0]!.content as string).includes('signature'), false);
+    assert.match(must(must(turn.messages)[0]).content as string, /image-1\.png/); assert.equal((must(must(turn.messages)[0]).content as string).includes('signature'), false);
   }
   const unsafe = await f.api('/v1/chat/completions', { method: 'POST', body: { messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'http://127.0.0.1/a' } }] }] } });
   assert.equal(unsafe.status, 400); assert.equal(f.seen.length, 2);
-  const failed = await fixture({ accountCount: 1, allowFailover: false, downloadImages: (images, options) => downloadRemoteImages(images as RemoteImageInput[], options, { lookup: async () => [{ address: '10.0.0.1', family: 4 }] }) });
-  t.after(failed.close);
+  const failed = await fixture({ accountCount: 1, allowFailover: false, downloadImages: (images, options) => downloadRemoteImages(images as RemoteImageInput[], options, { lookup: () => runAsync(() => [{ address: '10.0.0.1', family: 4 }]) }) });
+  t.after(() => failed.close());
   failed.store.updateSettings({ allowRemoteImages: true });
   const response = await failed.api('/v1/chat/completions', { method: 'POST', body: { messages } });
   assert.equal(response.status, 400); assert.equal(failed.seen.length, 0);
 });
 
-test('remote-image policy defaults off for new/old state, validates booleans and persists without migrating reads', async t => {
-  const f = await fixture(); t.after(f.close);
+void test('remote-image policy defaults off for new/old state, validates booleans and persists without migrating reads', async t => {
+  const f = await fixture(); t.after(() => f.close());
   assert.equal(f.store.settings().allowRemoteImages, false);
   delete f.store.data.settings.allowRemoteImages; f.store.save();
   const before = fs.readFileSync(f.store.file);
@@ -157,10 +158,10 @@ test('remote-image policy defaults off for new/old state, validates booleans and
   assert.equal((new StateStore({ directory: f.store.directory }) as TestStateStore).settings().allowRemoteImages, false);
 });
 
-test('admin toggle gates both APIs before download/account auth; inline images still work and callers cannot override', async t => {
+void test('admin toggle gates both APIs before download/account auth; inline images still work and callers cannot override', async t => {
   let downloads = 0, auth = 0, reservations = 0;
-  const f = await fixture({ accountCount: 1, allowFailover: false, downloadImages: async images => { downloads++; return images.map(() => decodeImageBytes(PNG, 'image/png')); } });
-  t.after(f.close);
+  const f = await fixture({ accountCount: 1, allowFailover: false, downloadImages: images => runAsync(() => { downloads++; return images.map(() => decodeImageBytes(PNG, 'image/png')); }) });
+  t.after(() => f.close());
   const getToken = f.app.accounts.getValidAccessToken.bind(f.app.accounts);
   f.app.accounts.getValidAccessToken = async (...args: Parameters<TestAccounts["getValidAccessToken"]>) => { auth++; return getToken(...args); };
   const run = f.app.pool.run.bind(f.app.pool);
@@ -184,7 +185,7 @@ test('admin toggle gates both APIs before download/account auth; inline images s
   assert.equal(f.store.settings().allowRemoteImages, false);
   const inline = await f.api('/v1/chat/completions', { method: 'POST', body: { messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${PNG.toString('base64')}` } }] }] } });
   assert.equal(inline.status, 200); await inline.text(); assert.equal(downloads, 0);
-  const override = await f.api(cases[0]![0], { method: 'POST', body: { ...cases[0]![1], allowRemoteImages: true } });
+  const override = await f.api(must(cases[0])[0], { method: 'POST', body: { ...must(cases[0])[1], allowRemoteImages: true } });
   assert.equal(override.status, 400); assert.equal(downloads, 0);
   assert.equal((await f.admin('settings', { method: 'PATCH', body: { allowRemoteImages: true } })).status, 200);
   for (const [endpoint, body] of cases) { const response = await f.api(endpoint, { method: 'POST', body }); assert.equal(response.status, 200); await response.text(); }
@@ -193,7 +194,7 @@ test('admin toggle gates both APIs before download/account auth; inline images s
   await blocked();
 });
 
-test('bounded parallel remote downloads preserve order, enforce per-chunk shared byte budget, and cancel siblings on failure', async t => {
+void test('bounded parallel remote downloads preserve order, enforce per-chunk shared byte budget, and cancel siblings on failure', async t => {
   // Build 4 distinct 1x1-valid PNGs (differing in tEXt chunk) so exact order can be verified.
   const makeLabeledPng = (label: string) => {
     const base = Buffer.from(PNG);
@@ -216,11 +217,11 @@ test('bounded parallel remote downloads preserve order, enforce per-chunk shared
   const hOrder = await harness(t, (req: http.IncomingMessage, res: http.ServerResponse) => {
     active++;
     peakActive = Math.max(peakActive, active);
-    const idx = Number(req.url!.slice(1));
+    const idx = Number(must(req.url).slice(1));
     const delayMs = (4 - idx) * 15; // img0 slowest, img3 fastest
     setTimeout(() => {
       active--;
-      res.writeHead(200, { 'content-type': 'image/png', 'content-length': pngs[idx]!.length });
+      res.writeHead(200, { 'content-type': 'image/png', 'content-length': must(pngs[idx]).length });
       res.end(pngs[idx]);
     }, delayMs);
   });
@@ -237,11 +238,11 @@ test('bounded parallel remote downloads preserve order, enforce per-chunk shared
     hOrder,
   );
   assert.equal(peakActive, 2, 'must run 2 downloads concurrently without exceeding concurrency cap');
-  assert.deepEqual(out[0]!.data, pngs[0]);
+  assert.deepEqual(must(out[0]).data, pngs[0]);
   assert.equal(out[1], inlineImg);
-  assert.deepEqual(out[2]!.data, pngs[1]);
-  assert.deepEqual(out[3]!.data, pngs[2]);
-  assert.deepEqual(out[4]!.data, pngs[3]);
+  assert.deepEqual(must(out[2]).data, pngs[1]);
+  assert.deepEqual(must(out[3]).data, pngs[2]);
+  assert.deepEqual(must(out[4]).data, pngs[3]);
 
   // 2. Per-chunk shared byte budget across 2 concurrent workers without Content-Length.
   // Inline already uses MAX_TOTAL_IMAGE_BYTES - 1500; two concurrent 1000B streams must trip 413 IMAGES_TOO_LARGE
@@ -270,6 +271,7 @@ test('bounded parallel remote downloads preserve order, enforce per-chunk shared
 
   // 3. One worker failing cancels sibling in-flight download immediately.
   let siblingClosed = false;
+  const isSiblingClosed = (): boolean => siblingClosed;
   const hCancel = await harness(t, (req: http.IncomingMessage, res: http.ServerResponse) => {
     if (req.url === '/slow') {
       res.writeHead(200, { 'content-type': 'image/png' });
@@ -289,7 +291,7 @@ test('bounded parallel remote downloads preserve order, enforce per-chunk shared
     'IMAGE_DOWNLOAD_HTTP_ERROR',
     502,
   );
-  for (let i = 0; i < 40 && !siblingClosed; i++) await new Promise(r => setTimeout(r, 5));
+  for (let i = 0; i < 40 && !isSiblingClosed(); i++) await new Promise(r => setTimeout(r, 5));
   assert.equal(siblingClosed, true, 'failing worker must immediately abort sibling in-flight socket');
 
   // 4. Invalid concurrency values reject upfront; upfront URL validation rejects [good, unsafe] before any socket.
@@ -309,7 +311,7 @@ test('bounded parallel remote downloads preserve order, enforce per-chunk shared
   assert.equal(openedOnInvalidBatch, 0);
 });
 
-test('remote image/gif download advertises image/gif Accept header and validates GIF structure', async t => {
+void test('remote image/gif download advertises image/gif Accept header and validates GIF structure', async t => {
   const GIF = Buffer.from('R0lGODlhBAAEAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAABAAEAAAICQABCBxIsCCAgAAh+QQBCgADACwCAAIAAgACAIEA/wD/AAAAAP8AAAAIBwABDBggICAAOw==', 'base64');
   let body = GIF;
   const h = await harness(t, (_req: http.IncomingMessage, res: http.ServerResponse) => {
@@ -318,7 +320,7 @@ test('remote image/gif download advertises image/gif Accept header and validates
   });
   const ok = await downloadRemoteImages([{ url: 'https://images.example.com/a.gif' }], {}, h);
   assert.deepEqual(ok, [decodeImageBytes(GIF, 'image/gif')]);
-  assert.match(((h.seen[0]!.options as UntypedRecord).headers as Record<string, string>).accept!, /\bimage\/gif\b/);
+  assert.match(must(((must(h.seen[0]).options as UntypedRecord).headers as Record<string, string>).accept), /\bimage\/gif\b/);
 
   body = Buffer.from('GIF89a-broken');
   await rejected(downloadRemoteImages([{ url: 'https://images.example.com/bad.gif' }], {}, h), 'INVALID_IMAGE_BYTES', 400);

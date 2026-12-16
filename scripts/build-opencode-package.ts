@@ -34,6 +34,8 @@ export const ALLOWED_OPENCODE_RUNTIME_FILES = Object.freeze([
   'native-wire/oauth-loopback.ts',
   'native-wire/protobuf.ts',
   'native-wire/robin-current.ts',
+  'src/best-effort.ts',
+  'src/text-guards.ts',
   'src/native-provider.ts',
   'src/openai-contract.ts',
   'src/openai-usage.ts',

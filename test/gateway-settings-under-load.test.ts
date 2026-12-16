@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { fixture, textFrame } from './gateway-fixture.ts';
 import { StateStore } from '../src/gateway/state.ts';
 import type { ApiErrorBody, GatewayFixture, UntypedRecord, TestStateStore } from "./gateway-fixture-types.ts";
+import { must, responseJson } from './strict-helpers.ts';
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 async function until(fn: () => boolean, label = 'condition') {
@@ -21,7 +22,7 @@ const bigBody = (model = 'gemini-argon') => ({
     { role: 'system', content: 'Synthetic fixture system constraint.' },
     { role: 'user', content: 'LATEST_ORIGINAL_TASK: keep this request verbatim.' },
     { role: 'assistant', content: 'OLD_HISTORY_' + 'x'.repeat(140000) },
-    ...Array.from({ length: 8 }, (_, i) => ({ role: 'assistant', content: 'RECENT_VERBATIM_' + i })),
+    ...Array.from({ length: 8 }, (_, i) => ({ role: 'assistant', content: 'RECENT_VERBATIM_' + String(i) })),
   ],
 });
 const send = (f: GatewayFixture, sid: string, model = 'gemini-argon') => f.api('/v1/chat/completions', {
@@ -30,7 +31,7 @@ const send = (f: GatewayFixture, sid: string, model = 'gemini-argon') => f.api('
 function gated() {
   let release: () => void = () => {};
   const promise = new Promise<void>(r => { release = r; });
-  return { promise, release: () => release() };
+  return { promise, release: () => { release(); } };
 }
 function stub(f: GatewayFixture, gate: ReturnType<typeof gated>) {
   f.app.provider.openTurn = (_token, options) => {
@@ -47,7 +48,7 @@ function stub(f: GatewayFixture, gate: ReturnType<typeof gated>) {
 }
 function fullHistory(f: GatewayFixture) {
   for (const options of f.seen) {
-    const prompt = options.messages![0]!.content as string;
+    const prompt = must(must(options.messages)[0]).content as string;
     for (const message of bigBody().messages) assert.ok(prompt.includes(message.content));
   }
 }
@@ -59,7 +60,7 @@ function noCompaction(response: Response, f: GatewayFixture) {
   assert.equal(Object.hasOwn(f.app.overview(), 'contextCompaction'), false);
 }
 
-test('PATCH settings during generation is durable and concurrent requests retain independent deadlines', async t => {
+void test('PATCH settings during generation is durable and concurrent requests retain independent deadlines', async t => {
   const f = await fixture({ allowFailover: false });
   const gate = gated(); t.after(async () => { gate.release(); await f.close(); }); stub(f, gate);
   const originalTimeout = f.store.settings().timeoutMs;
@@ -67,7 +68,7 @@ test('PATCH settings during generation is durable and concurrent requests retain
   await until(() => f.seen.length === 1 && (f.app.overview().metrics as UntypedRecord).active === 1, 'in-flight generation');
   const patch = await f.admin('settings', { method: 'PATCH', body: { timeoutMs: 60000, maxConcurrent: 4 } });
   assert.equal(patch.status, 200);
-  const value = await patch.json(); assert.equal((value as UntypedRecord).timeoutMs, 60000); assert.equal((value as UntypedRecord).maxConcurrent, 4);
+  const value = await responseJson<UntypedRecord>(patch); assert.equal(value.timeoutMs, 60000); assert.equal(value.maxConcurrent, 4);
   assert.equal((f.app.overview().metrics as UntypedRecord).active, 1, 'save cannot abort accepted work');
   assert.equal(f.store.settings().timeoutMs, 60000);
   assert.equal((new StateStore({ directory: f.store.directory }) as TestStateStore).settings().timeoutMs, 60000);
@@ -85,7 +86,7 @@ test('PATCH settings during generation is durable and concurrent requests retain
   assert.ok(f.app.overview().requests.every((r: UntypedRecord) => r.cancellationSource === undefined));
 });
 
-test('legacy compaction keys stay inert during settings saves and explicit Hydrogen generation still works', async t => {
+void test('legacy compaction keys stay inert during settings saves and explicit Hydrogen generation still works', async t => {
   const f = await fixture({ allowFailover: false });
   const gate = gated(); t.after(async () => { gate.release(); await f.close(); });
   Object.assign(f.store.data.settings, { contextCompaction: true, compactionThresholdBytes: 16384 }); f.store.save();
@@ -96,7 +97,7 @@ test('legacy compaction keys stay inert during settings saves and explicit Hydro
   stub(f, gate);
   const pending = send(f, 'explicit_hydrogen_settings', 'gemini-hydrogen');
   await until(() => f.seen.length === 1, 'explicit Hydrogen turn');
-  assert.equal(f.seen[0]!.modeCategory, 1);
+  assert.equal(must(f.seen[0]).modeCategory, 1);
   // Authentication legitimately updates key lastUsedAt before the settings save.
   const accounts = structuredClone(f.store.data.accounts), keys = structuredClone(f.store.data.keys);
   const patch = await f.admin('settings', { method: 'PATCH', body: { timeoutMs: 60000 } });
@@ -107,14 +108,14 @@ test('legacy compaction keys stay inert during settings saves and explicit Hydro
   assert.deepEqual(f.store.data.accounts, accounts); assert.deepEqual(f.store.data.keys, keys);
   gate.release();
   const done = await pending; assert.equal(done.status, 200); noCompaction(done, f); await done.text();
-  assert.equal(f.app.overview().requests[0]!.cancellationSource, undefined);
+  assert.equal(must(f.app.overview().requests[0]).cancellationSource, undefined);
   await until(() => (f.app.overview().metrics as UntypedRecord).active === 0);
   const after = await send(f, 'explicit_hydrogen_settings');
   assert.equal(after.status, 200); noCompaction(after, f); await after.text();
   assert.deepEqual(f.seen.map(x => x.modeCategory), [1, 3]); fullHistory(f);
 });
 
-test('invalid and retired settings remain 400 during active work; auth, origin and CSRF still apply', async t => {
+void test('invalid and retired settings remain 400 during active work; auth, origin and CSRF still apply', async t => {
   const f = await fixture({ allowFailover: false });
   const gate = gated(); t.after(async () => { gate.release(); await f.close(); }); stub(f, gate);
   const pending = send(f, 'invalid_settings');
@@ -144,5 +145,5 @@ test('invalid and retired settings remain 400 during active work; auth, origin a
   assert.deepEqual(f.store.settings(), before); assert.deepEqual(fs.readFileSync(f.store.file), bytes);
   gate.release();
   const done = await pending; assert.equal(done.status, 200); await done.text();
-  assert.equal(f.app.overview().requests[0]!.cancellationSource, undefined);
+  assert.equal(must(f.app.overview().requests[0]).cancellationSource, undefined);
 });

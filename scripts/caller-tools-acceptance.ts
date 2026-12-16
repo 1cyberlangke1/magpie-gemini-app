@@ -17,6 +17,17 @@ export const FIXED_BASH_COMMAND: string = "printf 'shell-ok\\n'; cat bash-input.
 function fail(code: string): never {
   throw Object.assign(Error(code), { code });
 }
+// 输入：无；输出：bash 可执行文件路径；预期：Windows 优先 Git Bash，其他平台使用 /bin/bash。
+export function resolveBashExecutable(): string {
+  if (process.platform !== "win32") return "/bin/bash";
+  const roots = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], "C:\\Program Files", "C:\\Program Files (x86)", "C:\\msys64"];
+  const candidates = roots.flatMap(root => typeof root === "string" ? [
+    path.join(root, "Git", "bin", "bash.exe"),
+    path.join(root, "Git", "usr", "bin", "bash.exe"),
+    path.join(root, "usr", "bin", "bash.exe"),
+  ] : []);
+  return candidates.find(candidate => fs.existsSync(candidate)) ?? "bash";
+}
 const marker = (prefix: string): string => prefix + crypto.randomBytes(12).toString("hex");
 
 function errorCodeOf(error: unknown): unknown {
@@ -197,7 +208,7 @@ export function createCallerCase(
       } else if (name === "bash") {
         read("bash-input.txt");
         const stdout = execFileSync(
-          "/bin/bash",
+          resolveBashExecutable(),
           ["--noprofile", "--norc", "-c", FIXED_BASH_COMMAND],
           {
             cwd: directory,

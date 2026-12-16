@@ -1,27 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { startLoopbackLogin as realStartLoopbackLogin, refreshNativeCredential as realRefreshNativeCredential } from '../native-wire/oauth-loopback.ts';
-import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
+
+
+
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
-import { createOpenCodeFetch } from '../extensions/opencode/fetch.ts';
-import {
-  createGeminiAppOpenCodeV2Plugin,
-  OPENCODE_V2_PLUGIN_ID,
-  OPENCODE_V2_OAUTH_METHOD_ID,
-  BRIDGE_TOKEN_HEADER,
-} from '../extensions/opencode/v2.ts';
+
+
 import { PROVIDER_ID, VIRTUAL_BASE_URL, OPENCODE_MODELS, buildOpenCodeV2Models, mergeOpenCodeConfig, filterOpenCodeModels } from '../extensions/opencode/models.ts';
 import { MODEL_SPECS } from '../src/openai-contract.ts';
-import { MODEL_IDS_FOR_PLUS, makeFrame, createMockOpenCodeV2Context } from './opencode-fixture.ts';
+import { MODEL_IDS_FOR_PLUS, makeFrame } from './opencode-fixture.ts';
 import { asParam } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, runAsync, textValue } from './strict-helpers.ts';
 
-test('OpenCode config hook registers gemini-app provider from MODEL_SPECS and preserves user overrides', async () => {
+void test('OpenCode config hook registers gemini-app provider from MODEL_SPECS and preserves user overrides', () => runAsync(() => {
   assert.deepEqual(Object.keys(OPENCODE_MODELS), Object.keys(MODEL_SPECS));
   for (const [id, spec] of Object.entries(MODEL_SPECS)) {
-    assert.equal(OPENCODE_MODELS[id]!.limit.context, spec.contextWindow);
-    assert.equal(OPENCODE_MODELS[id]!.limit.output, spec.maxTokens);
-    assert.equal(OPENCODE_MODELS[id]!.reasoning, spec.reasoning);
+    assert.equal(must(OPENCODE_MODELS[id]).limit.context, spec.contextWindow);
+    assert.equal(must(OPENCODE_MODELS[id]).limit.output, spec.maxTokens);
+    assert.equal(must(OPENCODE_MODELS[id]).reasoning, spec.reasoning);
   }
 
   interface MutableProviderEntry {
@@ -38,44 +34,44 @@ test('OpenCode config hook registers gemini-app provider from MODEL_SPECS and pr
     },
   };
   mergeOpenCodeConfig(asParam<Parameters<typeof mergeOpenCodeConfig>[0]>(cfg));
-  assert.equal(cfg.provider[PROVIDER_ID]!.npm, '@ai-sdk/openai-compatible');
-  assert.equal(cfg.provider[PROVIDER_ID]!.options.baseURL, VIRTUAL_BASE_URL);
-  assert.equal(cfg.provider[PROVIDER_ID]!.options.customFlag, true);
-  assert.equal(cfg.provider[PROVIDER_ID]!.models['gemini-neon']!.name, 'Custom Neon');
-  assert.equal(cfg.provider[PROVIDER_ID]!.models['gemini-hydrogen']!.limit!.context, 512000);
+  assert.equal(must(cfg.provider[PROVIDER_ID]).npm, '@ai-sdk/openai-compatible');
+  assert.equal(must(cfg.provider[PROVIDER_ID]).options.baseURL, VIRTUAL_BASE_URL);
+  assert.equal(must(cfg.provider[PROVIDER_ID]).options.customFlag, true);
+  assert.equal(must(must(cfg.provider[PROVIDER_ID]).models['gemini-neon']).name, 'Custom Neon');
+  assert.equal(must(must(must(cfg.provider[PROVIDER_ID]).models['gemini-hydrogen']).limit).context, 512000);
 
   // Free tier filter keeps only gemini-auto; Pro keeps all models; Plus hides gemini-neon and gemini-carbon
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'free')), ['gemini-auto']);
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'pro')), Object.keys(MODEL_SPECS));
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'plus')), MODEL_IDS_FOR_PLUS);
-});
+}));
 
-test('OpenCode registers gemini-carbon with Neon-equivalent metadata and lists it for Pro, Ultra, or unknown tiers (hidden on Free and Plus)', () => {
+void test('OpenCode registers gemini-carbon with Neon-equivalent metadata and lists it for Pro, Ultra, or unknown tiers (hidden on Free and Plus)', () => {
   const expectedOrder = ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'];
   assert.deepEqual(Object.keys(OPENCODE_MODELS), expectedOrder);
   const carbon = OPENCODE_MODELS['gemini-carbon'];
-  assert.equal(carbon!.id, 'gemini-carbon');
-  assert.equal(carbon!.name, 'Gemini Carbon');
-  assert.equal(carbon!.reasoning, true);
-  assert.equal(carbon!.tool_call, true);
-  assert.equal(carbon!.attachment, true);
-  assert.equal(carbon!.limit.context, 512000);
-  assert.equal(carbon!.limit.output, 16384);
-  assert.deepEqual(carbon!.modalities.input, ['text', 'image']);
+  assert.equal(must(carbon).id, 'gemini-carbon');
+  assert.equal(must(carbon).name, 'Gemini Carbon');
+  assert.equal(must(carbon).reasoning, true);
+  assert.equal(must(carbon).tool_call, true);
+  assert.equal(must(carbon).attachment, true);
+  assert.equal(must(carbon).limit.context, 512000);
+  assert.equal(must(carbon).limit.output, 16384);
+  assert.deepEqual(must(carbon).modalities.input, ['text', 'image']);
 
   const v2Carbon = buildOpenCodeV2Models().find((m) => m.id === 'gemini-carbon');
-  assert.equal(v2Carbon!.modelID, 'gemini-carbon');
-  assert.equal(v2Carbon!.name, 'Gemini Carbon');
-  assert.equal(v2Carbon!.limit.context, 512000);
-  assert.equal(v2Carbon!.limit.output, 16384);
-  assert.equal(v2Carbon!.enabled, true);
+  assert.equal(must(v2Carbon).modelID, 'gemini-carbon');
+  assert.equal(must(v2Carbon).name, 'Gemini Carbon');
+  assert.equal(must(v2Carbon).limit.context, 512000);
+  assert.equal(must(v2Carbon).limit.output, 16384);
+  assert.equal(must(v2Carbon).enabled, true);
 
   const cfg: { provider: Record<string, { models: Record<string, unknown> }> } = { provider: {} };
   mergeOpenCodeConfig(asParam<Parameters<typeof mergeOpenCodeConfig>[0]>(cfg));
-  assert.deepEqual(Object.keys(cfg.provider[PROVIDER_ID]!.models), expectedOrder);
+  assert.deepEqual(Object.keys(must(cfg.provider[PROVIDER_ID]).models), expectedOrder);
 
   for (const tier of ['pro', 'ultra', 'ultra_neon', 'unknown', undefined]) {
-    assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, tier)), expectedOrder, `tier ${tier} keeps Carbon`);
+    assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, tier)), expectedOrder, `tier ${textValue(tier)} keeps Carbon`);
   }
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'plus')), MODEL_IDS_FOR_PLUS, 'tier plus hides Neon and Carbon');
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'free')), ['gemini-auto']);
@@ -87,18 +83,18 @@ test('OpenCode registers gemini-carbon with Neon-equivalent metadata and lists i
   }
 });
 
-test('OpenCode fetch sends gemini-carbon as native mode 8 on a Google AI Ultra account and still routes Free accounts to gemini-auto', async () => {
+void test('OpenCode fetch sends gemini-carbon as native mode 8 on a Google AI Ultra account and still routes Free accounts to gemini-auto', async () => {
   const runCarbon = async (tier: string) => {
     let seenMode: string | number | null = 'unset';
     const plugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
-      fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+      fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
       decodeSubscription: () => ({ tier }),
       openTurn: (_tok: string, opts: { modeCategory?: number | null }) => {
         seenMode = opts.modeCategory ?? null;
         return {
           cancel() {},
           getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 0, ended: true }),
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield {
               type: 'frame',
               bytes: tier === 'free'
@@ -106,18 +102,18 @@ test('OpenCode fetch sends gemini-carbon as native mode 8 on a Google AI Ultra a
                 : makeFrame('carbon ok', { mode: 8, thinking: 2, attribution: 'Used 4 Carbon High model' }),
             };
             yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-          })(),
+          })()); })(),
         };
       },
     }));
     const hooks = await plugin({});
-    const loaded = await hooks.auth.loader(async () => ({
+    const loaded = await hooks.auth.loader(() => runAsync(() => ({
       type: 'oauth',
       refresh: `carbon-refresh-${tier}`,
       access: `carbon-access-${tier}`,
       expires: Date.now() + 600_000,
-    }));
-    const res = await loaded.fetch!(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    })));
+    const res = await must(loaded.fetch)(`${VIRTUAL_BASE_URL}/chat/completions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'gemini-app/gemini-carbon', stream: false, messages: [{ role: 'user', content: 'hi' }] }),

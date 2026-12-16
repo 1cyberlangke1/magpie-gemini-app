@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { parseJson } from './strict-helpers.ts';
 const loader = new URL("../src/gateway/environment.ts", import.meta.url).href;
 function fixture(t: TestContext) {
   const directory = fs.mkdtempSync(
@@ -13,7 +14,7 @@ function fixture(t: TestContext) {
       "gateway-env-",
     ),
   );
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(directory, { recursive: true, force: true }); });
   const file = path.join(directory, ".env");
   const run = (env = {}) =>
     spawnSync(
@@ -31,16 +32,16 @@ function fixture(t: TestContext) {
     );
   return { directory, file, run };
 }
-test("missing optional dotenv is ignored, explicit missing dotenv fails safely", (t) => {
+void test("missing optional dotenv is ignored, explicit missing dotenv fails safely", (t) => {
   const f = fixture(t);
   const empty = f.run();
   assert.equal(empty.status, 0);
-  assert.equal(JSON.parse(empty.stdout).loaded, false);
+  assert.equal(parseJson<{ loaded?: unknown }>(empty.stdout).loaded, false);
   const missing = f.run({ GATEWAY_ENV_FILE: f.file });
   assert.equal(missing.status, 1);
-  assert.equal(JSON.parse(missing.stderr).code, "ENV_FILE_NOT_FOUND");
+  assert.equal(parseJson<{ code?: string }>(missing.stderr).code, "ENV_FILE_NOT_FOUND");
 });
-test("dotenv loads quoted values and never overrides an existing environment value, including empty", (t) => {
+void test("dotenv loads quoted values and never overrides an existing environment value, including empty", (t) => {
   const f = fixture(t);
   fs.writeFileSync(
     f.file,
@@ -65,38 +66,41 @@ test("dotenv loads quoted values and never overrides an existing environment val
     adminConfigured: false,
   });
 });
-test("dotenv path override and unsafe file rejection are bounded and do not echo contents", (t) => {
+void test("dotenv path override and unsafe file rejection are bounded and do not echo contents", (t) => {
   const f = fixture(t),
     alt = path.join(f.directory, "private.env");
   fs.writeFileSync(alt, "SYNTHETIC_CONFIG_MARKER=synthetic-private\n", {
     mode: 0o600,
   });
   assert.equal(
-    JSON.parse(f.run({ GATEWAY_ENV_FILE: alt }).stdout).value,
+    parseJson<{ value?: string }>(f.run({ GATEWAY_ENV_FILE: alt }).stdout).value,
     "synthetic-private",
   );
-  fs.chmodSync(alt, 0o644);
-  let bad = f.run({ GATEWAY_ENV_FILE: alt });
-  assert.equal(bad.status, 1);
-  assert.equal(JSON.parse(bad.stderr).code, "UNSAFE_ENV_FILE");
-  assert.doesNotMatch(bad.stderr, /synthetic-private/);
+  let bad: ReturnType<typeof f.run>;
+  if (process.platform !== "win32") {
+    fs.chmodSync(alt, 0o644);
+    bad = f.run({ GATEWAY_ENV_FILE: alt });
+    assert.equal(bad.status, 1);
+    assert.equal(parseJson<{ code?: string }>(bad.stderr).code, "UNSAFE_ENV_FILE");
+    assert.doesNotMatch(bad.stderr, /synthetic-private/);
+  }
   fs.chmodSync(alt, 0o600);
   fs.symlinkSync(alt, f.file);
   bad = f.run();
   assert.equal(bad.status, 1);
-  assert.equal(JSON.parse(bad.stderr).code, "UNSAFE_ENV_FILE");
+  assert.equal(parseJson<{ code?: string }>(bad.stderr).code, "UNSAFE_ENV_FILE");
   fs.unlinkSync(f.file);
   fs.linkSync(alt, f.file);
   bad = f.run();
   assert.equal(bad.status, 1);
-  assert.equal(JSON.parse(bad.stderr).code, "UNSAFE_ENV_FILE");
+  assert.equal(parseJson<{ code?: string }>(bad.stderr).code, "UNSAFE_ENV_FILE");
   fs.unlinkSync(f.file);
   fs.writeFileSync(f.file, "x".repeat(65537), { mode: 0o600 });
   bad = f.run();
   assert.equal(bad.status, 1);
-  assert.equal(JSON.parse(bad.stderr).code, "UNSAFE_ENV_FILE");
+  assert.equal(parseJson<{ code?: string }>(bad.stderr).code, "UNSAFE_ENV_FILE");
 });
-test("tracked environment example has no credential value and npm/source boundaries exclude real dotenv", () => {
+void test("tracked environment example has no credential value and npm/source boundaries exclude real dotenv", () => {
   const text = fs.readFileSync(
     new URL("../.env.example", import.meta.url),
     "utf8",

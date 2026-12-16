@@ -444,6 +444,9 @@ export class StateStore {
       if (dirFd !== undefined) {
         fs.closeSync(dirFd);
       }
+      if (IS_WIN32) {
+        bestEffort(() => { fs.unlinkSync(path.join(this.directory, ".state.lock")); });
+      }
     }
   }
   save(): void {

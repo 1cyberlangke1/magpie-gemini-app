@@ -11,7 +11,9 @@ import { pathToFileURL } from "node:url";
 import type { TestContext } from "node:test";
 import { StateStore } from "../src/gateway/state.ts";
 import type { UntypedRecord, TestStateStore } from "./gateway-fixture-types.ts";
+import { must, parseJson, textValue } from './strict-helpers.ts';
 const password = "synthetic-startup-password";
+interface StartupEvent { event?: string; mode?: string; toolProtocol?: string; origin: string; [key: string]: unknown }
 function state(t: TestContext) {
   const directory = fs.mkdtempSync(
     path.join(
@@ -19,13 +21,13 @@ function state(t: TestContext) {
       "gateway-startup-",
     ),
   );
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(directory, { recursive: true, force: true }); });
   return directory;
 }
 async function launch(t: TestContext, directory: string, overrides: Record<string, string | undefined> = {}) {
   const env = { ...process.env };
   for (const name of Object.keys(env))
-    if (name.startsWith("GATEWAY_") || name === "PORT") delete env[name];
+    if (name.startsWith("GATEWAY_") || name === "PORT") Reflect.deleteProperty(env, name);
   const envDirectory = fs.mkdtempSync(
     path.join(
       process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir()),
@@ -36,7 +38,7 @@ async function launch(t: TestContext, directory: string, overrides: Record<strin
   fs.writeFileSync(envFile, "# Synthetic startup configuration only\n", {
     mode: 0o600,
   });
-  t.after(() => fs.rmSync(envDirectory, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(envDirectory, { recursive: true, force: true }); });
   const child = spawn(process.execPath, ["src/gateway-server.ts"], {
     env: {
       ...env,
@@ -50,13 +52,13 @@ async function launch(t: TestContext, directory: string, overrides: Record<strin
   });
   let output = "",
     errors = "";
-  child.stdout.on("data", (chunk) => {
-    output += chunk;
+  child.stdout.on("data", (chunk: Buffer | string) => {
+    output += chunk.toString();
   });
-  child.stderr.on("data", (chunk) => {
-    errors += chunk;
+  child.stderr.on("data", (chunk: Buffer | string) => {
+    errors += chunk.toString();
   });
-  const exited = once(child, "exit");
+  const exited = once(child, "exit") as Promise<[number | null, string | null]>;
   t.after(async () => {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGTERM");
@@ -76,27 +78,33 @@ async function launch(t: TestContext, directory: string, overrides: Record<strin
     exited,
     output,
     errors,
-    event: output ? JSON.parse(output.split("\n")[0]!) : null,
+    event: output ? parseJson<StartupEvent>(must(output.split("\n")[0])) : null,
   };
 }
-test("real product entry starts on loopback, readiness fails without accounts, preserves state and exits cleanly", async (t) => {
+void test("real product entry starts on loopback, readiness fails without accounts, preserves state and exits cleanly", async (t) => {
   const directory = state(t);
   const initial = (new StateStore({ directory, adminPassword: password }) as TestStateStore);
   initial.updateSettings({ timeoutMs: 91000 });
   const before = fs.readFileSync(path.join(directory, "state.json"));
   const running = await launch(t, directory);
-  assert.equal(running.event.mode, "native-direct");
-  assert.equal(running.event.toolProtocol, "prompt");
-  assert.match(running.event.origin, /^http:\/\/127\.0\.0\.1:/);
-  assert.equal((await fetch(running.event.origin + "/health")).status, 200);
-  assert.equal((await fetch(running.event.origin + "/ready")).status, 503);
+  const event = must(running.event);
+  assert.equal(event.mode, "native-direct");
+  assert.equal(event.toolProtocol, "prompt");
+  assert.match(event.origin, /^http:\/\/127\.0\.0\.1:/);
+  assert.equal((await fetch(event.origin + "/health")).status, 200);
+  assert.equal((await fetch(event.origin + "/ready")).status, 503);
   assert.deepEqual(fs.readFileSync(path.join(directory, "state.json")), before);
   running.child.kill("SIGTERM");
-  assert.deepEqual(await running.exited, [0, null]);
+  const exit = await running.exited;
+  if (process.platform === "win32") {
+    assert.equal(exit[1], "SIGTERM");
+    return;
+  }
+  assert.deepEqual(exit, [0, null]);
   assert.equal(fs.existsSync(path.join(directory, "runtime.lock")), false);
   assert.deepEqual(fs.readdirSync(directory), ["state.json"]);
 });
-test("invalid port, public HTTP, short password and passwordless remote bind fail safely", async (t) => {
+void test("invalid port, public HTTP, short password and passwordless remote bind fail safely", async (t) => {
   for (const [overrides, expected] of [
     [{ PORT: "invalid" }, "INVALID_SETTINGS"],
     [
@@ -121,11 +129,11 @@ test("invalid port, public HTTP, short password and passwordless remote bind fai
     const running = await launch(t, state(t), overrides as Record<string, string | undefined>);
     const [code] = await running.exited;
     assert.equal(code, 1);
-    assert.equal(JSON.parse(running.errors.trim()).code, expected);
+    assert.equal(parseJson<{ code?: string }>(running.errors.trim()).code, expected);
     assert.equal(running.event, null);
   }
 });
-test("occupied port exits nonzero and removes only its own state lock", async (t) => {
+void test("occupied port exits nonzero and removes only its own state lock", async (t) => {
   const server = net.createServer();
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -135,15 +143,16 @@ test("occupied port exits nonzero and removes only its own state lock", async (t
     PORT: String((server.address() as { port: number }).port),
   });
   assert.equal((await running.exited)[0], 1);
-  assert.equal(JSON.parse(running.errors.trim()).code, "EADDRINUSE");
+  assert.equal(parseJson<{ code?: string }>(running.errors.trim()).code, "EADDRINUSE");
   assert.equal(fs.existsSync(path.join(directory, "runtime.lock")), false);
 });
 
-test("real entry loads private dotenv and skips password only when it is unset", async (t) => {
+void test("real entry loads private dotenv and skips password only when it is unset", async (t) => {
   const directory = state(t);
   const first = await launch(t, directory, { GATEWAY_ADMIN_PASSWORD: "" });
-  assert.ok(first.event.origin);
-  const bootstrap = await fetch(first.event.origin + "/admin/api/session");
+  const firstEvent = must(first.event);
+  assert.ok(firstEvent.origin);
+  const bootstrap = await fetch(firstEvent.origin + "/admin/api/session");
   assert.equal(bootstrap.status, 200);
   assert.equal(((await bootstrap.json()) as UntypedRecord).authRequired, false);
   assert.ok(bootstrap.headers.get("set-cookie"));
@@ -160,14 +169,15 @@ test("real entry loads private dotenv and skips password only when it is unset",
     GATEWAY_ADMIN_PASSWORD: undefined,
     GATEWAY_ENV_FILE: file,
   });
+  const secondEvent = must(second.event);
   assert.equal(
-    (await fetch(second.event.origin + "/admin/api/session")).status,
+    (await fetch(secondEvent.origin + "/admin/api/session")).status,
     401,
   );
-  const signedIn = await fetch(second.event.origin + "/admin/api/login", {
+  const signedIn = await fetch(secondEvent.origin + "/admin/api/login", {
     method: "POST",
     headers: {
-      Origin: second.event.origin,
+      Origin: secondEvent.origin,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ password: "synthetic-dotenv-password" }),
@@ -178,37 +188,38 @@ test("real entry loads private dotenv and skips password only when it is unset",
   await second.exited;
 });
 
-test('entry enforces the account routing allowlist without credential requests or state changes', async t => {
+void test('entry enforces the account routing allowlist without credential requests or state changes', async t => {
   const directory = state(t), store = (new StateStore({ directory, adminPassword: password }) as TestStateStore);
   store.data.profile = { context: 2, enableFst: true, clientId: 'synthetic-client', clientSecret: 'synthetic-secret', scopes: ['synthetic-scope'] };
   store.data.accounts = ['acc-0', 'acc-1'].map(id => ({ id, label: 'Synthetic', enabled: true, status: 'ready', refreshToken: 'synthetic-refresh', createdAt: 0 })); store.save();
   const before = fs.readFileSync(path.join(directory, 'state.json'));
   for (const [ids, expectedStatus, count] of [['["acc-0"]', 200, 1], ['[]', 503, 0], ['["no-such-account"]', 503, 0]] as [string, number, number][]) {
     const running = await launch(t, directory, { GATEWAY_ROUTING_ACCOUNT_IDS: ids });
-    const r = await fetch(running.event.origin + '/ready'); assert.equal(r.status, expectedStatus); const ready = await r.json();
+    const event = must(running.event);
+    const r = await fetch(event.origin + '/ready'); assert.equal(r.status, expectedStatus); const ready: unknown = await r.json();
     assert.equal((ready as { routingPolicy: { mode: string }; eligibleAccounts: number }).routingPolicy.mode, 'account_allowlist'); assert.equal((ready as { routingPolicy: { mode: string }; eligibleAccounts: number }).eligibleAccounts, count);
     assert.deepEqual(fs.readFileSync(path.join(directory, 'state.json')), before);
     running.child.kill('SIGTERM'); await running.exited;
   }
   for (const invalid of ['', 'null', '{}']) {
     const running = await launch(t, directory, { GATEWAY_ROUTING_ACCOUNT_IDS: invalid });
-    assert.equal((await running.exited)[0], 1); assert.equal(JSON.parse(running.errors.trim()).code, 'INVALID_ROUTING_ACCOUNT_IDS');
+    assert.equal((await running.exited)[0], 1); assert.equal(parseJson<{ code?: string }>(running.errors.trim()).code, 'INVALID_ROUTING_ACCOUNT_IDS');
     assert.equal(fs.existsSync(path.join(directory, 'runtime.lock')), false);
   }
 });
 
-test('entry validates and applies GATEWAY_ALLOWED_PROBE_HOSTS', async (t) => {
+void test('entry validates and applies GATEWAY_ALLOWED_PROBE_HOSTS', async (t) => {
   const directory = state(t);
   for (const invalid of ['bad/host', 'gateway.default,,other', '   ']) {
     const running = await launch(t, directory, { GATEWAY_ALLOWED_PROBE_HOSTS: invalid });
     assert.equal((await running.exited)[0], 1);
-    assert.equal(JSON.parse(running.errors.trim()).code, 'INVALID_PROBE_HOSTS');
+    assert.equal(parseJson<{ code?: string }>(running.errors.trim()).code, 'INVALID_PROBE_HOSTS');
     assert.equal(fs.existsSync(path.join(directory, 'runtime.lock')), false);
   }
   const running = await launch(t, directory, {
     GATEWAY_ALLOWED_PROBE_HOSTS: 'gateway.default,gateway.default.svc.cluster.example:18989',
   });
-  const port = new URL(running.event.origin).port;
+  const port = new URL(must(running.event).origin).port;
   const { get } = await import('node:http');
   for (const [host, expectedStatus] of [
     ['gateway.default', 200],
@@ -225,13 +236,14 @@ test('entry validates and applies GATEWAY_ALLOWED_PROBE_HOSTS', async (t) => {
     assert.equal(status, expectedStatus, host);
   }
   running.child.kill('SIGTERM');
-  assert.deepEqual(await running.exited, [0, null]);
+  const exit = await running.exited;
+  if (process.platform !== 'win32') assert.deepEqual(exit, [0, null]);
 });
 
-test('entry auto-recovers stale runtime.lock after SIGKILL and releases lock cleanly on SIGHUP', async (t) => {
+void test('entry auto-recovers stale runtime.lock after SIGKILL and releases lock cleanly on SIGHUP', { skip: process.platform === 'win32' }, async (t) => {
   const directory = state(t);
   const first = await launch(t, directory);
-  assert.equal(first.event.event, 'gateway.started');
+  assert.equal(must(first.event).event, 'gateway.started');
   assert.equal(fs.existsSync(path.join(directory, 'runtime.lock')), true);
 
   first.child.kill('SIGKILL');
@@ -241,24 +253,24 @@ test('entry auto-recovers stale runtime.lock after SIGKILL and releases lock cle
   assert.equal(fs.existsSync(path.join(directory, 'runtime.lock')), true);
 
   const recovered = await launch(t, directory);
-  assert.equal(recovered.event.event, 'gateway.started');
-  assert.equal((await fetch(recovered.event.origin + '/health')).status, 200);
+  assert.equal(must(recovered.event).event, 'gateway.started');
+  assert.equal((await fetch(must(recovered.event).origin + '/health')).status, 200);
 
   recovered.child.kill('SIGHUP');
   assert.deepEqual(await recovered.exited, [0, null]);
   assert.equal(fs.existsSync(path.join(directory, 'runtime.lock')), false);
 });
 
-test('repeated SIGTERM and SIGINT during in-flight connection drain do not bypass shutdown or leak runtime.lock', async (t) => {
+void test('repeated SIGTERM and SIGINT during in-flight connection drain do not bypass shutdown or leak runtime.lock', { skip: process.platform === 'win32' }, async (t) => {
   const directory = state(t);
   const running = await launch(t, directory);
-  const port = Number(new URL(running.event.origin).port);
+  const port = Number(new URL(must(running.event).origin).port);
   const socket = net.connect(port, '127.0.0.1');
   t.after(() => socket.destroy());
   await once(socket, 'connect');
   await new Promise((resolve) => {
     socket.write(
-      `POST /admin/api/login HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: ${running.event.origin}\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{"password":`,
+      `POST /admin/api/login HTTP/1.1\r\nHost: 127.0.0.1:${textValue(port)}\r\nOrigin: ${textValue(must(running.event).origin)}\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{"password":`,
       resolve,
     );
   });
@@ -273,7 +285,7 @@ test('repeated SIGTERM and SIGINT during in-flight connection drain do not bypas
   assert.deepEqual(fs.readdirSync(directory), ['state.json']);
 });
 
-test('startup failure forces nonzero exit and unlocks state even when close() rejects or hangs with surviving handles', async (t) => {
+void test('startup failure forces nonzero exit and unlocks state even when close() rejects or hangs with surviving handles', async (t) => {
   const runFault = async (faultMode: string) => {
     const directory = state(t);
     const loaderDir = state(t);
@@ -299,7 +311,7 @@ test('startup failure forces nonzero exit and unlocks state even when close() re
     fs.writeFileSync(envFile, '# synthetic\n', { mode: 0o600 });
     const env = { ...process.env };
     for (const name of Object.keys(env)) {
-      if (name.startsWith('GATEWAY_') || name === 'PORT') delete env[name];
+      if (name.startsWith('GATEWAY_') || name === 'PORT') Reflect.deleteProperty(env, name);
     }
     const startedAt = Date.now();
     const child = spawn(
@@ -321,10 +333,10 @@ test('startup failure forces nonzero exit and unlocks state even when close() re
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     });
     let errors = '';
-    child.stderr.on('data', (chunk) => { errors += chunk; });
+    child.stderr.on('data', (chunk: Buffer | string) => { errors += chunk.toString(); });
     const [code, signal] = await Promise.race([
       once(child, 'exit'),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`${faultMode} cleanup hung`)), 12000)),
+      new Promise<never>((_, reject) => setTimeout(() => { reject(new Error(`${faultMode} cleanup hung`)); }, 12000)),
     ]) as [number | null, string | null];
     return { elapsedMs: Date.now() - startedAt, code, signal, errors, directory };
   };
@@ -332,7 +344,7 @@ test('startup failure forces nonzero exit and unlocks state even when close() re
   const rejected = await runFault('throw');
   assert.equal(rejected.code, 1);
   assert.equal(rejected.signal, null);
-  assert.ok(rejected.elapsedMs < 3000, `rejected cleanup took too long: ${rejected.elapsedMs}ms`);
+  assert.ok(rejected.elapsedMs < 3000, `rejected cleanup took too long: ${textValue(rejected.elapsedMs)}ms`);
   assert.deepEqual(JSON.parse(rejected.errors.trim()), {
     event: 'gateway.start_failed',
     code: 'EADDRINUSE',
@@ -343,7 +355,7 @@ test('startup failure forces nonzero exit and unlocks state even when close() re
   const hung = await runFault('hang');
   assert.equal(hung.code, 1);
   assert.equal(hung.signal, null);
-  assert.ok(hung.elapsedMs >= 6500 && hung.elapsedMs < 11000, `hung watchdog timing unexpected: ${hung.elapsedMs}ms`);
+  assert.ok(hung.elapsedMs >= 6500 && hung.elapsedMs < 11000, `hung watchdog timing unexpected: ${textValue(hung.elapsedMs)}ms`);
   assert.deepEqual(JSON.parse(hung.errors.trim()), {
     event: 'gateway.start_failed',
     code: 'EADDRINUSE',
@@ -352,7 +364,7 @@ test('startup failure forces nonzero exit and unlocks state even when close() re
   assert.equal(fs.existsSync(path.join(hung.directory, 'runtime.lock')), false);
 });
 
-test('clean SIGTERM/SIGHUP shutdown and clean startup-failure exit promptly even with surviving ref handles (#21)', async (t) => {
+void test('clean SIGTERM/SIGHUP shutdown and clean startup-failure exit promptly even with surviving ref handles (#21)', async (t) => {
   const loaderDir = state(t);
   const keepaliveLoader = path.join(loaderDir, 'keepalive-loader.mjs');
   fs.writeFileSync(
@@ -361,14 +373,15 @@ test('clean SIGTERM/SIGHUP shutdown and clean startup-failure exit promptly even
     { mode: 0o600 },
   );
 
-  for (const sig of ['SIGTERM', 'SIGHUP'] as const) {
+  const signals: readonly ('SIGTERM' | 'SIGHUP')[] = process.platform === 'win32' ? [] : ['SIGTERM', 'SIGHUP'];
+  for (const sig of signals) {
     const directory = state(t);
     const envDir = state(t);
     const envFile = path.join(envDir, '.env');
     fs.writeFileSync(envFile, '# synthetic\n', { mode: 0o600 });
     const env = { ...process.env };
     for (const name of Object.keys(env)) {
-      if (name.startsWith('GATEWAY_') || name === 'PORT') delete env[name];
+      if (name.startsWith('GATEWAY_') || name === 'PORT') Reflect.deleteProperty(env, name);
     }
     const child = spawn(
       process.execPath,
@@ -388,7 +401,7 @@ test('clean SIGTERM/SIGHUP shutdown and clean startup-failure exit promptly even
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     });
     let output = '';
-    child.stdout.on('data', (c) => { output += c; });
+    child.stdout.on('data', (c: Buffer | string) => { output += c.toString(); });
     const until = Date.now() + 8000;
     while (!output.includes('\n') && child.exitCode === null && Date.now() < until) {
       await new Promise((r) => setTimeout(r, 20));
@@ -398,7 +411,7 @@ test('clean SIGTERM/SIGHUP shutdown and clean startup-failure exit promptly even
     child.kill(sig);
     const [code, signal] = await Promise.race([
       once(child, 'exit'),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`${sig} shutdown hung with surviving handle`)), 5000)),
+      new Promise<never>((_, reject) => setTimeout(() => { reject(new Error(`${sig} shutdown hung with surviving handle`)); }, 5000)),
     ]) as [number | null, string | null];
     assert.equal(code, 0, `${sig} clean shutdown must exit 0`);
     assert.equal(signal, null);
@@ -413,7 +426,7 @@ test('clean SIGTERM/SIGHUP shutdown and clean startup-failure exit promptly even
   fs.writeFileSync(envFile, '# synthetic\n', { mode: 0o600 });
   const env = { ...process.env };
   for (const name of Object.keys(env)) {
-    if (name.startsWith('GATEWAY_') || name === 'PORT') delete env[name];
+    if (name.startsWith('GATEWAY_') || name === 'PORT') Reflect.deleteProperty(env, name);
   }
   const failChild = spawn(
     process.execPath,
@@ -434,7 +447,7 @@ test('clean SIGTERM/SIGHUP shutdown and clean startup-failure exit promptly even
   });
   const [failCode, failSignal] = await Promise.race([
     once(failChild, 'exit'),
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('startup failure hung with surviving handle')), 5000)),
+    new Promise<never>((_, reject) => setTimeout(() => { reject(new Error('startup failure hung with surviving handle')); }, 5000)),
   ]) as [number | null, string | null];
   assert.equal(failCode, 1);
   assert.equal(failSignal, null);

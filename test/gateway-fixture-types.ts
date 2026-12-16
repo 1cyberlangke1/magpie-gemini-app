@@ -35,8 +35,10 @@ export type UnknownFunction = (...args: unknown[]) => unknown;
 /**
  * 边界适配器：测试侧合成值（mock 工厂、部分配置、部分视图）与源码严格参数类型不完全重合时，
  * 输入 unknown 值，输出目标类型；仅在此一处由 unknown 单层收口，调用点不再写双层转换。
+ * 可选守卫参数让 T 同时出现在入参与返回值，并可在需要时校验边界值。
  */
-export function asParam<T>(value: unknown): T {
+export function asParam<T>(value: unknown, guard?: (candidate: unknown) => candidate is T): T {
+  if (guard && !guard(value)) throw new TypeError('Unexpected test fixture value');
   return value as T;
 }
 
@@ -301,7 +303,7 @@ export interface TestAccounts {
   access: Map<string, { token?: string; expiresAt?: number; [key: string]: unknown }>;
   termsPending: Map<unknown, unknown>;
   termsTimeoutMs: number;
-  acceptTerms(id: string, options: { confirmed: boolean; signal?: AbortSignal }): Promise<unknown>;
+  acceptTerms(id: string, options?: { confirmed: boolean; signal?: AbortSignal }): Promise<unknown>;
   refreshSubscription(id: string, options?: { signal?: AbortSignal }): Promise<{ status?: string; tier?: string; [key: string]: unknown }>;
   subscriptionAttempts: Set<unknown>;
   subscriptionPending: Map<unknown, unknown>;
@@ -314,7 +316,6 @@ export interface TestAccounts {
   identify(accessToken: string): Promise<{ email: string; subject: string }>;
   beginLogin(): Promise<{ flowId: string; [key: string]: unknown }>;
   cancelFlow(flowId: string): unknown;
-  acceptTerms(token: string): Promise<unknown>;
   termsAccept(token: string): Promise<unknown>;
   record(id: string): { lastError?: unknown; [key: string]: unknown };
   recordUpstreamError(id: string, error: UntypedRecord): void;
@@ -446,14 +447,15 @@ export interface UsageBody {
   total_tokens?: number;
   input_tokens?: number;
   output_tokens?: number;
-  prompt_tokens_details?: unknown;
-  input_tokens_details?: unknown;
+  prompt_tokens_details?: { cached_tokens?: number; [key: string]: unknown };
+  input_tokens_details?: { cached_tokens?: number; [key: string]: unknown };
   estimated?: boolean;
   [key: string]: unknown;
 }
 
 export interface ChatToolCallBody {
   id: string;
+  index?: number;
   type?: string;
   function?: {
     name: string;
@@ -469,7 +471,8 @@ export interface ChatMessageBody {
   tool_calls?: ChatToolCallBody[];
   annotations?: Array<{
     type?: string;
-    url_citation?: { url: string; [key: string]: unknown };
+    url?: string;
+    url_citation?: { url: string; title?: string; [key: string]: unknown };
     [key: string]: unknown;
   }>;
   [key: string]: unknown;
@@ -510,7 +513,12 @@ export interface ChatCompletionBody {
 export interface ResponseContentPartBody {
   type?: string;
   text: string;
-  annotations?: unknown;
+  annotations?: Array<{
+    type?: string;
+    url?: string;
+    url_citation?: { url: string; title?: string; [key: string]: unknown };
+    [key: string]: unknown;
+  }>;
   [key: string]: unknown;
 }
 
@@ -534,6 +542,64 @@ export interface ResponsesBody {
   error?: ApiErrorObject;
   native_search: NativeSearchInfoBody;
   reasoning?: { effort?: string; [key: string]: unknown };
+  [key: string]: unknown;
+}
+
+/** 混合 chat/responses 解析视图（输入：测试已知存在的 JSON 字段；输出：任一路由字段可读；预期：仅静态标注，不改运行时值）。 */
+export interface NativeSearchResponseBody {
+  model?: string;
+  choices: ChatChoiceBody[];
+  output: ResponseOutputEntryBody[];
+  native_search: NativeSearchInfoBody;
+  error?: ApiErrorObject;
+  usage?: UsageBody;
+  incomplete?: boolean;
+  incomplete_details: { code?: string; [key: string]: unknown };
+  status?: string;
+  [key: string]: unknown;
+}
+
+/** Responses SSE/事件帧视图（输入：解析后的单条事件 JSON；输出：type/response/item/delta 等字段；预期：仅静态标注）。 */
+export interface ResponsesStreamEventBody {
+  type?: string;
+  response: NativeSearchResponseBody;
+  incomplete_details: { code?: string; [key: string]: unknown };
+  part?: { annotations?: unknown[]; [key: string]: unknown };
+  item?: { type?: string; [key: string]: unknown };
+  delta?: string;
+  annotation_index?: number;
+  annotation?: { url?: string; url_citation?: { url?: string; [key: string]: unknown }; [key: string]: unknown };
+  choices?: ChatChoiceBody[];
+  native_search?: NativeSearchInfoBody;
+  model?: string;
+  output?: ResponseOutputEntryBody[];
+  incomplete?: boolean;
+  error?: ApiErrorObject;
+  [key: string]: unknown;
+}
+
+/** Chat SSE 增量视图（输入：解析后的单条 chat stream delta；输出：文本与工具调用读取面；预期：仅静态标注）。 */
+export interface ChatStreamDeltaBody {
+  content?: string | null;
+  tool_calls?: ChatToolCallBody[];
+  annotations?: ChatMessageBody['annotations'];
+  [key: string]: unknown;
+}
+
+/** Chat SSE 选项视图（输入：解析后的单条 chat stream choice；输出：delta 与结束原因；预期：仅静态标注）。 */
+export interface ChatStreamChoiceBody {
+  index?: number;
+  delta?: ChatStreamDeltaBody;
+  finish_reason?: string | null;
+  [key: string]: unknown;
+}
+
+/** Chat SSE 帧视图（输入：解析后的单条 chat stream 事件；输出：choices/终止信息读取面；预期：仅静态标注）。 */
+export interface ChatStreamEventBody {
+  choices?: ChatStreamChoiceBody[];
+  incomplete?: boolean;
+  error?: ApiErrorObject;
+  incomplete_details?: { code?: string; [key: string]: unknown };
   [key: string]: unknown;
 }
 

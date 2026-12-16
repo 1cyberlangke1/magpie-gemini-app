@@ -1,6 +1,6 @@
 import test from "node:test";
 import { asParam } from "./gateway-fixture-types.ts";
-import { EventEmitter } from "node:events";
+import type { EventEmitter } from "node:events";
 import type { TestContext } from "node:test";
 import type { AddressInfo } from "node:net";
 import assert from "node:assert/strict";
@@ -39,9 +39,11 @@ import {
   varintField as v,
 } from "../native-wire/protobuf.ts";
 import { buildConsumerToolInitial } from "../native-wire/consumer-tool-codec.ts";
-import type { UntypedRecord, UnknownFunction } from "./gateway-fixture-types.ts";
+import type { UntypedRecord } from "./gateway-fixture-types.ts";
 import type { OpenDirectTurnDeps, NativeTransportTurn } from "../src/gateway/native-transport.ts";
 import type { OpenTurnFunction } from "../src/native-turn-types.ts";
+import { drainAsync, must, runAsync, textValue } from './strict-helpers.ts';
+import { bestEffort } from '../src/best-effort.ts';
 type ConnectFn = NonNullable<OpenDirectTurnDeps["connect"]>;
 interface MockRequestStream extends EventEmitter { close(): void; rstCode: number; end(chunk?: Buffer): void; write(chunk: Buffer): boolean }
 interface MockSession extends EventEmitter { closed: boolean; destroyed: boolean; connecting: boolean; socket?: EventEmitter; ping(cb: (err: Error | null, duration?: number) => void): boolean | undefined; close(): void; destroy(): void; request(headers: Record<string, string>): MockRequestStream }
@@ -54,11 +56,11 @@ const number = (b: Buffer | undefined) => b?.reduce((n: number, x: number, i: nu
 async function serverFor(t: TestContext, handler: (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders) => void) {
   const server = http2.createServer();
   server.on("stream", handler);
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r(undefined)));
-  t.after(() => new Promise<void>((r) => server.close(() => r(undefined))));
-  return () => http2.connect(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => { r(undefined); }));
+  t.after(() => new Promise<void>((r) => server.close(() => { r(undefined); })));
+  return () => http2.connect(`http://127.0.0.1:${textValue((server.address() as AddressInfo).port)}`);
 }
-test("product transport sends exactly three native frames and half-closes prompt-only input", async (t) => {
+void test("product transport sends exactly three native frames and half-closes prompt-only input", async (t) => {
   const prevUa = process.env.GEMINI_USER_AGENT;
   delete process.env.GEMINI_USER_AGENT;
   t.after(() => { if (prevUa === undefined) delete process.env.GEMINI_USER_AGENT; else process.env.GEMINI_USER_AGENT = prevUa; });
@@ -75,12 +77,12 @@ test("product transport sends exactly three native frames and half-closes prompt
     stream.on("end", () => {
       ended = true;
       reader.finish();
-      (stream as http2.ServerHttp2Stream).respond(
+      (stream).respond(
         { ":status": 200, "content-type": "application/grpc" },
         { waitForTrailers: true },
       );
       stream.on("wantTrailers", () =>
-        stream.sendTrailers({ "grpc-status": "0" }),
+        { stream.sendTrailers({ "grpc-status": "0" }); },
       );
       stream.end(
         frameGrpcMessage(m(1003, m(1, Buffer.concat([v(9, 1), v(41, 8)])))),
@@ -104,22 +106,22 @@ test("product transport sends exactly three native frames and half-closes prompt
   raw.cancel();
   assert.equal(ended, true);
   assert.equal(frames.length, 3);
-  const initial = field(frames[0]!, 1000)!,
-    template = field(field(initial, 1001)!, 1)!;
+  const initial = must(field(must(frames[0]), 1000)),
+    template = must(field(must(field(initial, 1001)), 1));
   assert.equal(number(field(template, 47)), 8);
   assert.equal(number(field(template, 48)), 3);
   assert.equal(number(field(template, 55)), 0);
   assert.equal(number(field(template, 56)), 0);
   assert.equal(field(initial, 1009), undefined);
   assert.equal(field(initial, 1013), undefined);
-  const metadata = field(initial, 1)!;
+  const metadata = must(field(initial, 1));
   assert.deepEqual(field(template, 13), metadata, "outer and generate metadata must match");
   assert.equal(NATIVE_COMPATIBILITY_VERSION, "1.135.1.1291");
   assert.equal(NATIVE_COMPATIBILITY_VERSION, NATIVE_VERSION);
   assert.equal(GATEWAY_USER_AGENT, "node");
-  assert.equal(field(field(metadata, 3)!, 1)!.toString(), NATIVE_COMPATIBILITY_VERSION);
+  assert.equal(must(field(must(field(metadata, 3)), 1)).toString(), NATIVE_COMPATIBILITY_VERSION);
   assert.equal(number(field(metadata, 4)), 21);
-  assert.match(field(metadata, 23)!.toString(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.match(must(field(metadata, 23)).toString(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.equal((events.at(-1) as { grpcStatus?: unknown }).grpcStatus, 0);
   assert.equal((events.at(-1) as { httpStatus?: unknown }).httpStatus, 200);
 });
@@ -129,10 +131,10 @@ for (const [status, code] of [
   [403, "NATIVE_PERMISSION_OR_AUTH"],
   [503, "NATIVE_UPSTREAM_UNAVAILABLE"],
 ])
-  test("real local HTTP2 status classification " + status, async (t) => {
+  void test("real local HTTP2 status classification " + String(status), async (t) => {
     const connect = await serverFor(t, (stream) => {
       stream.on("error", () => {});
-      (stream as http2.ServerHttp2Stream).respond({ ":status": status });
+      (stream).respond({ ":status": status });
       stream.end();
     });
     const turn = openDirectTurn(
@@ -142,14 +144,13 @@ for (const [status, code] of [
     );
     await assert.rejects(
       async () => {
-        for await (const e of turn.events) {
-        }
+        await drainAsync(turn.events);
       },
       (e) => (e as UntypedRecord).code === code && (e as UntypedRecord).status === status,
     );
     turn.cancel();
   });
-test("abort before connect is rejected; cancelled native calls cannot remain pending", async () => {
+void test("abort before connect is rejected; cancelled native calls cannot remain pending", () => runAsync(() => {
   let connects = 0;
   const controller = new AbortController();
   controller.abort();
@@ -170,11 +171,11 @@ test("abort before connect is rejected; cancelled native calls cannot remain pen
     (e) => (e as UntypedRecord).code === "REQUEST_CANCELLED",
   );
   assert.equal(connects, 0);
-});
-test("truncated actual gRPC frame is rejected rather than successful empty completion", async (t) => {
+}));
+void test("truncated actual gRPC frame is rejected rather than successful empty completion", async (t) => {
   const connect = await serverFor(t, (stream) => {
     stream.on("error", () => {});
-    (stream as http2.ServerHttp2Stream).respond({ ":status": 200 });
+    (stream).respond({ ":status": 200 });
     stream.end(Buffer.from([0, 0, 0, 0, 5, 1]));
   });
   const turn = openDirectTurn(
@@ -184,29 +185,28 @@ test("truncated actual gRPC frame is rejected rather than successful empty compl
   );
   await assert.rejects(
     async () => {
-      for await (const e of turn.events) {
-      }
+      await drainAsync(turn.events);
     },
     (e) => (e as UntypedRecord).code === "NATIVE_FRAME_REJECTED",
   );
   turn.cancel();
 });
 
-test("real local HTTP2 captures the decoded Google error header without interpreting it", async (t) => {
+void test("real local HTTP2 captures the decoded Google error header without interpreting it", async (t) => {
   const message =
     "com.google.assistant.boq.bard.application.utils.BardStatusException: Before proceeding, please accept our terms of service.";
   const connect = await serverFor(t, (stream) => {
     stream.on("error", () => {});
     stream.resume();
-    (stream as http2.ServerHttp2Stream).respond(
+    (stream).respond(
       { ":status": 200, "content-type": "application/grpc" },
       { waitForTrailers: true },
     );
     stream.on("wantTrailers", () =>
-      stream.sendTrailers({
+      { stream.sendTrailers({
         "grpc-status": "9",
         "grpc-message": encodeURIComponent(message),
-      }),
+      }); },
     );
     stream.end();
   });
@@ -225,19 +225,19 @@ test("real local HTTP2 captures the decoded Google error header without interpre
   }
 });
 
-test("HTTP 200 with trailer gRPC 14 captures UNAVAILABLE evidence cleanly", async (t) => {
+void test("HTTP 200 with trailer gRPC 14 captures UNAVAILABLE evidence cleanly", async (t) => {
   const connect = await serverFor(t, (stream) => {
     stream.on("error", () => {});
     stream.resume();
-    (stream as http2.ServerHttp2Stream).respond(
+    (stream).respond(
       { ":status": 200, "content-type": "application/grpc" },
       { waitForTrailers: true },
     );
     stream.on("wantTrailers", () =>
-      stream.sendTrailers({
+      { stream.sendTrailers({
         "grpc-status": "14",
         "grpc-message": encodeURIComponent("503:Service Unavailable"),
-      }),
+      }); },
     );
     stream.end();
   });
@@ -256,18 +256,18 @@ test("HTTP 200 with trailer gRPC 14 captures UNAVAILABLE evidence cleanly", asyn
   }
 });
 
-test("combined HTTP 503 and gRPC headers preserve gRPC evidence and enforce conflict precedence through provider", async (t) => {
+void test("combined HTTP 503 and gRPC headers preserve gRPC evidence and enforce conflict precedence through provider", async (t) => {
   let responseHeaders: Record<string, string | number> = {};
   const connect = await serverFor(t, (stream) => {
     stream.on("error", () => {});
     stream.resume();
     stream.on("end", () => {
-      (stream as http2.ServerHttp2Stream).respond(responseHeaders);
+      (stream).respond(responseHeaders);
       stream.end();
     });
   });
   const provider = new NativeDirectProvider(
-    { getValidAccessToken: async () => "synthetic-token" },
+    { getValidAccessToken: () => runAsync(() => "synthetic-token") },
     {
       openTurn: asOpenTurn((token, options) => openDirectTurn(token, options, { connect })),
       timeoutMs: 1000,
@@ -319,14 +319,14 @@ test("combined HTTP 503 and gRPC headers preserve gRPC evidence and enforce conf
   );
 });
 
-test("configured native deadline is sent as bounded standard gRPC milliseconds", async (t) => {
+void test("configured native deadline is sent as bounded standard gRPC milliseconds", async (t) => {
   let observed: string | string[] | undefined;
   const connect = await serverFor(t, (stream, headers) => {
     observed = headers["grpc-timeout"];
     stream.on("error", () => {});
     stream.resume();
     stream.on("end", () => {
-      (stream as http2.ServerHttp2Stream).respond({ ":status": 200, "grpc-status": "0" });
+      (stream).respond({ ":status": 200, "grpc-status": "0" });
       stream.end();
     });
   });
@@ -344,7 +344,7 @@ test("configured native deadline is sent as bounded standard gRPC milliseconds",
     turn.cancel();
   }
   assert.equal(observed, "1234m");
-  assert.match(observed as string, /^[0-9]{1,8}m$/);
+  assert.match(observed, /^[0-9]{1,8}m$/);
   let called = false;
   assert.throws(
     () =>
@@ -365,7 +365,7 @@ test("configured native deadline is sent as bounded standard gRPC milliseconds",
   assert.equal(called, false);
 });
 
-test("mid-stream peer TCP FIN and TCP RST do not throw ERR_HTTP2_SOCKET_UNBOUND and surface recoverable transport errors", async (t) => {
+void test("mid-stream peer TCP FIN and TCP RST do not throw ERR_HTTP2_SOCKET_UNBOUND and surface recoverable transport errors", async (t) => {
   for (const mode of ["fin", "rst"]) {
     let rawSocket: net.Socket | null = null;
     const server = http2.createServer();
@@ -384,12 +384,12 @@ test("mid-stream peer TCP FIN and TCP RST do not throw ERR_HTTP2_SOCKET_UNBOUND 
         else rawSocket?.destroy();
       });
     });
-    await new Promise((r) => server.listen(0, "127.0.0.1", () => r(undefined)));
+    await new Promise((r) => server.listen(0, "127.0.0.1", () => { r(undefined); }));
     t.after(() => new Promise((r) => server.close(r)));
 
-    const connect = () => http2.connect(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+    const connect = () => http2.connect(`http://127.0.0.1:${textValue((server.address() as AddressInfo).port)}`);
     const provider = new NativeDirectProvider(
-      { getValidAccessToken: async () => "synthetic-token" },
+      { getValidAccessToken: () => runAsync(() => "synthetic-token") },
       {
         openTurn: asOpenTurn((token, options) => openDirectTurn(token, options, { connect })),
         timeoutMs: 1000,
@@ -406,7 +406,7 @@ test("mid-stream peer TCP FIN and TCP RST do not throw ERR_HTTP2_SOCKET_UNBOUND 
         assert.equal((err as UntypedRecord).status, 502);
         assert.ok(
           ["NATIVE_STREAM_CLOSED_EARLY", "NATIVE_STREAM_RESET"].includes((err as { code: string }).code),
-          `Unexpected error code for ${mode}: ${(err as UntypedRecord).code}`,
+          `Unexpected error code for ${mode}: ${textValue((err as UntypedRecord).code)}`,
         );
         assert.equal(automaticRecoveryKind(err as Parameters<typeof automaticRecoveryKind>[0], "gemini-argon"), "transport");
         return true;
@@ -415,13 +415,13 @@ test("mid-stream peer TCP FIN and TCP RST do not throw ERR_HTTP2_SOCKET_UNBOUND 
   }
 });
 
-test("outbound connect attempt timeout floor prevents 250ms Happy Eyeballs VPN timeouts without lowering higher user settings", (t) => {
+void test("outbound connect attempt timeout floor prevents 250ms Happy Eyeballs VPN timeouts without lowering higher user settings", (t) => {
   const prev = net.getDefaultAutoSelectFamilyAttemptTimeout();
-  t.after(() => net.setDefaultAutoSelectFamilyAttemptTimeout(prev));
+  t.after(() => { net.setDefaultAutoSelectFamilyAttemptTimeout(prev); });
 
   assert.ok(
     prev >= MIN_CONNECT_ATTEMPT_TIMEOUT_MS,
-    `Expected module-load timeout floor >= ${MIN_CONNECT_ATTEMPT_TIMEOUT_MS}, got ${prev}`,
+    `Expected module-load timeout floor >= ${textValue(MIN_CONNECT_ATTEMPT_TIMEOUT_MS)}, got ${textValue(prev)}`,
   );
 
   net.setDefaultAutoSelectFamilyAttemptTimeout(250);
@@ -433,7 +433,7 @@ test("outbound connect attempt timeout floor prevents 250ms Happy Eyeballs VPN t
   assert.equal(net.getDefaultAutoSelectFamilyAttemptTimeout(), 8000);
 });
 
-test("native HTTP/2 transport sends periodic PING keepalive frames during silent thinking turns", async (t) => {
+void test("native HTTP/2 transport sends periodic PING keepalive frames during silent thinking turns", async (t) => {
   assert.equal(DEFAULT_HTTP2_PING_INTERVAL_MS, 15_000);
   let pingsReceived = 0;
   const server = http2.createServer();
@@ -445,14 +445,14 @@ test("native HTTP/2 transport sends periodic PING keepalive frames during silent
     (stream as http2.ServerHttp2Stream).respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
     setTimeout(() => {
       stream.write(frameGrpcMessage(m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from("Alive")))), v(9, 1), m(30, Buffer.from("Used 4 Neon High model")), v(41, 3), v(42, 2)])))));
-      stream.once("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+      stream.once("wantTrailers", () => { stream.sendTrailers({ "grpc-status": "0" }); });
       stream.end();
     }, 95);
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", () => r(undefined)));
+  await new Promise((r) => server.listen(0, "127.0.0.1", () => { r(undefined); }));
   t.after(() => new Promise((r) => server.close(r)));
 
-  const connect = () => http2.connect(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+  const connect = () => http2.connect(`http://127.0.0.1:${textValue((server.address() as AddressInfo).port)}`);
   const turn = openDirectTurn(
     "synthetic-token",
     { messages: [{ role: "user", content: "hi" }], pingIntervalMs: 25, timeoutMs: 2000 },
@@ -464,11 +464,11 @@ test("native HTTP/2 transport sends periodic PING keepalive frames during silent
   } finally {
     turn.cancel();
   }
-  assert.equal(events.at(-1)!.type, "end");
-  assert.ok(pingsReceived >= 2, `Expected >= 2 HTTP/2 PING keepalives during silent turn, got ${pingsReceived}`);
+  assert.equal(must(events.at(-1)).type, "end");
+  assert.ok(pingsReceived >= 2, `Expected >= 2 HTTP/2 PING keepalives during silent turn, got ${textValue(pingsReceived)}`);
 });
 
-test("native HTTP/2 PING ACK watchdog fails unresponsive peers, ignores local ping()=false, and respects active inbound data", async () => {
+void test("native HTTP/2 PING ACK watchdog fails unresponsive peers, ignores local ping()=false, and respects active inbound data", async () => {
   const { EventEmitter } = await import("node:events");
   const makeFakeClient = (pingImpl: MockSession["ping"]) => {
     const client = new EventEmitter() as MockSession;
@@ -500,7 +500,7 @@ test("native HTTP/2 PING ACK watchdog fails unresponsive peers, ignores local pi
   const loopHold = setTimeout(() => {}, 3000);
   try {
     await assert.rejects(async () => {
-      for await (const _ev of deadTurn.events) {}
+      await drainAsync(deadTurn.events);
     }, err => (err as UntypedRecord).code === "NATIVE_CONNECTION_FAILED");
   } finally {
     clearTimeout(loopHold);
@@ -536,7 +536,7 @@ test("native HTTP/2 PING ACK watchdog fails unresponsive peers, ignores local pi
   const loopHold2 = setTimeout(() => {}, 2000);
   try {
     await assert.rejects(async () => {
-      for await (const _ev of bpTurn.events) {}
+      await drainAsync(bpTurn.events);
     }, err => (err as UntypedRecord).code === "NATIVE_CONNECTION_FAILED");
   } finally {
     clearTimeout(loopHold2);
@@ -547,7 +547,7 @@ test("native HTTP/2 PING ACK watchdog fails unresponsive peers, ignores local pi
 
   // 2b. ERR_HTTP2_PING_CANCEL on a queued or unqueued PING must NOT false-fail a healthy turn.
   const cancelledPing = makeFakeClient((cb: (err: Error | null) => void) => {
-    setTimeout(() => cb(Object.assign(new Error('ping cancel'), { code: 'ERR_HTTP2_PING_CANCEL' })), 5);
+    setTimeout(() => { cb(Object.assign(new Error('ping cancel'), { code: 'ERR_HTTP2_PING_CANCEL' })); }, 5);
     return true;
   });
   const cancelledPingTurn = openDirectTurn(
@@ -557,12 +557,12 @@ test("native HTTP/2 PING ACK watchdog fails unresponsive peers, ignores local pi
   );
   setTimeout(() => {
     const req = cancelledPing.getReq();
-    req!.emit("trailers", { "grpc-status": "0" });
-    req!.emit("end");
+    must(req).emit("trailers", { "grpc-status": "0" });
+    must(req).emit("end");
   }, 80);
   const cancelledPingEvents = [];
   for await (const ev of cancelledPingTurn.events) cancelledPingEvents.push(ev);
-  assert.equal(cancelledPingEvents.at(-1)!.type, "end");
+  assert.equal(must(cancelledPingEvents.at(-1)).type, "end");
 
   // 3. Active inbound DATA resets watchdog even while a PING ACK is delayed.
   const busy = makeFakeClient(() => true);
@@ -576,15 +576,15 @@ test("native HTTP/2 PING ACK watchdog fails unresponsive peers, ignores local pi
   setTimeout(() => {
     clearInterval(feeder);
     const req = busy.getReq();
-    req!.emit("trailers", { "grpc-status": "0" });
-    req!.emit("end");
+    must(req).emit("trailers", { "grpc-status": "0" });
+    must(req).emit("end");
   }, 150);
   const busyEvents = [];
   for await (const ev of busyTurn.events) busyEvents.push(ev);
-  assert.equal(busyEvents.at(-1)!.type, "end");
+  assert.equal(must(busyEvents.at(-1)).type, "end");
 });
 
-test("outbound proxy resolver honors HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, and NO_PROXY rules", () => {
+void test("outbound proxy resolver honors HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, and NO_PROXY rules", () => {
   assert.equal(resolveOutboundProxy("https://robinfrontend-pa.googleapis.com", {}), null);
   assert.equal(
     resolveOutboundProxy("https://robinfrontend-pa.googleapis.com", { HTTPS_PROXY: "http://127.0.0.1:7890" })?.href,
@@ -618,17 +618,17 @@ test("outbound proxy resolver honors HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, and NO_
   );
 });
 
-test("HTTP CONNECT tunnel forwards HTTP/2 traffic with Proxy-Authorization and fails cleanly on proxy rejection", async (t) => {
+void test("HTTP CONNECT tunnel forwards HTTP/2 traffic with Proxy-Authorization and fails cleanly on proxy rejection", async (t) => {
   // Upstream HTTP/2 target
   const target = http2.createServer();
   target.on("stream", (stream) => {
     stream.resume();
     (stream as http2.ServerHttp2Stream).respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
     stream.write(frameGrpcMessage(m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from("Proxied")))), v(9, 1), m(30, Buffer.from("Used 4 Neon High model")), v(41, 3), v(42, 2)])))));
-    stream.once("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+    stream.once("wantTrailers", () => { stream.sendTrailers({ "grpc-status": "0" }); });
     stream.end();
   });
-  await new Promise((r) => target.listen(0, "127.0.0.1", () => r(undefined)));
+  await new Promise((r) => target.listen(0, "127.0.0.1", () => { r(undefined); }));
   t.after(() => new Promise((r) => target.close(r)));
 
   // Local HTTP CONNECT proxy
@@ -642,28 +642,28 @@ test("HTTP CONNECT tunnel forwards HTTP/2 traffic with Proxy-Authorization and f
       clientSocket.destroy();
       return;
     }
-    const [host, port] = req.url!.split(":");
+    const [host, port] = must(req.url).split(":");
     const upstream = net.connect(Number(port), host, () => {
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head?.length) upstream.write(head);
+      if (head.length) upstream.write(head);
       upstream.pipe(clientSocket);
       clientSocket.pipe(upstream);
     });
     upstream.on("error", () => clientSocket.destroy());
     clientSocket.on("error", () => upstream.destroy());
   });
-  await new Promise((r) => proxy.listen(0, "127.0.0.1", () => r(undefined)));
+  await new Promise((r) => proxy.listen(0, "127.0.0.1", () => { r(undefined); }));
   t.after(() => new Promise((r) => proxy.close(r)));
 
-  const proxyUrl = new URL(`http://alice:secret@127.0.0.1:${(proxy.address() as AddressInfo).port}`);
+  const proxyUrl = new URL(`http://alice:secret@127.0.0.1:${textValue((proxy.address() as AddressInfo).port)}`);
   const targetPort = (target.address() as AddressInfo).port;
   const connectViaProxy = () =>
-    http2.connect(`http://127.0.0.1:${targetPort}`, {
+    http2.connect(`http://127.0.0.1:${textValue(targetPort)}`, {
       createConnection: () => createConnectTunnel(proxyUrl, "127.0.0.1", targetPort),
     });
 
   const provider = new NativeDirectProvider(
-    { getValidAccessToken: async () => "synthetic-token" },
+    { getValidAccessToken: () => runAsync(() => "synthetic-token") },
     { openTurn: asOpenTurn((token, options) => openDirectTurn(token, options, { connect: connectViaProxy })), timeoutMs: 2000 },
   );
   const res = await provider.runTurn("synthetic", {
@@ -684,14 +684,14 @@ test("HTTP CONNECT tunnel forwards HTTP/2 traffic with Proxy-Authorization and f
       assert.equal((err as UntypedRecord).status, 502);
       assert.ok(
         ["NATIVE_CONNECTION_FAILED", "NATIVE_STREAM_CLOSED_EARLY", "NATIVE_STREAM_FAILED", "NATIVE_STREAM_RESET"].includes((err as { code: string }).code),
-        `Unexpected proxy error code: ${(err as UntypedRecord).code}`,
+        `Unexpected proxy error code: ${textValue((err as UntypedRecord).code)}`,
       );
       return true;
     },
   );
 });
 
-test("openDirectTurn flat wire framing matches reference 3-frame gRPC layout, tracks requestBytes, and preserves FIFO queue order across compaction", async () => {
+void test("openDirectTurn flat wire framing matches reference 3-frame gRPC layout, tracks requestBytes, and preserves FIFO queue order across compaction", async () => {
   const promptText = "Hello native wire 🚀 你好世界 " + "x".repeat(4096);
   let capturedWire: Buffer = Buffer.alloc(0);
   let capturedReq: MockRequestStream | null = null;
@@ -725,37 +725,37 @@ test("openDirectTurn flat wire framing matches reference 3-frame gRPC layout, tr
     { connect: fakeConnect },
   );
   assert.ok(Buffer.isBuffer(capturedWire));
-  assert.equal(turn.getSafeStatus().requestBytes, capturedWire!.length);
+  assert.equal(turn.getSafeStatus().requestBytes, must(capturedWire).length);
 
   // Decode the 3 gRPC frames and verify exact byte-for-byte match against reference encoding
   const reader = new GrpcMessageReader();
-  const frames = reader.push(capturedWire!);
+  const frames = reader.push(must(capturedWire));
   reader.finish();
   assert.equal(frames.length, 3);
   const expectedWire = Buffer.concat(
     [
-      frames[0]!,
+      must(frames[0]),
       Buffer.concat([v(1, 1), m(1007, m(1, Buffer.from(promptText, "utf8")))]),
       Buffer.concat([v(1, 1), m(1007, m(2, Buffer.alloc(0)))]),
     ].map((frame: Buffer) => frameGrpcMessage(frame)),
   );
-  assert.equal(Buffer.compare(capturedWire!, expectedWire), 0);
+  assert.equal(Buffer.compare(must(capturedWire), expectedWire), 0);
 
   // Enqueue 80 frames before consuming to exercise O(1) cursor compaction (threshold >= 64)
-  capturedReq!.emit("response", { ":status": 200 });
+  must<MockRequestStream>(capturedReq).emit("response", { ":status": 200 });
   for (let i = 0; i < 80; i++) {
-    const payload = Buffer.from(`frame-${i}`);
-    capturedReq!.emit("data", frameGrpcMessage(payload));
+    const payload = Buffer.from(`frame-${textValue(i)}`);
+    must<MockRequestStream>(capturedReq).emit("data", frameGrpcMessage(payload));
   }
-  capturedReq!.emit("trailers", { "grpc-status": "0" });
-  capturedReq!.emit("end");
+  must<MockRequestStream>(capturedReq).emit("trailers", { "grpc-status": "0" });
+  must<MockRequestStream>(capturedReq).emit("end");
 
   const receivedFrames = [];
   for await (const ev of turn.events) {
     if (ev.type === "frame") receivedFrames.push(ev.bytes.toString("utf8"));
   }
   assert.equal(receivedFrames.length, 80);
-  for (let i = 0; i < 80; i++) assert.equal(receivedFrames[i], `frame-${i}`);
+  for (let i = 0; i < 80; i++) assert.equal(receivedFrames[i], `frame-${textValue(i)}`);
   assert.ok(capturedSession);
   turn.cancel();
 
@@ -765,20 +765,20 @@ test("openDirectTurn flat wire framing matches reference 3-frame gRPC layout, tr
     { messages: [{ role: "user", content: "cancel-queued" }], modeCategory: 3, thinkingLevel: 2, timeoutMs: 5000 },
     { connect: fakeConnect },
   );
-  capturedReq!.emit("response", { ":status": 200 });
+  must<MockRequestStream>(capturedReq).emit("response", { ":status": 200 });
   for (let i = 0; i < 10; i++) {
-    capturedReq!.emit("data", frameGrpcMessage(Buffer.from(`queued-${i}`)));
+    must<MockRequestStream>(capturedReq).emit("data", frameGrpcMessage(Buffer.from(`queued-${textValue(i)}`)));
   }
   const iter2 = turn2.events[Symbol.asyncIterator]();
   const first = await iter2.next();
   assert.equal((first as IterResultView).done, false);
-  assert.equal((first as IterResultView).value!.bytes.toString("utf8"), "queued-0");
+  assert.equal(must((first as IterResultView).value).bytes.toString("utf8"), "queued-0");
   turn2.cancel();
   const afterCancel = await iter2.next();
   assert.equal((afterCancel as IterResultView).done, true);
 });
 
-test("buildConsumerToolInitial rejects leading UTF-8 BOM and lone surrogates identically to TextDecoder while accepting interior U+FEFF", () => {
+void test("buildConsumerToolInitial rejects leading UTF-8 BOM and lone surrogates identically to TextDecoder while accepting interior U+FEFF", () => {
   assert.throws(
     () => buildConsumerToolInitial({ userText: "\uFEFFleading-bom" }),
     (err: unknown) => (err as { code?: unknown } | null)?.code === "INVALID_TOOL_STRING",
@@ -791,9 +791,9 @@ test("buildConsumerToolInitial rejects leading UTF-8 BOM and lone surrogates ide
   assert.ok(Buffer.isBuffer(interior) && interior.length > 0);
 });
 
-test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handles 205 safely, and destroys tunnel on end/abort (#21)", async (t) => {
+void test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handles 205 safely, and destroys tunnel on end/abort (#21)", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proxy-h1-test-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
   const keyPath = path.join(dir, "key.pem");
   const certPath = path.join(dir, "cert.pem");
   const gen = spawnSync("openssl", [
@@ -825,43 +825,43 @@ test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handle
     res.writeHead(200, { "content-type": "text/plain", connection: "keep-alive" });
     res.end("via-connect-only");
   });
-  await new Promise((r) => target.listen(0, "127.0.0.1", () => r(undefined)));
+  await new Promise((r) => target.listen(0, "127.0.0.1", () => { r(undefined); }));
   t.after(() => new Promise((r) => {
-    try { slowRes?.destroy(); } catch {}
-    target.closeAllConnections?.();
+    bestEffort(() => { slowRes?.destroy(); });
+    target.closeAllConnections();
     target.close(r);
   }));
 
   const targetPort = (target.address() as AddressInfo).port;
   const tunnelClosedEvents: Array<Promise<unknown>> = [];
-  let connectTargets: string[] = [];
+  const connectTargets: string[] = [];
   const proxy = http.createServer();
   proxy.on("connect", (req, clientSocket, head) => {
-    connectTargets.push(req.url!);
+    connectTargets.push(must(req.url));
     // Only route the unroutable hostname proxy-only.invalid to our local HTTPS server.
     if (req.url !== "proxy-only.invalid:443") {
       clientSocket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
       clientSocket.destroy();
       return;
     }
-    const closed = new Promise<unknown>((resolve) => clientSocket.once("close", () => resolve(undefined)));
+    const closed = new Promise<unknown>((resolve) => clientSocket.once("close", () => { resolve(undefined); }));
     tunnelClosedEvents.push(closed);
     const upstream = net.connect(targetPort, "127.0.0.1", () => {
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head?.length) upstream.write(head);
+      if (head.length) upstream.write(head);
       upstream.pipe(clientSocket);
       clientSocket.pipe(upstream);
     });
     upstream.on("error", () => clientSocket.destroy());
     clientSocket.on("error", () => upstream.destroy());
   });
-  await new Promise((r) => proxy.listen(0, "127.0.0.1", () => r(undefined)));
+  await new Promise((r) => proxy.listen(0, "127.0.0.1", () => { r(undefined); }));
   t.after(() => new Promise((r) => {
-    proxy.closeAllConnections?.();
+    proxy.closeAllConnections();
     proxy.close(r);
   }));
 
-  const env = { HTTPS_PROXY: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}` };
+  const env = { HTTPS_PROXY: `http://127.0.0.1:${textValue((proxy.address() as AddressInfo).port)}` };
   const tlsOptions = { rejectUnauthorized: false };
 
   // 1. Unroutable host succeeds ONLY because https.request traverses our CONNECT tunnel, and socket closes on body end.
@@ -871,7 +871,7 @@ test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handle
   assert.deepEqual(connectTargets, ["proxy-only.invalid:443"]);
   await Promise.race([
     tunnelClosedEvents[0],
-    new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel socket stayed open after 200 end")), 2000)),
+    new Promise((_, rej) => setTimeout(() => { rej(new Error("tunnel socket stayed open after 200 end")); }, 2000)),
   ]);
 
   // 2. 205 Reset Content returns cleanly with null body (never throws TypeError inside response callback) and closes tunnel.
@@ -880,28 +880,28 @@ test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handle
   assert.equal(resetRes.body, null);
   await Promise.race([
     tunnelClosedEvents[1],
-    new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel socket stayed open after 205")), 2000)),
+    new Promise((_, rej) => setTimeout(() => { rej(new Error("tunnel socket stayed open after 205")); }, 2000)),
   ]);
 
   // 3. Mid-body abort rejects body read and destroys tunnel socket promptly.
   const ac = new AbortController();
   const slowResp = await fetchWithProxy("https://proxy-only.invalid/slow", { signal: ac.signal }, { env, tlsOptions });
   assert.equal(slowResp.status, 200);
-  const reader = slowResp.body!.getReader();
+  const reader = must(slowResp.body).getReader();
   const first = await reader.read();
-  assert.equal(Buffer.from(first.value!).toString("utf8"), "chunk1-");
+  assert.equal(Buffer.from(must(first.value)).toString("utf8"), "chunk1-");
   ac.abort(new DOMException("aborted-mid-body", "AbortError"));
   await assert.rejects(() => reader.read());
   await Promise.race([
     tunnelClosedEvents[2],
-    new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel socket stayed open after mid-body abort")), 2000)),
+    new Promise((_, rej) => setTimeout(() => { rej(new Error("tunnel socket stayed open after mid-body abort")); }, 2000)),
   ]);
 });
 
 
-test("createConnectTunnel validates https:// proxy TLS against proxy host (DNS + IP literal) instead of CONNECT target (#36)", async (t) => {
+void test("createConnectTunnel validates https:// proxy TLS against proxy host (DNS + IP literal) instead of CONNECT target (#36)", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "https-proxy-test-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
   const makeCert = (prefix: string, cn: string, san: string) => {
     const keyPath = path.join(dir, `${prefix}-key.pem`);
@@ -927,8 +927,8 @@ test("createConnectTunnel validates https:// proxy TLS against proxy host (DNS +
     res.writeHead(200, { "content-type": "text/plain" });
     res.end("via-https-proxy");
   });
-  await new Promise((r) => target.listen(0, "127.0.0.1", () => r(undefined)));
-  t.after(() => new Promise((r) => { target.close(r); target.closeAllConnections?.(); }));
+  await new Promise((r) => target.listen(0, "127.0.0.1", () => { r(undefined); }));
+  t.after(() => new Promise((r) => { target.close(r); target.closeAllConnections(); }));
   const targetPort = (target.address() as AddressInfo).port;
 
   const seenSnis: Array<string | false | null> = [];
@@ -948,7 +948,7 @@ test("createConnectTunnel validates https:// proxy TLS against proxy host (DNS +
     }
     const upstream = net.connect(targetPort, "127.0.0.1", () => {
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head?.length) upstream.write(head);
+      if (head.length) upstream.write(head);
       upstream.pipe(clientSocket);
       clientSocket.pipe(upstream);
     });
@@ -957,15 +957,15 @@ test("createConnectTunnel validates https:// proxy TLS against proxy host (DNS +
     clientSocket.on("error", () => upstream.destroy());
     clientSocket.on("close", () => upstream.destroy());
   });
-  await new Promise((r) => proxy.listen(0, "127.0.0.1", () => r(undefined)));
-  t.after(() => { proxy.closeAllConnections?.(); proxy.close(); });
+  await new Promise((r) => proxy.listen(0, "127.0.0.1", () => { r(undefined); }));
+  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
   const proxyPort = (proxy.address() as AddressInfo).port;
 
   const tlsOptions = { proxyCa: proxyCert.cert, ca: targetCert.cert, rejectUnauthorized: true };
 
   // 1. DNS hostname https:// proxy validates proxy cert against `localhost` (not `proxy-only.invalid`)
   const resDns = await fetchWithProxy("https://proxy-only.invalid/ok", {}, {
-    env: { HTTPS_PROXY: `https://alice:secret@localhost:${proxyPort}` },
+    env: { HTTPS_PROXY: `https://alice:secret@localhost:${textValue(proxyPort)}` },
     tlsOptions,
   });
   assert.equal(resDns.status, 200);
@@ -975,7 +975,7 @@ test("createConnectTunnel validates https:// proxy TLS against proxy host (DNS +
 
   // 2. IPv4 literal https:// proxy disables SNI (RFC 6066) while still verifying IP SAN against 127.0.0.1
   const resIp = await fetchWithProxy("https://proxy-only.invalid/ok", {}, {
-    env: { HTTPS_PROXY: `https://alice:secret@127.0.0.1:${proxyPort}` },
+    env: { HTTPS_PROXY: `https://alice:secret@127.0.0.1:${textValue(proxyPort)}` },
     tlsOptions,
   });
   assert.equal(resIp.status, 200);
@@ -985,13 +985,13 @@ test("createConnectTunnel validates https:// proxy TLS against proxy host (DNS +
   // 3. Proxy cert mismatch still fails closed (targetCert is NOT valid for localhost)
   await assert.rejects(
     () => fetchWithProxy("https://proxy-only.invalid/ok", {}, {
-      env: { HTTPS_PROXY: `https://localhost:${proxyPort}` },
+      env: { HTTPS_PROXY: `https://localhost:${textValue(proxyPort)}` },
       tlsOptions: { proxyCa: targetCert.cert, ca: targetCert.cert, rejectUnauthorized: true },
     }),
   );
 });
 
-test("resolveOutboundUserAgent defaults to 'node', validates GEMINI_USER_AGENT, and propagates through openDirectTurn + fetchWithProxy (#37)", async (t) => {
+void test("resolveOutboundUserAgent defaults to 'node', validates GEMINI_USER_AGENT, and propagates through openDirectTurn + fetchWithProxy (#37)", async (t) => {
   assert.equal(resolveOutboundUserAgent({}), "node");
   assert.equal(resolveOutboundUserAgent({ GEMINI_USER_AGENT: "" }), "node");
   assert.equal(resolveOutboundUserAgent({ GEMINI_USER_AGENT: "   " }), "node");
@@ -1006,17 +1006,17 @@ test("resolveOutboundUserAgent defaults to 'node', validates GEMINI_USER_AGENT, 
 
   // Direct fetchWithProxy injects default 'node' or GEMINI_USER_AGENT when caller omits user-agent
   const seenFetchHeaders: UntypedRecord[] = [];
-  const mockFetch = async (_url: string | URL | Request, init?: RequestInit) => {
+  const mockFetch = (_url: string | URL | Request, init?: RequestInit) => runAsync(() => {
     seenFetchHeaders.push(init?.headers as UntypedRecord);
     return new Response("ok", { status: 200 });
-  };
+  });
   await fetchWithProxy("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" } }, { env: {}, fetchImpl: mockFetch });
   await fetchWithProxy("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" } }, { env: { GEMINI_USER_AGENT: "ops-agent/3.0" }, fetchImpl: mockFetch });
   await fetchWithProxy("https://oauth2.googleapis.com/token", { method: "GET", headers: { "User-Agent": "explicit/9.9" } }, { env: { GEMINI_USER_AGENT: "ops-agent/3.0" }, fetchImpl: mockFetch });
-  assert.equal(seenFetchHeaders[0]!["user-agent"], "node");
-  assert.equal(seenFetchHeaders[1]!["user-agent"], "ops-agent/3.0");
-  assert.equal(seenFetchHeaders[2]!["User-Agent"], "explicit/9.9");
-  assert.equal(seenFetchHeaders[2]!["user-agent"], undefined);
+  assert.equal(must(seenFetchHeaders[0])["user-agent"], "node");
+  assert.equal(must(seenFetchHeaders[1])["user-agent"], "ops-agent/3.0");
+  assert.equal(must(seenFetchHeaders[2])["User-Agent"], "explicit/9.9");
+  assert.equal(must(seenFetchHeaders[2])["user-agent"], undefined);
 
   // End-to-end openDirectTurn propagates GEMINI_USER_AGENT override to HTTP/2 headers
   const prevUa = process.env.GEMINI_USER_AGENT;
@@ -1027,8 +1027,8 @@ test("resolveOutboundUserAgent defaults to 'node', validates GEMINI_USER_AGENT, 
     seenH2Ua = headers["user-agent"];
     stream.on("data", () => {});
     stream.on("end", () => {
-      (stream as http2.ServerHttp2Stream).respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
-      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+      (stream).respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+      stream.on("wantTrailers", () => { stream.sendTrailers({ "grpc-status": "0" }); });
       stream.end(frameGrpcMessage(m(1003, m(1, Buffer.concat([v(9, 1), v(41, 1)])))));
     });
   });

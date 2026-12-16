@@ -218,8 +218,15 @@ export async function uploadNativeImages(
     const onResponse = (h: http2.IncomingHttpHeaders): void => {
       responseHeaders = h;
       let headerBytes = 0;
-      for (const [key, value] of Object.entries(h)) {
-        headerBytes += Buffer.byteLength(key) + Buffer.byteLength(Array.isArray(value) ? value.join('') : value ?? '');
+      for (const [key, value] of Object.entries(h as Record<string, unknown>)) {
+        const text = typeof value === 'string'
+          ? value
+          : typeof value === 'number'
+            ? String(value)
+            : Array.isArray(value)
+              ? (value as string[]).join('')
+              : '';
+        headerBytes += Buffer.byteLength(key) + Buffer.byteLength(text);
         if (headerBytes > 8192) { finish(protocolError('NATIVE_IMAGE_UPLOAD_INVALID_RESPONSE', 502)); return; }
       }
     };

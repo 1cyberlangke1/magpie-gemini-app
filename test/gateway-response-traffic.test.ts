@@ -12,7 +12,8 @@ import { errorPayload } from '../src/gateway/app.ts';
 import { fixture, tools, responseTools } from './gateway-fixture.ts';
 import { frameGrpcMessage } from '../native-wire/robin-current.ts';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
-import type { FixtureTurnEvent, SeenTurnOptions, UntypedRecord } from "./gateway-fixture-types.ts";
+import type { FixtureTurnEvent, SeenTurnOptions, UntypedRecord, ChatCompletionBody, ChatStreamEventBody, ResponsesBody, ResponsesStreamEventBody } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseJson, parseSseJson, runAsync, textValue } from './strict-helpers.ts';
 const snapshot = (text: string, complete = false) => m(1003, m(1, Buffer.concat([
   m(1, Buffer.concat([m(1, Buffer.from('synthetic-snapshot-id')), m(2, m(1, Buffer.from(text)))])),
   m(30, Buffer.from('Used 4 Neon High model')),
@@ -24,17 +25,17 @@ const repeats = 640;
 assert.ok(draft.length * repeats > 16 * 1024 * 1024);
 const end: FixtureTurnEvent = { type: 'end', httpStatus: 200, grpcStatus: 0 };
 const request = { model: 'gemini-argon', messages: [{ role: 'user', content: 'Synthetic traffic test.' }], tools };
-const auth = { getValidAccessToken: async () => 'synthetic-token' };
+const auth = { getValidAccessToken: () => runAsync(() => 'synthetic-token') };
 function source(frames: Iterable<FixtureTurnEvent>, finish = true, onCancel: () => void = () => {}): { events: AsyncIterable<FixtureTurnEvent>; cancel: () => void } {
-  return { events: (async function* () { yield* frames; if (finish) yield end; })(), cancel: onCancel };
+  return { events: (function() { return asyncFromSync((function* () { yield* frames; if (finish) yield end; })()); })(), cancel: onCancel };
 }
 function* repeated(final = finalCall): Generator<FixtureTurnEvent> {
   for (let i = 0; i < repeats; i++) yield { type: 'frame', bytes: draft };
   yield { type: 'frame', bytes: snapshot(final, true) };
 }
 
-test('repeated snapshot traffic is counted once for output; JSON may revise but committed SSE text cannot become a different call', async t => {
-  const f = await fixture({ allowFailover: false, allowAutomaticRecovery: true }); t.after(f.close);
+void test('repeated snapshot traffic is counted once for output; JSON may revise but committed SSE text cannot become a different call', async t => {
+  const f = await fixture({ allowFailover: false, allowAutomaticRecovery: true }); t.after(() => f.close());
   let opened = 0;
   f.app.provider.openTurn = () => { opened++; return source(repeated()); };
   for (const route of ['chat/completions', 'responses']) for (const stream of [false, true]) {
@@ -45,33 +46,39 @@ test('repeated snapshot traffic is counted once for output; JSON may revise but 
     if (stream) {
       assert.match(text, /Synthetic repeated draft/); assert.doesNotMatch(text, /fixture_lookup/);
       assert.match(text, /NON_MONOTONIC_NATIVE_RESPONSE/);
-      const events = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
       if (route === 'responses') {
-        const terminal = events.find(e => e.type === 'response.completed');
+        const events = parseSseJson<ResponsesStreamEventBody>(text);
+        const terminal = must(events.find(e => e.type === 'response.completed'));
         assert.equal(terminal.incomplete, true); assert.equal(terminal.response.incomplete, true);
         assert.equal(terminal.response.status, 'completed'); assert.equal(terminal.response.error, null);
         assert.equal(terminal.response.incomplete_details.code, 'NON_MONOTONIC_NATIVE_RESPONSE');
       } else {
-        const terminal = events.find(e => e.incomplete);
-        assert.equal(terminal.choices[0].finish_reason, 'stop'); assert.match(text, /\[DONE\]/);
+        const events = parseSseJson<ChatStreamEventBody>(text);
+        const terminal = must(events.find(e => e.incomplete));
+        assert.equal(must(terminal.choices?.[0]).finish_reason, 'stop'); assert.match(text, /\[DONE\]/);
       }
-      const row = f.app.overview().requests[0]; assert.equal(row!.outputIncomplete, true); assert.equal(row!.providerAttempts, 1);
+      const row = f.app.overview().requests[0]; assert.equal(must(row).outputIncomplete, true); assert.equal(must(row).providerAttempts, 1);
     } else { assert.match(text, /final/); assert.doesNotMatch(text, /repeated draft/); }
     if (!stream) {
-      const value = JSON.parse(text);
-      assert.equal(route === 'responses' ? value.output.filter((x: UntypedRecord) => x.type === 'function_call').length : value.choices[0].message.tool_calls.length, 1);
+      if (route === 'responses') {
+        const value = parseJson<ResponsesBody>(text);
+        assert.equal(value.output.filter(x => x.type === 'function_call').length, 1);
+      } else {
+        const value = parseJson<ChatCompletionBody>(text);
+        assert.equal(must(must(value.choices[0]).message.tool_calls).length, 1);
+      }
     }
   }
   assert.equal(opened, 4);
 });
 
-test('real local HTTP2 transport and provider finish after both historical cumulative limits', async t => {
+void test('real local HTTP2 transport and provider finish after both historical cumulative limits', async t => {
   const server = http2.createServer();
   server.on('stream', stream => {
     stream.on('error', () => {}); stream.resume();
     stream.on('end', () => {
       (stream as http2.ServerHttp2Stream).respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
-      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.on('wantTrailers', () => { stream.sendTrailers({ 'grpc-status': '0' }); });
       void (async () => {
         const wire = frameGrpcMessage(draft);
         for (let i = 0; i < repeats; i++) if (!stream.write(wire)) await once(stream, 'drain');
@@ -80,19 +87,19 @@ test('real local HTTP2 transport and provider finish after both historical cumul
     });
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  t.after(() => new Promise<void>(resolve => server.close(() => { resolve(); })));
   let opened = 0, raw: ReturnType<typeof openDirectTurn> | undefined;
   const provider = new NativeDirectProvider(auth, asParam<ConstructorParameters<typeof NativeDirectProvider>[1]>({ openTurn: (token: string, options: SeenTurnOptions) => {
-    opened++; raw = openDirectTurn(token, options as Parameters<typeof openDirectTurn>[1], { connect: () => http2.connect(`http://127.0.0.1:${(server.address() as { port: number }).port}`) }); return raw;
+    opened++; raw = openDirectTurn(token, options as Parameters<typeof openDirectTurn>[1], { connect: () => http2.connect(`http://127.0.0.1:${textValue((server.address() as { port: number }).port)}`) }); return raw;
   } }));
   const output: UntypedRecord[] = [];
   const result = await provider.runTurn('synthetic', request, (x: UntypedRecord) => output.push(x));
   assert.equal(opened, 1); assert.equal(result.calls.length, 1); assert.equal(output.filter(x => x.call).length, 1);
-  assert.equal(result.calls[0]!.function.arguments, '{"key":"final"}');
-  assert.ok(raw!.getSafeStatus().receivedBytes > 16 * 1024 * 1024);
+  assert.equal(must(result.calls[0]).function.arguments, '{"key":"final"}');
+  assert.ok(must(raw).getSafeStatus().receivedBytes > 16 * 1024 * 1024);
 });
 
-test('provider still rejects actual cumulative traffic, excessive frame counts and oversize frames without output or retries', async () => {
+void test('provider still rejects actual cumulative traffic, excessive frame counts and oversize frames without output or retries', async () => {
   const opaque = m(1006, Buffer.alloc(limits.frameBytes - 6));
   const frame = (bytes: Buffer): FixtureTurnEvent => ({ type: 'frame', bytes });
   const cases = [
@@ -122,7 +129,7 @@ function mockTransport() {
   return { raw, request };
 }
 
-test('transport retains bounded cumulative bytes, unread queue and per-frame protections', async () => {
+void test('transport retains bounded cumulative bytes, unread queue and per-frame protections', async () => {
   const opaque = frameGrpcMessage(m(1006, Buffer.alloc(limits.frameBytes - 6)));
   {
     const { raw, request } = mockTransport();
@@ -155,27 +162,27 @@ test('transport retains bounded cumulative bytes, unread queue and per-frame pro
   }
 });
 
-test('large snapshot traffic cannot override cancellation or release incomplete drafts', async () => {
+void test('large snapshot traffic cannot override cancellation or release incomplete drafts', async () => {
   let cancelled = 0; const output: UntypedRecord[] = []; const controller = new AbortController();
   const p = new NativeDirectProvider(auth, { openTurn: () => source((function* (): Generator<FixtureTurnEvent> {
     for (let i = 0; i < repeats; i++) yield { type: 'frame', bytes: draft };
     controller.abort(); yield { type: 'frame', bytes: snapshot(finalCall, true) };
-  })(), true, () => cancelled++) } as ConstructorParameters<typeof NativeDirectProvider>[1]);
+  })(), true, () => cancelled++) });
   await assert.rejects(p.runTurn('synthetic', request, (x: UntypedRecord) => output.push(x), { signal: controller.signal }), { code: 'NATIVE_TURN_ABORTED' });
-  assert.ok(cancelled >= 1); assert.deepEqual(output as UntypedRecord[], []);
+  assert.ok(cancelled >= 1); assert.equal(output.length, 0);
   const incomplete = new NativeDirectProvider(auth, { openTurn: () => source((function* (): Generator<FixtureTurnEvent> {
     for (let i = 0; i < repeats; i++) yield { type: 'frame', bytes: draft };
-  })()) } as ConstructorParameters<typeof NativeDirectProvider>[1]);
+  })()) });
   await assert.rejects((incomplete.runTurn as (...args: unknown[]) => Promise<unknown>)('synthetic', request, (x: unknown) => output.push(x as UntypedRecord)), { code: 'INCOMPLETE_NATIVE_RESPONSE' });
   assert.deepEqual(output, []);
 });
 
-test('safe diagnostics preserve bounded totals; traffic-limit errors report the actual failure without a replay prohibition', () => {
+void test('safe diagnostics preserve bounded totals; traffic-limit errors report the actual failure without a replay prohibition', () => {
   const safe = safeNativeEvidence({ receivedBytes: limits.wireBytes + 1, nativeResponseLimitReason: 'wire_bytes' });
-  assert.equal(safe!.receivedBytes, limits.wireBytes + 1); assert.equal(safe!.nativeResponseLimitReason, 'wire_bytes');
-  assert.deepEqual(safeNativeEvidence(safe!), safe);
-  assert.equal(safeNativeEvidence({ receivedBytes: Number.MAX_SAFE_INTEGER, nativeResponseLimitReason: 'private' })!.receivedBytes, null);
-  assert.equal(safeNativeEvidence({ nativeResponseLimitReason: 'private' })!.nativeResponseLimitReason, undefined);
+  assert.equal(must(safe).receivedBytes, limits.wireBytes + 1); assert.equal(must(safe).nativeResponseLimitReason, 'wire_bytes');
+  assert.deepEqual(safeNativeEvidence(must(safe)), safe);
+  assert.equal(must(safeNativeEvidence({ receivedBytes: Number.MAX_SAFE_INTEGER, nativeResponseLimitReason: 'private' })).receivedBytes, null);
+  assert.equal(must(safeNativeEvidence({ nativeResponseLimitReason: 'private' })).nativeResponseLimitReason, undefined);
   const payload = errorPayload({ code: 'NATIVE_RESPONSE_LIMIT', status: 502 });
   assert.equal(payload.error.code, 'NATIVE_RESPONSE_LIMIT'); assert.equal(payload.error.type, 'server_error');
   assert.doesNotMatch(payload.error.message, /send a new instruction|duplicate generation suppressed|open a new session/i);

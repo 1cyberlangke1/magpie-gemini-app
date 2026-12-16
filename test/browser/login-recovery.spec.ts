@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { PASSWORD } from '../gateway-fixture.ts';
 import { typedFixture, type GatewayFixture } from './fixture-types.ts';
+import { must, runAsync } from '../strict-helpers.ts';
 async function signIn(page: Page, f: GatewayFixture) {
   await page.goto(f.base + '/admin/');
   await page.locator('#admin-password').fill(PASSWORD); await page.locator('#login-submit').click();
@@ -8,11 +9,11 @@ async function signIn(page: Page, f: GatewayFixture) {
 }
 test('terms failure keeps the login tab and shows stage, Google status and inert original text', async ({ page, context }) => {
   const original = '<img src=x onerror=alert(1)> Tos version is not available for source: SOURCE_UNSPECIFIED';
-  const f = await typedFixture({ termsAccept: async () => { throw Object.assign(new Error('Synthetic upstream rejection'), { code: 'TOS_UPSTREAM_REJECTED', status: 502, termsEvidence: { operation: 'version', upstreamHttpStatus: 200, grpcStatus: 13, upstreamMessage: original } }); } });
+  const f = await typedFixture({ termsAccept: () => runAsync(() => { throw Object.assign(new Error('Synthetic upstream rejection'), { code: 'TOS_UPSTREAM_REJECTED', status: 502, termsEvidence: { operation: 'version', upstreamHttpStatus: 200, grpcStatus: 13, upstreamMessage: original } }); }) });
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
   let complete!: (value: { accessToken: string; refreshToken: string; expiresInSeconds: number }) => void;
   let tab: Page | undefined;
-  f.app.accounts.login = async () => ({ authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?synthetic', done: new Promise<{ accessToken: string; refreshToken: string; expiresInSeconds: number }>(resolve => { complete = resolve; }), close() {} });
+  f.app.accounts.login = () => runAsync(() => ({ authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?synthetic', done: new Promise<{ accessToken: string; refreshToken: string; expiresInSeconds: number }>(resolve => { complete = resolve; }), close() {} }));
   await context.route('https://accounts.google.com/**', r => r.fulfill({ contentType: 'text/html', body: '<title>Synthetic Google login</title>' }));
   try {
     await signIn(page, f);
@@ -50,11 +51,11 @@ test('remove and revoke need confirmation; cancel is inert and toggling remains 
     await revoke().click(); await expect(page.locator('#dialog-title')).toHaveText('Revoke this API key?'); expect(deletes).toHaveLength(1);
     await page.locator('#dialog-cancel').click(); expect(deletes).toHaveLength(1);
     await revoke().click(); await page.locator('#dialog-confirm').click();
-    await expect.poll(() => !!f.store.data.keys.find(k => k.id === f.key.id)!.revokedAt).toBe(true); expect(deletes).toHaveLength(2);
+    await expect.poll(() => !!must(f.store.data.keys.find(k => k.id === f.key.id)).revokedAt).toBe(true); expect(deletes).toHaveLength(2);
     await expect(page.locator('#action-dialog')).not.toBeVisible();
     await page.locator('[data-route="accounts"]:visible').first().click();
     await page.locator('[data-action="toggle-account"][data-id="acc-1"]').click();
-    await expect.poll(() => f.store.data.accounts[0]!.enabled).toBe(false); await expect(page.locator('#action-dialog')).not.toBeVisible();
+    await expect.poll(() => must(f.store.data.accounts[0]).enabled).toBe(false); await expect(page.locator('#action-dialog')).not.toBeVisible();
     expect(f.seen).toHaveLength(0);
   } finally { await f.close(); }
 });

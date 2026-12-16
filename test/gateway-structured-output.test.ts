@@ -22,7 +22,18 @@ import {
   buildCanonicalPrompt,
 } from '../src/openai-contract.ts';
 import { automaticRecoveryKind, toolRecoveryInstruction } from '../src/gateway/automatic-recovery.ts';
-import type { SeenTurnOptions, UntypedRecord, ApiErrorBody, ChatCompletionBody, ResponsesBody, OverviewBody } from "./gateway-fixture-types.ts";
+import type { SeenTurnOptions, UntypedRecord, ApiErrorBody, ChatCompletionBody, ResponsesBody, ResponsesStreamEventBody, OverviewBody } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseJson, parseSseJson, responseJson, runAsync, textValue } from './strict-helpers.ts';
+
+// 输入：结构化输出测试的 Responses JSON；输出：在标准响应体上允许 SDK 风格 output_text；预期：仅描述已断言字段。
+interface StructuredResponsesBody extends ResponsesBody {
+  output_text?: string;
+}
+// 输入：Chat 流式 SSE 块；输出：choices 增量文本；预期：仅读取测试关注的 delta.content 字段。
+interface ChatStreamChunkBody {
+  choices?: Array<{ delta?: { content?: string | null } }>;
+  [key: string]: unknown;
+}
 
 const user = { role: 'user', content: 'Return structured data.' };
 const end = { type: 'end', httpStatus: 200, grpcStatus: 0 };
@@ -39,7 +50,7 @@ const itemSchema = {
   additionalProperties: false,
 };
 
-test('compileOutputSchema and validateOutputValue enforce bounds/errors while keeping tool error codes unchanged', () => {
+void test('compileOutputSchema and validateOutputValue enforce bounds/errors while keeping tool error codes unchanged', () => {
   const compiled = compileOutputSchema(stripSchemaAnnotations(itemSchema));
   assert.deepEqual(compiled, {
     type: 'object',
@@ -109,7 +120,7 @@ test('compileOutputSchema and validateOutputValue enforce bounds/errors while ke
   const nestedAnyOf = {
     type: 'array',
     items: {
-      allOf: Array.from({ length: 30 }, () => ({ type: 'string', enum: Array.from({ length: 20 }, (_, i) => `k${i}`) })),
+      allOf: Array.from({ length: 30 }, () => ({ type: 'string', enum: Array.from({ length: 20 }, (_, i) => `k${textValue(i)}`) })),
     },
   };
   const workExhaustInput = Array.from({ length: 500 }, () => 'k19');
@@ -124,7 +135,7 @@ test('compileOutputSchema and validateOutputValue enforce bounds/errors while ke
   assert.throws(() => validatePromptToolArguments({ id: 'wrong' }, compiled), { code: 'TOOL_ARGUMENT_SCHEMA_MISMATCH', status: 502 });
 });
 
-test('normalizeChatResponseFormat and normalizeResponsesText normalize valid formats and reject invalid shapes', () => {
+void test('normalizeChatResponseFormat and normalizeResponsesText normalize valid formats and reject invalid shapes', () => {
   assert.equal(normalizeChatResponseFormat(undefined), undefined);
   assert.equal(normalizeChatResponseFormat({ type: 'text' }), undefined);
   assert.deepEqual(normalizeChatResponseFormat({ type: 'json_object' }), { type: 'json_object' });
@@ -133,12 +144,14 @@ test('normalizeChatResponseFormat and normalizeResponsesText normalize valid for
     type: 'json_schema',
     json_schema: { name: 'item_out', description: 'An item', strict: true, schema: itemSchema },
   });
-  assert.equal(chatSchemaFmt!.type, 'json_schema');
-  assert.equal(chatSchemaFmt!.json_schema.name, 'item_out');
-  assert.equal(chatSchemaFmt!.json_schema.description, 'An item');
-  assert.equal(chatSchemaFmt!.json_schema.strict, true);
-  assert.equal((chatSchemaFmt!.json_schema.schema as UntypedRecord).$schema, undefined);
-  assert.equal((chatSchemaFmt!.json_schema.schema as { properties: { status: { format?: unknown } } }).properties.status.format, undefined);
+  const chatFormat = must(chatSchemaFmt);
+  assert.ok(chatFormat.type === 'json_schema');
+  assert.equal(chatFormat.type, 'json_schema');
+  assert.equal(chatFormat.json_schema.name, 'item_out');
+  assert.equal(chatFormat.json_schema.description, 'An item');
+  assert.equal(chatFormat.json_schema.strict, true);
+  assert.equal((chatFormat.json_schema.schema as UntypedRecord).$schema, undefined);
+  assert.equal((chatFormat.json_schema.schema as { properties: { status: { format?: unknown } } }).properties.status.format, undefined);
 
   assert.equal(normalizeResponsesText(undefined), undefined);
   assert.equal(normalizeResponsesText({ format: { type: 'text' }, verbosity: 'medium' }), undefined);
@@ -198,10 +211,10 @@ test('normalizeChatResponseFormat and normalizeResponsesText normalize valid for
   );
 });
 
-test('buildStructuredOutputInstruction injects constraints and native_search conflicts before transport', () => {
+void test('buildStructuredOutputInstruction injects constraints and native_search conflicts before transport', () => {
   assert.equal(buildStructuredOutputInstruction(undefined), '');
   const chatObj = normalizeChatRequest({ messages: [user], response_format: { type: 'json_object' } });
-  const promptObj = buildCanonicalPrompt(chatObj).messages[0]!.content as string;
+  const promptObj = must(buildCanonicalPrompt(chatObj).messages[0]).content as string;
   assert.match(promptObj, /json_object/i);
   assert.match(promptObj, /valid UTF-8 JSON object/);
 
@@ -210,7 +223,7 @@ test('buildStructuredOutputInstruction injects constraints and native_search con
     text: { format: { type: 'json_schema', name: 'ItemOut', description: 'Return ID', schema: itemSchema }, verbosity: 'high' },
   }).body;
   assert.equal(Object.hasOwn(respSchema, 'text'), false);
-  const promptSchema = buildCanonicalPrompt(respSchema).messages[0]!.content as string;
+  const promptSchema = must(buildCanonicalPrompt(respSchema).messages[0]).content as string;
   assert.match(promptSchema, /ItemOut/);
   assert.match(promptSchema, /Return ID/);
   assert.match(promptSchema, /additionalProperties/);
@@ -236,7 +249,7 @@ test('buildStructuredOutputInstruction injects constraints and native_search con
   );
 });
 
-test('validateStructuredOutputText handles sole markdown fence stripping, rejects surrounding prose, duplicates and schema mismatches', () => {
+void test('validateStructuredOutputText handles sole markdown fence stripping, rejects surrounding prose, duplicates and schema mismatches', () => {
   const objFmt: { type: 'json_object' } = { type: 'json_object' };
   const schemaFmt = normalizeChatResponseFormat({ type: 'json_schema', json_schema: { name: 'item', schema: itemSchema } });
 
@@ -275,12 +288,12 @@ test('validateStructuredOutputText handles sole markdown fence stripping, reject
 
 for (const api of ['chat', 'responses']) {
   for (const stream of [false, true]) {
-    test(`HTTP ${api} ${stream ? 'SSE' : 'JSON'} validates json_object and json_schema responses cleanly`, async (t) => {
+    void test(`HTTP ${api} ${stream ? 'SSE' : 'JSON'} validates json_object and json_schema responses cleanly`, async (t) => {
       const f = await fixture({
         allowFailover: false,
         turns: ['```json\n{"id":7,"status":"ok"}\n```'],
       });
-      t.after(f.close);
+      t.after(() => f.close());
       const reqBody = api === 'chat'
         ? {
             model: 'gemini-argon',
@@ -296,37 +309,44 @@ for (const api of ['chat', 'responses']) {
           };
       const r = await f.api(api === 'chat' ? '/v1/chat/completions' : '/v1/responses', { method: 'POST', body: reqBody });
       assert.equal(r.status, 200);
-      assert.match(f.seen[0]!.messages![0]!.content as string, /Output Format Constraint/);
+      assert.match(must(must(must(f.seen[0]).messages)[0]).content as string, /Output Format Constraint/);
 
       const raw = await r.text();
       if (!stream) {
-        const json = JSON.parse(raw);
-        const outText = api === 'chat' ? json.choices[0].message.content : json.output_text ?? json.output[0].content[0].text;
-        assert.deepEqual(JSON.parse(outText), { id: 7, status: 'ok' });
+        let outText: string;
+        if (api === 'chat') {
+          const json = parseJson<ChatCompletionBody>(raw);
+          const content = must(must(must(json.choices[0]).message).content);
+          if (typeof content !== 'string') assert.fail('Expected chat text content');
+          outText = content;
+        } else {
+          const json = parseJson<StructuredResponsesBody>(raw);
+          outText = json.output_text ?? must(must(json.output[0]).content[0]).text;
+        }
+        assert.deepEqual(parseJson<{ id: number; status: string }>(outText), { id: 7, status: 'ok' });
         assert.equal(outText.includes('```'), false);
       } else if (api === 'chat') {
-        const chunks = raw.split('\n').filter(l => l.startsWith('data: ') && l !== 'data: [DONE]').map(l => JSON.parse(l.slice(6)));
-        const assembled = chunks.map(c => c.choices[0]?.delta?.content ?? '').join('');
-        assert.deepEqual(JSON.parse(assembled), { id: 7, status: 'ok' });
+        const chunks = parseSseJson<ChatStreamChunkBody>(raw);
+        const assembled = chunks.map(c => c.choices?.[0]?.delta?.content ?? '').join('');
+        assert.deepEqual(parseJson<{ id: number; status: string }>(assembled), { id: 7, status: 'ok' });
         assert.equal(assembled.includes('```'), false);
       } else {
-        const events = raw.split('\n').filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6)));
-        const completed = events.find(e => e.type === 'response.completed');
-        assert.ok(completed);
-        assert.deepEqual(JSON.parse(completed.response.output[0].content[0].text), { id: 7, status: 'ok' });
+        const events = parseSseJson<ResponsesStreamEventBody>(raw);
+        const completed = must(events.find(e => e.type === 'response.completed'));
+        assert.deepEqual(parseJson<{ id: number; status: string }>(must(must(completed.response.output[0]).content[0]).text), { id: 7, status: 'ok' });
       }
     });
   }
 }
 
-test('streaming output is withheld until terminal structured validation passes (even beyond 2048 bytes)', async (t) => {
+void test('streaming output is withheld until terminal structured validation passes (even beyond 2048 bytes)', async (t) => {
   // 1) Over HTTP fixture: >2500 byte invalid JSON payload on stream=true fails cleanly with JSON 502 instead of 200 SSE
   const hugeInvalid = '{"id":1,"status":"ok","pad":"' + 'a'.repeat(2500) + '"} trailing invalid prose';
   const f = await fixture({
     allowFailover: false,
     turns: [hugeInvalid],
   });
-  t.after(f.close);
+  t.after(() => f.close());
   const r = await f.api('/v1/chat/completions', {
     method: 'POST',
     body: {
@@ -337,9 +357,9 @@ test('streaming output is withheld until terminal structured validation passes (
     },
   });
   assert.equal(r.status, 502);
-  assert.match(r.headers.get('content-type')!, /application\/json/);
-  const err = await r.json();
-  assert.equal((err as ApiErrorBody).error.code, 'INVALID_STRUCTURED_OUTPUT_JSON');
+  assert.match(must(r.headers.get('content-type')), /application\/json/);
+  const err = await responseJson<ApiErrorBody>(r);
+  assert.equal(err.error.code, 'INVALID_STRUCTURED_OUTPUT_JSON');
 
   // 2) Provider incrementalOutput=true is suppressed while response_format is set (zero deltas emitted before terminal check)
   const chunk1 = '{"id":1,"pad":"' + 'a'.repeat(2500);
@@ -348,18 +368,18 @@ test('streaming output is withheld until terminal structured validation passes (
     let seenEmitHeaders = null;
     const deltas: UntypedRecord[] = [];
     const provider = new NativeDirectProvider(
-      { getValidAccessToken: async () => 'fixture' },
+      { getValidAccessToken: () => runAsync(() => 'fixture') },
       {
         openTurn: (_token, opts) => {
           seenEmitHeaders = opts.emitHeaders;
           return {
             cancel() {},
-            events: (async function* () {
+            events: (function() { return asyncFromSync((function* () {
               if (opts.emitHeaders) yield { type: 'headers', status: 200 };
               yield { type: 'frame', bytes: m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from(chunk1)))), m(30, Buffer.from('Used 4 Neon High model')), v(9, 0), v(41, 3), v(42, 2)]))) };
               yield { type: 'frame', bytes: textFrame(chunk2, 3, 2) };
               yield end;
-            })(),
+            })()); })(),
           };
         },
       },
@@ -391,12 +411,12 @@ test('streaming output is withheld until terminal structured validation passes (
   assert.ok(withoutFormat.deltas.some((d) => typeof d.content === 'string'));
 });
 
-test('tools and response_format coexist: tool_call turn bypasses JSON output check, final turn validates schema', async (t) => {
+void test('tools and response_format coexist: tool_call turn bypasses JSON output check, final turn validates schema', async (t) => {
   const f = await fixture({
     allowFailover: false,
     turns: [toolBlock, '{"id":42,"status":"pending"}'],
   });
-  t.after(f.close);
+  t.after(() => f.close());
   const first = await f.api('/v1/chat/completions', {
     method: 'POST',
     body: {
@@ -407,9 +427,9 @@ test('tools and response_format coexist: tool_call turn bypasses JSON output che
     },
   });
   assert.equal(first.status, 200);
-  const firstJson = await first.json();
-  assert.equal((firstJson as ChatCompletionBody).choices[0]!.finish_reason, 'tool_calls');
-  const call = (firstJson as ChatCompletionBody).choices[0]!.message.tool_calls![0];
+  const firstJson = await responseJson<ChatCompletionBody>(first);
+  assert.equal(must(firstJson.choices[0]).finish_reason, 'tool_calls');
+  const call = must(must(firstJson.choices[0]).message.tool_calls)[0];
 
   const second = await f.api('/v1/chat/completions', {
     method: 'POST',
@@ -417,20 +437,22 @@ test('tools and response_format coexist: tool_call turn bypasses JSON output che
       model: 'gemini-argon',
       messages: [
         user,
-        { role: 'assistant', ...(firstJson as ChatCompletionBody).choices[0]!.message },
-        { role: 'tool', tool_call_id: call!.id, content: 'lookup_ok' },
+        { role: 'assistant', ...must(firstJson.choices[0]).message },
+        { role: 'tool', tool_call_id: must(call).id, content: 'lookup_ok' },
       ],
       tools,
       response_format: { type: 'json_schema', json_schema: { name: 'item', schema: itemSchema } },
     },
   });
   assert.equal(second.status, 200);
-  const secondJson = await second.json();
-  assert.equal((secondJson as ChatCompletionBody).choices[0]!.finish_reason, 'stop');
-  assert.deepEqual(JSON.parse((secondJson as ChatCompletionBody).choices[0]!.message.content as string), { id: 42, status: 'pending' });
+  const secondJson = await responseJson<ChatCompletionBody>(second);
+  assert.equal(must(secondJson.choices[0]).finish_reason, 'stop');
+  const secondContent = must(must(secondJson.choices[0]).message.content);
+  if (typeof secondContent !== 'string') assert.fail('Expected JSON text content');
+  assert.deepEqual(parseJson<{ id: number; status: string }>(secondContent), { id: 42, status: 'pending' });
 });
 
-test('automaticRecoveryKind classifies structured_output 502s cleanly and provider injects format recovery instruction', async () => {
+void test('automaticRecoveryKind classifies structured_output 502s cleanly and provider injects format recovery instruction', async () => {
   const verifiedEvidence = {
     phase: 'validate',
     upstreamHttpStatus: 200,
@@ -443,7 +465,7 @@ test('automaticRecoveryKind classifies structured_output 502s cleanly and provid
   for (const code of ['INVALID_STRUCTURED_OUTPUT_JSON', 'STRUCTURED_OUTPUT_SCHEMA_MISMATCH']) {
     const err = Object.assign(new Error(code), { code, status: 502, nativeEvidence: verifiedEvidence });
     assert.equal(automaticRecoveryKind(err, 'gemini-argon'), 'structured_output');
-    assert.match(toolRecoveryInstruction(code)!, /valid UTF-8 JSON/i);
+    assert.match(must(toolRecoveryInstruction(code)), /valid UTF-8 JSON/i);
 
     // Refusal / incomplete / wrong mode must not classify as structured_output
     assert.equal(
@@ -462,19 +484,19 @@ test('automaticRecoveryKind classifies structured_output 502s cleanly and provid
 
   let capturedPrompt = '';
   const provider = new NativeDirectProvider(
-    { getValidAccessToken: async () => 'fixture' },
+    { getValidAccessToken: () => runAsync(() => 'fixture') },
     {
       openTurn: (_token: string, opts: SeenTurnOptions) => {
-        capturedPrompt = opts.messages![0]!.content as string;
+        capturedPrompt = must(must(opts.messages)[0]).content as string;
         return {
           cancel() {},
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield { type: 'frame', bytes: textFrame('{"id":1,"status":"ok"}', 3, 2) };
             yield end;
-          })(),
+          })()); })(),
         };
       },
-    } as ConstructorParameters<typeof NativeDirectProvider>[1],
+    },
   );
   const res = await provider.runTurn(
     'fixture',
@@ -487,9 +509,9 @@ test('automaticRecoveryKind classifies structured_output 502s cleanly and provid
   assert.match(capturedPrompt, /JSON output format/);
 });
 
-test('cross-branch HTTP structured_output automatic recovery updates ModelTelemetry without prompt or output leakage', async t => {
+void test('cross-branch HTTP structured_output automatic recovery updates ModelTelemetry without prompt or output leakage', async t => {
   const f = await fixture({ allowAutomaticRecovery: true, accountCount: 2 });
-  t.after(f.close);
+  t.after(() => f.close());
   const schema = {
     type: 'object',
     additionalProperties: false,
@@ -504,14 +526,14 @@ test('cross-branch HTTP structured_output automatic recovery updates ModelTeleme
   const scriptedReplies = [hugeInvalidJson, validChatJson, mismatchJson, validResponsesJson];
   let turnIndex = 0;
   f.app.provider.openTurn = (_token, opts) => {
-    seenPrompts.push(opts.messages!.map((msg) => msg.content as string).join('\n'));
+    seenPrompts.push(must(opts.messages).map((msg) => msg.content as string).join('\n'));
     const reply = scriptedReplies[turnIndex++];
     return {
       cancel() {},
-      events: (async function* () {
-        yield { type: 'frame', bytes: textFrame(reply!, 3, 2) };
+      events: (function() { return asyncFromSync((function* () {
+        yield { type: 'frame', bytes: textFrame(must(reply), 3, 2) };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
     };
   };
 
@@ -531,12 +553,10 @@ test('cross-branch HTTP structured_output automatic recovery updates ModelTeleme
   assert.equal(chatRes.headers.get('x-gemini-failover-reason'), 'structured_output');
   assert.equal(chatRes.headers.get('x-gemini-provider-attempts'), '2');
   const chatSse = await chatRes.text();
-  const chatDeltaText = chatSse
-    .split('\n')
-    .filter(line => line.startsWith('data: ') && line !== 'data: [DONE]')
-    .map(line => JSON.parse(line.slice(6)).choices?.[0]?.delta?.content || '')
+  const chatDeltaText = parseSseJson<ChatStreamChunkBody>(chatSse)
+    .map(chunk => chunk.choices?.[0]?.delta?.content ?? '')
     .join('');
-  assert.deepEqual(JSON.parse(chatDeltaText), { id: 1, status: 'SECRET_OK_VALUE' });
+  assert.deepEqual(parseJson<{ id: number; status: string }>(chatDeltaText), { id: 1, status: 'SECRET_OK_VALUE' });
   assert.doesNotMatch(chatSse, /SECRET_UNSTRUCTURED_PREFIX/);
 
   const respRes = await f.api('/v1/responses', {
@@ -553,33 +573,33 @@ test('cross-branch HTTP structured_output automatic recovery updates ModelTeleme
   assert.equal(respRes.status, 200);
   assert.equal(respRes.headers.get('x-gemini-failover-reason'), 'structured_output');
   assert.equal(respRes.headers.get('x-gemini-provider-attempts'), '2');
-  const respPayload = await respRes.json();
-  assert.deepEqual(JSON.parse((respPayload as ResponsesBody).output[0]!.content[0]!.text), { id: 2, status: 'SECRET_DONE_VALUE' });
-  assert.match(seenPrompts[1]!, /Gateway automatic recovery: regenerate this turn/);
-  assert.match(seenPrompts[3]!, /Gateway automatic recovery: regenerate this turn/);
+  const respPayload = await responseJson<ResponsesBody>(respRes);
+  assert.deepEqual(parseJson<{ id: number; status: string }>(must(must(respPayload.output[0]).content[0]).text), { id: 2, status: 'SECRET_DONE_VALUE' });
+  assert.match(must(seenPrompts[1]), /Gateway automatic recovery: regenerate this turn/);
+  assert.match(must(seenPrompts[3]), /Gateway automatic recovery: regenerate this turn/);
 
-  const overview = await (await f.admin('overview')).json();
-  const serialized = JSON.stringify((overview as OverviewBody).modelTelemetry);
-  assert.equal((overview as OverviewBody).modelTelemetry.zeroPromptLogging, true);
+  const overview = await responseJson<OverviewBody>(await f.admin('overview'));
+  const serialized = JSON.stringify(overview.modelTelemetry);
+  assert.equal(overview.modelTelemetry.zeroPromptLogging, true);
   assert.doesNotMatch(
     serialized,
     /SECRET_STRUCTURED_CHAT_PROMPT|SECRET_STRUCTURED_RESPONSES_PROMPT|SECRET_UNSTRUCTURED_PREFIX|SECRET_OK_VALUE|SECRET_BAD_SCHEMA|SECRET_DONE_VALUE/,
   );
-  const neon = (overview as OverviewBody).modelTelemetry.byModel['gemini-neon'];
-  assert.equal(neon!.requests, 4);
-  assert.equal(neon!.successes, 2);
-  assert.equal(neon!.failures, 2);
-  assert.equal(neon!.retries, 2);
-  assert.equal(neon!.errorCounts!.protocol, 2);
-  assert.equal(neon!.outputBytes, Buffer.byteLength(validChatJson) + Buffer.byteLength(validResponsesJson));
-  const perAccountProtocol = (overview as OverviewBody).accounts.reduce(
-    (sum: number, a) => sum + ((((a.modelTelemetry as UntypedRecord)?.['gemini-neon'] as UntypedRecord)?.errorCounts as UntypedRecord)?.protocol as number || 0),
+  const neon = overview.modelTelemetry.byModel['gemini-neon'];
+  assert.equal(must(neon).requests, 4);
+  assert.equal(must(neon).successes, 2);
+  assert.equal(must(neon).failures, 2);
+  assert.equal(must(neon).retries, 2);
+  assert.equal(must(must(neon).errorCounts).protocol, 2);
+  assert.equal(must(neon).outputBytes, Buffer.byteLength(validChatJson) + Buffer.byteLength(validResponsesJson));
+  const perAccountProtocol = overview.accounts.reduce(
+    (sum: number, a) => sum + (a.modelTelemetry?.['gemini-neon']?.errorCounts?.protocol ?? 0),
     0,
   );
   assert.equal(perAccountProtocol, 2);
 });
 
-test('unsupported output schema assertion keywords reject upfront with 400 UNSUPPORTED_OUTPUT_SCHEMA across JSON and SSE endpoints', async t => {
+void test('unsupported output schema assertion keywords reject upfront with 400 UNSUPPORTED_OUTPUT_SCHEMA across JSON and SSE endpoints', async t => {
   const unsupportedSchemas = [
     { type: 'object', required: ['status'], additionalProperties: false, properties: { status: { type: 'string', pattern: '^ok$' } } },
     { type: 'object', properties: { tags: { type: 'array', contains: { type: 'string' } } } },
@@ -612,7 +632,7 @@ test('unsupported output schema assertion keywords reject upfront with 400 UNSUP
   assert.equal((strictSupported as { properties: { status: { description: string } } }).properties.status.description, 'Outcome status');
 
   const f = await fixture({ turns: ['{"status":"bad"}', '{"status":"bad"}', '{"status":"bad"}', '{"status":"bad"}'], allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
 
   for (const route of ['chat/completions', 'responses']) {
     for (const stream of [false, true]) {
@@ -666,21 +686,21 @@ test('unsupported output schema assertion keywords reject upfront with 400 UNSUP
             };
         f.app.provider.openTurn = () => ({
           cancel() {},
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield { type: 'frame', bytes: textFrame('{"status":"bad"}', 3, 2) };
             yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-          })(),
+          })()); })(),
         });
         const res = await f.api(`/v1/${route}`, { method: 'POST', body });
         assert.equal(res.status, 502);
-        const payload = await res.json();
-        assert.equal((payload as ApiErrorBody).error.code, 'STRUCTURED_OUTPUT_SCHEMA_MISMATCH');
+        const payload = await responseJson<ApiErrorBody>(res);
+        assert.equal(payload.error.code, 'STRUCTURED_OUTPUT_SCHEMA_MISMATCH');
       }
     }
   }
 });
 
-test('structured output rejects non-schema $ref targets upfront and enforces JSON Schema applicability and exact multipleOf over HTTP', async (t) => {
+void test('structured output rejects non-schema $ref targets upfront and enforces JSON Schema applicability and exact multipleOf over HTTP', async (t) => {
   const nonSchemaRefSchemas = [
     {
       $defs: { holder: { const: { pattern: '^ONLY$' } } },
@@ -723,7 +743,7 @@ test('structured output rejects non-schema $ref targets upfront and enforces JSO
   assert.equal(validateOutputValue(0, { type: 'number', multipleOf: 1 }), true);
 
   const f = await fixture({ allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   for (const route of ['chat/completions', 'responses']) {
     for (const stream of [false, true]) {
       const badRefBody = route === 'chat/completions'
@@ -751,10 +771,10 @@ test('structured output rejects non-schema $ref targets upfront and enforces JSO
       ] as [string, UntypedRecord, string, number][]) {
         f.app.provider.openTurn = () => ({
           cancel() {},
-          events: (async function* () {
-            yield { type: 'frame', bytes: textFrame(reply!, 3, 2) };
+          events: (function() { return asyncFromSync((function* () {
+            yield { type: 'frame', bytes: textFrame(must(reply), 3, 2) };
             yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-          })(),
+          })()); })(),
         });
         const body = route === 'chat/completions'
           ? {

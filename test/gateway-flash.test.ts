@@ -12,12 +12,13 @@ import { buildConsumerToolInitial } from '../native-wire/consumer-tool-codec.ts'
 import { parse, lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 import { fixture, tools, responseTools, toolBlock } from './gateway-fixture.ts';
 import type { UntypedRecord, ApiErrorBody, ChatCompletionBody, ResponsesBody, AccountsBody, ModelsBody, ModelEntryBody, FixtureOptions } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseJson, responseJson } from './strict-helpers.ts';
 const HYDROGEN = 'gemini-hydrogen';
 const input = { model: HYDROGEN, messages: [{ role: 'user', content: 'Synthetic Hydrogen request' }] };
 const only = (bytes: Buffer, n: number) => { const values = parse(bytes).filter(f => f.number === n); assert.equal(values.length, 1); return values[0]; };
-async function setup(t: TestContext, options: FixtureOptions = {}) { const f = await fixture({ accountCount: 1, allowFailover: false, ...options }); t.after(f.close); return f; }
+async function setup(t: TestContext, options: FixtureOptions = {}) { const f = await fixture({ accountCount: 1, allowFailover: false, ...options }); t.after(() => f.close()); return f; }
 
-test('Neon=3/Carbon=8/Hydrogen=1/Lite=6 with temporary gemini-argon alias; retired gemini-flash is rejected; defaults and numeric/effort controls stay explicit', async t => {
+void test('Neon=3/Carbon=8/Hydrogen=1/Lite=6 with temporary gemini-argon alias; retired gemini-flash is rejected; defaults and numeric/effort controls stay explicit', async t => {
   assert.deepEqual(NATIVE_MODELS, ['gemini-neon', 'gemini-carbon', HYDROGEN, 'gemini-flash-lite']);
   assert.deepEqual(MODEL_MODES, { 'gemini-neon': 3, 'gemini-carbon': 8, [HYDROGEN]: 1, 'gemini-flash-lite': 6 });
   assert.equal(normalizeChatRequest(input).thinking_level, 2);
@@ -43,10 +44,10 @@ test('Neon=3/Carbon=8/Hydrogen=1/Lite=6 with temporary gemini-argon alias; retir
   assert.throws(() => normalizeResponsesRequest({ model: 'gemini-auto', input: 'Synthetic', native_search: true }, { allowAutoModel: true }), { code: 'UNSUPPORTED_NATIVE_SEARCH_MODE', status: 400 });
   for (const thinking of [0, 1, 2, 3, 4]) {
     const initial = buildConsumerToolInitial({ userText: 'Synthetic', modeCategory: 1, thinkingLevel: thinking });
-    const request = only(only(only(initial, 1000)!.payload, 1001)!.payload, 1)!.payload;
-    assert.deepEqual([...only(request, 47)!.payload], [1]);
-    assert.deepEqual([...only(request, 48)!.payload], [thinking]);
-    assert.deepEqual([...only(request, 15)!.payload], [1]); // no native tool activation
+    const request = must(only(must(only(must(only(initial, 1000)).payload, 1001)).payload, 1)).payload;
+    assert.deepEqual([...must(only(request, 47)).payload], [1]);
+    assert.deepEqual([...must(only(request, 48)).payload], [thinking]);
+    assert.deepEqual([...must(only(request, 15)).payload], [1]); // no native tool activation
   }
   const f = await setup(t);
   for (const model of ['gemini-flash', 'models/gemini-flash']) {
@@ -64,17 +65,17 @@ test('Neon=3/Carbon=8/Hydrogen=1/Lite=6 with temporary gemini-argon alias; retir
   assert.equal(f.seen.length, 0);
 });
 
-test('all four Hydrogen HTTP formats forward FAST and preserve requested/resolved thinking and public identity', async t => {
+void test('all four Hydrogen HTTP formats forward FAST and preserve requested/resolved thinking and public identity', async t => {
   const f = await setup(t);
-  const models = await (await f.api('/v1/models')).json();
-  assert.ok((models as ModelsBody).data.some((m: ModelEntryBody) => m.id === HYDROGEN));
-  assert.equal((models as ModelsBody).data.some((m: ModelEntryBody) => m.id === 'gemini-flash'), false);
-  assert.equal((models as ModelsBody).data.find((m: ModelEntryBody) => m.id === 'gemini-neon')!.context_window, 512000); // advisory client budget
-  assert.equal((models as ModelsBody).data.find((m: ModelEntryBody) => m.id === HYDROGEN)!.context_window, 512000); // advisory client budget
-  assert.equal((models as ModelsBody).data.find((m: ModelEntryBody) => m.id === 'gemini-carbon')!.context_window, 512000); // advisory client budget, same as Neon
-  assert.ok((models as ModelsBody).data.filter((m: ModelEntryBody) => !['gemini-neon', 'gemini-carbon', HYDROGEN].includes(m.id)).every((m: ModelEntryBody) => !Object.hasOwn(m, 'context_window')));
+  const models = await responseJson<ModelsBody>(await f.api('/v1/models'));
+  assert.ok(models.data.some((m: ModelEntryBody) => m.id === HYDROGEN));
+  assert.equal(models.data.some((m: ModelEntryBody) => m.id === 'gemini-flash'), false);
+  assert.equal(must(models.data.find((m: ModelEntryBody) => m.id === 'gemini-neon')).context_window, 512000); // advisory client budget
+  assert.equal(must(models.data.find((m: ModelEntryBody) => m.id === HYDROGEN)).context_window, 512000); // advisory client budget
+  assert.equal(must(models.data.find((m: ModelEntryBody) => m.id === 'gemini-carbon')).context_window, 512000); // advisory client budget, same as Neon
+  assert.ok(models.data.filter((m: ModelEntryBody) => !['gemini-neon', 'gemini-carbon', HYDROGEN].includes(m.id)).every((m: ModelEntryBody) => !Object.hasOwn(m, 'context_window')));
   const before = ((await (await f.admin('accounts')).json()) as AccountsBody).accounts[0];
-  assert.equal(before!.modelStates[HYDROGEN]!.state, 'unverified'); assert.equal(f.seen.length, 0);
+  assert.equal(must(must(before).modelStates[HYDROGEN]).state, 'unverified'); assert.equal(f.seen.length, 0);
   for (const api of ['chat', 'responses']) for (const stream of [false, true]) {
     const body = api === 'chat' ? { ...input, stream, reasoning_effort: 'medium' } : { model: HYDROGEN, input: 'Synthetic Hydrogen', stream, reasoning: { effort: 'medium' } };
     const response = await f.api(api === 'chat' ? '/v1/chat/completions' : '/v1/responses', { method: 'POST', body });
@@ -85,26 +86,26 @@ test('all four Hydrogen HTTP formats forward FAST and preserve requested/resolve
     else assert.equal(response.headers.get('x-native-mode'), '1');
     assert.equal(response.headers.get('x-requested-thinking-level'), '2');
     assert.equal(response.headers.get('x-thinking-level'), '2');
-    assert.equal(f.seen.at(-1)!.modeCategory, 1); assert.equal(f.seen.at(-1)!.thinkingLevel, 2);
+    assert.equal(must(f.seen.at(-1)).modeCategory, 1); assert.equal(must(f.seen.at(-1)).thinkingLevel, 2);
     // Usage is a labelled estimate: the SSE header labels it; JSON bodies carry estimated:true.
     if (stream) assert.equal(response.headers.get('x-gemini-usage'), 'estimated');
     if (!stream) {
-      const result = await response.json(); assert.equal((result as UntypedRecord).model, HYDROGEN); assert.equal((result as ChatCompletionBody).usage.estimated, true);
-      const inputTokens = (result as ChatCompletionBody).usage[api === 'chat' ? 'prompt_tokens' : 'input_tokens'];
-      const outputTokens = (result as ChatCompletionBody).usage[api === 'chat' ? 'completion_tokens' : 'output_tokens'];
-      assert.ok(Number.isSafeInteger(inputTokens) && inputTokens! > 0); assert.ok(Number.isSafeInteger(outputTokens) && outputTokens! > 0);
-      assert.equal((result as ChatCompletionBody).usage.total_tokens, inputTokens! + outputTokens!);
-      if (api === 'responses') { assert.equal(Object.hasOwn((result as ChatCompletionBody).usage, 'prompt_tokens'), false); assert.equal(Object.hasOwn((result as ChatCompletionBody).usage, 'completion_tokens'), false); }
+      const result = await responseJson<ChatCompletionBody>(response); assert.equal(result.model, HYDROGEN); assert.equal(result.usage.estimated, true);
+      const inputTokens = must(result.usage[api === 'chat' ? 'prompt_tokens' : 'input_tokens']);
+      const outputTokens = must(result.usage[api === 'chat' ? 'completion_tokens' : 'output_tokens']);
+      assert.ok(Number.isSafeInteger(inputTokens) && inputTokens > 0); assert.ok(Number.isSafeInteger(outputTokens) && outputTokens > 0);
+      assert.equal(result.usage.total_tokens, inputTokens + outputTokens);
+      if (api === 'responses') { assert.equal(Object.hasOwn(result.usage, 'prompt_tokens'), false); assert.equal(Object.hasOwn(result.usage, 'completion_tokens'), false); }
     }
     else { const wire = await response.text(); assert.ok(wire.includes(`"model":"${HYDROGEN}"`)); assert.ok(wire.includes(api === 'chat' ? '[DONE]' : 'response.completed')); }
   }
   const after = ((await (await f.admin('accounts')).json()) as AccountsBody).accounts[0];
-  assert.equal(after!.modelStates[HYDROGEN]!.state, 'verified'); assert.equal(after!.modelStates[HYDROGEN]!.mode, 1);
-  assert.equal(after!.modelStates['gemini-neon']!.state, 'unverified'); assert.equal(after!.modelStates['gemini-flash-lite']!.state, 'unverified');
+  assert.equal(must(must(after).modelStates[HYDROGEN]).state, 'verified'); assert.equal(must(must(after).modelStates[HYDROGEN]).mode, 1);
+  assert.equal(must(must(after).modelStates['gemini-neon']).state, 'unverified'); assert.equal(must(must(after).modelStates['gemini-flash-lite']).state, 'unverified');
   assert.equal(((await (await f.request('/ready')).json()) as UntypedRecord).upstreamVerified, false); // default Neon unchanged
 });
 
-test('Hydrogen refuses other resolved modes and legacy/missing field-30 attribution before JSON/SSE release and records no false success', async t => {
+void test('Hydrogen refuses other resolved modes and legacy/missing field-30 attribution before JSON/SSE release and records no false success', async t => {
   const longDowngradeText = 'SYNTHETIC_LEGACY_FLASH_OUTPUT_'.repeat(120) + '\n' + toolBlock;
   const f = await setup(t, {
     turns: [
@@ -125,6 +126,7 @@ test('Hydrogen refuses other resolved modes and legacy/missing field-30 attribut
     assert.equal(r.status, 502); const text = await r.text(); assert.ok(text.includes('MODEL_DOWNGRADE_REJECTED')); assert.ok(!text.includes('SYNTHETIC_WRONG_MODEL_OUTPUT'));
   }
   for (const _case of ['legacy-flash-attribution', 'missing-attribution']) {
+    assert.ok(_case.length > 0);
     for (const api of ['chat', 'responses']) for (const stream of [false, true]) {
       const body = api === 'chat'
         ? { ...input, stream, tools }
@@ -133,23 +135,23 @@ test('Hydrogen refuses other resolved modes and legacy/missing field-30 attribut
       assert.equal(r.status, 502);
       assert.match(r.headers.get('content-type') ?? '', /application\/json/);
       const raw = await r.text();
-      const parsed = JSON.parse(raw);
+      const parsed = parseJson<ApiErrorBody>(raw);
       assert.equal(parsed.error.code, 'MODEL_DOWNGRADE_REJECTED');
       assert.equal(raw.includes('SYNTHETIC_LEGACY_FLASH_OUTPUT_'), false);
       assert.equal(raw.includes('fixture_lookup'), false);
       assert.equal(raw.includes('data: '), false);
     }
   }
-  assert.equal(((await (await f.admin('accounts')).json()) as AccountsBody).accounts[0]!.modelStates[HYDROGEN]!.state, 'unverified');
+  assert.equal(must(must(((await (await f.admin('accounts')).json()) as AccountsBody).accounts[0]).modelStates[HYDROGEN]).state, 'unverified');
   assert.equal(verifiedState(HYDROGEN, { model: HYDROGEN, resolvedModeCategory: 6, attribution: 'Used 4 Hydrogen High model' }), null);
   assert.equal(verifiedState(HYDROGEN, { model: HYDROGEN, resolvedModeCategory: 1 }), null);
   assert.equal(verifiedState(HYDROGEN, { model: HYDROGEN, resolvedModeCategory: 1, attribution: 'Used 3.5 Flash model' }), null);
-  assert.equal(verifiedState(HYDROGEN, { model: HYDROGEN, resolvedModeCategory: 1, attribution: 'Used 4 Hydrogen High model' })!.mode, 1);
-  assert.equal(modelStates({ providerStates: { [HYDROGEN]: { state: 'verified', checkedAt: Date.now(), mode: 1 } } })[HYDROGEN]!.state, 'unverified');
-  assert.equal(modelStates({ providerStates: { [HYDROGEN]: { state: 'verified', checkedAt: Date.now(), mode: 1, attributionVerified: true } } })[HYDROGEN]!.state, 'verified');
+  assert.equal(must(verifiedState(HYDROGEN, { model: HYDROGEN, resolvedModeCategory: 1, attribution: 'Used 4 Hydrogen High model' })).mode, 1);
+  assert.equal(must(modelStates({ providerStates: { [HYDROGEN]: { state: 'verified', checkedAt: Date.now(), mode: 1 } } })[HYDROGEN]).state, 'unverified');
+  assert.equal(must(modelStates({ providerStates: { [HYDROGEN]: { state: 'verified', checkedAt: Date.now(), mode: 1, attributionVerified: true } } })[HYDROGEN]).state, 'verified');
 });
 
-test('Carbon releases JSON/SSE output only after mode 8 plus Carbon attribution, and a Neon-attributed final frame fails with MODEL_DOWNGRADE_REJECTED', async t => {
+void test('Carbon releases JSON/SSE output only after mode 8 plus Carbon attribution, and a Neon-attributed final frame fails with MODEL_DOWNGRADE_REJECTED', async t => {
   const CARBON = 'gemini-carbon';
   const carbonInput = { model: CARBON, messages: [{ role: 'user', content: 'Synthetic Carbon request' }] };
   const leak = 'SYNTHETIC_CARBON_DOWNGRADE_OUTPUT_'.repeat(120) + '\n' + toolBlock;
@@ -175,8 +177,8 @@ test('Carbon releases JSON/SSE output only after mode 8 plus Carbon attribution,
   assert.equal(incremental.status, 200); assert.ok((await incremental.text()).includes('response.completed'));
   assert.equal(f.seen.length, 3); assert.ok(f.seen.every(turn => turn.modeCategory === 8));
   const verified = ((await (await f.admin('accounts')).json()) as AccountsBody).accounts[0];
-  assert.equal(verified!.modelStates[CARBON]!.state, 'verified'); assert.equal(verified!.modelStates[CARBON]!.mode, 8);
-  assert.equal(verified!.modelStates['gemini-neon']!.state, 'unverified');
+  assert.equal(must(must(verified).modelStates[CARBON]).state, 'verified'); assert.equal(must(must(verified).modelStates[CARBON]).mode, 8);
+  assert.equal(must(must(verified).modelStates['gemini-neon']).state, 'unverified');
   assert.equal(((await (await f.request('/ready')).json()) as UntypedRecord).upstreamVerified, false); // /ready stays Neon-only
   // Neon attribution on a Carbon request: nothing is released, on the JSON path or the SSE path, and no failure is recorded as success.
   for (const api of ['chat', 'responses']) for (const stream of [false, true]) {
@@ -187,36 +189,36 @@ test('Carbon releases JSON/SSE output only after mode 8 plus Carbon attribution,
     assert.equal(r.status, 502);
     assert.match(r.headers.get('content-type') ?? '', /application\/json/);
     const raw = await r.text();
-    assert.equal(JSON.parse(raw).error.code, 'MODEL_DOWNGRADE_REJECTED');
+    assert.equal(parseJson<ApiErrorBody>(raw).error.code, 'MODEL_DOWNGRADE_REJECTED');
     assert.equal(raw.includes('SYNTHETIC_CARBON_DOWNGRADE_OUTPUT_'), false);
     assert.equal(raw.includes('fixture_lookup'), false);
     assert.equal(raw.includes('data: '), false);
   }
 });
 
-test('Hydrogen prompt-tool calls and caller result IDs replay through both APIs', async t => {
+void test('Hydrogen prompt-tool calls and caller result IDs replay through both APIs', async t => {
   const f = await setup(t, { turns: [toolBlock, 'Synthetic linked result accepted', toolBlock, 'Synthetic linked result accepted'] });
-  const chat = await (await f.api('/v1/chat/completions', { method: 'POST', body: { ...input, tools, tool_choice: 'required' } })).json();
-  const call = (chat as ChatCompletionBody).choices[0]!.message.tool_calls![0]; assert.ok(call!.id); assert.equal((chat as UntypedRecord).model, HYDROGEN);
-  const result = await f.api('/v1/chat/completions', { method: 'POST', body: { ...input, tools, messages: [...input.messages, (chat as ChatCompletionBody).choices[0]!.message, { role: 'tool', tool_call_id: call!.id, content: 'Synthetic caller result' }] } });
-  assert.equal(result.status, 200); await result.text(); assert.ok((f.seen.at(-1)!.messages![0]!.content as string).includes(call!.id));
-  const response = await (await f.api('/v1/responses', { method: 'POST', body: { model: HYDROGEN, input: 'Synthetic', tools: responseTools, tool_choice: 'required' } })).json();
-  const fc = (response as ResponsesBody).output.find((o: UntypedRecord) => o.type === 'function_call'); assert.ok(fc!.call_id);
-  const follow = await f.api('/v1/responses', { method: 'POST', body: { model: HYDROGEN, input: [{ role: 'user', content: 'Synthetic' }, fc, { type: 'function_call_output', call_id: fc!.call_id, output: 'Synthetic caller result' }], tools: responseTools } });
-  assert.equal(follow.status, 200); await follow.text(); assert.ok((f.seen.at(-1)!.messages![0]!.content as string).includes(fc!.call_id!));
+  const chat = await responseJson<ChatCompletionBody>(await f.api('/v1/chat/completions', { method: 'POST', body: { ...input, tools, tool_choice: 'required' } }));
+  const call = must(must(chat.choices[0]).message.tool_calls)[0]; assert.ok(must(call).id); assert.equal(chat.model, HYDROGEN);
+  const result = await f.api('/v1/chat/completions', { method: 'POST', body: { ...input, tools, messages: [...input.messages, must(chat.choices[0]).message, { role: 'tool', tool_call_id: must(call).id, content: 'Synthetic caller result' }] } });
+  assert.equal(result.status, 200); await result.text(); assert.ok((must(must(must(f.seen.at(-1)).messages)[0]).content as string).includes(must(call).id));
+  const response = await responseJson<ResponsesBody>(await f.api('/v1/responses', { method: 'POST', body: { model: HYDROGEN, input: 'Synthetic', tools: responseTools, tool_choice: 'required' } }));
+  const fc = response.output.find((o) => o.type === 'function_call'); assert.ok(must(fc).call_id);
+  const follow = await f.api('/v1/responses', { method: 'POST', body: { model: HYDROGEN, input: [{ role: 'user', content: 'Synthetic' }, fc, { type: 'function_call_output', call_id: must(fc).call_id, output: 'Synthetic caller result' }], tools: responseTools } });
+  assert.equal(follow.status, 200); await follow.text(); assert.ok((must(must(must(f.seen.at(-1)).messages)[0]).content as string).includes(must(must(fc).call_id)));
   assert.ok(f.seen.every(turn => turn.modeCategory === 1));
 });
 
-test('Hydrogen rejection is model-scoped, original diagnostics and quota provenance retain current and historical model names', async t => {
+void test('Hydrogen rejection is model-scoped, original diagnostics and quota provenance retain current and historical model names', async t => {
   const f = await setup(t);
   const originalOpenTurn = f.app.provider.openTurn;
-  f.app.provider.openTurn = () => ({ events: (async function* () { yield { type: 'end', httpStatus: 200, grpcStatus: 9 }; })(), getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 9, ended: true, grpcMessage: 'Synthetic provider precondition.' }), cancel() {} });
+  f.app.provider.openTurn = () => ({ events: (function() { return asyncFromSync((function* () { yield { type: 'end', httpStatus: 200, grpcStatus: 9 }; })()); })(), getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 9, ended: true, grpcMessage: 'Synthetic provider precondition.' }), cancel() {} });
   const r = await f.api('/v1/chat/completions', { method: 'POST', body: input }); assert.equal(r.status, 502); await r.text();
   const account = ((await (await f.admin('accounts')).json()) as AccountsBody).accounts[0];
-  assert.equal(account!.lastError!.model, HYDROGEN); assert.equal(account!.modelStates[HYDROGEN]!.state, 'rejected');
-  assert.equal(account!.modelStates['gemini-neon']!.state, 'unverified'); assert.equal(account!.modelStates['gemini-flash-lite']!.state, 'unverified');
-  const persisted = modelStates(f.store.data.accounts[0] as Parameters<typeof modelStates>[0]); assert.equal(persisted[HYDROGEN]!.state, 'rejected');
-  assert.equal(safeAccountError(f.store.data.accounts[0]!.lastError)!.model, HYDROGEN);
+  assert.equal(must(must(account).lastError).model, HYDROGEN); assert.equal(must(must(account).modelStates[HYDROGEN]).state, 'rejected');
+  assert.equal(must(must(account).modelStates['gemini-neon']).state, 'unverified'); assert.equal(must(must(account).modelStates['gemini-flash-lite']).state, 'unverified');
+  const persisted = modelStates(f.store.data.accounts[0] as Parameters<typeof modelStates>[0]); assert.equal(must(persisted[HYDROGEN]).state, 'rejected');
+  assert.equal(must(safeAccountError(must(f.store.data.accounts[0]).lastError)).model, HYDROGEN);
   assert.equal(safeQuota({ source: 'official', provider: 'google-robin', status: 'ok', observedModel: HYDROGEN }).observedModel, HYDROGEN);
   assert.equal(safeQuota({ source: 'official', provider: 'google-robin', status: 'ok', observedModel: 'gemini-flash' }).observedModel, 'gemini-flash');
   assert.equal(safeQuota({ source: 'official', provider: 'google-robin', status: 'ok', observedModel: 'gemini-carbon' }).observedModel, 'gemini-carbon');
@@ -228,21 +230,21 @@ test('Hydrogen rejection is model-scoped, original diagnostics and quota provena
     model: 'gemini-flash',
     nativeEvidence: { upstreamHttpStatus: 200, grpcStatus: 9, wireEnded: true },
   };
-  assert.equal(safeAccountError(legacyFlashError)!.model, 'gemini-flash');
+  assert.equal(must(safeAccountError(legacyFlashError)).model, 'gemini-flash');
   const upgradedStates = modelStates({ lastError: legacyFlashError });
-  for (const model of NATIVE_MODELS) assert.equal(upgradedStates[model]!.state, 'unverified');
+  for (const model of NATIVE_MODELS) assert.equal(must(upgradedStates[model]).state, 'unverified');
   const removed = await f.admin('accounts/acc-0/provider-retry', { method: 'POST', body: { model: HYDROGEN, confirmed: true } });
   assert.equal(removed.status, 404); await removed.text();
   f.app.provider.openTurn = originalOpenTurn;
   const retry = await f.api('/v1/chat/completions', { method: 'POST', body: input }); assert.equal(retry.status, 200); await retry.text();
-  assert.equal(((await (await f.admin('accounts')).json()) as AccountsBody).accounts[0]!.modelStates[HYDROGEN]!.state, 'verified');
+  assert.equal(must(must(((await (await f.admin('accounts')).json()) as AccountsBody).accounts[0]).modelStates[HYDROGEN]).state, 'verified');
 });
 
-test('Hydrogen transport reset and unexpected errors fail safely before output, without a missing error registry', async t => {
+void test('Hydrogen transport reset and unexpected errors fail safely before output, without a missing error registry', async t => {
   const f = await setup(t, { turns: [Object.assign(Error('SYNTHETIC_PRIVATE_RESET'), { code: 'NATIVE_STREAM_RESET' }), Error('SYNTHETIC_PRIVATE_UNKNOWN')] });
   for (const code of ['NATIVE_STREAM_RESET', 'NATIVE_TURN_FAILED']) {
     const r = await f.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true } });
-    assert.equal(r.status, code === 'NATIVE_STREAM_RESET' ? 422 : 502); const text = await r.text(); const error = JSON.parse(text).error;
+    assert.equal(r.status, code === 'NATIVE_STREAM_RESET' ? 422 : 502); const text = await r.text(); const error = parseJson<ApiErrorBody>(text).error;
     assert.equal(error.code, code === 'NATIVE_STREAM_RESET' ? 'GENERATION_FAILED' : code);
     if (code === 'NATIVE_STREAM_RESET') { assert.equal(error.upstream_code, code); assert.equal(error.type, 'server_error'); assert.equal(error.client_action, 'stop_turn'); }
     assert.ok(!text.includes('SYNTHETIC_PRIVATE'));
@@ -250,7 +252,7 @@ test('Hydrogen transport reset and unexpected errors fail safely before output, 
   assert.equal(f.seen.length, 2);
 });
 
-test('Hydrogen accepts interleaved unresolved Legacy thinking frames before and after Hydrogen resolution across Chat and Responses', async t => {
+void test('Hydrogen accepts interleaved unresolved Legacy thinking frames before and after Hydrogen resolution across Chat and Responses', async t => {
   const f = await setup(t);
   const rawFrame = (text: string | null, { mode = null, complete = false, thinking = 2, attribution = null }: { mode?: number | null; complete?: boolean; thinking?: number; attribution?: string | null } = {}) =>
     m(1003, m(1, Buffer.concat([
@@ -266,7 +268,7 @@ test('Hydrogen accepts interleaved unresolved Legacy thinking frames before and 
     f.seen.push(options);
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           yield { type: 'frame', bytes: rawFrame(null, { mode: null, complete: false, attribution: 'Used Legacy model' }) };
           yield { type: 'frame', bytes: rawFrame(null, { mode: 1, complete: false, attribution: 'Used 4 Hydrogen High model' }) };
           yield { type: 'frame', bytes: rawFrame(null, { mode: 0, complete: false, attribution: 'Used Legacy model' }) };
@@ -275,7 +277,7 @@ test('Hydrogen accepts interleaved unresolved Legacy thinking frames before and 
           yield { type: 'frame', bytes: rawFrame('Synthetic interleaved Hydrogen answer', { mode: 1, complete: true, attribution: 'Used 4 Hydrogen High model' }) };
           yield { type: 'frame', bytes: rawFrame(null, { mode: null, complete: false, attribution: 'Used Legacy model' }) };
           yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -289,5 +291,5 @@ test('Hydrogen accepts interleaved unresolved Legacy thinking frames before and 
     assert.ok(wire.includes('Synthetic interleaved Hydrogen answer'));
   }
   const account = ((await (await f.admin('accounts')).json()) as AccountsBody).accounts[0];
-  assert.equal(account!.modelStates[HYDROGEN]!.state, 'verified');
+  assert.equal(must(must(account).modelStates[HYDROGEN]).state, 'verified');
 });

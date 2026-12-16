@@ -2,15 +2,16 @@
 import { test, expect } from '@playwright/test';
 import { PASSWORD } from '../gateway-fixture.ts';
 import { typedFixture } from './fixture-types.ts';
+import { must, runAsync, textValue } from '../strict-helpers.ts';
 
-for (const width of [390, 1440]) test(`quota semantics preserve provenance, dates and unknown values at ${width}px`, async ({ page, context }) => {
+for (const width of [390, 1440]) test(`quota semantics preserve provenance, dates and unknown values at ${textValue(width)}px`, async ({ page, context }) => {
   let quotaCalls = 0;
-  const f = await typedFixture({ quotaFetch: async () => { quotaCalls++; throw Error('Unexpected quota call'); } });
+  const f = await typedFixture({ quotaFetch: () => runAsync(() => { quotaCalls++; throw Error('Unexpected quota call'); }) });
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await context.route('https://**', r => r.abort());
   // This test verifies saved provenance without a lookup; default auto has dedicated coverage.
-  await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   const observed = '2023-01-01T00:00:00.000Z', refreshes = '2023-01-02T00:00:00.000Z';
   const original = {
     source: 'official', provider: 'google-robin', status: 'ok', updatedAt: observed, usageUpdatedAt: observed,
@@ -21,7 +22,7 @@ for (const width of [390, 1440]) test(`quota semantics preserve provenance, date
       { label: 'Missing values', sourcePath: 'getUsageInfo.3[0].2[1]' },
     ],
   };
-  f.store.data.accounts[0]!.quota = structuredClone(original); f.store.save();
+  must(f.store.data.accounts[0]).quota = structuredClone(original); f.store.save();
   try {
     await page.setViewportSize({ width, height: 900 });
     await page.goto(f.base + '/admin/');
@@ -48,7 +49,7 @@ for (const width of [390, 1440]) test(`quota semantics preserve provenance, date
     await expect(q.locator('[data-quota-provider-time]').nth(2)).toContainText('Google 配額時間：');
     await page.keyboard.press('Escape');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    expect(f.store.data.accounts[0]!.quota).toEqual(original);
+    expect(must(f.store.data.accounts[0]).quota).toEqual(original);
     expect(quotaCalls).toBe(0); expect(f.seen).toHaveLength(0); expect(errors).toEqual([]);
   } finally { await f.close(); }
 });

@@ -2,17 +2,18 @@
 import { test, expect } from '@playwright/test';
 import { PASSWORD } from '../gateway-fixture.ts';
 import { typedFixture } from './fixture-types.ts';
+import { must } from '../strict-helpers.ts';
 
 test('compact account model buttons send once to the selected account, show OK/Fail and need no confirmation', async ({ page }) => {
   const failure = Object.assign(new Error('Synthetic rejection'), { code: 'NATIVE_PRECONDITION_REQUIRED', status: 502 });
   const f = await typedFixture({ turns: ['Synthetic OK', failure], routingAccountIds: ['acc-0'] });
   const errors: string[] = [], tokens: string[] = [];
   // Token-call accounting here is model-test specific, not a usage refresh test.
-  await page.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await page.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   page.on('pageerror', error => errors.push(error.message));
   const getToken = f.app.accounts.getValidAccessToken.bind(f.app.accounts);
   f.app.accounts.getValidAccessToken = (id, options) => { tokens.push(id); return getToken(id, options); };
-  f.store.data.accounts[0]!.enabled = false; f.store.save();
+  must(f.store.data.accounts[0]).enabled = false; f.store.save();
   try {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(f.base + '/admin/#accounts');
@@ -28,8 +29,8 @@ test('compact account model buttons send once to the selected account, show OK/F
     await expect(row('gemini-hydrogen').locator('[data-model-test-result]')).toHaveText('OK');
     await expect(row('gemini-hydrogen').locator('[data-model-test-result]')).toHaveClass(/\bok\b/);
     await expect(page.locator('#action-dialog')).not.toBeVisible();
-    expect(f.seen).toHaveLength(1); expect(f.seen[0]!.modeCategory).toBe(1);
-    expect(tokens).toEqual(['acc-0']); expect(f.store.data.accounts[0]!.enabled).toBe(false);
+    expect(f.seen).toHaveLength(1); expect(must(f.seen[0]).modeCategory).toBe(1);
+    expect(tokens).toEqual(['acc-0']); expect(must(f.store.data.accounts[0]).enabled).toBe(false);
     await row('gemini-neon').locator('[data-action="test-model"]').click();
     await expect(row('gemini-neon').locator('[data-model-test-result]')).toHaveText('Fail');
     await expect(row('gemini-neon').locator('[data-model-test-result]')).toHaveClass(/\bfail\b/);
@@ -41,11 +42,11 @@ test('compact account model buttons send once to the selected account, show OK/F
     expect((await f.request('/admin/api/accounts/acc-0/test', { method: 'POST', body: { model: 'gemini-hydrogen' } })).status).toBe(403);
     expect(tokens).toEqual(['acc-0', 'acc-0']);
     await card.locator('[data-action="toggle-account"]').click();
-    await expect.poll(() => f.store.data.accounts[0]!.enabled).toBe(true);
+    await expect.poll(() => must(f.store.data.accounts[0]).enabled).toBe(true);
     await expect(page.locator('#action-dialog')).not.toBeVisible();
     await expect(card.locator('[data-action="toggle-account"]')).toHaveText('Disable');
     await expect(card).toBeVisible();
-    expect((await card.boundingBox())!.height).toBeLessThan(500);
+    expect(must((await card.boundingBox())).height).toBeLessThan(500);
     expect(errors).toEqual([]);
   } finally { await f.close(); }
 });

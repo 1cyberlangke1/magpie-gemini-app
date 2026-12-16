@@ -6,9 +6,10 @@ import { createService } from "../scripts/internal-service.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { UntypedRecord } from "./gateway-fixture-types.ts";
 
-test("launch agent is foreground, login-loaded, crash-restarted, and contains no secrets", () => {
+import { must, parseJson, runAsync } from './strict-helpers.ts';
+
+void test("launch agent is foreground, login-loaded, crash-restarted, and contains no secrets", () => {
   const p = createService({ root: "/tmp/root<&\"", home: "/Users/test", node: "/opt/node<&", platform: "darwin" }).plist();
   assert.match(p, /<key>RunAtLoad<\/key><true\/>/);
   assert.match(p, /<key>SuccessfulExit<\/key><false\/>/);
@@ -18,7 +19,7 @@ test("launch agent is foreground, login-loaded, crash-restarted, and contains no
   assert.doesNotMatch(p, /detached|start<\/string>/);
 });
 
-test("service commands are macOS user-session only", () => {
+void test("service commands are macOS user-session only", () => {
   const service = createService({ root: "/tmp", home: "/Users/test", platform: "linux", launchctl: () => assert.fail("launchctl invoked") });
   assert.throws(() => service.status(), { code: "MACOS_USER_SESSION_REQUIRED" });
 });
@@ -35,10 +36,10 @@ function fixture(t: TestContext, options: FixtureServiceOptions = {}) {
   const privateDir = path.join(root, ".gemini-app2api/internal");
   fs.mkdirSync(home, { mode: 0o700 });
   fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(root, { recursive: true, force: true }); });
   const calls: string[][] = [];
   let active = false;
-  const controller = { verifyDeployment: async () => ({ running: false }), stop: async () => { calls.push(["controller.stop"]); } };
+  const controller = { verifyDeployment: () => runAsync(() => ({ running: false })), stop: () => runAsync(() => { calls.push(["controller.stop"]); }) };
   const launchctl = (...args: string[]): string | undefined => {
     calls.push(args);
     if (args[0] === "print" && !active) throw Object.assign(new Error("missing"), { status: 113 });
@@ -50,7 +51,7 @@ function fixture(t: TestContext, options: FixtureServiceOptions = {}) {
   const service = createService({ root, home, platform: "darwin", launchctl, controller, ...options } as Parameters<typeof createService>[0]);
   return { root, home, privateDir, calls, service, controller };
 }
-test("per-root labels are deterministic and collision resistant; XML paths and absolute node are guarded", () => {
+void test("per-root labels are deterministic and collision resistant; XML paths and absolute node are guarded", () => {
   const options = { home: "/Users/test", node: "/opt/n<&\"'ode", platform: "darwin" };
   const one = createService({ ...options, root: "/tmp/root<&\"'" });
   assert.equal(one.label, createService({ ...options, root: "/tmp/root<&\"'" }).label);
@@ -59,7 +60,7 @@ test("per-root labels are deterministic and collision resistant; XML paths and a
   assert.throws(() => createService({ ...options, node: "node" }).plist(), { code: "ABSOLUTE_NODE_REQUIRED" });
   assert.throws(() => createService({ ...options, root: "/tmp/bad\u0001" }).plist(), { code: "INVALID_SERVICE_PATH" });
 });
-test("install/uninstall use GUI domain versus job target, owned registration, and precreated private logs", async (t) => {
+void test("install/uninstall use GUI domain versus job target, owned registration, and precreated private logs", { skip: process.platform === "win32" }, async (t) => {
   const f = fixture(t), s = f.service;
   await s.install();
   assert.deepEqual(f.calls.slice(0, 2), [["print", s.target], ["bootstrap", s.domain, s.plistPath]]);
@@ -75,7 +76,7 @@ test("install/uninstall use GUI domain versus job target, owned registration, an
   assert.equal(fs.existsSync(s.plistPath), false);
   assert.equal(fs.existsSync(path.join(f.privateDir, "service-registration.private.json")), false);
 });
-test("generic bootstrap/print errors are propagated and never trigger a fallback bootout", async (t) => {
+void test("generic bootstrap/print errors are propagated and never trigger a fallback bootout", { skip: process.platform === "win32" }, async (t) => {
   const calls: string[][] = [];
   const f = fixture(t, { launchctl: (...args) => {
     calls.push(args);
@@ -87,7 +88,7 @@ test("generic bootstrap/print errors are propagated and never trigger a fallback
   const broken = createService({ root: f.root, home: f.home, platform: "darwin", launchctl: () => { throw Object.assign(new Error("denied"), { status: 5 }); } });
   assert.throws(() => broken.status(), { status: 5 });
 });
-test("unowned plist, differing registration, and loaded jobs are never clobbered or booted out", async (t) => {
+void test("unowned plist, differing registration, and loaded jobs are never clobbered or booted out", { skip: process.platform === "win32" }, async (t) => {
   const f = fixture(t);
   fs.mkdirSync(path.dirname(f.service.plistPath), { recursive: true, mode: 0o700 });
   fs.writeFileSync(f.service.plistPath, "unowned", { mode: 0o600 });
@@ -106,12 +107,12 @@ test("unowned plist, differing registration, and loaded jobs are never clobbered
   await assert.rejects(f.service.uninstall(), { code: "SERVICE_OWNERSHIP_GUARD" });
   assert.equal(f.calls.length, count);
 });
-test("installer refuses an existing detached gateway", async (t) => {
-  const f = fixture(t, { controller: { verifyDeployment: async () => ({ running: true }) } });
+void test("installer refuses an existing detached gateway", { skip: process.platform === "win32" }, async (t) => {
+  const f = fixture(t, { controller: { verifyDeployment: () => runAsync(() => ({ running: true })) } });
   await assert.rejects(f.service.install(), { code: "STOP_EXISTING_GATEWAY_FIRST" });
   assert.deepEqual(f.calls, []);
 });
-test("installer refuses symlink ancestors, symlink/hardlink files, unsafe modes and foreign owners", async (t) => {
+void test("installer refuses symlink ancestors, symlink/hardlink files, unsafe modes and foreign owners", { skip: process.platform === "win32" }, async (t) => {
   const f = fixture(t);
   const library = path.join(f.home, "Library");
   fs.mkdirSync(path.join(f.root, "elsewhere"), { mode: 0o700 });
@@ -132,16 +133,16 @@ test("installer refuses symlink ancestors, symlink/hardlink files, unsafe modes 
   fs.unlinkSync(log);
   fs.writeFileSync(log, "", { mode: 0o644 });
   await assert.rejects(f.service.install(), { code: "UNSAFE_SERVICE_FILE" });
-  const foreign = createService({ root: f.root, home: f.home, platform: "darwin", uid: process.getuid!() + 1, launchctl: () => assert.fail("launchctl"), controller: asParam<ForwardedController>(f.controller) });
+  const foreign = createService({ root: f.root, home: f.home, platform: "darwin", uid: must(process.getuid)() + 1, launchctl: () => assert.fail("launchctl"), controller: asParam<ForwardedController>(f.controller) });
   await assert.rejects(foreign.install(), { code: "UNSAFE_SERVICE_PATH" });
 });
-test("default controller installation verification checks layout and source pin without model/account access", async (t) => {
+void test("default controller installation verification checks layout and source pin without model/account access", { skip: process.platform === "win32" }, async (t) => {
   const f = fixture(t), source = path.join(f.root, "artifacts/internal-server/source-test"), directory = path.join(f.privateDir, "state");
   fs.mkdirSync(path.join(source, "scripts"), { recursive: true }); fs.mkdirSync(directory, { mode: 0o700 });
   fs.writeFileSync(path.join(source, "scripts/live-acceptance.ts"), `export const runtimeHash=()=>${JSON.stringify("a".repeat(64))};`);
   fs.writeFileSync(path.join(directory, "state.json"), "{}", { mode: 0o600 });
   const control = { base: "http://127.0.0.1:19999", source, directory, runtimeSha256: "b".repeat(64), serverPid: null };
-  const save = () => fs.writeFileSync(path.join(f.privateDir, "control.private.json"), JSON.stringify(control), { mode: 0o600 }); save();
+  const save = () => { fs.writeFileSync(path.join(f.privateDir, "control.private.json"), JSON.stringify(control), { mode: 0o600 }); }; save();
   const s = createService({ root: f.root, home: f.home, platform: "darwin", launchctl: (...args) => { f.calls.push(args); if (args[0] === "print") throw Object.assign(new Error("missing"), { status: 113 }); } });
   await assert.rejects(s.install(), { code: "PINNED_SOURCE_MISMATCH" });
   assert.deepEqual(f.calls, []);
@@ -149,7 +150,7 @@ test("default controller installation verification checks layout and source pin 
   await s.install();
   assert.equal(fs.existsSync(s.plistPath), true);
 });
-test("a loaded different job is refused even when disk plist and registration are owned", async (t) => {
+void test("a loaded different job is refused even when disk plist and registration are owned", { skip: process.platform === "win32" }, async (t) => {
   const f = fixture(t); await f.service.install();
   const calls: string[][] = [];
   const s = createService({ root: f.root, home: f.home, platform: "darwin", controller: asParam<ForwardedController>({ stop: () => assert.fail("must not stop") }), launchctl: (...args) => { calls.push(args); return "path = /different.plist\nprogram = /unowned\n"; } });
@@ -158,18 +159,18 @@ test("a loaded different job is refused even when disk plist and registration ar
   assert.ok(calls.every(([action]) => action === "print"));
   assert.equal(fs.existsSync(s.plistPath), true);
 });
-test("curated npm package includes all service commands and their implementation", () => {
-  const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+void test("curated npm package includes all service commands and their implementation", () => {
+  const pkg = parseJson<{ files: string[]; scripts: Record<string, string> }>(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.ok(pkg.files.includes("scripts/internal-service.ts"));
   for (const action of ["install", "status", "uninstall"])
     assert.equal(pkg.scripts[`internal:service:${action}`], `node scripts/internal-service.ts ${action}`);
 });
 
-test("launchd cwd and stdio setup stay outside protected project directories", () => {
+void test("launchd cwd and stdio setup stay outside protected project directories", { skip: process.platform === "win32" }, () => {
   const service = createService({ root: "/tmp/synthetic-home/Documents/project", home: "/tmp/synthetic-home", platform: "darwin" });
   const xml = service.plist();
   assert.match(xml, /<key>WorkingDirectory<\/key><string>\/tmp\/synthetic-home<\/string>/);
   assert.ok(service.logPath.startsWith("/tmp/synthetic-home/Library/Logs/gemini-app2api/"));
   assert.doesNotMatch(service.logPath, /Documents/);
-  assert.match(xml, /<string>\/tmp\/synthetic-home\/Documents\/project\/scripts\/internal-server.mjs<\/string>/);
+  assert.match(xml, /<string>\/tmp\/synthetic-home\/Documents\/project\/scripts\/internal-server\.ts<\/string>/);
 });

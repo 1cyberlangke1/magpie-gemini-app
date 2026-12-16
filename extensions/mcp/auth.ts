@@ -431,11 +431,16 @@ export function createMcpAuthManager({
       let pinnedStat: fs.Stats | null = null;
       if (!credential.readOnlyExternal) {
         try {
-          pinnedFd = fs.openSync(resolvedAuthPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
-          pinnedStat = fs.fstatSync(pinnedFd);
+          if (process.platform === "win32") {
+            // Windows 打开句柄会阻止外部原子 rename；先仅记录文件身份，提交时在锁内重新打开。
+            pinnedStat = fs.lstatSync(resolvedAuthPath);
+          } else {
+            pinnedFd = fs.openSync(resolvedAuthPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
+            pinnedStat = fs.fstatSync(pinnedFd);
+          }
           if (!pinnedStat.isFile()) {
             throw Object.assign(new Error(`Credential path is not a regular file: ${resolvedAuthPath}`), {
-              code: 'UNSAFE_AUTH_PATH',
+              code: "UNSAFE_AUTH_PATH",
             });
           }
         } catch (err) {
@@ -443,7 +448,7 @@ export function createMcpAuthManager({
             const openedFd = pinnedFd; bestEffort(() => { fs.closeSync(openedFd); });
             pinnedFd = null;
           }
-          if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
+          if ((err as { code?: unknown } | null)?.code === "ENOENT") {
             throw Object.assign(new Error('Google Gemini session was signed out before token refresh.'), {
               code: 'OAUTH_LOGGED_OUT',
             });
@@ -521,11 +526,19 @@ export function createMcpAuthManager({
             });
           }
           let next;
+          let openedFd: number | null = null;
           try {
+            openedFd = pinnedFd === null ? fs.openSync(resolvedAuthPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0)) : null;
+            const commitFd = pinnedFd ?? openedFd;
+            if (commitFd === null || pinnedStat === null) {
+              throw Object.assign(new Error('Google Gemini session was signed out during token refresh.'), {
+                code: 'OAUTH_LOGGED_OUT',
+              });
+            }
             next = updatePinnedCredentialInPlace(
               resolvedAuthPath,
-              pinnedFd as number,
-              pinnedStat as fs.Stats,
+              commitFd,
+              pinnedStat,
               startDiskRefresh,
               (currentRaw) => {
                 const verifiedPrior = (currentRaw.subscriptionRpc === 'GetUserStatus' ? currentRaw.subscriptionTier : null) as string | null;
@@ -563,7 +576,17 @@ export function createMcpAuthManager({
               externalSubscriptionCache = { diskRefresh: null, subscriptionTier: null, subscriptionRpc: null };
               emailBackfillAttemptedEpoch = -1;
             }
+            if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
+              throw Object.assign(new Error('Google Gemini session was signed out during token refresh.'), {
+                code: 'OAUTH_LOGGED_OUT',
+              });
+            }
             throw err;
+          } finally {
+            if (openedFd !== null) {
+              const fdToClose = openedFd;
+              bestEffort(() => { fs.closeSync(fdToClose); });
+            }
           }
           lastSeenDiskRefresh = next.refresh;
           return { ...next, diskRefresh: next.refresh, accountEpoch: startEpoch };
@@ -626,12 +649,17 @@ export function createMcpAuthManager({
       let pinnedStat: fs.Stats | null = null;
       if (!stored.readOnlyExternal) {
         try {
-          pinnedFd = fs.openSync(resolvedAuthPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
-          pinnedStat = fs.fstatSync(pinnedFd);
-          if (!pinnedStat.isFile()) {
-            fs.closeSync(pinnedFd);
-            pinnedFd = null;
-            return null;
+          if (process.platform === "win32") {
+            pinnedStat = fs.lstatSync(resolvedAuthPath);
+            if (!pinnedStat.isFile()) pinnedStat = null;
+          } else {
+            pinnedFd = fs.openSync(resolvedAuthPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
+            pinnedStat = fs.fstatSync(pinnedFd);
+            if (!pinnedStat.isFile()) {
+              fs.closeSync(pinnedFd);
+              pinnedFd = null;
+              return null;
+            }
           }
         } catch {
           if (pinnedFd !== null) {
@@ -662,28 +690,38 @@ export function createMcpAuthManager({
           return email;
         }
         try {
-          withAuthFileLock(resolvedAuthPath, () => {
-            if (authGeneration !== startGen) return;
-            updatePinnedCredentialInPlace(
-              resolvedAuthPath,
-              pinnedFd as number,
-              pinnedStat as fs.Stats,
-              cred.refresh,
-              (currentRaw) => ({
-                type: 'oauth',
-                refresh: currentRaw.refresh.trim(),
-                access: typeof currentRaw.access === 'string' ? currentRaw.access : '',
-                expires: typeof currentRaw.expires === 'number' && Number.isFinite(currentRaw.expires) ? currentRaw.expires : 0,
-                subscriptionTier: typeof currentRaw.subscriptionTier === 'string' && currentRaw.subscriptionTier ? currentRaw.subscriptionTier : 'unknown',
-                ...(currentRaw.subscriptionRpc === 'GetUserStatus' ? { subscriptionRpc: 'GetUserStatus' } : {}),
-                ...(typeof currentRaw.loginId === 'string' && currentRaw.loginId.trim() ? { loginId: currentRaw.loginId.trim() } : {}),
-                accountEmail: email,
-                ...normalizeTermsReceipt(currentRaw),
-                readOnlyExternal: false,
-              }),
-              ownerOpts,
-            );
-          });
+          const openedFd = pinnedFd === null ? fs.openSync(resolvedAuthPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0)) : null;
+          try {
+            withAuthFileLock(resolvedAuthPath, () => {
+              if (authGeneration !== startGen) return;
+              const commitFd = pinnedFd ?? openedFd;
+              if (commitFd === null || pinnedStat === null) return;
+              updatePinnedCredentialInPlace(
+                resolvedAuthPath,
+                commitFd,
+                pinnedStat,
+                cred.refresh,
+                (currentRaw) => ({
+                  type: 'oauth',
+                  refresh: currentRaw.refresh.trim(),
+                  access: typeof currentRaw.access === 'string' ? currentRaw.access : '',
+                  expires: typeof currentRaw.expires === 'number' && Number.isFinite(currentRaw.expires) ? currentRaw.expires : 0,
+                  subscriptionTier: typeof currentRaw.subscriptionTier === 'string' && currentRaw.subscriptionTier ? currentRaw.subscriptionTier : 'unknown',
+                  ...(currentRaw.subscriptionRpc === 'GetUserStatus' ? { subscriptionRpc: 'GetUserStatus' } : {}),
+                  ...(typeof currentRaw.loginId === 'string' && currentRaw.loginId.trim() ? { loginId: currentRaw.loginId.trim() } : {}),
+                  accountEmail: email,
+                  ...normalizeTermsReceipt(currentRaw),
+                  readOnlyExternal: false,
+                }),
+                ownerOpts,
+              );
+            });
+          } finally {
+            if (openedFd !== null) {
+              const fdToClose = openedFd;
+              bestEffort(() => { fs.closeSync(fdToClose); });
+            }
+          }
         } catch {
           // Concurrent login/logout/refresh changed the file; skip backfill cleanly.
         }
@@ -923,17 +961,25 @@ export function createMcpAuthManager({
     let pinnedStat: fs.Stats | null = null;
     if (!initial.readOnlyExternal) {
       try {
-        pinnedFd = fs.openSync(resolvedAuthPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
-        pinnedStat = fs.fstatSync(pinnedFd);
-        if (!pinnedStat.isFile()) {
-          fs.closeSync(pinnedFd);
-          pinnedFd = null;
+        if (process.platform === "win32") {
+          // Windows 打开的文件句柄会阻止外部 rename 原子替换；先仅记录身份，提交时在锁内重新打开。
+          pinnedStat = fs.lstatSync(resolvedAuthPath);
+          if (!pinnedStat.isFile()) pinnedStat = null;
+        } else {
+          pinnedFd = fs.openSync(resolvedAuthPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
+          pinnedStat = fs.fstatSync(pinnedFd);
+          if (!pinnedStat.isFile()) {
+            fs.closeSync(pinnedFd);
+            pinnedFd = null;
+            pinnedStat = null;
+          }
         }
       } catch {
         if (pinnedFd !== null) {
           const openedFd = pinnedFd; bestEffort(() => { fs.closeSync(openedFd); });
           pinnedFd = null;
         }
+        pinnedStat = null;
       }
     }
     const assertAccountStillMatches = () => {
@@ -1033,32 +1079,40 @@ export function createMcpAuthManager({
             cred: { ...memoryExternalState.cred, ...receipt },
           };
         }
-      } else if (pinnedFd !== null && pinnedStat !== null) {
+      } else if (pinnedStat !== null) {
         withAuthFileLock(resolvedAuthPath, () => {
           if (authGeneration !== startGen) {
             throw Object.assign(new Error('Google Gemini account changed during Terms of Service acceptance.'), {
               code: 'OAUTH_ACCOUNT_CHANGED',
             });
           }
-          updatePinnedCredentialInPlace(
-            resolvedAuthPath,
-            pinnedFd,
-            pinnedStat,
-            cred.refresh,
-            (currentRaw) => ({
-              type: 'oauth',
-              refresh: currentRaw.refresh.trim(),
-              access: typeof currentRaw.access === 'string' ? currentRaw.access : '',
-              expires: typeof currentRaw.expires === 'number' && Number.isFinite(currentRaw.expires) ? currentRaw.expires : 0,
-              subscriptionTier: typeof currentRaw.subscriptionTier === 'string' && currentRaw.subscriptionTier ? currentRaw.subscriptionTier : 'unknown',
-              ...(currentRaw.subscriptionRpc === 'GetUserStatus' ? { subscriptionRpc: 'GetUserStatus' } : {}),
-              ...(normalizeAccountEmail(currentRaw.accountEmail) ? { accountEmail: normalizeAccountEmail(currentRaw.accountEmail) } : {}),
-              ...(typeof currentRaw.loginId === 'string' && currentRaw.loginId.trim() ? { loginId: currentRaw.loginId.trim() } : {}),
-              ...receipt,
-              readOnlyExternal: false,
-            }),
-            ownerOpts,
-          );
+          const openedFd = pinnedFd === null ? fs.openSync(resolvedAuthPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0)) : null;
+          const commitFd = pinnedFd ?? openedFd;
+          if (commitFd !== null) {
+            try {
+              updatePinnedCredentialInPlace(
+                resolvedAuthPath,
+                commitFd,
+                pinnedStat,
+                cred.refresh,
+                (currentRaw) => ({
+                  type: 'oauth',
+                  refresh: currentRaw.refresh.trim(),
+                  access: typeof currentRaw.access === 'string' ? currentRaw.access : '',
+                  expires: typeof currentRaw.expires === 'number' && Number.isFinite(currentRaw.expires) ? currentRaw.expires : 0,
+                  subscriptionTier: typeof currentRaw.subscriptionTier === 'string' && currentRaw.subscriptionTier ? currentRaw.subscriptionTier : 'unknown',
+                  ...(currentRaw.subscriptionRpc === 'GetUserStatus' ? { subscriptionRpc: 'GetUserStatus' } : {}),
+                  ...(normalizeAccountEmail(currentRaw.accountEmail) ? { accountEmail: normalizeAccountEmail(currentRaw.accountEmail) } : {}),
+                  ...(typeof currentRaw.loginId === 'string' && currentRaw.loginId.trim() ? { loginId: currentRaw.loginId.trim() } : {}),
+                  ...receipt,
+                  readOnlyExternal: false,
+                }),
+                ownerOpts,
+              );
+            } finally {
+              if (openedFd !== null) bestEffort(() => { fs.closeSync(openedFd); });
+            }
+          }
         });
       }
       return {

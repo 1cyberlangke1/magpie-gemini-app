@@ -5,35 +5,36 @@ import { normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt }
 import { compileConsumerTools } from '../native-wire/consumer-tool-codec.ts';
 import { fixture } from './gateway-fixture.ts';
 import type { ApiErrorBody, UntypedRecord } from "./gateway-fixture-types.ts";
+import { must, responseJson } from './strict-helpers.ts';
 
 const user = { role: 'user', content: 'hello' };
 const annotations = { $schema: 'https://json-schema.org/draft/2020-12/schema', $id: 'schema-id', title: 'A title', default: 'ignored', examples: ['sample'], deprecated: true, readOnly: true, writeOnly: false, format: 'email' };
 const schemaTool = { type: 'function', function: { name: 'annotated', description: 'Use tool', parameters: { type: 'object', ...annotations, properties: { value: { type: 'string', ...annotations, enum: ['x', 'y'] } }, required: ['value'], additionalProperties: false } } };
 
-test('Chat harmless sampling, response-format text mode are omitted from normalized request/prompt', () => {
+void test('Chat harmless sampling, response-format text mode are omitted from normalized request/prompt', () => {
   const request = normalizeChatRequest({ messages: [user], temperature: 0.2, top_p: 0.8, presence_penalty: 1, frequency_penalty: -1, seed: 7, logprobs: true, top_logprobs: 2, response_format: { type: 'text' }, max_tokens: 50 });
   for (const key of ['temperature', 'top_p', 'presence_penalty', 'frequency_penalty', 'seed', 'logprobs', 'top_logprobs', 'response_format']) assert.equal(Object.hasOwn(request, key), false);
   assert.equal((request as UntypedRecord).max_tokens, true);
-  const prompt = buildCanonicalPrompt(request).messages[0]!.content as string;
+  const prompt = must(buildCanonicalPrompt(request).messages[0]).content as string;
   for (const marker of ['response_format', '0.2', 'frequency_penalty']) assert.equal(prompt.includes(marker), false);
 });
 
-test('Responses harmless output controls and requested summary modes are accepted but omitted', () => {
+void test('Responses harmless output controls and requested summary modes are accepted but omitted', () => {
   for (const summary of ['auto', 'concise', 'detailed']) {
     const request = normalizeResponsesRequest({ input: 'hello', temperature: 0.5, top_p: 0.9, max_output_tokens: 99, text: { format: { type: 'text' }, verbosity: 'high' }, reasoning: { summary } }).body;
     for (const key of ['temperature', 'top_p', 'max_output_tokens', 'text', 'response_format']) assert.equal(Object.hasOwn(request, key), false);
     assert.equal(Object.hasOwn(request.reasoning ?? {}, 'summary'), false);
-    const prompt = buildCanonicalPrompt(request).messages[0]!.content as string;
+    const prompt = must(buildCanonicalPrompt(request).messages[0]).content as string;
     assert.equal(prompt.includes(summary), false);
     assert.equal(prompt.includes('verbosity'), false);
   }
   assert.deepEqual(normalizeResponsesRequest({ input: 'hello', reasoning: { summary: 'none' } }).body.reasoning, { summary: 'none' });
 });
 
-test('schema annotations are recursively ignored while supported constraints remain', () => {
+void test('schema annotations are recursively ignored while supported constraints remain', () => {
   const chat = normalizeChatRequest({ messages: [user], tools: [schemaTool] });
   assert.deepEqual((chat.tools[0] as { function: { parameters: unknown } }).function.parameters, { type: 'object', properties: { value: { type: 'string', enum: ['x', 'y'] } }, required: ['value'], additionalProperties: false });
-  assert.equal((buildCanonicalPrompt(chat).messages[0]!.content as string).includes('schema-id'), false);
+  assert.equal((must(buildCanonicalPrompt(chat).messages[0]).content as string).includes('schema-id'), false);
   const flat = { type: 'function', ...schemaTool.function };
   const responses = normalizeResponsesRequest({ input: 'hello', tools: [flat] }).body;
   assert.deepEqual((responses.tools[0] as { function: { parameters: unknown } }).function.parameters, (chat.tools[0] as { function: { parameters: unknown } }).function.parameters);
@@ -45,9 +46,9 @@ test('schema annotations are recursively ignored while supported constraints rem
   ]) assert.throws(() => compileConsumerTools([{ type: 'function', function: { name: 'invalid', parameters: { type: 'object', properties: { value: invalid } } } }]));
 });
 
-test('real-world OpenAI ecosystem clients (OpenClaw, Cursor/Cline, LiteLLM/LangChain) succeed end-to-end and invalid fields report error.param', async (t) => {
+void test('real-world OpenAI ecosystem clients (OpenClaw, Cursor/Cline, LiteLLM/LangChain) succeed end-to-end and invalid fields report error.param', async (t) => {
   const f = await fixture({ turns: ['openclaw ok', 'cline ok', 'litellm ok', 'responses ok', 'js sdk chat ok', 'js sdk responses ok'] });
-  t.after(f.close);
+  t.after(() => f.close());
   const headers = {
     Authorization: 'Bearer ' + f.key.key,
     'Content-Type': 'application/json',
@@ -94,7 +95,7 @@ test('real-world OpenAI ecosystem clients (OpenClaw, Cursor/Cline, LiteLLM/LangC
     }),
   });
   assert.equal(clineRes.status, 200);
-  assert.equal(((await clineRes.json()) as { choices: { message: { content: string } }[] }).choices[0]!.message.content, 'cline ok');
+  assert.equal(must(((await clineRes.json()) as { choices: { message: { content: string } }[] }).choices[0]).message.content, 'cline ok');
 
   // 3. LiteLLM / Open WebUI / LangChain payload (metadata, logit_bias, verbosity, modalities, store: null, stream_options: null)
   const litellmRes = await fetch(f.base + '/v1/chat/completions', {
@@ -112,7 +113,7 @@ test('real-world OpenAI ecosystem clients (OpenClaw, Cursor/Cline, LiteLLM/LangC
     }),
   });
   assert.equal(litellmRes.status, 200);
-  assert.equal(((await litellmRes.json()) as { choices: { message: { content: string } }[] }).choices[0]!.message.content, 'litellm ok');
+  assert.equal(must(((await litellmRes.json()) as { choices: { message: { content: string } }[] }).choices[0]).message.content, 'litellm ok');
 
   // 4. OpenAI Responses API with metadata, user, truncation, service_tier
   const respRes = await fetch(f.base + '/v1/responses', {
@@ -129,13 +130,14 @@ test('real-world OpenAI ecosystem clients (OpenClaw, Cursor/Cline, LiteLLM/LangC
     }),
   });
   assert.equal(respRes.status, 200);
-  assert.equal(((await respRes.json()) as { output: { content: { text: string }[] }[] }).output[0]!.content[0]!.text, 'responses ok');
+  assert.equal(must(must(((await respRes.json()) as { output: { content: { text: string }[] }[] }).output[0]).content[0]).text, 'responses ok');
 
   // 5. Official OpenAI JS SDK live HTTP requests with inert ecosystem parameters
   const sdk = new OpenAI({ apiKey: f.key.key, baseURL: f.base + '/v1', maxRetries: 0 });
+  const inertChatFields = { user: 'js-sdk-user-secret' };
   const sdkChat = await sdk.chat.completions.create({
     model: 'gemini-argon',
-    user: 'js-sdk-user-secret',
+    ...inertChatFields,
     metadata: { source: 'js-sdk', note: '中文'.repeat(100) },
     stop: ['</stop>'],
     n: 1,
@@ -144,14 +146,16 @@ test('real-world OpenAI ecosystem clients (OpenClaw, Cursor/Cline, LiteLLM/LangC
     stream_options: {},
     messages: [{ role: 'user', name: 'js_caller', content: 'hi' }],
   });
-  assert.equal(sdkChat.choices[0]!.message.content, 'js sdk chat ok');
+  assert.equal(must(sdkChat.choices[0]).message.content, 'js sdk chat ok');
 
+  const inertResponseUser = { user: 'js-sdk-resp-user' };
+  const inertResponseTruncation = { truncation: 'auto' as const };
   const sdkResp = await sdk.responses.create({
     model: 'gemini-argon',
-    user: 'js-sdk-resp-user',
+    ...inertResponseUser,
     metadata: { source: 'js-sdk-resp' },
     service_tier: 'priority',
-    truncation: 'auto',
+    ...inertResponseTruncation,
     input: 'hi',
   });
   assert.equal(sdkResp.output_text, 'js sdk responses ok');
@@ -188,10 +192,10 @@ test('real-world OpenAI ecosystem clients (OpenClaw, Cursor/Cline, LiteLLM/LangC
     }),
   });
   assert.equal(badParam.status, 400);
-  const badParamBody = await badParam.json();
-  assert.equal((badParamBody as ApiErrorBody).error.code, 'UNSUPPORTED_PARAMETER');
-  assert.equal((badParamBody as ApiErrorBody).error.param, 'custom_vendor_flag');
-  assert.match((badParamBody as ApiErrorBody).error.message, /custom_vendor_flag/);
+  const badParamBody = await responseJson<ApiErrorBody>(badParam);
+  assert.equal(badParamBody.error.code, 'UNSUPPORTED_PARAMETER');
+  assert.equal(badParamBody.error.param, 'custom_vendor_flag');
+  assert.match(badParamBody.error.message, /custom_vendor_flag/);
   assert.equal(JSON.stringify(badParamBody).includes('SENSITIVE_VALUE'), false);
 
   const badModel = await fetch(f.base + '/v1/chat/completions', {
@@ -200,8 +204,8 @@ test('real-world OpenAI ecosystem clients (OpenClaw, Cursor/Cline, LiteLLM/LangC
     body: JSON.stringify({ model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] }),
   });
   assert.equal(badModel.status, 400);
-  const badModelBody = await badModel.json();
-  assert.equal((badModelBody as ApiErrorBody).error.code, 'UNSUPPORTED_MODEL');
-  assert.equal((badModelBody as ApiErrorBody).error.param, 'model');
-  assert.match((badModelBody as ApiErrorBody).error.message, /gemini-argon/);
+  const badModelBody = await responseJson<ApiErrorBody>(badModel);
+  assert.equal(badModelBody.error.code, 'UNSUPPORTED_MODEL');
+  assert.equal(badModelBody.error.param, 'model');
+  assert.match(badModelBody.error.message, /gemini-argon/);
 });

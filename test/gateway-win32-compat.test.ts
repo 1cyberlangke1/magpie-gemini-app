@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { bestEffort } from '../src/best-effort.ts';
 import {
   StateStore,
   UV_FS_O_EXLOCK,
@@ -17,20 +18,21 @@ import {
 } from '../src/gateway/state.ts';
 import { loadLocalEnvironment } from '../src/gateway/environment.ts';
 import type { UntypedRecord, TestStateStore, UnknownFunction } from "./gateway-fixture-types.ts";
+import { must, parseJson, responseJson, textValue } from './strict-helpers.ts';
 
 function makeTempDir(t: TestContext, prefix = 'win32-compat-') {
   const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir()), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   return dir;
 }
 
 function registerChildCleanup(t: TestContext, child: ChildProcess) {
   t.after(async () => {
     if (child.exitCode === null && child.signalCode === null) {
-      try { child.kill('SIGKILL'); } catch {}
+      bestEffort(() => { child.kill('SIGKILL'); });
       await new Promise<void>(resolve => {
         const timer = setTimeout(resolve, 3000);
-        timer.unref?.();
+        timer.unref();
         child.once('exit', () => { clearTimeout(timer); resolve(); });
       });
     }
@@ -43,7 +45,7 @@ function win32MinimalEnv(extra = {}) {
   return { ...base, ...extra };
 }
 
-test('tryAcquireWin32KernelLock enforces UV_FS_O_EXLOCK + strict EBUSY self-probe, distinguishes contention from ACL denial, and fails closed on symlinks', () => {
+void test('tryAcquireWin32KernelLock enforces UV_FS_O_EXLOCK + strict EBUSY self-probe, distinguishes contention from ACL denial, and fails closed on symlinks', () => {
   const closed: number[] = [];
   const baseConstants = { O_RDWR: 2, O_CREAT: 64, O_RDONLY: 0, UV_FS_O_EXLOCK: 0x10000000 };
 
@@ -127,7 +129,7 @@ test('tryAcquireWin32KernelLock enforces UV_FS_O_EXLOCK + strict EBUSY self-prob
   assert.equal(UV_FS_O_EXLOCK, 0x10000000);
 });
 
-test('renameWithWin32Retry absorbs transient Defender EPERM/EACCES and preserves old file when retries exhaust', (t) => {
+void test('renameWithWin32Retry absorbs transient Defender EPERM/EACCES and preserves old file when retries exhaust', (t) => {
   const dir = makeTempDir(t);
   const target = path.join(dir, 'state.json');
   const temp = path.join(dir, 'state.tmp');
@@ -154,7 +156,7 @@ test('renameWithWin32Retry absorbs transient Defender EPERM/EACCES and preserves
   fs.writeFileSync(temp2, '{"newer":true}');
   let failCalls = 0;
   assert.throws(
-    () => renameWithWin32Retry(temp2, target, asParam<Parameters<typeof renameWithWin32Retry>[2]>({
+    () => { renameWithWin32Retry(temp2, target, asParam<Parameters<typeof renameWithWin32Retry>[2]>({
       sleep: () => {},
       fsImpl: {
         renameSync() {
@@ -162,14 +164,14 @@ test('renameWithWin32Retry absorbs transient Defender EPERM/EACCES and preserves
           throw Object.assign(new Error('locked'), { code: 'EPERM' });
         },
       },
-    })),
+    })); },
     err => (err as UntypedRecord).code === 'EPERM',
   );
   assert.equal(failCalls, 4);
   assert.equal(fs.readFileSync(target, 'utf8'), '{"new":true}');
 });
 
-test('restrictWin32DirectoryAcl uses absolute System32 binaries and supports both local S-1-5-* and Entra ID S-1-12-1-* SIDs', () => {
+void test('restrictWin32DirectoryAcl uses absolute System32 binaries and supports both local S-1-5-* and Entra ID S-1-12-1-* SIDs', () => {
   for (const [csvLine, expectedSid] of [
     ['"DESKTOP-PC\\tester","S-1-5-21-1111111111-2222222222-3333333333-1001"\r\n', 'S-1-5-21-1111111111-2222222222-3333333333-1001'],
     ['"AzureAD\\Tester","S-1-12-1-4444444444-5555555555-6666666666-7777777777"\r\n', 'S-1-12-1-4444444444-5555555555-6666666666-7777777777'],
@@ -185,26 +187,26 @@ test('restrictWin32DirectoryAcl uses absolute System32 binaries and supports bot
     });
     assert.deepEqual(res, { applied: true, sid: expectedSid });
     assert.equal(invoked.length, 2);
-    assert.equal(invoked[0]!.cmd, 'C:\\Windows\\System32\\whoami.exe');
-    assert.equal(invoked[1]!.cmd, 'C:\\Windows\\System32\\icacls.exe');
-    assert.deepEqual(invoked[1]!.args, [
+    assert.equal(must(invoked[0]).cmd, 'C:\\Windows\\System32\\whoami.exe');
+    assert.equal(must(invoked[1]).cmd, 'C:\\Windows\\System32\\icacls.exe');
+    assert.deepEqual(must(invoked[1]).args, [
       'C:\\Users\\demo\\.gemini-app2api',
       '/inheritance:r',
       '/grant:r',
       '*S-1-5-18:(OI)(CI)F',
       '*S-1-5-32-544:(OI)(CI)F',
-      `*${expectedSid}:(OI)(CI)F`,
+      `*${textValue(expectedSid)}:(OI)(CI)F`,
     ]);
   }
 });
 
-test('run-current-contract.mjs converts preload to file:// URL and forwards Windows Winsock env vars', () => {
+void test('run-current-contract.mjs converts preload to file:// URL and forwards Windows Winsock env vars', () => {
   const src = fs.readFileSync(new URL('../scripts/run-current-contract.ts', import.meta.url), 'utf8');
-  assert.match(src, /pathToFileURL\(path\.join\(root, 'scripts\/offline-contract-network-guard\.mjs'\)\)\.href/);
+  assert.match(src, /pathToFileURL\(path\.join\(root, 'scripts\/offline-contract-network-guard\.ts'\)\)\.href/);
   assert.match(src, /'SystemRoot',\s*'WINDIR',\s*'ComSpec'/);
 });
 
-test('native Windows NTFS end-to-end: kernel lock primitive, contention, forced-kill recovery, barrier 4-way race, dotenv, and loopback server startup', { skip: process.platform !== 'win32' }, async (t) => {
+void test('native Windows NTFS end-to-end: kernel lock primitive, contention, forced-kill recovery, barrier 4-way race, dotenv, and loopback server startup', { skip: process.platform !== 'win32' }, async (t) => {
   const dir = makeTempDir(t, 'win32-ntfs-');
 
   // 0. Direct NTFS kernel-lock primitive contract:
@@ -231,7 +233,7 @@ test('native Windows NTFS end-to-end: kernel lock primitive, contention, forced-
   assert.equal(fs.existsSync(path.join(stateDir, '.state.lock')), true);
   assert.equal(fs.existsSync(path.join(stateDir, 'runtime.lock')), true);
   const s2 = (new StateStore({ directory: stateDir }) as TestStateStore);
-  assert.throws(() => s2.lock(), err => (err as UntypedRecord).code === 'STATE_IN_USE');
+  assert.throws(() => { s2.lock(); }, err => (err as UntypedRecord).code === 'STATE_IN_USE');
   const createdKey = s1.createKey('win32-smoke');
   s1.unlock();
   assert.equal(fs.existsSync(path.join(stateDir, 'runtime.lock')), false);
@@ -242,7 +244,7 @@ test('native Windows NTFS end-to-end: kernel lock primitive, contention, forced-
   s3.unlock();
   // Malformed runtime.lock is never blindly truncated
   fs.writeFileSync(path.join(stateDir, 'runtime.lock'), 'not-a-pid');
-  assert.throws(() => (new StateStore({ directory: stateDir }) as TestStateStore).lock(), err => (err as UntypedRecord).code === 'STATE_IN_USE');
+  assert.throws(() => { (new StateStore({ directory: stateDir }) as TestStateStore).lock(); }, err => (err as UntypedRecord).code === 'STATE_IN_USE');
   fs.unlinkSync(path.join(stateDir, 'runtime.lock'));
 
   // 2. Cross-process lock contention + forced kill (TerminateProcess) instant kernel release
@@ -262,17 +264,17 @@ test('native Windows NTFS end-to-end: kernel lock primitive, contention, forced-
   });
   registerChildCleanup(t, holder);
   await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('holder lock timeout')), 15_000);
-    timer.unref?.();
+    const timer = setTimeout(() => { reject(new Error('holder lock timeout')); }, 15_000);
+    timer.unref();
     let buf = '';
     holder.on('error', err => { clearTimeout(timer); reject(err); });
     holder.stdout.on('data', chunk => {
       buf += String(chunk);
       if (buf.includes('LOCKED')) { clearTimeout(timer); resolve(); }
     });
-    holder.once('exit', code => { clearTimeout(timer); reject(new Error(`holder exited early: ${code}`)); });
+    holder.once('exit', code => { clearTimeout(timer); reject(new Error(`holder exited early: ${textValue(code)}`)); });
   });
-  assert.throws(() => (new StateStore({ directory: stateDir }) as TestStateStore).lock(), err => (err as UntypedRecord).code === 'STATE_IN_USE');
+  assert.throws(() => { (new StateStore({ directory: stateDir }) as TestStateStore).lock(); }, err => (err as UntypedRecord).code === 'STATE_IN_USE');
   holder.kill('SIGKILL');
   await new Promise(resolve => holder.once('exit', resolve));
   const afterKill = (new StateStore({ directory: stateDir }) as TestStateStore);
@@ -299,8 +301,8 @@ test('native Windows NTFS end-to-end: kernel lock primitive, contention, forced-
   const losers: string[] = [];
   const children: ChildProcess[] = [];
   await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('4-way race timed out')), 20_000);
-    timer.unref?.();
+    const timer = setTimeout(() => { reject(new Error('4-way race timed out')); }, 20_000);
+    timer.unref();
     const checkDone = () => {
       if (winnerChild && losers.length === 3) { clearTimeout(timer); resolve(); }
     };
@@ -334,7 +336,7 @@ test('native Windows NTFS end-to-end: kernel lock primitive, contention, forced-
   });
   assert.ok(winnerChild, 'expected exactly 1 winner');
   assert.deepEqual(losers, ['ERR:STATE_IN_USE', 'ERR:STATE_IN_USE', 'ERR:STATE_IN_USE']);
-  (winnerChild as ChildProcess).stdin!.end();
+  must((winnerChild as ChildProcess).stdin).end();
   await Promise.all(children.map(c => (c.exitCode !== null ? Promise.resolve() : new Promise<void>(r => (c.once as UnknownFunction)('exit', r)))));
   assert.doesNotThrow(() => JSON.parse(fs.readFileSync(path.join(raceDir, 'state.json'), 'utf8')));
 
@@ -363,8 +365,8 @@ test('native Windows NTFS end-to-end: kernel lock primitive, contention, forced-
   });
   registerChildCleanup(t, srv);
   const started = await new Promise<{ origin: string }>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('gateway startup timed out')), 15_000);
-    timer.unref?.();
+    const timer = setTimeout(() => { reject(new Error('gateway startup timed out')); }, 15_000);
+    timer.unref();
     let buf = '';
     srv.on('error', err => { clearTimeout(timer); reject(err); });
     srv.stdout.on('data', chunk => {
@@ -374,19 +376,19 @@ test('native Windows NTFS end-to-end: kernel lock primitive, contention, forced-
       for (const line of lines) {
         if (line.includes('"gateway.started"')) {
           clearTimeout(timer);
-          resolve(JSON.parse(line));
+          resolve(parseJson<{ origin: string }>(line));
           return;
         }
       }
     });
-    srv.once('exit', code => { clearTimeout(timer); reject(new Error(`gateway exited early: ${code}`)); });
+    srv.once('exit', code => { clearTimeout(timer); reject(new Error(`gateway exited early: ${textValue(code)}`)); });
   });
   const originUrl = new URL(started.origin);
   assert.equal(originUrl.hostname, '127.0.0.1');
   const health = await fetch(`${originUrl.origin}/health`);
   assert.equal(health.status, 200);
-  const body = await health.json();
-  assert.equal((body as UntypedRecord).status, 'ok');
+  const body = await responseJson<UntypedRecord>(health);
+  assert.equal(body.status, 'ok');
   srv.kill('SIGKILL');
   await new Promise(resolve => srv.once('exit', resolve));
 });

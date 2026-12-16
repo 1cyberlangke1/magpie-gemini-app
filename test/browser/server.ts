@@ -10,6 +10,6 @@ console.log(
   }),
 );
 for (const signal of ["SIGINT", "SIGTERM"])
-  process.once(signal, async () => {
-    await f.close();
+  process.once(signal, () => {
+    void f.close();
   });

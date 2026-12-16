@@ -8,6 +8,7 @@ import {
   varintField as v,
 } from "../native-wire/protobuf.ts";
 import type { FixtureTurnEvent, SeenTurnOptions } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, pendingAsyncIterable, runAsync, textValue } from './strict-helpers.ts';
 
 const fixed = {
   userText: "q",
@@ -21,7 +22,7 @@ const fixed = {
     uiSource: 1,
   },
 };
-const textFrame = (text: string = "Synthetic answer", mode: number = 3, thinking: number | null = 2, attribution: string | null | undefined = undefined) => {
+const textFrame = (text: string = "Synthetic answer", mode: number = 3, thinking: number | null = 2, attribution?: string | null) => {
   const attrText =
     attribution !== undefined
       ? attribution
@@ -54,13 +55,13 @@ const textFrame = (text: string = "Synthetic answer", mode: number = 3, thinking
 };
 const synthetic = (events: FixtureTurnEvent[]) => ({
   cancel() {},
-  events: (async function* () {
+  events: (function() { return asyncFromSync((function* () {
     yield* events;
-  })(),
+  })()); })(),
 });
 const run = (options = {}) =>
   runNativeSearchDiagnostic({
-    getAccessToken: async () => "fixture-token",
+    getAccessToken: () => runAsync(() => "fixture-token"),
     query: "public query",
     openTurn: () =>
       synthetic([
@@ -70,18 +71,18 @@ const run = (options = {}) =>
     ...options,
   });
 
-test("native permission changes only field 15 with fixed inputs; defaults and invalid combinations", () => {
+void test("native permission changes only field 15 with fixed inputs; defaults and invalid combinations", () => {
   const baseline = buildConsumerToolInitial(fixed);
   const enabled = buildConsumerToolInitial({
     ...fixed,
     allowNativeTools: true,
   });
   const template = (bytes: Buffer) =>
-    parse(
-      parse(parse(bytes).find((f) => f.number === 1000)!.payload).find(
+    must(parse(
+      must(parse(must(parse(bytes).find((f) => f.number === 1000)).payload).find(
         (f) => f.number === 1001,
-      )!.payload,
-    ).find((f) => f.number === 1)!.payload;
+      )).payload,
+    ).find((f) => f.number === 1)).payload;
   const fields = (bytes: Buffer) =>
     parse(bytes).map((f) => [f.number, f.wire, [...f.raw]]);
   assert.deepEqual(
@@ -89,11 +90,11 @@ test("native permission changes only field 15 with fixed inputs; defaults and in
     fields(template(enabled)).filter((f) => f[0] !== 15),
   );
   assert.equal(
-    parse(template(baseline)).find((f) => f.number === 15)!.payload[0],
+    must(parse(template(baseline)).find((f) => f.number === 15)).payload[0],
     1,
   );
   assert.equal(
-    parse(template(enabled)).find((f) => f.number === 15)!.payload[0],
+    must(parse(template(enabled)).find((f) => f.number === 15)).payload[0],
     0,
   );
   assert.throws(
@@ -111,7 +112,7 @@ test("native permission changes only field 15 with fixed inputs; defaults and in
   );
 });
 
-test("uses provider validation and forwards only diagnostic query plus explicit permission", async () => {
+void test("uses provider validation and forwards only diagnostic query plus explicit permission", async () => {
   let observed: { token: string; options: SeenTurnOptions } | undefined;
   const report = await run({
     allowNativeTools: true,
@@ -123,17 +124,17 @@ test("uses provider validation and forwards only diagnostic query plus explicit 
       ]);
     },
   });
-  assert.equal(observed!.options.messages![0]!.content, "public query");
-  assert.equal(observed!.options.allowNativeTools, true);
-  assert.equal(observed!.options.modeCategory, 3);
-  assert.equal(observed!.options.thinkingLevel, 2);
-  assert.equal(observed!.options.temporaryChat, true);
+  assert.equal(must(must(must(observed).options.messages)[0]).content, "public query");
+  assert.equal(must(observed).options.allowNativeTools, true);
+  assert.equal(must(observed).options.modeCategory, 3);
+  assert.equal(must(observed).options.thinkingLevel, 2);
+  assert.equal(must(observed).options.temporaryChat, true);
   assert.equal(report.ok, true);
   assert.equal(report.nativeToolsRequested, true);
   assert.equal(report.searchExecuted, null);
 });
 
-test("permission defaults false and diagnostic query has no tool-prohibition instruction", async () => {
+void test("permission defaults false and diagnostic query has no tool-prohibition instruction", async () => {
   let observed: SeenTurnOptions | undefined;
   const report = await run({
     openTurn(_token: string, options: SeenTurnOptions) {
@@ -144,19 +145,19 @@ test("permission defaults false and diagnostic query has no tool-prohibition ins
       ]);
     },
   });
-  assert.equal(observed!.allowNativeTools, false);
-  assert.deepEqual(observed!.messages, [
+  assert.equal(must(observed).allowNativeTools, false);
+  assert.deepEqual(must(observed).messages, [
     { role: "user", content: "public query" },
   ]);
   assert.equal(report.nativeToolsRequested, false);
 });
 
-test("input validation and pre-abort happen before authentication", async () => {
+void test("input validation and pre-abort happen before authentication", async () => {
   let authCalls = 0;
-  const getAccessToken = async () => {
+  const getAccessToken = () => runAsync(() => {
     authCalls++;
     return "fixture";
-  };
+  });
   const controller = new AbortController();
   controller.abort();
   const base = { getAccessToken, openTurn: () => synthetic([]), query: "q" };
@@ -172,7 +173,7 @@ test("input validation and pre-abort happen before authentication", async () => 
   assert.equal(authCalls, 0);
 });
 
-test("auth and read deadlines preserve safe provider codes and withhold metadata", async () => {
+void test("auth and read deadlines preserve safe provider codes and withhold metadata", async () => {
   const auth = await runNativeSearchDiagnostic({
     getAccessToken: () => new Promise(() => {}),
     openTurn: () => {
@@ -183,12 +184,10 @@ test("auth and read deadlines preserve safe provider codes and withhold metadata
   });
   assert.equal(auth.errorCode, "NATIVE_TURN_TIMEOUT");
   const waiting = await runNativeSearchDiagnostic({
-    getAccessToken: async () => "fixture",
+    getAccessToken: () => runAsync(() => "fixture"),
     openTurn: () => ({
       cancel() {},
-      events: (async function* () {
-        await new Promise(() => {});
-      })(),
+      events: pendingAsyncIterable(),
     }),
     query: "q",
     timeoutMs: 10,
@@ -197,7 +196,7 @@ test("auth and read deadlines preserve safe provider codes and withhold metadata
   assert.deepEqual(waiting.citations, []);
 });
 
-test("provider stops reject missing completion, downgrade, wrong thinking and native operations", async () => {
+void test("provider stops reject missing completion, downgrade, wrong thinking and native operations", async () => {
   for (const [events, code] of [
     [
       [{ type: "end", httpStatus: 200, grpcStatus: 0 }],
@@ -238,7 +237,7 @@ test("provider stops reject missing completion, downgrade, wrong thinking and na
   }
 });
 
-test("duplicate wrapper fields and oversized response fail closed", async () => {
+void test("duplicate wrapper fields and oversized response fail closed", async () => {
   const duplicate = Buffer.concat([textFrame(), m(1003, Buffer.alloc(0))]);
   const bad = await run({
     openTurn: () =>
@@ -256,7 +255,7 @@ test("duplicate wrapper fields and oversized response fail closed", async () => 
   assert.equal(large.errorCode, "NATIVE_RESPONSE_LIMIT");
 });
 
-test("transport status codes are preserved and failure never releases metadata", async () => {
+void test("transport status codes are preserved and failure never releases metadata", async () => {
   const report = await run({
     openTurn: () =>
       synthetic([
@@ -268,7 +267,7 @@ test("transport status codes are preserved and failure never releases metadata",
   assert.equal(report.stopRound, true);
   assert.deepEqual(report.citations, []);
 });
-test("validated metadata is retained only after provider completion; reset withholds it", async () => {
+void test("validated metadata is retained only after provider completion; reset withholds it", async () => {
   const citation = m(6, m(3, Buffer.from("https://example.org/source")));
   const inner = Buffer.concat([
     m(1, Buffer.from("synthetic-response")),
@@ -300,7 +299,7 @@ test("validated metadata is retained only after provider completion; reset withh
   assert.equal(valid.ok, true);
   assert.equal(valid.lastTextFrameIndex, 1);
   assert.equal(valid.citationCount, 1);
-  assert.equal(valid.citations[0]!.frameIndex, 1);
+  assert.equal(must(valid.citations[0]).frameIndex, 1);
 
   const draftInner = Buffer.concat([
     m(1, Buffer.from("synthetic-response")),
@@ -350,25 +349,23 @@ test("validated metadata is retained only after provider completion; reset withh
   assert.equal(multiFrame.answer, "Final text");
   assert.equal(multiFrame.lastTextFrameIndex, 2);
   assert.deepEqual(multiFrame.framesWithMetadata, [1, 3]);
-  async function* resetAfterComplete() {
+  function resetAfterComplete() { return asyncFromSync((function* () {
     yield { type: "frame", bytes: frame };
     throw Object.assign(new Error(), { code: "NATIVE_STREAM_RESET" });
-  }
+  })()); }
   const reset = await run({
     openTurn: () => ({ cancel() {}, events: resetAfterComplete() }),
   });
   assert.equal(reset.errorCode, "NATIVE_STREAM_RESET");
   assert.deepEqual(reset.citations, []);
 });
-test("caller abort and aggregate metadata limits withhold diagnostic results", async () => {
+void test("caller abort and aggregate metadata limits withhold diagnostic results", async () => {
   const controller = new AbortController();
   const pending = run({
     signal: controller.signal,
     openTurn: () => ({
       cancel() {},
-      events: (async function* () {
-        await new Promise(() => {});
-      })(),
+      events: pendingAsyncIterable(),
     }),
   });
   controller.abort();
@@ -385,7 +382,7 @@ test("caller abort and aggregate metadata limits withhold diagnostic results", a
           Buffer.concat([
             m(1, Buffer.from("synthetic-response")),
             m(2, m(1, Buffer.from("Synthetic answer"))),
-            ...Array(64).fill(citation),
+            ...Array.from({ length: 64 }, () => citation),
           ]),
         ),
         m(30, Buffer.from("Used 4 Neon High model")),
@@ -397,8 +394,8 @@ test("caller abort and aggregate metadata limits withhold diagnostic results", a
       ]),
     ),
   );
-  const events = [
-    ...Array(5).fill({ type: "frame", bytes: frame }),
+  const events: FixtureTurnEvent[] = [
+    ...Array.from({ length: 5 }, () => ({ type: "frame", bytes: frame })),
     { type: "end", httpStatus: 200, grpcStatus: 0 },
   ];
   const limited = await run({ openTurn: () => synthetic(events) });
@@ -406,7 +403,7 @@ test("caller abort and aggregate metadata limits withhold diagnostic results", a
   assert.deepEqual(limited.citations, []);
 });
 
-test("precondition and credential failures stop the diagnostic round", async () => {
+void test("precondition and credential failures stop the diagnostic round", async () => {
   const rejected = await run({
     openTurn: () =>
       synthetic([{ type: "end", httpStatus: 200, grpcStatus: 9 }]),
@@ -416,9 +413,9 @@ test("precondition and credential failures stop the diagnostic round", async () 
   for (const code of ["ACCOUNT_LOGIN_REQUIRED", "OAUTH_REFRESH_FAILED"]) {
     let opened = false;
     const report = await run({
-      getAccessToken: async () => {
+      getAccessToken: () => runAsync(() => {
         throw Object.assign(new Error("private"), { code });
-      },
+      }),
       openTurn: () => {
         opened = true;
         return synthetic([]);
@@ -431,15 +428,15 @@ test("precondition and credential failures stop the diagnostic round", async () 
   }
 });
 
-test("native-search diagnostic supports gemini-hydrogen across thinking levels 0/1/2, scoped 0->1 promotion, and rejects mismatches/invalid inputs", async () => {
+void test("native-search diagnostic supports gemini-hydrogen across thinking levels 0/1/2, scoped 0->1 promotion, and rejects mismatches/invalid inputs", async () => {
   for (const [reqLevel, obsLevel] of [[2, 2], [1, 1], [0, 0], [0, 1]]) {
     const report = await runNativeSearchDiagnostic({
-      getAccessToken: async () => "token",
+      getAccessToken: () => runAsync(() => "token"),
       openTurn: (_token, options) => {
         assert.equal(options.modeCategory, 1);
         assert.equal(options.thinkingLevel, reqLevel);
         return synthetic([
-          { type: "frame", bytes: textFrame(`hydrogen level ${reqLevel}->${obsLevel}`, 1, obsLevel) },
+          { type: "frame", bytes: textFrame(`hydrogen level ${textValue(reqLevel)}->${textValue(obsLevel)}`, 1, obsLevel) },
           { type: "end", httpStatus: 200, grpcStatus: 0 },
         ]);
       },
@@ -448,7 +445,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
       thinkingLevel: reqLevel,
       allowNativeTools: true,
     });
-    assert.equal(report.ok, true, `${reqLevel}->${obsLevel}`);
+    assert.equal(report.ok, true, `${textValue(reqLevel)}->${textValue(obsLevel)}`);
     assert.equal(report.requestedModel, "gemini-hydrogen");
     assert.equal(report.resolvedModeCategory, 1);
     assert.equal(report.requestedThinkingLevel, reqLevel);
@@ -459,7 +456,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
 
   // Non-search baseline diagnostic (allowNativeTools: false) keeps strict thinking equality.
   const controlMismatch = await runNativeSearchDiagnostic({
-    getAccessToken: async () => "token",
+    getAccessToken: () => runAsync(() => "token"),
     openTurn: () => synthetic([
       { type: "frame", bytes: textFrame("baseline promoted", 1, 1) },
       { type: "end", httpStatus: 200, grpcStatus: 0 },
@@ -475,7 +472,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
   // Unexpected thinking levels (including absent field 42) fail closed.
   for (const [reqLevel, obsLevel] of [[0, 2], [0, null], [1, 0], [1, 2], [2, 1]] as Array<[number, number | null]>) {
     const mismatch = await runNativeSearchDiagnostic({
-      getAccessToken: async () => "token",
+      getAccessToken: () => runAsync(() => "token"),
       openTurn: () => synthetic([
         { type: "frame", bytes: textFrame("wrong level", 1, obsLevel) },
         { type: "end", httpStatus: 200, grpcStatus: 0 },
@@ -485,14 +482,14 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
       thinkingLevel: reqLevel,
       allowNativeTools: true,
     });
-    assert.equal(mismatch.ok, false, `mismatch ${reqLevel}->${obsLevel}`);
+    assert.equal(mismatch.ok, false, `mismatch ${textValue(reqLevel)}->${textValue(obsLevel)}`);
     assert.equal(mismatch.errorCode, "NATIVE_THINKING_MISMATCH");
   }
 
   // Wrong or missing Hydrogen attribution fails closed with MODEL_DOWNGRADE_REJECTED.
   for (const badAttr of ["Used 4 Neon High model", "Used 3.5 Flash model", null]) {
     const downgraded = await runNativeSearchDiagnostic({
-      getAccessToken: async () => "token",
+      getAccessToken: () => runAsync(() => "token"),
       openTurn: () => synthetic([
         { type: "frame", bytes: textFrame("wrong attr", 1, 2, badAttr) },
         { type: "end", httpStatus: 200, grpcStatus: 0 },
@@ -515,12 +512,12 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
     [2, 2, "Used 4 Neon High model"],
   ] as Array<[number, number, string]>) {
     const neonReport = await runNativeSearchDiagnostic({
-      getAccessToken: async () => "token",
+      getAccessToken: () => runAsync(() => "token"),
       openTurn: (_token, opts) => {
         assert.equal(opts.modeCategory, 3);
         assert.equal(opts.thinkingLevel, reqLevel);
         return synthetic([
-          { type: "frame", bytes: textFrame(`neon level ${reqLevel}->${obsLevel}`, 3, obsLevel, attr) },
+          { type: "frame", bytes: textFrame(`neon level ${textValue(reqLevel)}->${textValue(obsLevel)}`, 3, obsLevel, attr) },
           { type: "end", httpStatus: 200, grpcStatus: 0 },
         ]);
       },
@@ -529,7 +526,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
       thinkingLevel: reqLevel,
       allowNativeTools: true,
     });
-    assert.equal(neonReport.ok, true, `neon ${reqLevel}->${obsLevel}`);
+    assert.equal(neonReport.ok, true, `neon ${textValue(reqLevel)}->${textValue(obsLevel)}`);
     assert.equal(neonReport.requestedModel, "gemini-neon");
     assert.equal(neonReport.resolvedModeCategory, 3);
     assert.equal(neonReport.requestedThinkingLevel, reqLevel);
@@ -537,7 +534,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
     assert.equal(neonReport[INTERNAL_ATTRIBUTION], attr);
   }
   const neonControlMismatch = await runNativeSearchDiagnostic({
-    getAccessToken: async () => "token",
+    getAccessToken: () => runAsync(() => "token"),
     openTurn: () => synthetic([
       { type: "frame", bytes: textFrame("baseline promoted", 3, 1, "Used 4 Neon model") },
       { type: "end", httpStatus: 200, grpcStatus: 0 },
@@ -552,7 +549,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
 
   for (const [reqLevel, obsLevel] of [[0, 2], [0, null], [1, 0], [1, 2], [2, 1]] as Array<[number, number | null]>) {
     const mismatch = await runNativeSearchDiagnostic({
-      getAccessToken: async () => "token",
+      getAccessToken: () => runAsync(() => "token"),
       openTurn: () => synthetic([
         { type: "frame", bytes: textFrame("wrong neon level", 3, obsLevel, "Used 4 Neon model") },
         { type: "end", httpStatus: 200, grpcStatus: 0 },
@@ -562,7 +559,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
       thinkingLevel: reqLevel,
       allowNativeTools: true,
     });
-    assert.equal(mismatch.ok, false, `neon mismatch ${reqLevel}->${obsLevel}`);
+    assert.equal(mismatch.ok, false, `neon mismatch ${textValue(reqLevel)}->${textValue(obsLevel)}`);
     assert.equal(mismatch.errorCode, "NATIVE_THINKING_MISMATCH");
   }
 
@@ -580,7 +577,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
   ] as Array<[string, string, number]>) {
     let opened = false;
     const invalid = await runNativeSearchDiagnostic({
-      getAccessToken: async () => "token",
+      getAccessToken: () => runAsync(() => "token"),
       openTurn: () => { opened = true; return synthetic([]); },
       query: "Synthetic unsupported model",
       model: badModel,
@@ -588,7 +585,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
       toolMode,
       allowNativeTools: true,
     });
-    assert.equal(invalid.ok, false, `${toolMode}:${badModel}:${badLevel}`);
+    assert.equal(invalid.ok, false, `${toolMode}:${badModel}:${textValue(badLevel)}`);
     assert.equal(invalid.errorCode, "INVALID_DIAGNOSTIC_INPUT");
     assert.equal(opened, false);
   }
@@ -600,7 +597,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
     v(9, 1), v(11, 0), v(31, 8), v(41, 1), v(42, 2),
   ])));
   const quotaReport = await runNativeSearchDiagnostic({
-    getAccessToken: async () => "token",
+    getAccessToken: () => runAsync(() => "token"),
     openTurn: () => synthetic([{ type: "frame", bytes: quotaBytes }, { type: "end", httpStatus: 200, grpcStatus: 0 }]),
     query: "Synthetic quota check",
     model: "gemini-hydrogen",
@@ -614,7 +611,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
 
   const badWrapperBytes = m(1003, Buffer.concat([m(1, Buffer.alloc(0)), m(1, Buffer.alloc(0))]));
   const wrapperReport = await runNativeSearchDiagnostic({
-    getAccessToken: async () => "token",
+    getAccessToken: () => runAsync(() => "token"),
     openTurn: () => synthetic([{ type: "frame", bytes: badWrapperBytes }, { type: "end", httpStatus: 200, grpcStatus: 0 }]),
     query: "Synthetic wrapper failure check",
     model: "gemini-hydrogen",
@@ -626,7 +623,7 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
   assert.equal(wrapperReport.errorStatus, undefined);
 });
 
-test("Issue #30: google mode ignores exact field-8 thought-summary status while staying fail-closed on malformed/foreign/youtube entries", async () => {
+void test("Issue #30: google mode ignores exact field-8 thought-summary status while staying fail-closed on malformed/foreign/youtube entries", async () => {
   const thoughtSummaryStatus = (summaryText: string) => {
     const buf = Buffer.from(summaryText, "utf8");
     return m(8, Buffer.concat([m(1, buf), m(6, m(1, buf))]));
@@ -654,7 +651,7 @@ test("Issue #30: google mode ignores exact field-8 thought-summary status while 
   const exactMaxSummary = "a".repeat(16384);
   for (const [thinking, summary] of [[1, "Thinking through the prompt"], [2, exactMaxSummary]] as Array<[number, string]>) {
     const report = await runNativeSearchDiagnostic({
-      getAccessToken: async () => "token",
+      getAccessToken: () => runAsync(() => "token"),
       openTurn: () => synthetic([
         { type: "frame", bytes: buildNeonFrame({ thinking, extraStatuses: [thoughtSummaryStatus(summary)] }) },
         { type: "end", httpStatus: 200, grpcStatus: 0 },
@@ -671,7 +668,7 @@ test("Issue #30: google mode ignores exact field-8 thought-summary status while 
 
   // 2. Benign field-8 paired with valid google field-8 invocation yields googleToolReported=true, otherToolStatusCount=0
   const mixed = await runNativeSearchDiagnostic({
-    getAccessToken: async () => "token",
+    getAccessToken: () => runAsync(() => "token"),
     openTurn: () => synthetic([
       { type: "frame", bytes: buildNeonFrame({ thinking: 1, extraStatuses: [thoughtSummaryStatus("Checking sources"), googleFinalStatus] }) },
       { type: "end", httpStatus: 200, grpcStatus: 0 },
@@ -701,7 +698,7 @@ test("Issue #30: google mode ignores exact field-8 thought-summary status while 
   ];
   for (const badStatus of badStatuses) {
     const report = await runNativeSearchDiagnostic({
-      getAccessToken: async () => "token",
+      getAccessToken: () => runAsync(() => "token"),
       openTurn: () => synthetic([
         { type: "frame", bytes: buildNeonFrame({ thinking: 1, extraStatuses: [badStatus] }) },
         { type: "end", httpStatus: 200, grpcStatus: 0 },
@@ -733,7 +730,7 @@ test("Issue #30: google mode ignores exact field-8 thought-summary status while 
     ),
   );
   const ytReport = await runNativeSearchDiagnostic({
-    getAccessToken: async () => "token",
+    getAccessToken: () => runAsync(() => "token"),
     openTurn: () => synthetic([{ type: "frame", bytes: ytFrame }, { type: "end", httpStatus: 200, grpcStatus: 0 }]),
     query: "Summarize https://youtu.be/dQw4w9WgXcQ",
     model: "gemini-hydrogen",

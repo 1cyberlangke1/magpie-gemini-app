@@ -6,7 +6,8 @@ import { safeNativeEvidence } from '../src/gateway/native-evidence.ts';
 import { NativeDirectProvider } from '../src/native-provider.ts';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 import { fixture, tools, responseTools, toolBlock } from './gateway-fixture.ts';
-import type { UntypedRecord, ApiErrorBody, OverviewAccountBody } from "./gateway-fixture-types.ts";
+import type { UntypedRecord, ApiErrorBody, ChatStreamEventBody, NativeSearchResponseBody } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseJson, parseSseJson, runAsync } from './strict-helpers.ts';
 const phrase = 'I seem to be encountering an error. Can I try something else for you?';
 const secondPhrase = "I'm having a hard time fulfilling your request. Can I help you with something else instead?";
 const hydrogenPhrase = 'I encountered an error doing what you asked. Could you try again?';
@@ -17,13 +18,13 @@ const frame = (text: string, { complete = true, mode = 3, extra = [], completene
   v(9, Number(complete)), v(41, mode), v(42, 2), ...extra,
 ])));
 interface SoftFrameOptions { complete?: boolean; mode?: number; extra?: Buffer[]; completeness?: number; reset?: boolean; grpc?: number | null }
-const provider = (text: string, options: SoftFrameOptions = {}) => new NativeDirectProvider({ getValidAccessToken: async () => 'synthetic-only' }, { openTurn: () => ({
-  events: (async function* () { yield { type: 'frame', bytes: frame(text, options) }; if (options.reset) throw Object.assign(Error('Synthetic reset'), { code: 'NATIVE_STREAM_RESET' }); yield { type: 'end', httpStatus: 200, grpcStatus: options.grpc === undefined ? 0 : options.grpc }; })(), cancel() {},
-}) } as ConstructorParameters<typeof NativeDirectProvider>[1]);
+const provider = (text: string, options: SoftFrameOptions = {}) => new NativeDirectProvider({ getValidAccessToken: () => runAsync(() => 'synthetic-only') }, { openTurn: () => ({
+  events: (function() { return asyncFromSync((function* () { yield { type: 'frame', bytes: frame(text, options) }; if (options.reset) throw Object.assign(Error('Synthetic reset'), { code: 'NATIVE_STREAM_RESET' }); yield { type: 'end', httpStatus: 200, grpcStatus: options.grpc === undefined ? 0 : options.grpc }; })()); })(), cancel() {},
+}) });
 const evidence = (extra: UntypedRecord = {}) => ({ phase: 'validate', upstreamHttpStatus: 200, grpcStatus: 0, wireEnded: true, modelCompleted: true, observedMode: 3,
   nativeRefusalPresent: false, nativeStructuredOutputPresent: false, outputFailureReason: 'generic_error_offer', outputFailureSource: 'exact_text_signature', outputToolCalls: 0, ...extra });
 
-test('only the observed complete whole-answer failure signature is matched', () => {
+void test('only the observed complete whole-answer failure signature is matched', () => {
   for (const matched of [phrase, secondPhrase, hydrogenPhrase]) assert.equal(softErrorReason(matched, request), 'generic_error_offer');
   assert.equal(softErrorReason(' \n'+phrase.replace('. Can', '.\n\tCan')+'\n', request), 'generic_error_offer');
   assert.equal(softErrorReason(' \n'+hydrogenPhrase.replace('. Could', '.\n\tCould')+'\n ', request), 'generic_error_offer');
@@ -39,7 +40,7 @@ test('only the observed complete whole-answer failure signature is matched', () 
   assert.equal(softErrorReason(hydrogenPhrase, request, 1), null);
 });
 
-test('literal user/system instructions and a latest caller result are conservatively exempt', async () => {
+void test('literal user/system instructions and a latest caller result are conservatively exempt', async () => {
   for (const targetPhrase of [phrase, hydrogenPhrase]) {
     const variants = [
       { ...request, messages: [{ role: 'user', content: 'Return exactly this text: '+targetPhrase }] },
@@ -59,7 +60,7 @@ test('literal user/system instructions and a latest caller result are conservati
   }
 });
 
-test('completed requested-model soft error is rejected without emitting any answer/tool or native status fabrication', async () => {
+void test('completed requested-model soft error is rejected without emitting any answer/tool or native status fabrication', async () => {
   const output: UntypedRecord[] = [];
   await assert.rejects(provider(phrase, { completeness: 23 }).runTurn('synthetic', request, (delta: UntypedRecord) => output.push(delta)), error => {
     const softError = error as { code?: unknown; status?: unknown; nativeEvidence: { outputFailureReason?: unknown; outputFailureSource?: unknown; upstreamHttpStatus?: unknown; grpcStatus?: unknown; nativeCompletenessState?: unknown; [key: string]: unknown } };
@@ -73,15 +74,15 @@ test('completed requested-model soft error is rejected without emitting any answ
   assert.deepEqual(output, []);
 });
 
-test('a valid caller tool plus text is not mistaken for a tool-free soft error', async () => {
+void test('a valid caller tool plus text is not mistaken for a tool-free soft error', async () => {
   for (const targetPhrase of [phrase, hydrogenPhrase]) {
     const result = await provider(targetPhrase+'\n'+toolBlock).runTurn('synthetic', request);
-    assert.equal(result.calls.length, 1); assert.equal(result.calls[0]!.function.name, 'fixture_lookup');
+    assert.equal(result.calls.length, 1); assert.equal(must(result.calls[0]).function.name, 'fixture_lookup');
     assert.ok(result.content.includes(targetPhrase.slice(0, 12)));
   }
 });
 
-test('soft-error recovery requires clean terminal requested-model evidence and exact policy diagnostics', () => {
+void test('soft-error recovery requires clean terminal requested-model evidence and exact policy diagnostics', () => {
   const error = (extra: UntypedRecord = {}) => ({ code: 'NATIVE_SOFT_ERROR_RESPONSE', status: 502, nativeEvidence: evidence(extra) });
   assert.equal(automaticRecoveryKind(error(), 'gemini-argon'), 'provider_soft_error');
   for (const extra of [{ grpcStatus: null }, { grpcStatus: 13 }, { modelCompleted: false }, { wireEnded: false }, { observedMode: 6 },
@@ -92,7 +93,7 @@ test('soft-error recovery requires clean terminal requested-model evidence and e
   assert.equal(automaticRecoveryKind(error(), 'gemini-hydrogen'), null);
 });
 
-test('reset, downgrade, refusal and incomplete evidence take precedence over a failure-looking answer', async () => {
+void test('reset, downgrade, refusal and incomplete evidence take precedence over a failure-looking answer', async () => {
   for (const [options, code] of [[{ reset: true }, 'NATIVE_STREAM_RESET'], [{ mode: 6 }, 'MODEL_DOWNGRADE_REJECTED'],
     [{ extra: [m(13, Buffer.alloc(0))] }, 'NATIVE_RESPONSE_REFUSED'], [{ complete: false }, 'INCOMPLETE_NATIVE_RESPONSE'], [{ grpc: 13 }, 'NATIVE_TURN_FAILED']] as Array<[SoftFrameOptions, string]>) {
     const output: UntypedRecord[] = [];
@@ -103,11 +104,11 @@ test('reset, downgrade, refusal and incomplete evidence take precedence over a f
   });
 });
 
-test('both APIs JSON/SSE recover internally without exposing the soft error as completed output', async () => {
+void test('both APIs JSON/SSE recover internally without exposing the soft error as completed output', async () => {
   for (const route of ['chat/completions', 'responses']) for (const stream of [false, true]) {
     const f = await fixture({ turns: [phrase, toolBlock], allowFailover: false, allowAutomaticRecovery: true });
     try {
-      const body = route === 'responses' ? { model: request.model, input: request.messages[0]!.content, tools: responseTools, stream }
+      const body = route === 'responses' ? { model: request.model, input: must(request.messages[0]).content, tools: responseTools, stream }
         : { ...request, stream };
       const r = await f.api('/v1/'+route, { method: 'POST', body, headers: { 'X-Session-ID': 'soft-error-synthetic' } });
       assert.equal(r.status, 200);
@@ -118,47 +119,47 @@ test('both APIs JSON/SSE recover internally without exposing the soft error as c
         assert.equal(r.headers.get('x-gemini-failover-reason'), 'provider_soft_error'); assert.equal(r.headers.get('x-gemini-recovery-errors'), 'NATIVE_SOFT_ERROR_RESPONSE');
       }
       const text = await r.text(); assert.match(text, /fixture_lookup/); assert.doesNotMatch(text, /I seem to be encountering|"incomplete":true/);
-      assert.equal(f.seen.length, 2); assert.deepEqual(f.seen[0]!.messages, f.seen[1]!.messages, 'full original prompt is retained without a fabricated tool result');
-      const log = f.app.overview().requests[0]; assert.equal(log!.errorCode, null); assert.equal(log!.providerAttempts, 2); assert.equal(log!.providerFailures.length, 1);
-      assert.equal(log!.providerFailures[0]!.nativeEvidence!.outputFailureSource, 'exact_text_signature');
-      assert.equal((log!.nativeEvidence as UntypedRecord).modelCompleted, true); assert.equal((log!.nativeEvidence as UntypedRecord).grpcStatus, 0);
+      assert.equal(f.seen.length, 2); assert.deepEqual(must(f.seen[0]).messages, must(f.seen[1]).messages, 'full original prompt is retained without a fabricated tool result');
+      const log = f.app.overview().requests[0]; assert.equal(must(log).errorCode, null); assert.equal(must(log).providerAttempts, 2); assert.equal(must(log).providerFailures.length, 1);
+      assert.equal(must(must(must(log).providerFailures[0]).nativeEvidence).outputFailureSource, 'exact_text_signature');
+      assert.equal((must(log).nativeEvidence as UntypedRecord).modelCompleted, true); assert.equal((must(log).nativeEvidence as UntypedRecord).grpcStatus, 0);
     } finally { await f.close(); }
   }
 });
 
-test('disabled recovery ends the soft error as an explicit incomplete terminal, not a success lifecycle or a successful account verification', async t => {
+void test('disabled recovery ends the soft error as an explicit incomplete terminal, not a success lifecycle or a successful account verification', async t => {
   for (const stream of [true, false]) {
     // Only the internal short-output replacement may run (one extra attempt); the third turn must never be requested.
-    const f = await fixture({ turns: [phrase, phrase, 'Must not run'], allowFailover: false }); t.after(f.close);
+    const f = await fixture({ turns: [phrase, phrase, 'Must not run'], allowFailover: false }); t.after(() => f.close());
     const r = await f.api('/v1/chat/completions', { method: 'POST', body: { ...request, stream } });
     assert.equal(r.status, 200); const text = await r.text(); assert.doesNotMatch(text, /Must not run/);
     if (stream) {
-      const events = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
-      const terminal = events.at(-1); assert.equal(terminal.incomplete, true); assert.equal(terminal.error.code, 'NATIVE_SOFT_ERROR_RESPONSE');
+      const events = parseSseJson<ChatStreamEventBody>(text);
+      const terminal = must(events.at(-1)); assert.equal(terminal.incomplete, true); assert.equal(must(terminal.error).code, 'NATIVE_SOFT_ERROR_RESPONSE');
       assert.doesNotMatch(text, /\[DONE\]|"finish_reason":"(?:stop|tool_calls)"/);
     } else {
       assert.equal(r.headers.get('x-gemini-incomplete'), 'true');
-      const result = JSON.parse(text); assert.equal(result.status, 'incomplete'); assert.equal(result.choices[0].finish_reason, null);
-      assert.equal(result.error.code, 'NATIVE_SOFT_ERROR_RESPONSE'); assert.equal(result.incomplete_details.code, 'NATIVE_SOFT_ERROR_RESPONSE');
+      const result = parseJson<NativeSearchResponseBody>(text); assert.equal(result.status, 'incomplete'); assert.equal(must(result.choices[0]).finish_reason, null);
+      assert.equal(must(result.error).code, 'NATIVE_SOFT_ERROR_RESPONSE'); assert.equal(result.incomplete_details.code, 'NATIVE_SOFT_ERROR_RESPONSE');
     }
     assert.equal(f.seen.length, 2);
-    const row = f.app.overview().requests[0]; assert.equal(row!.errorCode, 'NATIVE_SOFT_ERROR_RESPONSE'); assert.equal(row!.outputIncomplete, true);
-    assert.ok(f.app.overview().accounts!.every((a) => (a as { modelStates: Record<string, { state?: string }> }).modelStates['gemini-neon']!.state !== 'verified'));
+    const row = f.app.overview().requests[0]; assert.equal(must(row).errorCode, 'NATIVE_SOFT_ERROR_RESPONSE'); assert.equal(must(row).outputIncomplete, true);
+    assert.ok(must(f.app.overview().accounts).every((a) => must((a as { modelStates: Record<string, { state?: string }> }).modelStates['gemini-neon']).state !== 'verified'));
   }
 });
 
-test('repeated soft errors share the four-attempt cap; no local replay block', async t => {
-  const f = await fixture({ turns: Array(8).fill(phrase), accountCount: 6, allowFailover: false, allowAutomaticRecovery: true }); t.after(f.close);
+void test('repeated soft errors share the four-attempt cap; no local replay block', async t => {
+  const f = await fixture({ turns: Array.from({ length: 8 }, () => phrase), accountCount: 6, allowFailover: false, allowAutomaticRecovery: true }); t.after(() => f.close());
   const options = { method: 'POST', body: request, headers: { 'X-Session-ID': 'soft-error-budget' } };
   const first = await f.api('/v1/chat/completions', options); assert.equal(first.status, 200); assert.equal(first.headers.get('x-gemini-provider-attempts'), '4');
   assert.equal(first.headers.get('x-gemini-incomplete'), 'true'); assert.equal(((await first.json()) as ApiErrorBody).error.code, 'NATIVE_SOFT_ERROR_RESPONSE');
-  assert.equal(f.seen.length, 4); const row = f.app.overview().requests[0]; assert.equal(new Set(row!.providerFailures.map((f: UntypedRecord) => f.accountId)).size, 4);
+  assert.equal(f.seen.length, 4); const row = f.app.overview().requests[0]; assert.equal(new Set(must(row).providerFailures.map((f: UntypedRecord) => f.accountId)).size, 4);
   // An identical later request is a new caller decision and reaches the provider again.
   const next = await f.api('/v1/chat/completions', options); assert.equal(next.status, 200); assert.equal(((await next.json()) as ApiErrorBody).error.code, 'NATIVE_SOFT_ERROR_RESPONSE');
   assert.equal(f.seen.length, 8);
 });
 
-test('successful native verification retains bounded diagnostics without treating raw completeness enum values as error semantics', async () => {
+void test('successful native verification retains bounded diagnostics without treating raw completeness enum values as error semantics', async () => {
   for (const completeness of [0, 1, 2, 23]) {
     const result = await provider('A normal completed answer.', { completeness }).runTurn('synthetic', request);
     assert.equal((result.nativeEvidence as UntypedRecord).nativeCompletenessState, completeness); assert.equal((result.nativeEvidence as UntypedRecord).modelCompleted, true);
@@ -168,14 +169,14 @@ test('successful native verification retains bounded diagnostics without treatin
   }
   const safe = safeNativeEvidence({ ...evidence(), nativeCompletenessState: 7 }); assert.deepEqual(safeNativeEvidence(safe), safe);
   const bad = safeNativeEvidence({ nativeCompletenessState: -1, outputFailureReason: 'private', outputFailureSource: 'private', outputToolCalls: 999 });
-  for (const field of ['nativeCompletenessState','outputFailureReason','outputFailureSource','outputToolCalls']) assert.equal(Object.hasOwn(bad!,field), false);
+  for (const field of ['nativeCompletenessState','outputFailureReason','outputFailureSource','outputToolCalls']) assert.equal(Object.hasOwn(must(bad),field), false);
 });
 
-test('gemini-hydrogen recovers from the observed try-again soft-error across JSON and SSE without leaking boilerplate', async () => {
+void test('gemini-hydrogen recovers from the observed try-again soft-error across JSON and SSE without leaking boilerplate', async () => {
   for (const route of ['chat/completions', 'responses']) for (const stream of [false, true]) {
     const f = await fixture({ turns: [hydrogenPhrase, toolBlock], allowFailover: false, allowAutomaticRecovery: true });
     try {
-      const body = route === 'responses' ? { model: 'gemini-hydrogen', input: request.messages[0]!.content, tools: responseTools, stream }
+      const body = route === 'responses' ? { model: 'gemini-hydrogen', input: must(request.messages[0]).content, tools: responseTools, stream }
         : { ...request, model: 'gemini-hydrogen', stream };
       const r = await f.api('/v1/'+route, { method: 'POST', body, headers: { 'X-Session-ID': 'soft-error-hydrogen' } });
       assert.equal(r.status, 200);
@@ -189,16 +190,16 @@ test('gemini-hydrogen recovers from the observed try-again soft-error across JSO
       assert.doesNotMatch(text, /I encountered an error|"incomplete":true/);
       assert.equal(f.seen.length, 2);
       const log = f.app.overview().requests[0];
-      assert.equal(log!.errorCode, null);
-      assert.equal(log!.providerAttempts, 2);
-      assert.equal(log!.providerFailures.length, 1);
-      assert.equal(log!.providerFailures[0]!.code, 'NATIVE_SOFT_ERROR_RESPONSE');
-      assert.equal(log!.providerFailures[0]!.nativeEvidence!.outputFailureSource, 'exact_text_signature');
+      assert.equal(must(log).errorCode, null);
+      assert.equal(must(log).providerAttempts, 2);
+      assert.equal(must(log).providerFailures.length, 1);
+      assert.equal(must(must(log).providerFailures[0]).code, 'NATIVE_SOFT_ERROR_RESPONSE');
+      assert.equal(must(must(must(log).providerFailures[0]).nativeEvidence).outputFailureSource, 'exact_text_signature');
     } finally { await f.close(); }
   }
 });
 
-test('committed SSE output is never replayed or spliced with a second answer on soft-error or mid-stream interruption', async () => {
+void test('committed SSE output is never replayed or spliced with a second answer on soft-error or mid-stream interruption', async () => {
   const paddedSoftError = '\u3000'.repeat(700) + hydrogenPhrase;
   for (const route of ['chat/completions', 'responses']) {
     const f = await fixture({ turns: [paddedSoftError, 'SECOND_TURN_MUST_NOT_SPLICE'], allowFailover: true, allowAutomaticRecovery: true });
@@ -213,8 +214,8 @@ test('committed SSE output is never replayed or spliced with a second answer on 
       assert.match(text, /NATIVE_SOFT_ERROR_RESPONSE/);
       assert.match(text, /"incomplete":true/);
       const row = f.app.overview().requests[0];
-      assert.equal(row!.providerAttempts, 1);
-      assert.equal(row!.outputIncomplete, true);
+      assert.equal(must(row).providerAttempts, 1);
+      assert.equal(must(row).outputIncomplete, true);
     } finally { await f.close(); }
   }
 
@@ -226,18 +227,18 @@ test('committed SSE output is never replayed or spliced with a second answer on 
         opened++;
         if (opened > 1) {
           return {
-            events: (async function* () {
+            events: (function() { return asyncFromSync((function* () {
               yield { type: 'frame', bytes: m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from('SECOND_TURN_MUST_NOT_SPLICE')))), v(9, 1), m(30, Buffer.from('Used 4 Hydrogen High model')), v(41, 1), v(42, 2)]))) };
               yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-            })(),
+            })()); })(),
             cancel() {},
           };
         }
         return {
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield { type: 'frame', bytes: m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from('Delivered prefix. '.repeat(130))))), v(9, 0), v(11, 0), m(30, Buffer.from('Used 4 Hydrogen High model')), v(31, 0), v(41, 1), v(42, 2)]))) };
             throw Object.assign(Error('Synthetic reset'), { code: 'NATIVE_STREAM_RESET' });
-          })(),
+          })()); })(),
           cancel() {},
         };
       };
@@ -252,8 +253,8 @@ test('committed SSE output is never replayed or spliced with a second answer on 
       assert.match(text, /NATIVE_STREAM_RESET/);
       assert.match(text, /"incomplete":true/);
       const row = f.app.overview().requests[0];
-      assert.equal(row!.providerAttempts, 1);
-      assert.equal(row!.outputIncomplete, true);
+      assert.equal(must(row).providerAttempts, 1);
+      assert.equal(must(row).outputIncomplete, true);
     } finally { await f.close(); }
   }
 });

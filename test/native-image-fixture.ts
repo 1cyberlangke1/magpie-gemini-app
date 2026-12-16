@@ -1,5 +1,6 @@
 // Shared synthetic fixtures for native image tests (wire frames + fake turns).
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
+import { asyncFromSync, must } from './strict-helpers.ts';
 
 export const TINY_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -17,7 +18,7 @@ export function decodePackedVarints(buf: Uint8Array): number[] {
     let val = 0;
     let shift = 0;
     while (i < buf.length) {
-      const b = buf[i++]!;
+      const b = must(buf[i++]);
       val |= (b & 127) << shift;
       if (!(b & 128)) break;
       shift += 7;
@@ -81,10 +82,10 @@ export type NativeTurnEvent = { type: string; httpStatus?: number; grpcStatus?: 
 // Input: frame bytes plus terminal event. Output: fake openTurn handle with async-iterator events.
 export function makeFakeTurn(frames: Buffer[], endEvent: NativeTurnEvent = { type: 'end', httpStatus: 200, grpcStatus: 0 }) {
   return {
-    events: (async function* () {
+    events: (function() { return asyncFromSync((function* () {
       for (const bytes of frames) yield { type: 'frame', bytes };
       yield endEvent;
-    })(),
+    })()); })(),
     cancel() {},
   };
 }
@@ -167,8 +168,8 @@ export function makeControllableTurn() {
         [Symbol.asyncIterator]() { return this; },
         next(): Promise<IteratorResult<unknown>> {
           if (queue.length) {
-            const item = queue.shift()!;
-            return item.ok ? Promise.resolve({ value: item.value, done: false }) : Promise.reject(item.error);
+            const item = must(queue.shift());
+            return item.ok ? Promise.resolve({ value: item.value, done: false }) : Promise.reject(item.error instanceof Error ? item.error : new Error('Synthetic native image failure', { cause: item.error }));
           }
           if (closed) return Promise.resolve({ value: undefined, done: true });
           return new Promise<IteratorResult<unknown>>((resolve, reject) => { waiting = { resolve, reject }; });

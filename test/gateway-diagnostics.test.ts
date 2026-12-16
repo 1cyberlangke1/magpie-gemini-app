@@ -9,13 +9,14 @@ import { lengthDelimited as m, varintField as v } from "../native-wire/protobuf.
 import { ModelTelemetry, classifyTelemetryError, measureOutputBytes } from "../src/gateway/model-telemetry.ts";
 import { AccountPool } from "../src/gateway/pool.ts";
 import { openDirectTurn } from "../src/gateway/native-transport.ts";
-import type { UntypedRecord, TestStateStore, ApiErrorBody, ChatCompletionBody, OverviewBody, OverviewAccountBody, AccountsBody, ApiAccountBody, ListedAccountLike, RequestTimingsBody } from "./gateway-fixture-types.ts";
+import type { UntypedRecord, ApiErrorBody, ChatCompletionBody, OverviewBody, OverviewAccountBody, AccountsBody, ApiAccountBody, ListedAccountLike, RequestTimingsBody } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, responseJson, runAsync, throwingAsyncIterable } from './strict-helpers.ts';
 
 const chat = {
   model: "gemini-argon",
   messages: [{ role: "user", content: "SYNTHETIC_PRIVATE_PROMPT" }],
 };
-test("safe native evidence is a bounded fixed whitelist", () => {
+void test("safe native evidence is a bounded fixed whitelist", () => {
   const result = safeNativeEvidence({
     phase: "PRIVATE",
     upstreamHttpStatus: "PRIVATE",
@@ -26,63 +27,63 @@ test("safe native evidence is a bounded fixed whitelist", () => {
     reply: "PRIVATE",
     frameCount: 0,
   });
-  assert.equal(result!.phase, null);
-  assert.equal(result!.grpcStatus, null);
-  assert.equal(result!.receivedBytes, null);
-  assert.equal(result!.frameCount, 0);
+  assert.equal(must(result).phase, null);
+  assert.equal(must(result).grpcStatus, null);
+  assert.equal(must(result).receivedBytes, null);
+  assert.equal(must(result).frameCount, 0);
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE|token|reply/);
 });
 
-test("fallback and downgrade reasons retain only bounded optional numeric evidence", () => {
+void test("fallback and downgrade reasons retain only bounded optional numeric evidence", () => {
   for (const [fallback, downgradeReason] of [[0, 0], [1, 2], [1, 5], [1, 2147483647]]) {
     const evidence = safeNativeEvidence({ fallback, downgradeReason });
-    assert.equal(evidence!.fallback, fallback);
-    assert.equal(evidence!.downgradeReason, downgradeReason);
+    assert.equal(must(evidence).fallback, fallback);
+    assert.equal(must(evidence).downgradeReason, downgradeReason);
     assert.deepEqual(safeNativeEvidence(evidence), evidence);
   }
   for (const value of [undefined, null, -1, Infinity, 1.5, "PRIVATE", {}, 2147483648]) {
     const evidence = safeNativeEvidence({ fallback: value, downgradeReason: value });
-    assert.equal(Object.hasOwn(evidence!, "fallback"), false);
-    assert.equal(Object.hasOwn(evidence!, "downgradeReason"), false);
+    assert.equal(Object.hasOwn(must(evidence), "fallback"), false);
+    assert.equal(Object.hasOwn(must(evidence), "downgradeReason"), false);
   }
-  assert.equal(Object.hasOwn(safeNativeEvidence({ fallback: 2 })!, "fallback"), false);
+  assert.equal(Object.hasOwn(must(safeNativeEvidence({ fallback: 2 })), "fallback"), false);
 });
 
-test("quota and non-quota downgrade reasons survive early cancellation into admin evidence", async t => {
+void test("quota and non-quota downgrade reasons survive early cancellation into admin evidence", async t => {
   for (const reason of [1, 2, 5]) {
-    const f = await fixture({ allowFailover: false }); t.after(f.close);
+    const f = await fixture({ allowFailover: false }); t.after(() => f.close());
     let cancelled = false;
     f.app.provider.openTurn = () => ({
-      events: { async *[Symbol.asyncIterator]() {
+      events: { [Symbol.asyncIterator]() { return asyncFromSync((function* () {
         yield { type: "frame", bytes: m(1003, m(1, Buffer.concat([v(11, 1), v(31, reason), v(41, 6), v(42, 1)]))) };
         throw Error("Must cancel before consuming the rest of a downgraded answer");
-      } },
+      })()); } },
       cancel() { cancelled = true; },
     });
     const response = await f.api("/v1/chat/completions", { method: "POST", body: chat });
     assert.equal(response.status, reason === 2 ? 429 : 502);
-    const payload = await response.json();
-    assert.equal((payload as ApiErrorBody).error.code, reason === 2 ? "NATIVE_QUOTA_EXHAUSTED" : "MODEL_DOWNGRADE_REJECTED");
-    if (reason === 2) assert.equal((payload as ApiErrorBody).error.quota_reason, "QUOTA_EXHAUSTED");
-    assert.equal((payload as ApiErrorBody).error.nativeEvidence, undefined);
-    const evidence = f.app.overview().requests[0]!.nativeEvidence;
+    const payload = await responseJson<ApiErrorBody>(response);
+    assert.equal(payload.error.code, reason === 2 ? "NATIVE_QUOTA_EXHAUSTED" : "MODEL_DOWNGRADE_REJECTED");
+    if (reason === 2) assert.equal(payload.error.quota_reason, "QUOTA_EXHAUSTED");
+    assert.equal(payload.error.nativeEvidence, undefined);
+    const evidence = must(f.app.overview().requests[0]).nativeEvidence;
     assert.equal((evidence as UntypedRecord).observedMode, 6);
     assert.equal((evidence as UntypedRecord).fallback, 1);
     assert.equal((evidence as UntypedRecord).downgradeReason, reason);
     assert.equal((evidence as UntypedRecord).modelCompleted, false);
     assert.equal(cancelled, true);
-    const failed = f.app.accounts.list().find((account: ListedAccountLike) => account.lastError)!;
-    assert.equal(failed.lastError!.nativeEvidence.downgradeReason, reason);
+    const failed = must(f.app.accounts.list().find((account: ListedAccountLike) => account.lastError));
+    assert.equal(must(failed.lastError).nativeEvidence.downgradeReason, reason);
   }
 });
-test("HTTP failure correlates to admin-only native status without leaking content", async (t) => {
+void test("HTTP failure correlates to admin-only native status without leaking content", async (t) => {
   const f = await fixture({ allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   f.app.provider.openTurn = () => ({
     events: {
-      async *[Symbol.asyncIterator]() {
+      [Symbol.asyncIterator]() { return asyncFromSync((function* () {
         yield { type: "end", httpStatus: 200, grpcStatus: 13 };
-      },
+      })()); },
     },
     getSafeStatus: () => ({
       httpStatus: 200,
@@ -97,12 +98,12 @@ test("HTTP failure correlates to admin-only native status without leaking conten
   assert.equal(r.status, 502);
   const id = r.headers.get("x-request-id");
   assert.ok(id);
-  const body = await r.json();
-  assert.equal((body as ApiErrorBody).error.code, "NATIVE_TURN_FAILED");
-  assert.equal((body as ApiErrorBody).error.nativeEvidence, undefined);
-  const overview = await (await f.admin("overview")).json();
-  const item = (overview as OverviewBody).requests.find((x: UntypedRecord) => x.id === id);
-  assert.deepEqual(item!.nativeEvidence, {
+  const body = await responseJson<ApiErrorBody>(r);
+  assert.equal(body.error.code, "NATIVE_TURN_FAILED");
+  assert.equal(body.error.nativeEvidence, undefined);
+  const overview = await responseJson<OverviewBody>(await f.admin("overview"));
+  const item = overview.requests.find((x: UntypedRecord) => x.id === id);
+  assert.deepEqual(must(item).nativeEvidence, {
     phase: "end",
     upstreamHttpStatus: 200,
     grpcStatus: 13,
@@ -116,14 +117,14 @@ test("HTTP failure correlates to admin-only native status without leaking conten
   assert.doesNotMatch(JSON.stringify(overview), /SYNTHETIC_PRIVATE/);
   assert.equal((await f.api("/admin/api/overview")).status, 401);
 });
-test("decoder errors are distinguishable from a completed upstream rejection", async (t) => {
+void test("decoder errors are distinguishable from a completed upstream rejection", async (t) => {
   const f = await fixture({ allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   f.app.provider.openTurn = () => ({
     events: {
-      async *[Symbol.asyncIterator]() {
+      [Symbol.asyncIterator]() { return asyncFromSync((function* () {
         yield { type: "frame", bytes: Buffer.from([0xff]) };
-      },
+      })()); },
     },
     getSafeStatus: () => ({
       httpStatus: 200,
@@ -136,15 +137,15 @@ test("decoder errors are distinguishable from a completed upstream rejection", a
   const r = await f.api("/v1/chat/completions", { method: "POST", body: chat });
   assert.equal(r.status, 502);
   await r.json();
-  const evidence = f.app.overview().requests[0]!.nativeEvidence;
+  const evidence = must(f.app.overview().requests[0]).nativeEvidence;
   assert.equal((evidence as UntypedRecord).phase, "decode");
   assert.equal((evidence as UntypedRecord).upstreamHttpStatus, 200);
   assert.equal((evidence as UntypedRecord).grpcStatus, null);
   assert.equal((evidence as UntypedRecord).frameCount, 1);
 });
-test("transport quota/auth classifications remain stopping errors with safe evidence", async (t) => {
+void test("transport quota/auth classifications remain stopping errors with safe evidence", async (t) => {
   const f = await fixture({ allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   for (const [code, status, grpc] of [
     ["NATIVE_QUOTA_EXHAUSTED", 429, 8],
     ["NATIVE_PERMISSION_OR_AUTH", 403, 7],
@@ -154,9 +155,7 @@ test("transport quota/auth classifications remain stopping errors with safe evid
       opened++;
       return {
         events: {
-          async *[Symbol.asyncIterator]() {
-            throw Object.assign(Error("SYNTHETIC_PRIVATE"), { code });
-          },
+          [Symbol.asyncIterator]() { return throwingAsyncIterable(() => Object.assign(Error("SYNTHETIC_PRIVATE"), { code })); },
         },
         getSafeStatus: () => ({
           httpStatus: 200,
@@ -174,13 +173,13 @@ test("transport quota/auth classifications remain stopping errors with safe evid
     assert.equal(r.status, status);
     assert.equal(((await r.json()) as ApiErrorBody).error.code, code);
     assert.equal(opened, 1);
-    const e = f.app.overview().requests[0]!.nativeEvidence;
+    const e = must(f.app.overview().requests[0]).nativeEvidence;
     assert.equal((e as UntypedRecord).grpcStatus, grpc);
     assert.equal((e as UntypedRecord).phase, "read");
   }
 });
 
-test("Google grpc-message is decoded and preserved verbatim, with only sensitive data redacted", async () => {
+void test("Google grpc-message is decoded and preserved verbatim, with only sensitive data redacted", async () => {
   const { decodeGrpcMessage, sanitizeUpstreamMessage } =
     await import("../src/gateway/native-evidence.ts");
   const original =
@@ -192,23 +191,23 @@ test("Google grpc-message is decoded and preserved verbatim, with only sensitive
     "user@example.invalid Bearer SYNTHETIC_PRIVATE " + ["ya29", "SYNTHETIC_PRIVATE"].join(".") + " " + gskSecret + " https://accounts.google.com/o/oauth2/auth?code=PRIVATE 123456789012345",
   );
   assert.doesNotMatch(
-    safe!,
+    must(safe),
     /example.invalid|SYNTHETIC_PRIVATE|gsk_|A1b2C3d4|https:\/\/|123456789012345/,
   );
-  assert.match(safe!, /\[identifier redacted\]/);
-  assert.ok(sanitizeUpstreamMessage("x ".repeat(10000))!.length <= 2048);
+  assert.match(must(safe), /\[identifier redacted\]/);
+  assert.ok(must(sanitizeUpstreamMessage("x ".repeat(10000))).length <= 2048);
 });
 
-test("Google original error reaches admin request and account views, persists, but not public API", async (t) => {
+void test("Google original error reaches admin request and account views, persists, but not public API", async (t) => {
   const f = await fixture({ allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   const message =
     "com.google.assistant.boq.bard.application.utils.BardStatusException: Before proceeding, please accept our terms of service.";
   f.app.provider.openTurn = () => ({
     events: {
-      async *[Symbol.asyncIterator]() {
+      [Symbol.asyncIterator]() { return asyncFromSync((function* () {
         yield { type: "end", httpStatus: 200, grpcStatus: 9 };
-      },
+      })()); },
     },
     getSafeStatus: () => ({
       httpStatus: 200,
@@ -222,37 +221,37 @@ test("Google original error reaches admin request and account views, persists, b
   const r = await f.api("/v1/chat/completions", { method: "POST", body: chat });
   assert.equal(r.status, 502);
   assert.doesNotMatch(await r.text(), /BardStatusException|terms of service/);
-  const overview = await (await f.admin("overview")).json();
-  assert.equal((overview as OverviewBody).requests[0]!.nativeEvidence!.upstreamMessage, message);
-  const accounts = ((await (await f.admin("accounts")).json()) as AccountsBody).accounts;
-  const failed = accounts.find((a: ApiAccountBody) => a.lastError)!;
-  assert.equal(failed.lastError!.nativeEvidence.upstreamMessage, message);
-  assert.equal(failed.lastError!.nativeEvidence.upstreamHttpStatus, 200);
-  assert.equal(failed.lastError!.nativeEvidence.grpcStatus, 9);
+  const overview = await responseJson<OverviewBody>(await f.admin("overview"));
+  assert.equal(must(must(overview.requests[0]).nativeEvidence).upstreamMessage, message);
+  const accounts = (await responseJson<AccountsBody>(await f.admin("accounts"))).accounts;
+  const failed = must(accounts.find((a: ApiAccountBody) => a.lastError));
+  assert.equal(must(failed.lastError).nativeEvidence.upstreamMessage, message);
+  assert.equal(must(failed.lastError).nativeEvidence.upstreamHttpStatus, 200);
+  assert.equal(must(failed.lastError).nativeEvidence.grpcStatus, 9);
   const { StateStore } = await import("../src/gateway/state.ts");
   const { Accounts } = await import("../src/gateway/accounts.ts");
   const restored = new Accounts(
-    (new StateStore({ directory: f.store.directory }) as TestStateStore),
+    (new StateStore({ directory: f.store.directory })),
   );
   assert.equal(
-    restored.list().find((a: UntypedRecord) => a.id === failed.id)!.lastError!.nativeEvidence
+    must(must(restored.list().find((a: UntypedRecord) => a.id === failed.id)).lastError).nativeEvidence
       .upstreamMessage,
     message,
   );
   assert.equal((await f.request("/admin/api/accounts")).status, 401);
 });
 
-test("diagnostic save failure does not replace Google's original failure status", async (t) => {
+void test("diagnostic save failure does not replace Google's original failure status", async (t) => {
   const f = await fixture({ allowFailover: false });
-  t.after(f.close);
+  t.after(() => f.close());
   (f.app.accounts as UntypedRecord).recordUpstreamError = () => {
     throw Error("SYNTHETIC_PRIVATE");
   };
   f.app.provider.openTurn = () => ({
     events: {
-      async *[Symbol.asyncIterator]() {
+      [Symbol.asyncIterator]() { return asyncFromSync((function* () {
         yield { type: "end", httpStatus: 200, grpcStatus: 9 };
-      },
+      })()); },
     },
     cancel() {},
   });
@@ -261,7 +260,7 @@ test("diagnostic save failure does not replace Google's original failure status"
   assert.equal(((await r.json()) as ApiErrorBody).error.code, "NATIVE_PRECONDITION_REQUIRED");
 });
 
-test("ModelTelemetry measures outputBytes, classifies errors, bounds accounts, and cleans up after in-flight drain", async () => {
+void test("ModelTelemetry measures outputBytes, classifies errors, bounds accounts, and cleans up after in-flight drain", () => runAsync(() => {
   let tick = 1000;
   const telemetry = new ModelTelemetry({ now: () => ++tick, maxAccounts: 2 });
 
@@ -275,7 +274,7 @@ test("ModelTelemetry measures outputBytes, classifies errors, bounds accounts, a
   assert.equal(measureOutputBytes(sampleResult), expectedBytes);
 
   telemetry.start("acc-1", "gemini-hydrogen", { isRetry: false });
-  assert.equal(telemetry.account("acc-1")["gemini-hydrogen"]!.inFlight, 1);
+  assert.equal(must(telemetry.account("acc-1")["gemini-hydrogen"]).inFlight, 1);
   telemetry.succeed("acc-1", "gemini-hydrogen", sampleResult);
 
   telemetry.start("acc-1", "gemini-hydrogen", { isRetry: true });
@@ -292,16 +291,16 @@ test("ModelTelemetry measures outputBytes, classifies errors, bounds accounts, a
   const partialBytes =
     Buffer.byteLength("partial") + Buffer.byteLength(JSON.stringify({ name: "c" }));
   const acc1 = telemetry.account("acc-1")["gemini-hydrogen"];
-  assert.equal(acc1!.requests, 2);
-  assert.equal(acc1!.successes, 1);
-  assert.equal(acc1!.failures, 1);
-  assert.equal(acc1!.inFlight, 0);
-  assert.equal(acc1!.retries, 1);
-  assert.equal(acc1!.softErrors, 1);
-  assert.equal(acc1!.quotaErrors, 0);
-  assert.equal(acc1!.errorCounts.soft_error, 1);
-  assert.equal(acc1!.outputBytes, expectedBytes + partialBytes);
-  assert.equal(acc1!.lastUsedAt, 1004);
+  assert.equal(must(acc1).requests, 2);
+  assert.equal(must(acc1).successes, 1);
+  assert.equal(must(acc1).failures, 1);
+  assert.equal(must(acc1).inFlight, 0);
+  assert.equal(must(acc1).retries, 1);
+  assert.equal(must(acc1).softErrors, 1);
+  assert.equal(must(acc1).quotaErrors, 0);
+  assert.equal(must(acc1).errorCounts.soft_error, 1);
+  assert.equal(must(acc1).outputBytes, expectedBytes + partialBytes);
+  assert.equal(must(acc1).lastUsedAt, 1004);
   assert.doesNotMatch(JSON.stringify(telemetry.snapshot()), /DO_NOT_RETAIN_THIS_SECRET_TEXT|Hello 世界/);
 
   // Verify classification coverage across all categories.
@@ -331,8 +330,8 @@ test("ModelTelemetry measures outputBytes, classifies errors, bounds accounts, a
   assert.equal(telemetry.hasAccount("acc-2"), false);
   const snap = telemetry.snapshot();
   assert.equal(snap.zeroPromptLogging, true);
-  assert.equal(snap.byModel["gemini-neon"]!.quotaErrors, 1);
-  assert.equal(snap.byModel["gemini-neon"]!.errorCounts.quota, 1);
+  assert.equal(must(snap.byModel["gemini-neon"]).quotaErrors, 1);
+  assert.equal(must(snap.byModel["gemini-neon"]).errorCounts.quota, 1);
 
   // Bounded account retention evicts idle LRU entry when maxAccounts=2 is exceeded.
   telemetry.start("acc-3", "gemini-flash-lite");
@@ -342,9 +341,9 @@ test("ModelTelemetry measures outputBytes, classifies errors, bounds accounts, a
   assert.equal(telemetry.hasAccount("acc-1"), false);
   assert.equal(telemetry.hasAccount("acc-3"), true);
   assert.equal(telemetry.hasAccount("acc-4"), true);
-});
+}));
 
-test("AccountPool tracks run(), retry failovers, runTest(), and forgetAccount cleanup in modelTelemetry", async () => {
+void test("AccountPool tracks run(), retry failovers, runTest(), and forgetAccount cleanup in modelTelemetry", async () => {
   let list = [
     { id: "acc-a", enabled: true, status: "ready", authenticationStatus: "signed_in" },
     { id: "acc-b", enabled: true, status: "ready", authenticationStatus: "signed_in" },
@@ -358,7 +357,7 @@ test("AccountPool tracks run(), retry failovers, runTest(), and forgetAccount cl
     allowAutomaticRecovery: true,
   });
 
-  await pool.run({ owner: "tester", model: "gemini-hydrogen" }, async (accountId) => {
+  await pool.run({ owner: "tester", model: "gemini-hydrogen" }, (accountId) => runAsync(() => {
     if (accountId === "acc-a") {
       throw Object.assign(new Error("transient fail"), {
         code: "UPSTREAM_UNAVAILABLE",
@@ -366,54 +365,54 @@ test("AccountPool tracks run(), retry failovers, runTest(), and forgetAccount cl
       });
     }
     return { content: "recovered", calls: [] };
-  });
+  }));
 
   await assert.rejects(
-    pool.run({ owner: "tester-soft", model: "gemini-neon" }, async () => {
+    pool.run({ owner: "tester-soft", model: "gemini-neon" }, () => runAsync(() => {
       throw Object.assign(new Error("soft error"), {
         code: "NATIVE_SOFT_ERROR_RESPONSE",
         status: 502,
       });
-    }),
+    })),
     (e) => (e as UntypedRecord).code === "NATIVE_SOFT_ERROR_RESPONSE",
   );
 
-  await pool.runTest("acc-a", { model: "gemini-flash-lite" }, async () => ({
+  await pool.runTest("acc-a", { model: "gemini-flash-lite" }, () => runAsync(() => ({
     content: "ping",
     calls: [],
-  }));
+  })));
 
   const beforeForget = pool.snapshotAccounts();
   const accA = beforeForget.find((a) => a.id === "acc-a");
   const accB = beforeForget.find((a) => a.id === "acc-b");
-  assert.equal(accA!.modelTelemetry["gemini-hydrogen"]!.failures, 1);
-  assert.equal(accA!.modelTelemetry["gemini-hydrogen"]!.errorCounts.transient, 1);
-  assert.equal(accA!.modelTelemetry["gemini-flash-lite"]!.successes, 1);
-  assert.equal(accB!.modelTelemetry["gemini-hydrogen"]!.retries, 1);
-  assert.equal(accB!.modelTelemetry["gemini-hydrogen"]!.successes, 1);
-  assert.equal(accB!.modelTelemetry["gemini-hydrogen"]!.outputBytes, Buffer.byteLength("recovered"));
-  assert.equal(pool.modelTelemetry().byModel["gemini-neon"]!.softErrors, 1);
+  assert.equal(must(must(accA).modelTelemetry["gemini-hydrogen"]).failures, 1);
+  assert.equal(must(must(accA).modelTelemetry["gemini-hydrogen"]).errorCounts.transient, 1);
+  assert.equal(must(must(accA).modelTelemetry["gemini-flash-lite"]).successes, 1);
+  assert.equal(must(must(accB).modelTelemetry["gemini-hydrogen"]).retries, 1);
+  assert.equal(must(must(accB).modelTelemetry["gemini-hydrogen"]).successes, 1);
+  assert.equal(must(must(accB).modelTelemetry["gemini-hydrogen"]).outputBytes, Buffer.byteLength("recovered"));
+  assert.equal(must(pool.modelTelemetry().byModel["gemini-neon"]).softErrors, 1);
 
   list = list.filter((a) => a.id !== "acc-b");
   pool.forgetAccount("acc-b");
   // Re-adding the same ID observes clean per-account telemetry while gateway-wide totals remain intact.
   list.push({ id: "acc-b", enabled: true, status: "ready", authenticationStatus: "signed_in" });
   const accBAgain = pool.snapshotAccounts().find((a) => a.id === "acc-b");
-  assert.equal(accBAgain!.modelTelemetry["gemini-hydrogen"]!.requests, 0);
+  assert.equal(must(must(accBAgain).modelTelemetry["gemini-hydrogen"]).requests, 0);
   const globalHydrogen = pool.modelTelemetry().byModel["gemini-hydrogen"];
-  assert.equal(globalHydrogen!.requests, 2);
-  assert.equal(globalHydrogen!.successes, 1);
-  assert.equal(globalHydrogen!.failures, 1);
-  assert.equal(globalHydrogen!.retries, 1);
-  assert.equal(globalHydrogen!.errorCounts.transient, 1);
+  assert.equal(must(globalHydrogen).requests, 2);
+  assert.equal(must(globalHydrogen).successes, 1);
+  assert.equal(must(globalHydrogen).failures, 1);
+  assert.equal(must(globalHydrogen).retries, 1);
+  assert.equal(must(globalHydrogen).errorCounts.transient, 1);
 });
 
-test("gateway overview and diagnostics expose zero-text modelTelemetry across retries, soft errors and tool calls", async (t) => {
+void test("gateway overview and diagnostics expose zero-text modelTelemetry across retries, soft errors and tool calls", async (t) => {
   const f = await fixture({ accountCount: 2, allowFailover: true, allowAutomaticRecovery: true });
-  t.after(f.close);
+  t.after(() => f.close());
 
   let attempt = 0;
-  f.app.provider.runTurn = async (_acc: string, _canonical: UntypedRecord, emit: (delta: UntypedRecord) => void) => {
+  f.app.provider.runTurn = (_acc: string, _canonical: UntypedRecord, emit: (delta: UntypedRecord) => void) => runAsync(() => {
     attempt++;
     if (attempt === 1) {
       throw Object.assign(new Error("SYNTHETIC_SOFT_ERROR_BODY"), {
@@ -431,7 +430,7 @@ test("gateway overview and diagnostics expose zero-text modelTelemetry across re
       code: "NATIVE_SOFT_ERROR_RESPONSE",
       status: 502,
     });
-  };
+  });
 
   const res = await f.api("/v1/chat/completions", {
     method: "POST",
@@ -453,38 +452,38 @@ test("gateway overview and diagnostics expose zero-text modelTelemetry across re
   assert.equal(softRes.status, 502);
   await softRes.json();
 
-  const overview = await (await f.admin("overview")).json();
-  const diagnostics = await (await f.admin("diagnostics")).json();
+  const overview = await responseJson<OverviewBody>(await f.admin("overview"));
+  const diagnostics = await responseJson<OverviewBody>(await f.admin("diagnostics"));
 
   for (const payload of [overview, diagnostics]) {
-    const serialized = JSON.stringify((payload as OverviewBody).modelTelemetry);
+    const serialized = JSON.stringify(payload.modelTelemetry);
     assert.doesNotMatch(serialized, /SYNTHETIC_PRIVATE_USER_PROMPT|SECRET_SYNTHETIC_ASSISTANT_TEXT|SECRET_ARG|SYNTHETIC_SOFT_ERROR_BODY/);
-    assert.equal((payload as OverviewBody).modelTelemetry.zeroPromptLogging, true);
-    const hydrogen = (payload as OverviewBody).modelTelemetry.byModel["gemini-hydrogen"];
-    assert.equal(hydrogen!.requests, 3);
-    assert.equal(hydrogen!.successes, 1);
-    assert.equal(hydrogen!.failures, 2);
-    assert.equal(hydrogen!.retries, 1);
-    assert.equal(hydrogen!.softErrors, 1);
-    assert.equal(hydrogen!.errorCounts!.transient, 1);
-    assert.equal(hydrogen!.errorCounts!.soft_error, 1);
+    assert.equal(payload.modelTelemetry.zeroPromptLogging, true);
+    const hydrogen = payload.modelTelemetry.byModel["gemini-hydrogen"];
+    assert.equal(must(hydrogen).requests, 3);
+    assert.equal(must(hydrogen).successes, 1);
+    assert.equal(must(hydrogen).failures, 2);
+    assert.equal(must(hydrogen).retries, 1);
+    assert.equal(must(hydrogen).softErrors, 1);
+    assert.equal(must(must(hydrogen).errorCounts).transient, 1);
+    assert.equal(must(must(hydrogen).errorCounts).soft_error, 1);
     const expectedBytes =
       Buffer.byteLength("SECRET_SYNTHETIC_ASSISTANT_TEXT") +
       Buffer.byteLength(
         JSON.stringify({ id: "call_demo", name: "fetch_status", arguments: "{\"key\":\"SECRET_ARG\"}" }),
       );
-    assert.equal(hydrogen!.outputBytes, expectedBytes);
+    assert.equal(must(hydrogen).outputBytes, expectedBytes);
   }
-  const perAccountSum = (overview as OverviewBody).accounts.reduce(
+  const perAccountSum = overview.accounts.reduce(
     (sum: number, a: OverviewAccountBody) => sum + (a.modelTelemetry?.["gemini-hydrogen"]?.requests || 0),
     0,
   );
   assert.equal(perAccountSum, 3);
 });
 
-test("cross-branch HTTP native_search citations and NATIVE_SEARCH_NOT_OBSERVED report ModelTelemetry safely", async t => {
+void test("cross-branch HTTP native_search citations and NATIVE_SEARCH_NOT_OBSERVED report ModelTelemetry safely", async t => {
   const f = await fixture({ allowFailover: false, accountCount: 1 });
-  t.after(f.close);
+  t.after(() => f.close());
   const s = (n: number, value: string | Buffer) => m(n, Buffer.isBuffer(value) ? value : Buffer.from(value));
   const groundedText = "Grounded answer doc";
   const citationUrl = "https://secret-source.example/doc";
@@ -542,10 +541,10 @@ test("cross-branch HTTP native_search citations and NATIVE_SEARCH_NOT_OBSERVED r
     const bytes = frames[idx++];
     return {
       cancel() {},
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: "frame", bytes };
         yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
     };
   };
 
@@ -558,8 +557,8 @@ test("cross-branch HTTP native_search citations and NATIVE_SEARCH_NOT_OBSERVED r
     },
   });
   assert.equal(failRes.status, 502);
-  const failJson = await failRes.json();
-  assert.equal((failJson as ApiErrorBody).error.upstream_code || (failJson as ApiErrorBody).error.code, "NATIVE_SEARCH_NOT_OBSERVED");
+  const failJson = await responseJson<ApiErrorBody>(failRes);
+  assert.equal(failJson.error.upstream_code || failJson.error.code, "NATIVE_SEARCH_NOT_OBSERVED");
 
   const okRes = await f.api("/v1/chat/completions", {
     method: "POST",
@@ -570,28 +569,28 @@ test("cross-branch HTTP native_search citations and NATIVE_SEARCH_NOT_OBSERVED r
     },
   });
   assert.equal(okRes.status, 200);
-  const okJson = await okRes.json();
-  assert.equal((okJson as ChatCompletionBody).choices[0]!.message.content, groundedText);
-  assert.equal((okJson as ChatCompletionBody).choices[0]!.message.annotations![0]!.type, "url_citation");
-  assert.equal((okJson as ChatCompletionBody).choices[0]!.message.annotations![0]!.url_citation!.url, citationUrl);
+  const okJson = await responseJson<ChatCompletionBody>(okRes);
+  assert.equal(must(okJson.choices[0]).message.content, groundedText);
+  assert.equal(must(must(must(okJson.choices[0]).message.annotations)[0]).type, "url_citation");
+  assert.equal(must(must(must(must(okJson.choices[0]).message.annotations)[0]).url_citation).url, citationUrl);
 
-  const overview = await (await f.admin("overview")).json();
-  const serialized = JSON.stringify((overview as OverviewBody).modelTelemetry);
-  assert.equal((overview as OverviewBody).modelTelemetry.zeroPromptLogging, true);
+  const overview = await responseJson<OverviewBody>(await f.admin("overview"));
+  const serialized = JSON.stringify(overview.modelTelemetry);
+  assert.equal(overview.modelTelemetry.zeroPromptLogging, true);
   assert.doesNotMatch(
     serialized,
     /SECRET_SEARCH_PROMPT|Grounded answer doc|Ungrounded text|secret-source\.example|SECRET_HTML_TITLE|SECRET_SOURCE_TITLE|SECRET_SNIPPET/,
   );
-  const neon = (overview as OverviewBody).modelTelemetry.byModel["gemini-neon"];
-  assert.equal(neon!.requests, 2);
-  assert.equal(neon!.successes, 1);
-  assert.equal(neon!.failures, 1);
-  assert.equal(neon!.errorCounts!.protocol, 1);
-  assert.equal(neon!.outputBytes, Buffer.byteLength(groundedText));
-  assert.equal((overview as OverviewBody).accounts[0]!.modelTelemetry!["gemini-neon"]!.errorCounts!.protocol, 1);
+  const neon = overview.modelTelemetry.byModel["gemini-neon"];
+  assert.equal(must(neon).requests, 2);
+  assert.equal(must(neon).successes, 1);
+  assert.equal(must(neon).failures, 1);
+  assert.equal(must(must(neon).errorCounts).protocol, 1);
+  assert.equal(must(neon).outputBytes, Buffer.byteLength(groundedText));
+  assert.equal(must(must(must(must(overview.accounts[0]).modelTelemetry)["gemini-neon"]).errorCounts).protocol, 1);
 });
 
-test("ModelTelemetry classifies native-search metadata, decoder, limit, and thinking mismatch codes as protocol regardless of message text", async t => {
+void test("ModelTelemetry classifies native-search metadata, decoder, limit, and thinking mismatch codes as protocol regardless of message text", async t => {
   const protocolCodes = [
     "MALFORMED_SEARCH_METADATA",
     "METADATA_INPUT_TOO_LARGE",
@@ -614,7 +613,7 @@ test("ModelTelemetry classifies native-search metadata, decoder, limit, and thin
   }
 
   const f = await fixture({ allowFailover: false, accountCount: 1 });
-  t.after(f.close);
+  t.after(() => f.close());
   const s = (n: number, value: string | Buffer) => m(n, Buffer.isBuffer(value) ? value : Buffer.from(value));
   const thinkingMismatchFrame = m(
     1003,
@@ -654,10 +653,10 @@ test("ModelTelemetry classifies native-search metadata, decoder, limit, and thin
     const bytes = frames[idx++];
     return {
       cancel() {},
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: "frame", bytes };
         yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
     };
   };
 
@@ -671,19 +670,19 @@ test("ModelTelemetry classifies native-search metadata, decoder, limit, and thin
       },
     });
     assert.equal(res.status, 502);
-    const body = await res.json();
-    assert.equal((body as ApiErrorBody).error.upstream_code || (body as ApiErrorBody).error.code, expectedCode);
+    const body = await responseJson<ApiErrorBody>(res);
+    assert.equal(body.error.upstream_code || body.error.code, expectedCode);
   }
 
-  const overview = await (await f.admin("overview")).json();
-  const neon = (overview as OverviewBody).modelTelemetry.byModel["gemini-neon"];
-  assert.equal(neon!.requests, 3);
-  assert.equal(neon!.failures, 3);
-  assert.equal(neon!.errorCounts!.protocol, 3);
-  assert.equal(neon!.errorCounts!.other, 0);
+  const overview = await responseJson<OverviewBody>(await f.admin("overview"));
+  const neon = overview.modelTelemetry.byModel["gemini-neon"];
+  assert.equal(must(neon).requests, 3);
+  assert.equal(must(neon).failures, 3);
+  assert.equal(must(must(neon).errorCounts).protocol, 3);
+  assert.equal(must(must(neon).errorCounts).other, 0);
 });
 
-test("HTTP transport protocol failures NATIVE_FRAME_REJECTED, NATIVE_INVALID_STATUS, and NATIVE_RECEIVE_LIMIT increment telemetry protocol counter", async (t) => {
+void test("HTTP transport protocol failures NATIVE_FRAME_REJECTED, NATIVE_INVALID_STATUS, and NATIVE_RECEIVE_LIMIT increment telemetry protocol counter", async (t) => {
   for (const code of [
     "NATIVE_FRAME_REJECTED",
     "NATIVE_INVALID_STATUS",
@@ -697,16 +696,14 @@ test("HTTP transport protocol failures NATIVE_FRAME_REJECTED, NATIVE_INVALID_STA
   assert.equal(classifyTelemetryError({ code: "NATIVE_CREDENTIAL_REQUIRED", status: 503 }), "auth");
 
   const f = await fixture({ allowFailover: false, accountCount: 1 });
-  t.after(f.close);
+  t.after(() => f.close());
   const injectedCodes = ["NATIVE_FRAME_REJECTED", "NATIVE_INVALID_STATUS", "NATIVE_RECEIVE_LIMIT"];
   let idx = 0;
   f.app.provider.openTurn = () => {
     const code = injectedCodes[idx++];
     return {
       cancel() {},
-      events: (async function* () {
-        throw Object.assign(new Error("synthetic transport failure"), { code, status: 502 });
-      })(),
+      events: throwingAsyncIterable(() => Object.assign(new Error("synthetic transport failure"), { code, status: 502 })),
     };
   };
 
@@ -719,22 +716,22 @@ test("HTTP transport protocol failures NATIVE_FRAME_REJECTED, NATIVE_INVALID_STA
       },
     });
     assert.equal(res.status, 502);
-    const body = await res.json();
-    assert.equal((body as ApiErrorBody).error.code, expectedCode);
+    const body = await responseJson<ApiErrorBody>(res);
+    assert.equal(body.error.code, expectedCode);
   }
 
-  const overview = await (await f.admin("overview")).json();
-  const neon = (overview as OverviewBody).modelTelemetry.byModel["gemini-neon"];
-  assert.equal(neon!.requests, 3);
-  assert.equal(neon!.failures, 3);
-  assert.equal(neon!.errorCounts!.protocol, 3);
-  assert.equal(neon!.errorCounts!.other, 0);
+  const overview = await responseJson<OverviewBody>(await f.admin("overview"));
+  const neon = overview.modelTelemetry.byModel["gemini-neon"];
+  assert.equal(must(neon).requests, 3);
+  assert.equal(must(neon).failures, 3);
+  assert.equal(must(must(neon).errorCounts).protocol, 3);
+  assert.equal(must(must(neon).errorCounts).other, 0);
 });
 
-test("real native transport NATIVE_CREDENTIAL_REQUIRED guard preserves HTTP 503 and auth telemetry across Chat/Responses JSON/SSE", async () => {
+void test("real native transport NATIVE_CREDENTIAL_REQUIRED guard preserves HTTP 503 and auth telemetry across Chat/Responses JSON/SSE", async () => {
   const f = await fixture({ allowFailover: false, accountCount: 1 });
   try {
-    (f.app.provider.authManager as UntypedRecord).getValidAccessToken = async () => "   ";
+    (f.app.provider.authManager as UntypedRecord).getValidAccessToken = () => runAsync(() => "   ");
     f.app.provider.openTurn = (token, opts) =>
       openDirectTurn(token, opts as Parameters<typeof openDirectTurn>[1], {
         connect() {
@@ -752,15 +749,15 @@ test("real native transport NATIVE_CREDENTIAL_REQUIRED guard preserves HTTP 503 
           body: { ...baseBody, stream },
         });
         assert.equal(res.status, 503);
-        const body = await res.json();
-        assert.equal((body as ApiErrorBody).error.code, "NATIVE_CREDENTIAL_REQUIRED");
+        const body = await responseJson<ApiErrorBody>(res);
+        assert.equal(body.error.code, "NATIVE_CREDENTIAL_REQUIRED");
       }
     }
 
     // Also ensure a credential error thrown directly from getValidAccessToken is preserved as auth.
-    (f.app.provider.authManager as UntypedRecord).getValidAccessToken = async () => {
+    (f.app.provider.authManager as UntypedRecord).getValidAccessToken = () => runAsync(() => {
       throw Object.assign(new Error("missing token"), { code: "NATIVE_CREDENTIAL_REQUIRED", status: 503 });
-    };
+    });
     const authThrowRes = await f.api("/v1/chat/completions", {
       method: "POST",
       body: { model: "gemini-argon", messages: [{ role: "user", content: "hi" }] },
@@ -768,28 +765,28 @@ test("real native transport NATIVE_CREDENTIAL_REQUIRED guard preserves HTTP 503 
     assert.equal(authThrowRes.status, 503);
     assert.equal(((await authThrowRes.json()) as ApiErrorBody).error.code, "NATIVE_CREDENTIAL_REQUIRED");
 
-    const overview = await (await f.admin("overview")).json();
-    const diagnostics = await (await f.admin("diagnostics")).json();
+    const overview = await responseJson<OverviewBody>(await f.admin("overview"));
+    const diagnostics = await responseJson<OverviewBody>(await f.admin("diagnostics"));
     for (const payload of [overview, diagnostics]) {
-      const neon = (payload as OverviewBody).modelTelemetry.byModel["gemini-neon"];
-      assert.equal(neon!.requests, 5);
-      assert.equal(neon!.failures, 5);
-      assert.equal(neon!.errorCounts!.auth, 5);
-      assert.equal(neon!.errorCounts!.transient, 0);
-      assert.equal(neon!.errorCounts!.other, 0);
+      const neon = payload.modelTelemetry.byModel["gemini-neon"];
+      assert.equal(must(neon).requests, 5);
+      assert.equal(must(neon).failures, 5);
+      assert.equal(must(must(neon).errorCounts).auth, 5);
+      assert.equal(must(must(neon).errorCounts).transient, 0);
+      assert.equal(must(must(neon).errorCounts).other, 0);
     }
-    const accountNeon = (overview as OverviewBody).accounts[0]!.modelTelemetry!["gemini-neon"];
-    assert.equal(accountNeon!.requests, 5);
-    assert.equal(accountNeon!.failures, 5);
-    assert.equal(accountNeon!.errorCounts!.auth, 5);
-    assert.equal(accountNeon!.errorCounts!.transient, 0);
-    assert.equal(accountNeon!.errorCounts!.other, 0);
+    const accountNeon = must(must(overview.accounts[0]).modelTelemetry)["gemini-neon"];
+    assert.equal(must(accountNeon).requests, 5);
+    assert.equal(must(accountNeon).failures, 5);
+    assert.equal(must(must(accountNeon).errorCounts).auth, 5);
+    assert.equal(must(must(accountNeon).errorCounts).transient, 0);
+    assert.equal(must(must(accountNeon).errorCounts).other, 0);
   } finally {
     await f.close();
   }
 });
 
-test("createRequestTimings tracks monotonic logical vs physical attempt stages and bounds attempts", () => {
+void test("createRequestTimings tracks monotonic logical vs physical attempt stages and bounds attempts", () => {
   let now = 1000;
   const t = createRequestTimings({ monotonic: () => now });
 
@@ -873,19 +870,19 @@ test("createRequestTimings tracks monotonic logical vs physical attempt stages a
   assert.equal(capSnap.omittedAttempts, 4);
 });
 
-test("gateway request timings distinguish streaming published text from headers/keepalive/tool-only turns without leaking PII", async (t) => {
+void test("gateway request timings distinguish streaming published text from headers/keepalive/tool-only turns without leaking PII", async (t) => {
   const f = await fixture({ accountCount: 1, allowFailover: false });
   t.after(() => f.close());
 
   // 1. Streaming text > 2048B publishes mid-stream and records openToHeadersMs, firstVerifiedTextMs, firstPublishedTextMs.
   const longText = "A".repeat(2600);
   f.app.provider.openTurn = (_token, opts) => ({
-    events: (async function* () {
+    events: (function() { return asyncFromSync((function* () {
       (opts.onHeaders as (() => void) | undefined)?.();
       yield { type: "headers", httpStatus: 200 };
       yield { type: "frame", bytes: textFrame(longText, 3, 2) };
       yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-    })(),
+    })()); })(),
     cancel() {},
   });
   const streamRes = await f.api("/v1/chat/completions", {
@@ -894,27 +891,27 @@ test("gateway request timings distinguish streaming published text from headers/
   });
   assert.equal(streamRes.status, 200);
   await streamRes.text();
-  const streamRow = f.app.overview().requests[0];
-  assert.ok(streamRow!.timings);
-  assert.equal(streamRow!.durationMs, streamRow!.timings.totalMs);
-  assert.equal(streamRow!.timings.imageDownloadMs, null);
-  assert.equal(streamRow!.timings.imageUploadMs, null);
-  assert.ok(Number.isInteger(streamRow!.timings.openToHeadersMs) && streamRow!.timings.openToHeadersMs >= 0);
-  assert.ok(Number.isInteger(streamRow!.timings.firstVerifiedTextMs) && streamRow!.timings.firstVerifiedTextMs >= 0);
-  assert.ok(Number.isInteger(streamRow!.timings.firstPublishedTextMs) && streamRow!.timings.firstPublishedTextMs >= streamRow!.timings.firstVerifiedTextMs);
-  assert.equal(streamRow!.timings.attempts.length, 1);
-  assert.equal(streamRow!.timings.attempts[0]!.outcome, "ok");
-  assert.ok(Number.isInteger(streamRow!.timings.attempts[0]!.firstPublishedTextMs));
+  const streamRow = must(f.app.overview().requests[0]);
+  const streamTimings = must(streamRow.timings);
+  assert.equal(streamRow.durationMs, streamTimings.totalMs);
+  assert.equal(streamTimings.imageDownloadMs, null);
+  assert.equal(streamTimings.imageUploadMs, null);
+  assert.ok(Number.isInteger(streamTimings.openToHeadersMs) && streamTimings.openToHeadersMs >= 0);
+  assert.ok(Number.isInteger(streamTimings.firstVerifiedTextMs) && streamTimings.firstVerifiedTextMs >= 0);
+  assert.ok(Number.isInteger(streamTimings.firstPublishedTextMs) && streamTimings.firstPublishedTextMs >= streamTimings.firstVerifiedTextMs);
+  assert.equal(streamTimings.attempts.length, 1);
+  assert.equal(must(streamTimings.attempts[0]).outcome, "ok");
+  assert.ok(Number.isInteger(must(streamTimings.attempts[0]).firstPublishedTextMs));
 
   // 2. Streaming tool-call-only turn (headers + role + tool call, zero prose text):
   // SSE headers / role / tool_calls must NOT count as firstPublishedTextMs.
   f.app.provider.openTurn = (_token, opts) => ({
-    events: (async function* () {
+    events: (function() { return asyncFromSync((function* () {
       (opts.onHeaders as (() => void) | undefined)?.();
       yield { type: "headers", httpStatus: 200 };
       yield { type: "frame", bytes: textFrame(toolBlock, 3, 2) };
       yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-    })(),
+    })()); })(),
     cancel() {},
   });
   const toolRes = await f.api("/v1/chat/completions", {
@@ -924,17 +921,17 @@ test("gateway request timings distinguish streaming published text from headers/
   assert.equal(toolRes.status, 200);
   await toolRes.text();
   const toolRow = f.app.overview().requests[0];
-  assert.equal(toolRow!.toolCalls, 1);
-  assert.equal((toolRow!.timings as RequestTimingsBody).firstPublishedTextMs, null);
-  assert.equal((toolRow!.timings as RequestTimingsBody).attempts[0]!.firstPublishedTextMs, null);
+  assert.equal(must(toolRow).toolCalls, 1);
+  assert.equal((must(toolRow).timings as RequestTimingsBody).firstPublishedTextMs, null);
+  assert.equal(must((must(toolRow).timings as RequestTimingsBody).attempts[0]).firstPublishedTextMs, null);
 
   // 3. Non-streaming buffered turn records logical firstPublishedTextMs on JSON write.
   f.app.provider.openTurn = (_token, opts) => ({
-    events: (async function* () {
+    events: (function() { return asyncFromSync((function* () {
       (opts.onHeaders as (() => void) | undefined)?.();
       yield { type: "frame", bytes: textFrame("PRIVATE_TIMING_REPLY", 3, 2) };
       yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-    })(),
+    })()); })(),
     cancel() {},
   });
   const jsonRes = await f.api("/v1/chat/completions", {
@@ -942,19 +939,19 @@ test("gateway request timings distinguish streaming published text from headers/
     body: { model: "gemini-argon", stream: false, messages: [{ role: "user", content: "PRIVATE_TIMING_BUFFERED" }] },
   });
   assert.equal(jsonRes.status, 200);
-  const jsonBody = await jsonRes.json();
-  assert.equal((jsonBody as UntypedRecord).timings, undefined);
+  const jsonBody = await responseJson<UntypedRecord>(jsonRes);
+  assert.equal(jsonBody.timings, undefined);
   const jsonRow = f.app.overview().requests[0];
-  assert.ok(Number.isInteger((jsonRow!.timings as RequestTimingsBody).openToHeadersMs) && (jsonRow!.timings as RequestTimingsBody).openToHeadersMs >= 0);
-  assert.ok(Number.isInteger((jsonRow!.timings as RequestTimingsBody).firstVerifiedTextMs));
-  assert.ok(Number.isInteger((jsonRow!.timings as RequestTimingsBody).firstPublishedTextMs));
-  assert.equal((jsonRow!.timings as RequestTimingsBody).attempts[0]!.firstPublishedTextMs, null);
+  assert.ok(Number.isInteger((must(jsonRow).timings as RequestTimingsBody).openToHeadersMs) && (must(jsonRow).timings as RequestTimingsBody).openToHeadersMs >= 0);
+  assert.ok(Number.isInteger((must(jsonRow).timings as RequestTimingsBody).firstVerifiedTextMs));
+  assert.ok(Number.isInteger((must(jsonRow).timings as RequestTimingsBody).firstPublishedTextMs));
+  assert.equal(must((must(jsonRow).timings as RequestTimingsBody).attempts[0]).firstPublishedTextMs, null);
 
   // Privacy: timings never contain prompt/reply/identity/URLs.
   assert.doesNotMatch(JSON.stringify(f.app.overview().requests.map((r: UntypedRecord) => r.timings)), /PRIVATE|TIMING|acc-|http/);
 });
 
-test("request timings reject post-finish/superseded open callbacks, mark write acceptance before drain, cover native_search and short-output retries", async (t) => {
+void test("request timings reject post-finish/superseded open callbacks, mark write acceptance before drain, cover native_search and short-output retries", async (t) => {
   // 1. Late headers after finish() and stale openStart() callback after blob retry are ignored.
   {
     let now = 100;
@@ -968,9 +965,9 @@ test("request timings reject post-finish/superseded open callbacks, mark write a
     a1.headers();
     a1.firstVerifiedText();
     const snap1 = timing.snapshot();
-    assert.equal(snap1.attempts[0]!.durationMs, 10);
-    assert.equal(snap1.attempts[0]!.openToHeadersMs, null);
-    assert.equal(snap1.attempts[0]!.firstVerifiedTextMs, null);
+    assert.equal(must(snap1.attempts[0]).durationMs, 10);
+    assert.equal(must(snap1.attempts[0]).openToHeadersMs, null);
+    assert.equal(must(snap1.attempts[0]).firstVerifiedTextMs, null);
 
     // Superseded open callback must not consume the new open's headers slot.
     now = 200;
@@ -987,7 +984,7 @@ test("request timings reject post-finish/superseded open callbacks, mark write a
     a2.finish(true);
     const snap2 = timing.snapshot();
     assert.equal(snap2.openToHeadersMs, 35);
-    assert.equal(snap2.attempts[1]!.openToHeadersMs, 35);
+    assert.equal(must(snap2.attempts[1]).openToHeadersMs, 35);
   }
 
   // 2. Backpressured res.write() === false records firstPublishedTextMs at write acceptance (10ms), not drain (50ms).
@@ -995,7 +992,7 @@ test("request timings reject post-finish/superseded open callbacks, mark write a
     let now = 0;
     const timing = createRequestTimings({ monotonic: () => now });
     let resolveTextWritten: (() => void) | undefined;
-    const textWritten = new Promise<void>(resolve => { resolveTextWritten = () => resolve(undefined); });
+    const textWritten = new Promise<void>(resolve => { resolveTextWritten = () => { resolve(undefined); }; });
     const mockRes = Object.assign(new EventEmitter(), {
       headersSent: false,
       destroyed: false,
@@ -1021,7 +1018,7 @@ test("request timings reject post-finish/superseded open callbacks, mark write a
       route: "chat",
       stream: true,
       model: "gemini-neon",
-      onFirstPublishedText: () => timing.markFirstPublishedText(),
+      onFirstPublishedText: () => { timing.markFirstPublishedText(); },
     });
     now = 5;
     await delivery.accept({ start: true, response: { model: "gemini-neon" } } as Parameters<ReturnType<typeof createResponseDelivery>["accept"]>[0]);
@@ -1047,7 +1044,7 @@ test("request timings reject post-finish/superseded open callbacks, mark write a
     f.app.provider.openTurn = (_token, opts) => {
       const attemptNo = ++calls;
       return {
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           (opts.onHeaders as (() => void) | undefined)?.();
           yield { type: "headers", httpStatus: 200 };
           if (attemptNo === 1) {
@@ -1056,7 +1053,7 @@ test("request timings reject post-finish/superseded open callbacks, mark write a
           }
           yield { type: "frame", bytes: textFrame("Recovered " + "B".repeat(2200), 3, 2) };
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        })(),
+        })()); })(),
         cancel() {},
       };
     };
@@ -1067,15 +1064,15 @@ test("request timings reject post-finish/superseded open callbacks, mark write a
     assert.equal(res.status, 200);
     await res.text();
     const row = f.app.overview().requests[0];
-    assert.equal(row!.providerAttempts, 2);
-    assert.equal((row!.timings as RequestTimingsBody).attempts.length, 2);
-    assert.equal((row!.timings as RequestTimingsBody).attempts[0]!.outcome, "error");
-    assert.ok(Number.isInteger((row!.timings as RequestTimingsBody).attempts[0]!.firstVerifiedTextMs));
-    assert.equal((row!.timings as RequestTimingsBody).attempts[0]!.firstPublishedTextMs, null);
-    assert.equal((row!.timings as RequestTimingsBody).attempts[1]!.outcome, "ok");
-    assert.ok(Number.isInteger((row!.timings as RequestTimingsBody).attempts[1]!.firstVerifiedTextMs));
-    assert.ok(Number.isInteger((row!.timings as RequestTimingsBody).attempts[1]!.firstPublishedTextMs));
-    assert.ok((row!.timings as RequestTimingsBody).firstPublishedTextMs >= (row!.timings as RequestTimingsBody).attempts[1]!.startedAtMs);
+    assert.equal(must(row).providerAttempts, 2);
+    assert.equal((must(row).timings as RequestTimingsBody).attempts.length, 2);
+    assert.equal(must((must(row).timings as RequestTimingsBody).attempts[0]).outcome, "error");
+    assert.ok(Number.isInteger(must((must(row).timings as RequestTimingsBody).attempts[0]).firstVerifiedTextMs));
+    assert.equal(must((must(row).timings as RequestTimingsBody).attempts[0]).firstPublishedTextMs, null);
+    assert.equal(must((must(row).timings as RequestTimingsBody).attempts[1]).outcome, "ok");
+    assert.ok(Number.isInteger(must((must(row).timings as RequestTimingsBody).attempts[1]).firstVerifiedTextMs));
+    assert.ok(Number.isInteger(must((must(row).timings as RequestTimingsBody).attempts[1]).firstPublishedTextMs));
+    assert.ok((must(row).timings as RequestTimingsBody).firstPublishedTextMs >= must((must(row).timings as RequestTimingsBody).attempts[1]).startedAtMs);
   }
 
   // 4. native_search forwards the same attempt timing observer into inner runTurn.
@@ -1104,10 +1101,10 @@ test("request timings reject post-finish/superseded open callbacks, mark write a
     assert.equal(res.status, 200);
     await res.json();
     const row = f.app.overview().requests[0];
-    assert.ok(Number.isInteger((row!.timings as RequestTimingsBody).openToHeadersMs) && (row!.timings as RequestTimingsBody).openToHeadersMs >= 0);
-    assert.ok(Number.isInteger((row!.timings as RequestTimingsBody).firstVerifiedTextMs) && (row!.timings as RequestTimingsBody).firstVerifiedTextMs >= 0);
-    assert.ok(Number.isInteger((row!.timings as RequestTimingsBody).firstPublishedTextMs) && (row!.timings as RequestTimingsBody).firstPublishedTextMs >= (row!.timings as RequestTimingsBody).firstVerifiedTextMs);
+    assert.ok(Number.isInteger((must(row).timings as RequestTimingsBody).openToHeadersMs) && (must(row).timings as RequestTimingsBody).openToHeadersMs >= 0);
+    assert.ok(Number.isInteger((must(row).timings as RequestTimingsBody).firstVerifiedTextMs) && (must(row).timings as RequestTimingsBody).firstVerifiedTextMs >= 0);
+    assert.ok(Number.isInteger((must(row).timings as RequestTimingsBody).firstPublishedTextMs) && (must(row).timings as RequestTimingsBody).firstPublishedTextMs >= (must(row).timings as RequestTimingsBody).firstVerifiedTextMs);
     // firstVerifiedTextMs was recorded BEFORE the 25ms tail wait before stream end.
-    assert.ok((row!.timings as RequestTimingsBody).totalMs - (row!.timings as RequestTimingsBody).firstVerifiedTextMs >= 15, `expected verified text before 25ms tail wait: ${JSON.stringify(row!.timings)}`);
+    assert.ok((must(row).timings as RequestTimingsBody).totalMs - (must(row).timings as RequestTimingsBody).firstVerifiedTextMs >= 15, `expected verified text before 25ms tail wait: ${JSON.stringify(must(row).timings)}`);
   }
 });

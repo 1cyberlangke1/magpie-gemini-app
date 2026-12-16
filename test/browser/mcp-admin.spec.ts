@@ -56,7 +56,7 @@ test('Admin UI exposes MCP endpoints, snippets, and bilingual mcpEnabled toggle 
       body: { jsonrpc: '2.0', id: 1, method: 'ping' },
     });
     expect(disabledRes.status).toBe(403);
-    expect((await disabledRes.json()).error.code).toBe('MCP_DISABLED');
+    expect(((await disabledRes.json()) as { error: { code: string } }).error.code).toBe('MCP_DISABLED');
     expect((await f.api('/v1/models')).status).toBe(200);
 
     await page.goto(f.base + '/admin/#models');

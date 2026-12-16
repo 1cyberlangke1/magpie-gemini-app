@@ -2,11 +2,12 @@
 import { test, expect } from '@playwright/test';
 import { PASSWORD } from '../gateway-fixture.ts';
 import { typedFixture } from './fixture-types.ts';
+import { must } from '../strict-helpers.ts';
 test('Hydrogen is advertised, independently unverified, and selectable without hidden inference', async ({ page }) => {
   const f = await typedFixture({ accountCount: 1, allowFailover: false });
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
   let quotaRequests = 0; page.on('request', r => { if (r.method() === 'POST' && r.url().endsWith('/quota')) quotaRequests++; });
-  await page.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await page.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   try {
     await page.goto(f.base + '/admin/'); await page.locator('#admin-password').fill(PASSWORD); await page.locator('#login-submit').click();
     await expect(page.locator('[data-page="accounts"]')).toBeVisible();
@@ -23,7 +24,7 @@ test('Hydrogen is advertised, independently unverified, and selectable without h
     await page.evaluate(() => { location.hash = 'playground'; }); await page.locator('#playground-model').selectOption('gemini-hydrogen'); await page.locator('#playground-prompt').fill('Synthetic Hydrogen');
     await page.locator('#playground-review').click(); expect(f.seen).toHaveLength(0);
     await page.locator('#dialog-confirm').click(); await expect(page.locator('#playground-output')).toHaveText('Synthetic answer');
-    expect(f.seen).toHaveLength(1); expect(f.seen[0]!.modeCategory).toBe(1);
+    expect(f.seen).toHaveLength(1); expect(must(f.seen[0]).modeCategory).toBe(1);
     await page.locator('[data-route="accounts"]:visible').first().click();
     await page.locator('[data-account-card="acc-0"] [data-action="open-drawer"]').click();
     await expect(state).toHaveAttribute('data-provider-state', 'verified');

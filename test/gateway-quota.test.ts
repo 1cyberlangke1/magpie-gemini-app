@@ -6,19 +6,20 @@ import { decodeUsageInfo, decodePassiveQuota, safeQuota, quotaFailureCode, merge
 import { fixture } from "./gateway-fixture.ts";
 import { NativeDirectProvider } from "../src/native-provider.ts";
 import type { UntypedRecord, ApiErrorBody, AccountsBody } from "./gateway-fixture-types.ts";
-test("passive quota is attached only to a fully accepted turn", async () => {
+import { asyncFromSync, must, runAsync } from './strict-helpers.ts';
+void test("passive quota is attached only to a fully accepted turn", async () => {
   const modelFields = m(2, m(1, Buffer.from("Answer")));
   const client = Buffer.concat([m(1, modelFields), m(30, Buffer.from("Used 4 Neon High model")), v(9, 1), v(11, 0), v(31, 0), v(41, 3), v(42, 2), m(20, m(1, budgetInfo(2, 8)))]);
   const frame = m(1003, m(1, client));
-  const provider = new NativeDirectProvider({ getValidAccessToken: async () => "synthetic" }, {
-    openTurn: () => ({ events: (async function* () { yield { type: "frame", bytes: frame }; yield { type: "end", httpStatus: 200, grpcStatus: 0 }; })() }),
-  } as ConstructorParameters<typeof NativeDirectProvider>[1]);
+  const provider = new NativeDirectProvider({ getValidAccessToken: () => runAsync(() => "synthetic") }, {
+    openTurn: () => ({ events: (function() { return asyncFromSync((function* () { yield { type: "frame", bytes: frame }; yield { type: "end", httpStatus: 200, grpcStatus: 0 }; })()); })() }),
+  });
   const request = { model: "gemini-argon", messages: [{ role: "user", content: "synthetic" }] };
   const accepted = await provider.runTurn("synthetic-account", request);
-  assert.equal((accepted.quotaObservation as { budgets: { available: number }[] }).budgets[0]!.available, 2);
-  const rejected = new NativeDirectProvider({ getValidAccessToken: async () => "synthetic" }, {
-    openTurn: () => ({ events: (async function* () { yield { type: "frame", bytes: frame }; yield { type: "end", httpStatus: 401, grpcStatus: 16 }; })() }),
-  } as ConstructorParameters<typeof NativeDirectProvider>[1]);
+  assert.equal(must((accepted.quotaObservation as { budgets: { available: number }[] }).budgets[0]).available, 2);
+  const rejected = new NativeDirectProvider({ getValidAccessToken: () => runAsync(() => "synthetic") }, {
+    openTurn: () => ({ events: (function() { return asyncFromSync((function* () { yield { type: "frame", bytes: frame }; yield { type: "end", httpStatus: 401, grpcStatus: 16 }; })()); })() }),
+  });
   await assert.rejects(rejected.runTurn("synthetic-account", request));
 });
 
@@ -30,102 +31,102 @@ const budgetInfo = (available = 0, max = 0, percentage = 50) => Buffer.concat([
 const passive = (info: Buffer) => decodePassiveQuota(m(20, m(1, info)), "gemini-argon");
 const usage = (items: { label: string; percent: number }[]) => m(3, Buffer.concat(items.map(({ label, percent }) => m(2, Buffer.concat([floatField(2, percent), m(3, Buffer.from(label))])))));
 
-test("passive budget preserves zero, distinct provider percent, and safe refill timestamp", () => {
+void test("passive budget preserves zero, distinct provider percent, and safe refill timestamp", () => {
   const q = passive(budgetInfo(0, 40, 65));
-  assert.equal(q!.source, "official");
-  assert.equal(q!.budgets[0]!.available, 0);
-  assert.equal(q!.budgets[0]!.remainingPercent, 0);
-  assert.equal(q!.budgets[0]!.providerPercent, 65);
-  assert.equal(q!.budgets[0]!.scope, "unknown");
-  assert.equal(q!.budgets[0]!.refillAt, "2023-11-14T22:13:20.000Z");
+  assert.equal(must(q).source, "official");
+  assert.equal(must(must(q).budgets[0]).available, 0);
+  assert.equal(must(must(q).budgets[0]).remainingPercent, 0);
+  assert.equal(must(must(q).budgets[0]).providerPercent, 65);
+  assert.equal(must(must(q).budgets[0]).scope, "unknown");
+  assert.equal(must(must(q).budgets[0]).refillAt, "2023-11-14T22:13:20.000Z");
 });
 
-test("missing amount and zero maximum do not manufacture a ratio", () => {
-  assert.equal(passive(v(2, 0))!.budgets[0]!.remainingPercent, null);
-  assert.equal(passive(Buffer.concat([floatField(7, 4), floatField(8, 0)]))!.budgets[0]!.remainingPercent, null);
+void test("missing amount and zero maximum do not manufacture a ratio", () => {
+  assert.equal(must(must(passive(v(2, 0))).budgets[0]).remainingPercent, null);
+  assert.equal(must(must(passive(Buffer.concat([floatField(7, 4), floatField(8, 0)]))).budgets[0]).remainingPercent, null);
 });
 
-test("UsageInfo exposes display rows without reversing percentage or guessing reset", () => {
+void test("UsageInfo exposes display rows without reversing percentage or guessing reset", () => {
   const decoded = decodeUsageInfo(usage([{ label: "Weekly", percent: 0.25 }]));
   assert.deepEqual(decoded.usageRows.map(({ label, providerPercent }) => ({ label, providerPercent })), [{ label: "Weekly", providerPercent: 25 }]);
   assert.equal("budgets" in decoded, false);
 });
 
-test("malformed or unsafe optional quota yields isolated metadata error", () => {
+void test("malformed or unsafe optional quota yields isolated metadata error", () => {
   const q = decodePassiveQuota(m(20, m(1, Buffer.concat([floatField(7, 5), floatField(8, 1)]))), "gemini-argon");
-  assert.equal(q!.status, "ok");
-  assert.equal(q!.budgets[0]!.available, 5);
-  assert.equal(q!.budgets[0]!.remainingPercent, null);
+  assert.equal(must(q).status, "ok");
+  assert.equal(must(must(q).budgets[0]).available, 5);
+  assert.equal(must(must(q).budgets[0]).remainingPercent, null);
   const duplicate = Buffer.concat([v(4, 25), v(4, 50)]);
-  assert.equal(decodePassiveQuota(m(20, m(1, duplicate)), "gemini-argon")!.status, "error");
+  assert.equal(must(decodePassiveQuota(m(20, m(1, duplicate)), "gemini-argon")).status, "error");
   assert.throws(() => decodeUsageInfo(Buffer.alloc(1024 * 1024 + 1)));
 });
 
-test("account refresh is explicit, one request, account scoped, and overview is passive", async (t) => {
+void test("account refresh is explicit, one request, account scoped, and overview is passive", async (t) => {
   let calls = 0;
-  const f = await fixture({ accountCount: 2, quotaFetch: async (token) => {
+  const f = await fixture({ accountCount: 2, quotaFetch: (token) => runAsync(() => {
     calls++;
     assert.equal(token, "synthetic-access");
     return { payload: usage([{ label: "Weekly", percent: 0.4 }]), observedAt: "2024-01-02T03:04:05.000Z" };
-  } });
-  t.after(f.close);
+  }) });
+  t.after(() => f.close());
   assert.equal((await f.admin("overview")).status, 200);
   assert.equal(calls, 0);
   const response = await f.admin("accounts/acc-0/quota", { method: "POST", body: {} });
   assert.equal(response.status, 200);
   assert.equal(calls, 1);
-  const result = await response.json();
-  assert.ok(Math.abs(((asParam<UntypedRecord>(result)).quota as { usageRows: { providerPercent: number }[] }).usageRows[0]!.providerPercent - 40) < 0.001);
+  const result: unknown = await response.json();
+  assert.ok(Math.abs(must(((asParam<UntypedRecord>(result)).quota as { usageRows: { providerPercent: number }[] }).usageRows[0]).providerPercent - 40) < 0.001);
   const accounts = ((await (await f.admin("accounts")).json()) as AccountsBody).accounts;
-  assert.equal((accounts[0]!.quota as { status: string }).status, "ok");
-  assert.equal((accounts[1]!.quota as { status: string }).status, "unqueried");
+  assert.equal((must(accounts[0]).quota as { status: string }).status, "ok");
+  assert.equal((must(accounts[1]).quota as { status: string }).status, "unqueried");
 });
 
-test("manual quota route rejects missing CSRF, bearer key auth, and extra body fields", async (t) => {
+void test("manual quota route rejects missing CSRF, bearer key auth, and extra body fields", async (t) => {
   let calls = 0;
-  const f = await fixture({ quotaFetch: async () => { calls++; return { payload: Buffer.alloc(0) }; } });
-  t.after(f.close);
+  const f = await fixture({ quotaFetch: () => runAsync(() => { calls++; return { payload: Buffer.alloc(0) }; }) });
+  t.after(() => f.close());
   assert.ok((await f.request("/admin/api/accounts/acc-0/quota", { method: "POST", body: {} })).status >= 400);
   assert.ok((await f.api("/admin/api/accounts/acc-0/quota", { method: "POST", body: {} })).status >= 400);
   assert.equal((await f.admin("accounts/acc-0/quota", { method: "POST", body: { token: "no" } })).status, 400);
   assert.equal(calls, 0);
 });
 
-test("failed refresh retains prior quota values and does not erase provider state", async (t) => {
-  let now = 1700000000000;
-  const f = await fixture({ quotaFetch: async () => { throw Object.assign(new Error("secret"), { code: "QUOTA_TIMEOUT", status: 504 }); } });
-  t.after(f.close);
+void test("failed refresh retains prior quota values and does not erase provider state", async (t) => {
+  const now = 1700000000000;
+  const f = await fixture({ quotaFetch: () => runAsync(() => { throw Object.assign(new Error("secret"), { code: "QUOTA_TIMEOUT", status: 504 }); }) });
+  t.after(() => f.close());
   const account = f.store.data.accounts[0];
-  account!.quota = safeQuota({ source: "official", provider: "google-robin", status: "ok", updatedAt: "2023-01-01T00:00:00.000Z", budgets: passive(budgetInfo(5, 10))!.budgets, refills: [], usageRows: [] });
-  account!.providerStates = { retained: { state: "verified", checkedAt: now, mode: 8 } };
+  must(account).quota = safeQuota({ source: "official", provider: "google-robin", status: "ok", updatedAt: "2023-01-01T00:00:00.000Z", budgets: must(passive(budgetInfo(5, 10))).budgets, refills: [], usageRows: [] });
+  must(account).providerStates = { retained: { state: "verified", checkedAt: now, mode: 8 } };
   f.store.save();
   (f.app.accounts as UntypedRecord).now = () => now;
   const response = await f.admin("accounts/acc-0/quota", { method: "POST", body: {} });
   assert.equal(response.status, 504);
-  assert.equal((account!.quota as { budgets: { available: number }[] }).budgets[0]!.available, 5);
-  assert.equal((account!.quota as UntypedRecord).updatedAt, "2023-01-01T00:00:00.000Z");
-  assert.equal((account!.quota as ApiErrorBody).errorCode, "QUOTA_TIMEOUT");
-  assert.deepEqual((account!.providerStates as UntypedRecord).retained, { state: "verified", checkedAt: now, mode: 8 });
+  assert.equal(must((must(account).quota as { budgets: { available: number }[] }).budgets[0]).available, 5);
+  assert.equal((must(account).quota as UntypedRecord).updatedAt, "2023-01-01T00:00:00.000Z");
+  assert.equal((must(account).quota as ApiErrorBody).errorCode, "QUOTA_TIMEOUT");
+  assert.deepEqual((must(account).providerStates as UntypedRecord).retained, { state: "verified", checkedAt: now, mode: 8 });
   await assert.rejects(f.app.accounts.refreshQuota("acc-0"), { code: "QUOTA_REFRESH_THROTTLED" });
 });
 
-test("all descriptor-backed refill paths decode without inventing a reset", () => {
+void test("all descriptor-backed refill paths decode without inventing a reset", () => {
   const q = decodePassiveQuota(Buffer.concat([
     m(29, m(2, Buffer.concat([m(1, ts(1700000000)), v(2, 3)]))),
     m(33, Buffer.concat([m(6, ts(1700000001)), m(4, Buffer.concat([v(1, 2), m(2, ts(1700000002))]))])),
   ]), "gemini-argon");
-  assert.equal(q!.refills.length, 3);
-  assert.equal(q!.refills[2]!.featureMode, 2);
-  assert.equal(q!.refills[2]!.refillAt, "2023-11-14T22:13:22.000Z");
+  assert.equal(must(q).refills.length, 3);
+  assert.equal(must(must(q).refills[2]).featureMode, 2);
+  assert.equal(must(must(q).refills[2]).refillAt, "2023-11-14T22:13:22.000Z");
 });
 
-test("display-only refresh keeps budget observation time and coalesces account requests", async t => {
+void test("display-only refresh keeps budget observation time and coalesces account requests", async t => {
   let calls = 0; let release: () => void = () => {};
   const wait = new Promise<void>(resolve => { release = resolve; });
   const f = await fixture({ quotaFetch: async () => { calls++; await wait; return { payload: usage([{ label: "Weekly", percent: 0.3 }]), observedAt: "2025-01-01T00:00:00.000Z" }; } });
-  t.after(f.close);
+  t.after(() => f.close());
   const old = "2023-01-01T00:00:00.000Z";
-  f.store.data.accounts[0]!.quota = { ...passive(budgetInfo(5, 10)), updatedAt: old, budgetsUpdatedAt: old };
+  must(f.store.data.accounts[0]).quota = { ...passive(budgetInfo(5, 10)), updatedAt: old, budgetsUpdatedAt: old };
   const first = f.app.accounts.refreshQuota("acc-0"), second = f.app.accounts.refreshQuota("acc-0");
   release();
   const [a, b] = asParam<[{ budgetsUpdatedAt: string; usageUpdatedAt: string; source: string }, { budgetsUpdatedAt: string; usageUpdatedAt: string; source: string }]>(await Promise.all([first, second]));
@@ -134,10 +135,10 @@ test("display-only refresh keeps budget observation time and coalesces account r
   assert.equal(a.budgetsUpdatedAt, old);
   assert.equal(a.usageUpdatedAt, "2025-01-01T00:00:00.000Z");
   assert.equal(a.source, "official");
-  assert.equal(f.store.data.accounts[1]!.quota, undefined);
+  assert.equal(must(f.store.data.accounts[1]).quota, undefined);
 });
 
-test("P0 regression: repeated UsageInfo groups preserve both quota rows, timestamps and provider explanations", () => {
+void test("P0 regression: repeated UsageInfo groups preserve both quota rows, timestamps and provider explanations", () => {
   const row = (label: string, percent: number, seconds: number, detail = false) => m(2, Buffer.concat([
     m(1, ts(seconds, 33000000)), floatField(2, percent), m(3, Buffer.from(label)),
     ...(detail ? [m(4, Buffer.concat([m(1, Buffer.from("How limits work")), m(2, Buffer.concat([m(1, Buffer.from("Current usage")), m(2, Buffer.from("Your usage over a 5-hour window."))]))]))] : []),
@@ -149,12 +150,12 @@ test("P0 regression: repeated UsageInfo groups preserve both quota rows, timesta
   ]);
   const q = decodeUsageInfo(payload);
   assert.equal(q.usageRows.length, 2);
-  assert.equal(q.usageRows[0]!.providerPercent, 25);
-  assert.equal(q.usageRows[1]!.providerPercent, 0);
-  assert.equal(q.usageRows[1]!.providerTimestamp, "2023-11-14T22:13:20.033Z");
-  assert.equal(q.usageRows[1]!.timestampMeaning, "window_refresh");
-  assert.equal(q.usageRows[1]!.percentMeaning, "used");
-  assert.equal(q.usageRows[1]!.helpItems[0]!.description, "Your usage over a 5-hour window.");
+  assert.equal(must(q.usageRows[0]).providerPercent, 25);
+  assert.equal(must(q.usageRows[1]).providerPercent, 0);
+  assert.equal(must(q.usageRows[1]).providerTimestamp, "2023-11-14T22:13:20.033Z");
+  assert.equal(must(q.usageRows[1]).timestampMeaning, "window_refresh");
+  assert.equal(must(q.usageRows[1]).percentMeaning, "used");
+  assert.equal(must(must(q.usageRows[1]).helpItems[0]).description, "Your usage over a 5-hour window.");
   const cached = safeQuota({ source: "official", provider: "google-robin", status: "ok", ...q });
   assert.deepEqual(cached.usageRows, q.usageRows);
   assert.equal(cached.remainingPercent, null);
@@ -162,14 +163,14 @@ test("P0 regression: repeated UsageInfo groups preserve both quota rows, timesta
   assert.equal(quotaFailureCode({ code: "INVALID_QUOTA_METADATA" }), "INVALID_QUOTA_METADATA");
 });
 
-test("legacy GxuPool semantics require official provider and bounded source-path provenance without freshening cache", () => {
+void test("legacy GxuPool semantics require official provider and bounded source-path provenance without freshening cache", () => {
   const at = "2023-01-01T00:00:00.000Z";
   const row = { label: "Any Google label", providerPercent: 0, providerTimestamp: at, timestampMeaning: "unspecified", sourcePath: "getUsageInfo.3[0].2[1]" };
   const cache = { source: "official", provider: "google-robin", status: "ok", updatedAt: at, usageUpdatedAt: at, usageRows: [row] };
   const original = JSON.stringify(cache), q = safeQuota(cache);
-  assert.equal(q.usageRows[0]!.percentMeaning, "used");
-  assert.equal(q.usageRows[0]!.timestampMeaning, "window_refresh");
-  assert.equal(q.usageRows[0]!.providerPercent, 0);
+  assert.equal(must(q.usageRows[0]).percentMeaning, "used");
+  assert.equal(must(q.usageRows[0]).timestampMeaning, "window_refresh");
+  assert.equal(must(q.usageRows[0]).providerPercent, 0);
   assert.equal(q.usageUpdatedAt, at);
   assert.equal(q.updatedAt, at);
   assert.equal(q.remainingPercent, null);
@@ -178,16 +179,16 @@ test("legacy GxuPool semantics require official provider and bounded source-path
   for (const change of [{ provider: undefined }, { provider: "other" }, { source: "unknown" },
     ...[undefined, "getUsageInfo.3[16].2[0]", "getUsageInfo.3[0].2[32]", "getUsageInfo.3[00].2[0]", "clientGenerateResponse.20.1[0]"].map(sourcePath => ({ usageRows: [{ ...row, sourcePath, percentMeaning: "used", timestampMeaning: "window_refresh" }] }))]) {
     const unknown = safeQuota({ ...cache, ...change });
-    assert.equal(unknown.usageRows[0]!.percentMeaning, "unspecified");
-    assert.equal(unknown.usageRows[0]!.timestampMeaning, "unspecified");
-    assert.equal(unknown.usageRows[0]!.providerPercent, 0);
+    assert.equal(must(unknown.usageRows[0]).percentMeaning, "unspecified");
+    assert.equal(must(unknown.usageRows[0]).timestampMeaning, "unspecified");
+    assert.equal(must(unknown.usageRows[0]).providerPercent, 0);
     const merged = mergeQuotaObservation(unknown, passive(budgetInfo(1, 2)));
-    assert.equal(merged.usageRows[0]!.percentMeaning, "unspecified");
+    assert.equal(must(merged.usageRows[0]).percentMeaning, "unspecified");
   }
   const missing = safeQuota({ ...cache, usageRows: [{ label: "Missing", sourcePath: row.sourcePath }] }).usageRows[0];
-  assert.equal(missing!.providerPercent, null);
-  assert.equal(missing!.providerTimestamp, null);
+  assert.equal(must(missing).providerPercent, null);
+  assert.equal(must(missing).providerTimestamp, null);
   const passiveBudget = safeQuota(passive(budgetInfo(1, 2, 65))).budgets[0];
-  assert.equal(passiveBudget!.providerPercent, 65);
+  assert.equal(must(passiveBudget).providerPercent, 65);
   assert.equal((asParam<UntypedRecord>(passiveBudget)).percentMeaning, undefined);
 });

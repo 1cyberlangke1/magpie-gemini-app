@@ -1,6 +1,8 @@
 /// <reference lib="dom" />
 import { test, expect } from '@playwright/test';
 import { typedFixture } from './fixture-types.ts';
+import type { ApiErrorBody } from '../gateway-fixture-types.ts';
+import { must, responseJson, textValue } from '../strict-helpers.ts';
 
 for (const locale of ['en', 'zh-HK']) test(`${locale}: stream reset inspector offers no obsolete grant and never sends model traffic`, async ({ page }) => {
   const f = await typedFixture({ adminPassword: '', allowFailover: false, allowAutomaticRecovery: true, accountCount: 4,
@@ -10,18 +12,18 @@ for (const locale of ['en', 'zh-HK']) test(`${locale}: stream reset inspector of
     const headers = { 'X-Session-ID': 'reset-stable-session' };
     const send = () => f.api('/v1/chat/completions', { method: 'POST', body, headers });
     const failed = await send(); expect(failed.status).toBe(422);
-    const terminal = (await failed.json()).error; expect(terminal.code).toBe('GENERATION_FAILED'); expect(terminal.upstream_code).toBe('NATIVE_STREAM_RESET');
+    const terminal = (await responseJson<ApiErrorBody>(failed)).error; expect(terminal.code).toBe('GENERATION_FAILED'); expect(terminal.upstream_code).toBe('NATIVE_STREAM_RESET');
     expect(terminal.client_action).toBe('stop_turn');
     expect(f.seen).toHaveLength(4);
 
     await page.addInitScript(locale => { localStorage.setItem('gemini_lang', locale); localStorage.setItem('gemini_quota_auto', 'false'); }, locale);
     await page.goto(f.base + '/admin/#requests');
     await expect(page.locator('[data-page="requests"]')).toBeVisible();
-    await page.locator(`[data-request-id="${failed.headers.get('x-request-id')}"]`).click();
+    await page.locator(`[data-request-id="${textValue(failed.headers.get('x-request-id'))}"]`).click();
     await expect(page.locator('#request-retry-once')).toHaveCount(0);
     await expect(page.locator('#action-dialog')).toContainText('GENERATION_FAILED');
     await expect(page.locator('#action-dialog')).toContainText('422');
-    await expect(page.locator('#action-dialog')).not.toContainText(body.messages[0]!.content);
+    await expect(page.locator('#action-dialog')).not.toContainText(must(body.messages[0]).content);
     await expect(page.locator('html')).toHaveAttribute('lang', locale);
     expect(f.seen).toHaveLength(4);
 

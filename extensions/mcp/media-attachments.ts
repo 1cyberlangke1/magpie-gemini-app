@@ -76,9 +76,26 @@ export function detectImageMime(bytes: Buffer, filePath: string | null | undefin
   });
 }
 
+// 输入：本地路径；输出：符号链接时抛出；预期：Windows 无 O_NOFOLLOW 时仍显式拒绝符号链接。
+function rejectSymlinkPath(filePath: string, resolved: string): void {
+  if (process.platform !== "win32") return;
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(resolved);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink()) {
+    throw Object.assign(new Error(`Image file not found or symlink refused: ${filePath}`), {
+      code: "INVALID_IMAGE_PATH",
+    });
+  }
+}
+
 // 输入：本地路径与字节预算；输出：文件字节；预期：拒绝符号链接/非普通文件并有界读取。
 export function readLocalImageBounded(filePath: string, byteBudget: AttachmentByteBudget | null = null): Buffer {
   const resolved = path.resolve(filePath);
+  rejectSymlinkPath(filePath, resolved);
   // Use O_NONBLOCK alongside O_NOFOLLOW so a FIFO path cannot stall the event loop before fstatSync rejects it.
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
   let fd: number;
@@ -141,6 +158,7 @@ export function readLocalImageBounded(filePath: string, byteBudget: AttachmentBy
 // 输入：本地路径与字节预算；输出：文件字节；预期：异步版本语义与同步版一致。
 export async function readLocalImageBoundedAsync(filePath: string, byteBudget: AttachmentByteBudget | null = null): Promise<Buffer> {
   const resolved = path.resolve(filePath);
+  rejectSymlinkPath(filePath, resolved);
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
   let handle: fs.promises.FileHandle;
   try {

@@ -2,11 +2,12 @@
 import { test, expect, type Page } from '@playwright/test';
 import { PASSWORD } from '../gateway-fixture.ts';
 import { typedFixture, type GatewayFixture } from './fixture-types.ts';
+import { must, parseJson, textValue } from '../strict-helpers.ts';
 let f: GatewayFixture;
 let pageErrors: string[];
 test.beforeEach(async ({ page, context }) => {
   // These legacy safety checks assert no provider mutations; auto is covered separately.
-  await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   f = await typedFixture(); pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
   await context.route('https://**', r => r.abort());
@@ -23,7 +24,7 @@ async function navigate(page: Page, route: string) {
   await expect(page.locator(`[data-page="${route}"]`)).toBeVisible();
   await expect(page.locator('[data-page]')).toHaveAttribute('aria-busy', 'false');
 }
-for (const width of [390, 1440]) test(`commercial console routes, mobile data and focus at ${width}px`, async ({ page }, testInfo) => {
+for (const width of [390, 1440]) test(`commercial console routes, mobile data and focus at ${textValue(width)}px`, async ({ page }, testInfo) => {
   await page.setViewportSize({ width, height: 900 });
   await page.goto(f.base + '/admin/?demo=1#overview');
   await expect(page.locator('#overview-quickstart')).toBeVisible();
@@ -37,7 +38,7 @@ for (const width of [390, 1440]) test(`commercial console routes, mobile data an
         for (const table of await page.locator('[data-page] table').all()) expect(await table.evaluate(n => n.scrollWidth <= innerWidth - 20)).toBe(true);
         for (const input of await page.locator('[data-page] input:visible, [data-page] select:visible, [data-page] textarea:visible').all()) expect(await input.evaluate(n => parseFloat(getComputedStyle(n).fontSize))).toBeGreaterThanOrEqual(16);
       }
-      if (['overview', 'requests', 'models'].includes(route)) await page.screenshot({ path: testInfo.outputPath(`${route}-${width}-${theme}.png`), fullPage: true });
+      if (['overview', 'requests', 'models'].includes(route)) await page.screenshot({ path: testInfo.outputPath(`${route}-${textValue(width)}-${theme}.png`), fullPage: true });
     }
   }
   await navigate(page, 'models');
@@ -93,7 +94,7 @@ test('commercial onboarding and one-time key handoff never infer client connecti
   await expect(page.locator('#client-snippet')).toContainText('GEMINI_GATEWAY_KEY');
   expect(await page.locator('body').textContent()).not.toContain(secret);
   expect(page.url()).not.toContain(secret);
-  expect(JSON.stringify(await page.evaluate(() => ({ local: { ...localStorage }, session: { ...sessionStorage } })))).not.toContain(secret);
+  expect(JSON.stringify(await page.evaluate(() => ({ local: Object.fromEntries(Object.entries(localStorage)), session: Object.fromEntries(Object.entries(sessionStorage)) })))).not.toContain(secret);
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.locator('#copy-snippet').click();
   await expect(page.locator('#client-copy-state')).toContainText('not verified as connected');
@@ -107,9 +108,9 @@ test('commercial request recovery uses existing evidence and navigation only', a
   let diagnostics = 0, mutations = 0;
   page.on('request', r => { if (r.method() !== 'GET' && !r.url().endsWith('/login')) mutations++; });
   await page.route('**/admin/api/overview', async route => {
-    const response = await route.fetch(), data = await response.json();
-    data.requests = [{ id: 'req-rejected', at: Date.now(), path: '/v1/responses', model: 'gemini-neon', accountId: 'acc-0', status: 502, durationMs: 100, errorCode: 'NATIVE_PRECONDITION_REQUIRED', nativeEvidence: { upstreamHttpStatus: 200, grpcStatus: 9, upstreamMessage: '<img src=x onerror=alert(1)> Synthetic original' } }, { id: 'req-unknown', at: Date.now(), path: '/v1/responses', status: 502, errorCode: 'SYNTHETIC_UNKNOWN_ERROR' }];
-    await route.fulfill({ json: data });
+    const response = await route.fetch();
+    const data = parseJson<Record<string, unknown>>(await response.text());
+    await route.fulfill({ json: { ...data, requests: [{ id: 'req-rejected', at: Date.now(), path: '/v1/responses', model: 'gemini-neon', accountId: 'acc-0', status: 502, durationMs: 100, errorCode: 'NATIVE_PRECONDITION_REQUIRED', nativeEvidence: { upstreamHttpStatus: 200, grpcStatus: 9, upstreamMessage: '<img src=x onerror=alert(1)> Synthetic original' } }, { id: 'req-unknown', at: Date.now(), path: '/v1/responses', status: 502, errorCode: 'SYNTHETIC_UNKNOWN_ERROR' }] } });
   });
   await page.route('**/admin/api/diagnostics', r => { diagnostics++; return r.fulfill({ json: { synthetic: true } }); });
   await login(page); await navigate(page, 'requests');
@@ -132,7 +133,7 @@ test('commercial request recovery uses existing evidence and navigation only', a
 
 test('commercial settings preserve exact units and drafts; diagnostics and quota remain manual', async ({ page }) => {
   const now = new Date().toISOString(), old = new Date(Date.now() - 3600000).toISOString();
-  f.store.data.accounts[0]!.quota = { source: 'official', provider: 'google-robin', status: 'ok', updatedAt: old, usageRows: [{ label: 'Synthetic provider', providerPercent: 25 }], budgets: [], refills: [] }; f.store.save();
+  must(f.store.data.accounts[0]).quota = { source: 'official', provider: 'google-robin', status: 'ok', updatedAt: old, usageRows: [{ label: 'Synthetic provider', providerPercent: 25 }], budgets: [], refills: [] }; f.store.save();
   let diagnostics = 0, quota = 0;
   await page.route('**/admin/api/diagnostics', r => { diagnostics++; return r.fulfill({ json: { safe: 1, password: 'SYNTHETIC_PRIVATE', snapshot: now } }); });
   await page.route('**/admin/api/accounts/*/quota', r => { quota++; return r.abort(); });

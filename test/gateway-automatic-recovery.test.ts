@@ -1,8 +1,9 @@
 import test from 'node:test';
 import { asParam } from "./gateway-fixture-types.ts";
-import type { TestContext } from 'node:test';
+
 import type { AddressInfo } from 'node:net';
-import http from 'node:http';
+import { bestEffort } from '../src/best-effort.ts';
+import type http from 'node:http';
 import assert from 'node:assert/strict';
 import http2 from 'node:http2';
 import { fixture, tools, toolBlock, textFrame } from './gateway-fixture.ts';
@@ -10,7 +11,8 @@ import { automaticRecoveryKind, toolRecoveryInstruction } from '../src/gateway/a
 import { openDirectTurn } from '../src/gateway/native-transport.ts';
 import { frameGrpcMessage } from '../native-wire/robin-current.ts';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
-import type { UntypedRecord, ApiErrorBody, ChatCompletionBody, UnknownFunction, GatewayFixture, SeenTurnOptions } from "./gateway-fixture-types.ts";
+import type { UntypedRecord, ApiErrorBody, ChatCompletionBody, GatewayFixture, SeenTurnOptions, NativeSearchResponseBody, ResponsesStreamEventBody } from "./gateway-fixture-types.ts";
+import { asyncFromSync, drainAsync, lazyAsyncIterable, must, parseJson, parseSseJson, responseJson, runAsync, textValue } from './strict-helpers.ts';
 interface BehaviorResult { http503?: boolean; grpcStatus?: number; message?: string; text?: string; mode?: number }
 // 边界适配器：测试侧 SeenTurnOptions 与源码 OpenDirectTurnOptions 字段不完全对齐，仅此一处收口转换。
 const toDirectOptions = (opts: SeenTurnOptions): Parameters<typeof openDirectTurn>[1] => opts as Parameters<typeof openDirectTurn>[1];
@@ -22,109 +24,109 @@ const bad = '```tool_call\nnot json\n```';
 const send = (f: GatewayFixture, body: unknown = input) => f.api('/v1/chat/completions', { method: 'POST', body, headers });
 const options = { accountCount: 4, allowFailover: false, allowAutomaticRecovery: true };
 
-test('reset, empty and bad tool JSON recover within one HTTP request and caller loop continues', async t => {
-  const f = await fixture({ ...options, turns: [reset(), '', bad, toolBlock, 'Workflow completed.'] }); t.after(f.close);
+void test('reset, empty and bad tool JSON recover within one HTTP request and caller loop continues', async t => {
+  const f = await fixture({ ...options, turns: [reset(), '', bad, toolBlock, 'Workflow completed.'] }); t.after(() => f.close());
   const response = await send(f); assert.equal(response.status, 200);
-  const message = (await response.json()).choices[0].message;
-  assert.equal(message.tool_calls.length, 1); assert.equal(message.tool_calls[0].function.name, 'fixture_lookup');
+  const message = must(must((await responseJson<ChatCompletionBody>(response)).choices[0])).message;
+  assert.equal(must(message.tool_calls).length, 1); assert.equal(must(must(must(message.tool_calls)[0]).function).name, 'fixture_lookup');
   assert.equal(response.headers.get('x-gemini-provider-attempts'), '4');
   assert.equal(response.headers.get('x-gemini-failover-count'), '3');
   assert.equal(response.headers.get('x-gemini-failover-reason'), 'tool_protocol');
   assert.equal(response.headers.get('x-gemini-recovery-errors'), 'NATIVE_STREAM_RESET,EMPTY_NATIVE_RESPONSE,INVALID_TOOL_JSON');
   const first = f.app.overview().requests[0];
-  assert.equal(first!.providerFailures.length, 3); assert.equal(new Set([...first!.providerFailures.map((x: UntypedRecord) => x.accountId), first!.accountId]).size, 4);
+  assert.equal(must(first).providerFailures.length, 3); assert.equal(new Set([...must(first).providerFailures.map((x: UntypedRecord) => x.accountId), must(first).accountId]).size, 4);
   assert.ok(f.seen.every(x => x.modeCategory === 3 && x.thinkingLevel === 2));
-  assert.ok((f.seen[3]!.messages![0]!.content as string).includes('[Gateway automatic recovery:'));
-  assert.ok((f.seen[3]!.messages![0]!.content as string).includes(input.messages[0]!.content));
+  assert.ok((must(must(must(f.seen[3]).messages)[0]).content as string).includes('[Gateway automatic recovery:'));
+  assert.ok((must(must(must(f.seen[3]).messages)[0]).content as string).includes(must(input.messages[0]).content));
   assert.ok(
-    (f.seen[3]!.messages![0]!.content as string).indexOf('[Gateway automatic recovery:') > (f.seen[3]!.messages![0]!.content as string).indexOf(input.messages[0]!.content),
+    (must(must(must(f.seen[3]).messages)[0]).content as string).indexOf('[Gateway automatic recovery:') > (must(must(must(f.seen[3]).messages)[0]).content as string).indexOf(must(input.messages[0]).content),
     'recovery instruction must be appended at the tail of the flattened prompt rather than hoisted above long history',
   );
   // Execute only the delivered, validated synthetic tool exactly once.
-  let callerExecutions = 0; const call = message.tool_calls[0];
-  assert.deepEqual(JSON.parse(call.function.arguments), { key: 'sample' }); callerExecutions++;
+  let callerExecutions = 0; const call = must(must(message.tool_calls)[0]);
+  assert.deepEqual(parseJson<{ key: string }>(must(call.function).arguments), { key: 'sample' }); callerExecutions++;
   const next = await send(f, { ...input, messages: [...input.messages, { role: 'assistant', ...message }, { role: 'tool', tool_call_id: call.id, content: 'Synthetic linked result' }] });
-  assert.equal(next.status, 200); assert.equal((await next.json()).choices[0].message.content, 'Workflow completed.');
+  assert.equal(next.status, 200); assert.equal(must((await responseJson<ChatCompletionBody>(next)).choices[0]).message.content, 'Workflow completed.');
   assert.equal(next.headers.get('x-gemini-provider-attempts'), '1');
-  assert.equal(f.app.overview().requests[0]!.accountId, first!.accountId); assert.equal(callerExecutions, 1);
-  assert.ok((f.seen[4]!.messages![0]!.content as string).includes('Synthetic linked result'));
-  assert.equal((f.seen[4]!.messages![0]!.content as string).includes('[Gateway automatic recovery:'), false);
+  assert.equal(must(f.app.overview().requests[0]).accountId, must(first).accountId); assert.equal(callerExecutions, 1);
+  assert.ok((must(must(must(f.seen[4]).messages)[0]).content as string).includes('Synthetic linked result'));
+  assert.equal((must(must(must(f.seen[4]).messages)[0]).content as string).includes('[Gateway automatic recovery:'), false);
 });
 
-test('format correction survives a later quota switch, without modifying the canonical input', async t => {
+void test('format correction survives a later quota switch, without modifying the canonical input', async t => {
   const original = JSON.stringify(input);
-  const f = await fixture({ ...options, turns: [bad, quota(), toolBlock] }); t.after(f.close);
+  const f = await fixture({ ...options, turns: [bad, quota(), toolBlock] }); t.after(() => f.close());
   const response = await send(f); assert.equal(response.status, 200); await response.text();
   assert.equal(f.seen.length, 3);
-  assert.ok((f.seen[1]!.messages![0]!.content as string).includes('[Gateway automatic recovery:'));
-  assert.deepEqual(f.seen[1]!.messages, f.seen[2]!.messages);
+  assert.ok((must(must(must(f.seen[1]).messages)[0]).content as string).includes('[Gateway automatic recovery:'));
+  assert.deepEqual(must(f.seen[1]).messages, must(f.seen[2]).messages);
   assert.equal(JSON.stringify(input), original);
 });
 
-test('automatic recovery does not stop at the legacy one-empty allowance', async t => {
-  const f = await fixture({ ...options, allowEmptyResponseFailover: true, turns: ['', '', '', 'Recovered'] }); t.after(f.close);
+void test('automatic recovery does not stop at the legacy one-empty allowance', async t => {
+  const f = await fixture({ ...options, allowEmptyResponseFailover: true, turns: ['', '', '', 'Recovered'] }); t.after(() => f.close());
   const response = await send(f); assert.equal(response.status, 200); assert.match(await response.text(), /Recovered/);
   assert.equal(f.seen.length, 4); assert.equal(response.headers.get('x-gemini-failover-reason'), 'empty_response');
 });
 
-test('quota refusals do not consume the four-attempt non-quota budget; a later explicit replay remains allowed', async t => {
-  const f = await fixture({ ...options, accountCount: 7, turns: [quota(), reset(), '', bad, bad, toolBlock] }); t.after(f.close);
-  const response = await send(f); assert.equal(response.status, 502); assert.equal((await response.json()).error.code, 'INVALID_TOOL_JSON');
+void test('quota refusals do not consume the four-attempt non-quota budget; a later explicit replay remains allowed', async t => {
+  const f = await fixture({ ...options, accountCount: 7, turns: [quota(), reset(), '', bad, bad, toolBlock] }); t.after(() => f.close());
+  const response = await send(f); assert.equal(response.status, 502); assert.equal((await responseJson<ApiErrorBody>(response)).error.code, 'INVALID_TOOL_JSON');
   assert.equal(f.seen.length, 5); assert.equal(response.headers.get('x-gemini-provider-attempts'), '5');
   const request = f.app.overview().requests[0];
-  assert.equal(new Set(request!.providerFailures.map((x: UntypedRecord) => x.accountId)).size, 5);
+  assert.equal(new Set(must(request).providerFailures.map((x: UntypedRecord) => x.accountId)).size, 5);
   const replay = await send(f); assert.equal(replay.status, 200);
   assert.match(await replay.text(), /fixture_lookup/); assert.equal(f.seen.length, 6);
   assert.ok(f.app.pool.listSessions().every((x: UntypedRecord) => !x.inFlight));
 });
 
-test('automatic recovery is opt-in and never overrides auth, refusal, downgrade or cancellation', async t => {
+void test('automatic recovery is opt-in and never overrides auth, refusal, downgrade or cancellation', async t => {
   for (const failure of [reset(), bad]) {
-    const f = await fixture({ turns: [failure, 'Must not run'], allowFailover: false }); t.after(f.close);
+    const f = await fixture({ turns: [failure, 'Must not run'], allowFailover: false }); t.after(() => f.close());
     const response = await send(f); assert.equal(response.status, failure instanceof Error ? 422 : 502); await response.text(); assert.equal(f.seen.length, 1);
   }
   for (const failure of [Object.assign(Error('Synthetic auth'), { code: 'NATIVE_PERMISSION_OR_AUTH', status: 403 }), { text: 'Wrong model', mode: 6 }]) {
-    const f = await fixture({ ...options, turns: [failure, 'Must not run'] }); t.after(f.close);
+    const f = await fixture({ ...options, turns: [failure, 'Must not run'] }); t.after(() => f.close());
     const response = await send(f); assert.ok(response.status >= 400); await response.text(); assert.equal(f.seen.length, 1);
   }
-  const f = await fixture(options); t.after(f.close); const controller = new AbortController(); let attempts = 0;
-  await assert.rejects((f.app.pool.run)({ owner: 'synthetic', sessionId: 'cancelled', signal: controller.signal }, async () => {
+  const f = await fixture(options); t.after(() => f.close()); const controller = new AbortController(); let attempts = 0;
+  await assert.rejects((f.app.pool.run)({ owner: 'synthetic', sessionId: 'cancelled', signal: controller.signal }, () => runAsync(() => {
     attempts++; controller.abort(); throw Object.assign(reset(), { nativeEvidence: { phase: 'read', upstreamHttpStatus: 200, grpcStatus: null } });
-  }), { code: 'REQUEST_CANCELLED' });
+  })), { code: 'REQUEST_CANCELLED' });
   assert.equal(attempts, 1);
 });
 
-test('tool regeneration still enforces schemas, tool-choice and parallel restrictions', async t => {
+void test('tool regeneration still enforces schemas, tool-choice and parallel restrictions', async t => {
   const wrongSchema = toolBlock.replace('"sample"', '3');
-  const f = await fixture({ ...options, turns: [wrongSchema, toolBlock] }); t.after(f.close);
-  const response = await send(f); assert.equal(response.status, 200); const result = await response.json();
-  assert.equal(result.choices[0].message.tool_calls.length, 1);
+  const f = await fixture({ ...options, turns: [wrongSchema, toolBlock] }); t.after(() => f.close());
+  const response = await send(f); assert.equal(response.status, 200); const result = await responseJson<ChatCompletionBody>(response);
+  assert.equal(must(must(result.choices[0]).message.tool_calls).length, 1);
   assert.equal(response.headers.get('x-gemini-recovery-errors'), 'TOOL_ARGUMENT_SCHEMA_MISMATCH');
-  const noTools = await fixture({ ...options, turns: [toolBlock, 'Answer without tools.'] }); t.after(noTools.close);
+  const noTools = await fixture({ ...options, turns: [toolBlock, 'Answer without tools.'] }); t.after(() => noTools.close());
   const resultNone = await send(noTools, { ...input, tool_choice: 'none' }); assert.equal(resultNone.status, 200);
-  assert.equal((await resultNone.json()).choices[0].message.tool_calls, undefined);
+  assert.equal(must((await responseJson<ChatCompletionBody>(resultNone)).choices[0]).message.tool_calls, undefined);
 });
 
-test('Responses SSE hides recoverable zero-output intermediate failures before any output commits', async t => {
-  const f = await fixture({ ...options, turns: [reset(), 'Continued normally'] }); t.after(f.close);
+void test('Responses SSE hides recoverable zero-output intermediate failures before any output commits', async t => {
+  const f = await fixture({ ...options, turns: [reset(), 'Continued normally'] }); t.after(() => f.close());
   const response = await f.api('/v1/responses', { method: 'POST', headers, body: { model: input.model, input: 'Continue.', stream: true } });
   assert.equal(response.status, 200); const wire = await response.text();
   assert.match(wire, /response.completed/); assert.doesNotMatch(wire, /response.failed|NATIVE_STREAM_RESET|FAILED_REQUEST_REPLAY_BLOCKED/);
   assert.equal(response.headers.get('x-gemini-recovery-errors'), 'NATIVE_STREAM_RESET'); assert.equal(f.seen.length, 2);
 });
 
-test('native refusal and unsupported outputs are terminal rather than regenerated', async t => {
+void test('native refusal and unsupported outputs are terminal rather than regenerated', async t => {
   for (const clientFields of [[m(13, m(1, Buffer.from('Synthetic refusal')))], [m(1, m(7, Buffer.from('Synthetic alternate text')))]]) {
-    const f = await fixture(options); t.after(f.close); let attempts = 0;
-    f.app.provider.openTurn = () => { attempts++; return { events: (async function* () {
+    const f = await fixture(options); t.after(() => f.close()); let attempts = 0;
+    f.app.provider.openTurn = () => { attempts++; return { events: (function() { return asyncFromSync((function* () {
       yield { type: 'frame', bytes: m(1003, m(1, Buffer.concat([...clientFields, v(9, 1), m(30, Buffer.from('Used 4 Neon High model')), v(41, 3), v(42, 2)]))) };
       yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-    })(), cancel() {} }; };
+    })()); })(), cancel() {} }; };
     const response = await send(f); assert.equal(response.status, 422); await response.text(); assert.equal(attempts, 1);
   }
 });
 
-test('format recovery requires clean verified completion and accepts only fixed correction codes', () => {
+void test('format recovery requires clean verified completion and accepts only fixed correction codes', () => {
   const e = { code: 'INVALID_TOOL_JSON', status: 502, nativeEvidence: { phase: 'validate', upstreamHttpStatus: 200, grpcStatus: 0, wireEnded: true, modelCompleted: true, observedMode: 3, nativeRefusalPresent: false } };
   assert.equal(automaticRecoveryKind(e, input.model), 'tool_protocol');
   for (const patch of [{ modelCompleted: false }, { grpcStatus: null }, { nativeRefusalPresent: true }, { observedMode: 6 }, { http2ResetCode: 8 }, { downgradeReason: 6 }]) assert.equal(automaticRecoveryKind({ ...e, nativeEvidence: { ...e.nativeEvidence, ...patch } }, input.model), null);
@@ -132,156 +134,156 @@ test('format recovery requires clean verified completion and accepts only fixed 
   assert.equal(automaticRecoveryKind({ ...e, code: 'TOOL_SIZE_LIMIT' }, input.model), null);
 });
 
-test('health identifies automatic recovery and explicit admin tests never regenerate', async t => {
-  const f = await fixture({ ...options, turns: [bad, toolBlock] }); t.after(f.close);
-  const health = await (await f.request('/health')).json(); assert.equal((asParam<UntypedRecord>(health)).automaticRecoveryEnabled, true); assert.equal((asParam<UntypedRecord>(health)).liveValidation, false);
+void test('health identifies automatic recovery and explicit admin tests never regenerate', async t => {
+  const f = await fixture({ ...options, turns: [bad, toolBlock] }); t.after(() => f.close());
+  const health: unknown = await (await f.request('/health')).json(); assert.equal((asParam<UntypedRecord>(health)).automaticRecoveryEnabled, true); assert.equal((asParam<UntypedRecord>(health)).liveValidation, false);
   const response = await f.admin('accounts/acc-0/test', { method: 'POST', body: { model: input.model } });
   assert.equal(response.status, 502); await response.text(); assert.equal(f.seen.length, 1); assert.equal((f.app.pool.failovers as UntypedRecord).length, 0);
 });
 
 for (const route of ['chat/completions', 'responses']) for (const stream of [false, true]) {
-  test(`${route} stream=${stream}: boundary recovery switches after error, then successful turns stay sticky`, async t => {
-    const f = await fixture({ ...options, accountCount: 6, turns: [...Array.from({ length: 4 }, reset), 'Recovered', 'Still healthy'] }); t.after(f.close);
+  void test(`${route} stream=${textValue(stream)}: boundary recovery switches after error, then successful turns stay sticky`, async t => {
+    const f = await fixture({ ...options, accountCount: 6, turns: [...Array.from({ length: 4 }, reset), 'Recovered', 'Still healthy'] }); t.after(() => f.close());
     const body = route === 'responses' ? { model: input.model, input: 'Continue the synthetic task.', stream } : { ...input, stream };
     const post = () => f.api('/v1/' + route, { method: 'POST', body, headers });
     const first = await post(); assert.equal(first.status, route === 'responses' ? 400 : 422);
     const terminal = ((await first.json()) as ApiErrorBody).error; assert.equal((asParam<UntypedRecord>(terminal)).code, 'GENERATION_FAILED'); assert.equal((asParam<UntypedRecord>(terminal)).upstream_code, 'NATIVE_STREAM_RESET');
-    const failed = f.app.overview().requests[0]; assert.equal(failed!.providerAttempts, 4);
+    const failed = f.app.overview().requests[0]; assert.equal(must(failed).providerAttempts, 4);
     const recovered = await post(); assert.equal(recovered.status, 200); assert.match(await recovered.text(), /Recovered/);
     assert.equal(recovered.headers.get('x-gemini-failover-reason'), 'transport');
     assert.equal(recovered.headers.get('x-gemini-provider-attempts'), '1');
-    const selected = f.app.overview().requests[0]!.accountId;
-    assert.notEqual(selected, failed!.accountId); // preference hint, not a blacklist of all prior attempts
+    const selected = must(f.app.overview().requests[0]).accountId;
+    assert.notEqual(selected, must(failed).accountId); // preference hint, not a blacklist of all prior attempts
     const healthy = await post(); assert.equal(healthy.status, 200); await healthy.text();
-    assert.equal(f.app.overview().requests[0]!.accountId, selected);
+    assert.equal(must(f.app.overview().requests[0]).accountId, selected);
     assert.equal(healthy.headers.get('x-gemini-failover-reason'), null);
     assert.equal(f.seen.length, 6);
   });
 }
 
-test('boundary recovery immediately prefers another eligible account without a cooldown', async t => {
-  const f = await fixture({ ...options, turns: [...Array.from({ length: 4 }, reset), 'Recovered', 'Sticky'] }); t.after(f.close);
+void test('boundary recovery immediately prefers another eligible account without a cooldown', async t => {
+  const f = await fixture({ ...options, turns: [...Array.from({ length: 4 }, reset), 'Recovered', 'Sticky'] }); t.after(() => f.close());
   const first = await send(f); assert.equal(first.status, 422); await first.text();
-  const failedAccount = f.app.overview().requests[0]!.accountId;
+  const failedAccount = must(f.app.overview().requests[0]).accountId;
   const retry = await send(f); assert.equal(retry.status, 200); await retry.text();
-  const recoveredAccount = f.app.overview().requests[0]!.accountId; assert.notEqual(recoveredAccount, failedAccount);
+  const recoveredAccount = must(f.app.overview().requests[0]).accountId; assert.notEqual(recoveredAccount, failedAccount);
   const next = await send(f); assert.equal(next.status, 200); await next.text();
-  assert.equal(f.app.overview().requests[0]!.accountId, recoveredAccount);
+  assert.equal(must(f.app.overview().requests[0]).accountId, recoveredAccount);
 });
 
-test('a sole eligible account recovers 1 transient transport drop automatically, exhausts cleanly after 2, and never same-account retries quota/auth', async t => {
+void test('a sole eligible account recovers 1 transient transport drop automatically, exhausts cleanly after 2, and never same-account retries quota/auth', async t => {
   const closedEarly = () => Object.assign(Error('Synthetic EOF'), { code: 'NATIVE_STREAM_CLOSED_EARLY', status: 502 });
   // Single transient drop recovers within the same HTTP request (2 attempts on sole account)
-  const auto = await fixture({ ...options, accountCount: 1, turns: [closedEarly(), 'Auto-recovered'] }); t.after(auto.close);
+  const auto = await fixture({ ...options, accountCount: 1, turns: [closedEarly(), 'Auto-recovered'] }); t.after(() => auto.close());
   const ok = await send(auto); assert.equal(ok.status, 200); assert.match(await ok.text(), /Auto-recovered/);
   assert.equal(ok.headers.get('x-gemini-provider-attempts'), '2');
   assert.equal(ok.headers.get('x-gemini-recovery-errors'), 'NATIVE_STREAM_CLOSED_EARLY');
   assert.equal(auto.seen.length, 2);
 
   // Two consecutive drops exhaust bounded single-account recovery with no local cooldown; next request succeeds
-  const f = await fixture({ ...options, accountCount: 1, turns: [reset(), reset(), 'Recovered'] }); t.after(f.close);
-  const failed = await send(f); assert.equal(failed.status, 422); assert.equal((await failed.json()).error.code, 'GENERATION_FAILED');
+  const f = await fixture({ ...options, accountCount: 1, turns: [reset(), reset(), 'Recovered'] }); t.after(() => f.close());
+  const failed = await send(f); assert.equal(failed.status, 422); assert.equal((await responseJson<ApiErrorBody>(failed)).error.code, 'GENERATION_FAILED');
   assert.equal(failed.headers.get('x-gemini-provider-attempts'), '2');
   assert.equal(f.seen.length, 2); assert.equal(Object.hasOwn(f.app.pool.stats('acc-0'), 'cooldownUntil'), false);
   const retry = await send(f); assert.equal(retry.status, 200); assert.match(await retry.text(), /Recovered/); assert.equal(f.seen.length, 3);
 
   // Quota (429) and auth (403) must NEVER retry on the same sole account
   for (const terminal of [quota(), Object.assign(Error('Synthetic auth'), { code: 'NATIVE_PERMISSION_OR_AUTH', status: 403 })]) {
-    const q = await fixture({ ...options, accountCount: 1, turns: [terminal, 'Must not run'] }); t.after(q.close);
+    const q = await fixture({ ...options, accountCount: 1, turns: [terminal, 'Must not run'] }); t.after(() => q.close());
     const res = await send(q); assert.equal(res.status, terminal.status); await res.text();
     assert.equal(q.seen.length, 1);
   }
 });
 
-test('boundary selection rechecks disabled and busy alternatives, even with extra-attempt recovery switched off', async t => {
-  const f = await fixture({ ...options, accountCount: 6, turns: [...Array.from({ length: 4 }, reset), 'Recovered'] }); t.after(f.close);
+void test('boundary selection rechecks disabled and busy alternatives, even with extra-attempt recovery switched off', async t => {
+  const f = await fixture({ ...options, accountCount: 6, turns: [...Array.from({ length: 4 }, reset), 'Recovered'] }); t.after(() => f.close());
   const first = await send(f); assert.equal(first.status, 422); await first.text();
-  const failed = new Set(f.app.overview().requests[0]!.providerFailures.map((x: UntypedRecord) => x.accountId));
+  const failed = new Set(must(f.app.overview().requests[0]).providerFailures.map((x: UntypedRecord) => x.accountId));
   const alternatives = f.store.data.accounts.filter(a => !failed.has(a.id));
   f.store.data.accounts.filter(a => failed.has(a.id)).forEach(a => { a.enabled = false; });
-  alternatives[0]!.enabled = false; f.app.pool.stats(alternatives[1]!.id).inFlight = 2;
+  must(alternatives[0]).enabled = false; f.app.pool.stats(must(alternatives[1]).id).inFlight = 2;
   const unavailable = await send(f); assert.equal(unavailable.status, 503);
-  assert.equal((await unavailable.json()).error.code, 'NO_AVAILABLE_ACCOUNTS'); assert.equal(f.seen.length, 4);
-  f.app.pool.stats(alternatives[1]!.id).inFlight = 0; f.app.pool.allowAutomaticRecovery = false;
+  assert.equal((await responseJson<ApiErrorBody>(unavailable)).error.code, 'NO_AVAILABLE_ACCOUNTS'); assert.equal(f.seen.length, 4);
+  f.app.pool.stats(must(alternatives[1]).id).inFlight = 0; f.app.pool.allowAutomaticRecovery = false;
   const recovered = await send(f); assert.equal(recovered.status, 200); await recovered.text();
-  assert.equal(f.app.overview().requests[0]!.accountId, alternatives[1]!.id); assert.equal(f.seen.length, 5);
+  assert.equal(must(f.app.overview().requests[0]).accountId, must(alternatives[1]).id); assert.equal(f.seen.length, 5);
 });
 
-test('boundary failure memory is session-scoped, not a reason to move another healthy session', async t => {
-  const f = await fixture({ ...options, turns: ['Other session seed', ...Array.from({ length: 4 }, reset), 'Other session healthy', 'Recovered'] }); t.after(f.close);
+void test('boundary failure memory is session-scoped, not a reason to move another healthy session', async t => {
+  const f = await fixture({ ...options, turns: ['Other session seed', ...Array.from({ length: 4 }, reset), 'Other session healthy', 'Recovered'] }); t.after(() => f.close());
   // Session failure hints must not move an unrelated healthy session.
   const other = () => f.api('/v1/chat/completions', { method: 'POST', body: input, headers: { 'X-Session-ID': 'independent_healthy' } });
   const seed = await other(); assert.equal(seed.status, 200); await seed.text();
-  const healthyAccount = f.app.overview().requests[0]!.accountId;
+  const healthyAccount = must(f.app.overview().requests[0]).accountId;
   const failure = await send(f); assert.equal(failure.status, 422); await failure.text();
-  const failedAccount = f.app.overview().requests[0]!.accountId;
+  const failedAccount = must(f.app.overview().requests[0]).accountId;
   const healthy = await other(); assert.equal(healthy.status, 200); await healthy.text();
-  assert.equal(f.app.overview().requests[0]!.accountId, healthyAccount);
+  assert.equal(must(f.app.overview().requests[0]).accountId, healthyAccount);
   const recovered = await send(f); assert.equal(recovered.status, 200); await recovered.text();
-  assert.notEqual(f.app.overview().requests[0]!.accountId, failedAccount);
+  assert.notEqual(must(f.app.overview().requests[0]).accountId, failedAccount);
 });
 
-test('boundary quota recovery starts elsewhere but still traverses every eligible account once', async t => {
-  const f = await fixture({ ...options, turns: Array.from({ length: 8 }, quota) }); t.after(f.close);
+void test('boundary quota recovery starts elsewhere but still traverses every eligible account once', async t => {
+  const f = await fixture({ ...options, turns: Array.from({ length: 8 }, quota) }); t.after(() => f.close());
   let lastAccount = null;
   for (let request = 0; request < 2; request++) {
     const response = await send(f); assert.equal(response.status, 429);
-    assert.equal((await response.json()).error.code, 'NATIVE_QUOTA_EXHAUSTED');
+    assert.equal((await responseJson<ApiErrorBody>(response)).error.code, 'NATIVE_QUOTA_EXHAUSTED');
     const row = f.app.overview().requests[0];
-    assert.equal(row!.providerAttempts, 4); assert.equal(new Set(row!.providerFailures.map((x: UntypedRecord) => x.accountId)).size, 4);
-    if (lastAccount) assert.notEqual(row!.providerFailures[0]!.accountId, lastAccount);
-    lastAccount = row!.accountId;
+    assert.equal(must(row).providerAttempts, 4); assert.equal(new Set(must(row).providerFailures.map((x: UntypedRecord) => x.accountId)).size, 4);
+    if (lastAccount) assert.notEqual(must(must(row).providerFailures[0]).accountId, lastAccount);
+    lastAccount = must(row).accountId;
   }
   assert.equal(f.seen.length, 8);
 });
 
-for (const route of ['chat/completions', 'responses']) for (const kind of ['text', 'tool']) test(`${route}: committed ${kind} survives reset without regeneration or account switching`, async t => {
-  const f = await fixture(options); t.after(f.close); let attempts = 0;
+for (const route of ['chat/completions', 'responses']) for (const kind of ['text', 'tool']) void test(`${route}: committed ${kind} survives reset without regeneration or account switching`, async t => {
+  const f = await fixture(options); t.after(() => f.close()); let attempts = 0;
   const prefix = 'Accepted partial reply. ' + 'x'.repeat(2200);
-  f.app.provider.openTurn = () => { attempts++; return { events: (async function* () {
+  f.app.provider.openTurn = () => { attempts++; return { events: (function() { return asyncFromSync((function* () {
     yield { type: 'frame', bytes: textFrame(kind === 'tool' ? toolBlock : prefix) };
     throw reset();
-  })(), cancel() {} }; };
+  })()); })(), cancel() {} }; };
   const body = route === 'responses' ? { model: input.model, input: 'Continue.', tools: tools.map(t => ({ type: 'function', ...t.function })), stream: true } : { ...input, stream: true };
   const r = await f.api('/v1/' + route, { method: 'POST', body, headers }); assert.equal(r.status, 200);
-  const wire = await r.text(), events = wire.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  const wire = await r.text(), events = parseSseJson<ResponsesStreamEventBody>(wire);
   if (route === 'responses') {
-    const terminal = events.find(e => e.type === 'response.completed');
+    const terminal = must(events.find(e => e.type === 'response.completed'));
     assert.equal(terminal.incomplete, true); assert.equal(terminal.response.incomplete, true);
     assert.equal(terminal.response.status, 'completed'); assert.equal(terminal.response.error, null);
     assert.equal(terminal.response.incomplete_details.code, 'NATIVE_STREAM_RESET');
     assert.ok(events.some(e => e.type === (kind === 'tool' ? 'response.function_call_arguments.done' : 'response.output_text.done')));
     assert.ok(!events.some(e => e.type === 'response.failed' || e.type === 'response.incomplete'));
   } else {
-    const terminal = events.find(e => e.incomplete); assert.equal(terminal.choices[0].finish_reason, kind === 'tool' ? 'tool_calls' : 'stop');
+    const terminal = must(events.find(e => e.incomplete)); assert.equal(must(terminal.choices?.[0]).finish_reason, kind === 'tool' ? 'tool_calls' : 'stop');
     assert.equal(terminal.incomplete_details.code, 'NATIVE_STREAM_RESET'); assert.match(wire, /\[DONE\]/);
   }
   assert.match(wire, kind === 'tool' ? /fixture_lookup/ : /Accepted partial reply/);
   assert.equal(attempts, 1); const row = f.app.overview().requests[0];
-  assert.equal(row!.providerAttempts, 1); assert.equal(row!.outputIncomplete, true); assert.equal(row!.errorCode, 'NATIVE_STREAM_RESET');
+  assert.equal(must(row).providerAttempts, 1); assert.equal(must(row).outputIncomplete, true); assert.equal(must(row).errorCode, 'NATIVE_STREAM_RESET');
   assert.equal((f.app.pool.failovers as UntypedRecord).length, 0); assert.ok(f.app.pool.listSessions().every((s: UntypedRecord) => !s.inFlight));
 });
 
-test('upstream gRPC 14 / HTTP 503 triggers bounded failover to healthy accounts and surfaces 503 NATIVE_UPSTREAM_UNAVAILABLE on global outage', async t => {
-  const f = await fixture(options); t.after(f.close);
+void test('upstream gRPC 14 / HTTP 503 triggers bounded failover to healthy accounts and surfaces 503 NATIVE_UPSTREAM_UNAVAILABLE on global outage', async t => {
+  const f = await fixture(options); t.after(() => f.close());
   let callIndex = 0;
   let globalOutage = false;
   f.app.provider.openTurn = (_token, opts) => {
     const idx = callIndex++;
     if (globalOutage || idx === 0) {
       return {
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield { type: 'end', httpStatus: 200, grpcStatus: 14 };
-        })(),
+        })()); })(),
         getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 14, grpcMessage: '503:Service Unavailable', ended: true, receivedBytes: 0, requestBytes: 64 }),
         cancel() {},
       };
     }
     return {
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: textFrame('Recovered from upstream 503', opts.modeCategory, opts.thinkingLevel) };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
       cancel() {},
     };
   };
@@ -289,32 +291,32 @@ test('upstream gRPC 14 / HTTP 503 triggers bounded failover to healthy accounts 
   // 1. Single-account gRPC 14 outage fails over automatically to second healthy account.
   const ok = await send(f, { model: 'gemini-argon', messages: [{ role: 'user', content: 'Hello' }] });
   assert.equal(ok.status, 200);
-  const okBody = await ok.json();
-  assert.equal(okBody.choices[0].message.content, 'Recovered from upstream 503');
+  const okBody = await responseJson<ChatCompletionBody>(ok);
+  assert.equal(must(okBody.choices[0]).message.content, 'Recovered from upstream 503');
   assert.equal(ok.headers.get('x-gemini-recovery-errors'), 'NATIVE_UPSTREAM_UNAVAILABLE');
   assert.equal(ok.headers.get('x-gemini-provider-attempts'), '2');
   const okRow = f.app.overview().requests[0];
-  assert.equal(okRow!.providerFailures[0]!.code, 'NATIVE_UPSTREAM_UNAVAILABLE');
-  assert.equal(okRow!.providerFailures[0]!.status, 503);
-  assert.equal(okRow!.providerFailures[0]!.nativeEvidence!.grpcStatus, 14);
-  assert.equal(okRow!.providerFailures[0]!.nativeEvidence!.upstreamMessage, '503:Service Unavailable');
+  assert.equal(must(must(okRow).providerFailures[0]).code, 'NATIVE_UPSTREAM_UNAVAILABLE');
+  assert.equal(must(must(okRow).providerFailures[0]).status, 503);
+  assert.equal(must(must(must(okRow).providerFailures[0]).nativeEvidence).grpcStatus, 14);
+  assert.equal(must(must(must(okRow).providerFailures[0]).nativeEvidence).upstreamMessage, '503:Service Unavailable');
 
   // 2. Global upstream outage surfaces 503 NATIVE_UPSTREAM_UNAVAILABLE after exhausting bounded failover.
   globalOutage = true;
   const outage = await send(f, { model: 'gemini-argon', messages: [{ role: 'user', content: 'Hello' }] });
   assert.equal(outage.status, 503);
-  const outageBody = await outage.json();
+  const outageBody = await responseJson<ApiErrorBody>(outage);
   assert.equal(outageBody.error.code, 'NATIVE_UPSTREAM_UNAVAILABLE');
   assert.equal(outageBody.error.type, 'server_error');
   assert.match(outageBody.error.message, /HTTP 503 \/ gRPC UNAVAILABLE/);
   assert.equal(outage.headers.get('x-gemini-provider-attempts'), '4');
   const outageRow = f.app.overview().requests[0];
-  assert.equal(outageRow!.status, 503);
-  assert.equal(outageRow!.errorCode, 'NATIVE_UPSTREAM_UNAVAILABLE');
-  assert.equal((outageRow!.nativeEvidence as UntypedRecord).grpcStatus, 14);
+  assert.equal(must(outageRow).status, 503);
+  assert.equal(must(outageRow).errorCode, 'NATIVE_UPSTREAM_UNAVAILABLE');
+  assert.equal((must(outageRow).nativeEvidence as UntypedRecord).grpcStatus, 14);
 });
 
-test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery, Responses, SSE, conflicting 503+13, and headersSent retry boundary', async t => {
+void test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery, Responses, SSE, conflicting 503+13, and headersSent retry boundary', async t => {
   let behavior: () => BehaviorResult = () => ({});
   const h2Server = http2.createServer();
   h2Server.on('stream', (stream) => {
@@ -345,9 +347,9 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
       }
     });
   });
-  await new Promise<void>((resolve) => h2Server.listen(0, '127.0.0.1', () => resolve(undefined)));
-  t.after(() => new Promise<void>((resolve) => h2Server.close(() => resolve(undefined))));
-  const connect = () => http2.connect(`http://127.0.0.1:${(h2Server.address() as AddressInfo).port}`);
+  await new Promise<void>((resolve) => h2Server.listen(0, '127.0.0.1', () => { resolve(undefined); }));
+  t.after(() => new Promise<void>((resolve) => h2Server.close(() => { resolve(undefined); })));
+  const connect = () => http2.connect(`http://127.0.0.1:${textValue((h2Server.address() as AddressInfo).port)}`);
 
   for (const cfg of [
     { name: 'general-failover', allowFailover: true, allowAutomaticRecovery: false },
@@ -356,7 +358,7 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
     for (const route of ['chat/completions', 'responses']) {
       for (const stream of [false, true]) {
         const f = await fixture({ accountCount: 3, allowFailover: cfg.allowFailover, allowAutomaticRecovery: cfg.allowAutomaticRecovery });
-        t.after(f.close);
+        t.after(() => f.close());
         let activeRes: http.ServerResponse | null = null;
         let step1HeadersSent: boolean | null | undefined = null;
         (f.app.server as http.Server).prependListener('request', (_req: http.IncomingMessage, res: http.ServerResponse) => { activeRes = res; });
@@ -377,27 +379,27 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
           const i = step++;
           if (i === 0) return { http503: true, grpcStatus: 14 };
           if (i === 1) return { grpcStatus: 14, message: '503:Service Unavailable', text: 'DISCARDED_SHORT_FRAGMENT' };
-          return { grpcStatus: 0, text: `OK_${cfg.name}_${route}_${stream}` };
+          return { grpcStatus: 0, text: `OK_${cfg.name}_${route}_${textValue(stream)}` };
         };
         const body = route === 'responses'
           ? { model: 'gemini-argon', input: 'Hello', stream }
           : { model: 'gemini-argon', messages: [{ role: 'user', content: 'Hello' }], stream };
         const res = await f.api('/v1/' + route, { method: 'POST', body });
-        assert.equal(res.status, 200, `${cfg.name}/${route}/${stream}`);
+        assert.equal(res.status, 200, `${cfg.name}/${route}/${textValue(stream)}`);
         if (stream) assert.equal(step1HeadersSent, false, 'short prefix must not commit SSE headers prematurely');
         const raw = await res.text();
-        assert.match(raw, new RegExp(`OK_${cfg.name}_${route}_${stream}`));
+        assert.match(raw, new RegExp(`OK_${cfg.name}_${route}_${textValue(stream)}`));
         assert.doesNotMatch(raw, /DISCARDED_SHORT_FRAGMENT|NATIVE_UPSTREAM_UNAVAILABLE/);
         if (!stream) assert.equal(res.headers.get('x-gemini-provider-attempts'), '3');
-        assert.equal(f.app.overview().requests[0]!.providerAttempts, 3);
-        assert.equal(f.app.overview().requests[0]!.providerFailures[0]!.nativeEvidence!.upstreamHttpStatus, 503);
-        assert.equal(f.app.overview().requests[0]!.providerFailures[0]!.nativeEvidence!.grpcStatus, 14);
+        assert.equal(must(f.app.overview().requests[0]).providerAttempts, 3);
+        assert.equal(must(must(must(f.app.overview().requests[0]).providerFailures[0]).nativeEvidence).upstreamHttpStatus, 503);
+        assert.equal(must(must(must(f.app.overview().requests[0]).providerFailures[0]).nativeEvidence).grpcStatus, 14);
       }
     }
 
     // Conflicting HTTP 503 + gRPC 13 stays 502 NATIVE_TURN_FAILED without recovering under automaticRecovery, and respects allowFailover=false.
     const fConflict = await fixture({ accountCount: 2, allowFailover: false, allowAutomaticRecovery: true });
-    t.after(fConflict.close);
+    t.after(() => fConflict.close());
     fConflict.app.provider.openTurn = (token, opts) => openDirectTurn(token, toDirectOptions(opts), { connect });
     behavior = () => ({ http503: true, grpcStatus: 13, message: 'Internal edge fault' });
     const conflictRes = await fConflict.api('/v1/chat/completions', {
@@ -406,24 +408,24 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
     });
     assert.equal(conflictRes.status, 502);
     assert.equal(((await conflictRes.json()) as ApiErrorBody).error.code, 'NATIVE_TURN_FAILED');
-    assert.equal(fConflict.app.overview().requests[0]!.providerAttempts, 1);
+    assert.equal(must(fConflict.app.overview().requests[0]).providerAttempts, 1);
 
     // Headers-sent boundary: if res.headersSent is already true when a <2048B fragment ends with gRPC 14, retry MUST stop immediately.
     for (const route of ['chat/completions', 'responses']) {
       const fCommitted = await fixture({ accountCount: 2, allowFailover: cfg.allowFailover, allowAutomaticRecovery: cfg.allowAutomaticRecovery });
-      t.after(fCommitted.close);
+      t.after(() => fCommitted.close());
       let activeRes: http.ServerResponse | null = null;
       (fCommitted.app.server as http.Server).prependListener('request', (_req: http.IncomingMessage, res: http.ServerResponse) => { activeRes = res; });
       let attempts = 0;
       fCommitted.app.provider.openTurn = () => {
         attempts++;
         return {
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield { type: 'frame', bytes: textFrame('COMMITTED_SHORT_PREFIX', 3, 2) };
             // Simulate downstream HTTP headers already flushed before interruption while publishedBytes === 0.
-            activeRes!.writeHead(200, { 'Content-Type': 'text/event-stream' });
+            must(activeRes).writeHead(200, { 'Content-Type': 'text/event-stream' });
             yield { type: 'end', httpStatus: 200, grpcStatus: 14 };
-          })(),
+          })()); })(),
           getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 14, grpcMessage: '503:Service Unavailable', ended: true, receivedBytes: 32, requestBytes: 64 }),
           cancel() {},
         };
@@ -440,15 +442,15 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
 
       // Also verify >= 2048B committed output stops retry cleanly with gRPC 14 partial incomplete SSE.
       const fLong = await fixture({ accountCount: 2, allowFailover: cfg.allowFailover, allowAutomaticRecovery: cfg.allowAutomaticRecovery });
-      t.after(fLong.close);
+      t.after(() => fLong.close());
       let longAttempts = 0;
       fLong.app.provider.openTurn = () => {
         longAttempts++;
         return {
-          events: (async function* () {
+          events: (function() { return asyncFromSync((function* () {
             yield { type: 'frame', bytes: textFrame('LONG_PREFIX_' + 'x'.repeat(2050), 3, 2) };
             yield { type: 'end', httpStatus: 200, grpcStatus: 14 };
-          })(),
+          })()); })(),
           getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 14, grpcMessage: '503:Service Unavailable', ended: true, receivedBytes: 2100, requestBytes: 64 }),
           cancel() {},
         };
@@ -463,7 +465,7 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
   }
 });
 
-test('pre-commit 502 OAUTH_REFRESH_FAILED fails over to a healthy account under automaticRecovery while 401 auth errors do not', async t => {
+void test('pre-commit 502 OAUTH_REFRESH_FAILED fails over to a healthy account under automaticRecovery while 401 auth errors do not', async t => {
   // Non-streaming JSON + streaming SSE failover from transient OAUTH_REFRESH_FAILED
   for (const stream of [false, true]) {
     const f = await fixture({
@@ -472,15 +474,15 @@ test('pre-commit 502 OAUTH_REFRESH_FAILED fails over to a healthy account under 
       allowAutomaticRecovery: true,
       turns: ['Recovered on healthy account'],
     });
-    t.after(f.close);
+    t.after(() => f.close());
     let authCalls = 0;
-    f.app.accounts.getValidAccessToken = async () => {
+    f.app.accounts.getValidAccessToken = () => runAsync(() => {
       authCalls++;
       if (authCalls === 1) {
         throw Object.assign(new Error('OAUTH_REFRESH_FAILED'), { code: 'OAUTH_REFRESH_FAILED', status: 502 });
       }
       return 'synthetic-valid-token';
-    };
+    });
     const response = await f.api('/v1/chat/completions', {
       method: 'POST',
       body: { model: 'gemini-argon', messages: [{ role: 'user', content: 'Hello' }], stream },
@@ -506,12 +508,12 @@ test('pre-commit 502 OAUTH_REFRESH_FAILED fails over to a healthy account under 
       allowAutomaticRecovery: true,
       turns: ['Must not execute'],
     });
-    t.after(fAuth.close);
+    t.after(() => fAuth.close());
     let blockedCalls = 0;
-    fAuth.app.accounts.getValidAccessToken = async () => {
+    fAuth.app.accounts.getValidAccessToken = () => runAsync(() => {
       blockedCalls++;
       throw Object.assign(new Error(authCode), { code: authCode, status: expectedStatus });
-    };
+    });
     const denied = await fAuth.api('/v1/chat/completions', {
       method: 'POST',
       body: { model: 'gemini-argon', messages: [{ role: 'user', content: 'Hello' }], stream: false },
@@ -523,35 +525,35 @@ test('pre-commit 502 OAUTH_REFRESH_FAILED fails over to a healthy account under 
   }
 });
 
-test('mid-stream tool_protocol errors with trailing newline/multi-frame defer to validate so automatic recovery succeeds across Chat/Responses and JSON/SSE', async t => {
+void test('mid-stream tool_protocol errors with trailing newline/multi-frame defer to validate so automatic recovery succeeds across Chat/Responses and JSON/SSE', async t => {
   const responseTools = tools.map(item => ({ type: 'function', ...item.function }));
   const badWithNewline = '```tool_call\n{"name":"fixture_lookup","arguments":{"key":bad}}\n```\n';
   const badWithPrefix = 'Checking file...\n' + badWithNewline;
   for (const route of ['chat/completions', 'responses']) {
     for (const stream of [false, true]) {
       const f = await fixture({ ...options, accountCount: 3, turns: [badWithPrefix, toolBlock + '\n'] });
-      t.after(f.close);
+      t.after(() => f.close());
       const body = route === 'responses'
         ? { model: input.model, input: 'Continue the synthetic lookup task.', tools: responseTools, stream }
         : { ...input, stream };
       const res = await f.api('/v1/' + route, { method: 'POST', body, headers });
-      assert.equal(res.status, 200, `${route} stream=${stream}`);
+      assert.equal(res.status, 200, `${route} stream=${textValue(stream)}`);
       const wire = await res.text();
       assert.match(wire, /fixture_lookup/);
       assert.doesNotMatch(wire, /Checking file\.\.\./);
       const row = f.app.overview().requests[0];
-      assert.equal(row!.providerAttempts, 2, `${route} stream=${stream}`);
-      assert.equal(row!.providerFailures.length, 1);
-      assert.equal(row!.providerFailures[0]!.code, 'INVALID_TOOL_JSON');
-      assert.equal(row!.providerFailures[0]!.nativeEvidence!.phase, 'validate');
-      assert.equal(row!.providerFailures[0]!.nativeEvidence!.wireEnded, true);
-      assert.equal(row!.providerFailures[0]!.nativeEvidence!.grpcStatus, 0);
-      assert.ok((f.seen[1]!.messages![0]!.content as string).includes('[Gateway automatic recovery:'));
+      assert.equal(must(row).providerAttempts, 2, `${route} stream=${textValue(stream)}`);
+      assert.equal(must(row).providerFailures.length, 1);
+      assert.equal(must(must(row).providerFailures[0]).code, 'INVALID_TOOL_JSON');
+      assert.equal(must(must(must(row).providerFailures[0]).nativeEvidence).phase, 'validate');
+      assert.equal(must(must(must(row).providerFailures[0]).nativeEvidence).wireEnded, true);
+      assert.equal(must(must(must(row).providerFailures[0]).nativeEvidence).grpcStatus, 0);
+      assert.ok((must(must(must(f.seen[1]).messages)[0]).content as string).includes('[Gateway automatic recovery:'));
     }
   }
 });
 
-test('mid-stream bad tool JSON still honors committed-output no-retry, same-ID snapshot revision, and real upstream downgrade precedence', async t => {
+void test('mid-stream bad tool JSON still honors committed-output no-retry, same-ID snapshot revision, and real upstream downgrade precedence', async t => {
   const badLine = '```tool_call\nnot json\n```\n';
   const snapshotFrame = (text: string, { id = 'rev-id-1', complete = false, mode = 3 }: { id?: string; complete?: boolean; mode?: number } = {}) => ({
     type: 'frame',
@@ -563,17 +565,17 @@ test('mid-stream bad tool JSON still honors committed-output no-retry, same-ID s
   });
 
   // 1. Committed prose (>= 2048B) before mid-stream INVALID_TOOL_JSON must NOT retry; completes as incomplete SSE.
-  const fCommitted = await fixture({ ...options, accountCount: 3 }); t.after(fCommitted.close);
+  const fCommitted = await fixture({ ...options, accountCount: 3 }); t.after(() => fCommitted.close());
   let committedAttempts = 0;
   fCommitted.app.provider.openTurn = () => {
     committedAttempts++;
     const prefix = 'Committed prose prefix. ' + 'x'.repeat(2100) + '\n';
     return {
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: textFrame(prefix) };
         yield { type: 'frame', bytes: textFrame(prefix + badLine) };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
       cancel() {},
     };
   };
@@ -585,16 +587,16 @@ test('mid-stream bad tool JSON still honors committed-output no-retry, same-ID s
   assert.equal(committedAttempts, 1);
 
   // 2. Uncommitted same-ID snapshot revision replacing a trailing-newline bad tool_call draft recovers in 1 attempt.
-  const fRevised = await fixture({ ...options, accountCount: 2 }); t.after(fRevised.close);
+  const fRevised = await fixture({ ...options, accountCount: 2 }); t.after(() => fRevised.close());
   let revisedAttempts = 0;
   fRevised.app.provider.openTurn = () => {
     revisedAttempts++;
     return {
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield snapshotFrame(badLine, { complete: false });
         yield snapshotFrame(toolBlock + '\n', { complete: true });
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
       cancel() {},
     };
   };
@@ -605,16 +607,16 @@ test('mid-stream bad tool JSON still honors committed-output no-retry, same-ID s
   assert.equal(revisedAttempts, 1);
 
   // 3. Real upstream downgrade arriving after a mid-stream bad tool_call surfaces MODEL_DOWNGRADE_REJECTED (no retry).
-  const fDowngrade = await fixture({ ...options, accountCount: 2 }); t.after(fDowngrade.close);
+  const fDowngrade = await fixture({ ...options, accountCount: 2 }); t.after(() => fDowngrade.close());
   let downgradeAttempts = 0;
   fDowngrade.app.provider.openTurn = () => {
     downgradeAttempts++;
     return {
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield snapshotFrame(badLine, { complete: false, mode: 3 });
         yield snapshotFrame(badLine + 'done', { complete: true, mode: 6 });
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
       cancel() {},
     };
   };
@@ -624,7 +626,7 @@ test('mid-stream bad tool JSON still honors committed-output no-retry, same-ID s
   assert.equal(downgradeAttempts, 1);
 });
 
-test('mid-stream liveToolError stops promptly on post-tool stall or hallucination and caps tool_protocol recovery to 1 retry', async t => {
+void test('mid-stream liveToolError stops promptly on post-tool stall or hallucination and caps tool_protocol recovery to 1 retry', async t => {
   const badLine = '```tool_call\nnot json\n```\n';
   const incompleteFrame = (text: string) => m(1003, m(1, Buffer.concat([
     m(1, m(2, m(1, Buffer.from(text)))),
@@ -633,7 +635,7 @@ test('mid-stream liveToolError stops promptly on post-tool stall or hallucinatio
   ])));
 
   // 1. Upstream stalls after a broken tool_call without sending end: post_tool_error idle finishes quickly and retries.
-  const fStall = await fixture({ ...options, accountCount: 2 }); t.after(fStall.close);
+  const fStall = await fixture({ ...options, accountCount: 2 }); t.after(() => fStall.close());
   fStall.app.provider.postToolIdleMs = 60;
   let stallAttempts = 0;
   let stallCancelled = false;
@@ -649,10 +651,10 @@ test('mid-stream liveToolError stops promptly on post-tool stall or hallucinatio
       };
     }
     return {
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: textFrame(toolBlock + '\n') };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
       cancel() {},
     };
   };
@@ -663,7 +665,7 @@ test('mid-stream liveToolError stops promptly on post-tool stall or hallucinatio
   assert.equal(stallCancelled, true);
 
   // 2. Model hallucinates [Caller tool result] after a broken tool_call: cancels immediately and recovers on attempt 2.
-  const fHalluc = await fixture({ ...options, accountCount: 2 }); t.after(fHalluc.close);
+  const fHalluc = await fixture({ ...options, accountCount: 2 }); t.after(() => fHalluc.close());
   let hallucAttempts = 0;
   let hallucCancelled = false;
   fHalluc.app.provider.openTurn = () => {
@@ -679,10 +681,10 @@ test('mid-stream liveToolError stops promptly on post-tool stall or hallucinatio
       };
     }
     return {
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: textFrame(toolBlock + '\n') };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
       cancel() {},
     };
   };
@@ -694,15 +696,15 @@ test('mid-stream liveToolError stops promptly on post-tool stall or hallucinatio
 
   // 3. Persistent INVALID_TOOL_JSON fails fast after 3 attempts (1 initial + 2 recoveries) rather than burning 4 attempts.
   const fPersist = await fixture({ ...options, accountCount: 4, turns: [badLine, badLine, badLine, toolBlock] });
-  t.after(fPersist.close);
+  t.after(() => fPersist.close());
   const persistRes = await fPersist.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: false }, headers });
   assert.equal(persistRes.status, 502);
   assert.equal(((await persistRes.json()) as ApiErrorBody).error.code, 'INVALID_TOOL_JSON');
   assert.equal(fPersist.seen.length, 3);
-  assert.equal(fPersist.app.overview().requests[0]!.providerAttempts, 3);
+  assert.equal(must(fPersist.app.overview().requests[0]).providerAttempts, 3);
 });
 
-test('deferred comment-only SSE keepalive headers prevent client header-timeout on slow buffered tool calls and preserve uncommitted retry safety', async t => {
+void test('deferred comment-only SSE keepalive headers prevent client header-timeout on slow buffered tool calls and preserve uncommitted retry safety', async t => {
   const { default: OpenAI } = await import('openai');
   const bigArg = 'x'.repeat(30000);
   const bigToolBlock = '```tool_call\n' + JSON.stringify({ name: 'fixture_lookup', arguments: { key: bigArg } }) + '\n```\n';
@@ -710,7 +712,7 @@ test('deferred comment-only SSE keepalive headers prevent client header-timeout 
 
   // 1. Chat SSE: slow 500ms 30KB tool call > 300ms OpenAI SDK timeout succeeds cleanly via comment-only keepalive headers.
   const fSlow = await fixture({ ...options, accountCount: 2, keepaliveHeadersDelayMs: 60 });
-  t.after(fSlow.close);
+  t.after(() => fSlow.close());
   fSlow.app.provider.openTurn = () => ({
     events: (async function* () {
       await new Promise(r => setTimeout(r, 500));
@@ -728,16 +730,16 @@ test('deferred comment-only SSE keepalive headers prevent client header-timeout 
   });
   let slowArgs = '', slowFinish = null;
   for await (const chunk of slowStream) {
-    const tc = chunk.choices?.[0]?.delta?.tool_calls?.[0];
+    const tc = chunk.choices[0]?.delta.tool_calls?.[0];
     if (tc?.function?.arguments) slowArgs += tc.function.arguments;
-    if (chunk.choices?.[0]?.finish_reason) slowFinish = chunk.choices[0].finish_reason;
+    if (chunk.choices[0]?.finish_reason) slowFinish = chunk.choices[0].finish_reason;
   }
   assert.equal(slowFinish, 'tool_calls');
-  assert.equal(JSON.parse(slowArgs).key.length, 30000);
+  assert.equal(parseJson<{ key: string }>(slowArgs).key.length, 30000);
 
   // 2. Chat SSE: retry after comment-only keepalive headers still recovers cleanly across 2 attempts > 300ms SDK timeout.
   const fRetry = await fixture({ ...options, accountCount: 3, keepaliveHeadersDelayMs: 60 });
-  t.after(fRetry.close);
+  t.after(() => fRetry.close());
   let retryAttempt = 0;
   fRetry.app.provider.openTurn = () => {
     const n = ++retryAttempt;
@@ -759,16 +761,16 @@ test('deferred comment-only SSE keepalive headers prevent client header-timeout 
   });
   let retryArgs = '';
   for await (const chunk of retryStream) {
-    const tc = chunk.choices?.[0]?.delta?.tool_calls?.[0];
+    const tc = chunk.choices[0]?.delta.tool_calls?.[0];
     if (tc?.function?.arguments) retryArgs += tc.function.arguments;
   }
-  assert.equal(JSON.parse(retryArgs).key.length, 30000);
+  assert.equal(parseJson<{ key: string }>(retryArgs).key.length, 30000);
   assert.equal(retryAttempt, 2);
 
   // 3. Chat SSE: terminal zero-output errors after keepalive headers include request-known headers and stop_turn terminal metadata;
   //    Responses SSE keeps deferring headers so Codex preserves its non-retryable HTTP 400 GENERATION_FAILED contract.
   const fTerm = await fixture({ ...options, accountCount: 3, keepaliveHeadersDelayMs: 50 });
-  t.after(fTerm.close);
+  t.after(() => fTerm.close());
   let termMode = 'invalid_tool';
   fTerm.app.provider.openTurn = () => ({
     events: (async function* () {
@@ -789,7 +791,7 @@ test('deferred comment-only SSE keepalive headers prevent client header-timeout 
       tools,
       stream: true,
     });
-    for await (const _chunk of s) {}
+    await drainAsync(s);
   }, err => /INVALID_TOOL_JSON/.test((err as { message: string }).message));
 
   // Verify request-known headers survive early keepalive flush and zero-output timeout carries terminal stop_turn semantics.
@@ -809,7 +811,7 @@ test('deferred comment-only SSE keepalive headers prevent client header-timeout 
   assert.match(rawTimeoutWire, /: keepalive/);
   const errLine = rawTimeoutWire.split('\n').find(l => l.startsWith('data: {'));
   assert.ok(errLine);
-  const errPayload = JSON.parse(errLine.slice(6)).error;
+  const errPayload = parseJson<ApiErrorBody>(errLine.slice(6)).error;
   assert.equal(errPayload.code, 'GENERATION_FAILED');
   assert.equal(errPayload.terminal, true);
   assert.equal(errPayload.retryable, false);
@@ -824,12 +826,12 @@ test('deferred comment-only SSE keepalive headers prevent client header-timeout 
   });
   assert.equal(respRes.status, 400);
   assert.equal(respRes.headers.get('x-should-retry'), 'false');
-  const respBody = await respRes.json();
+  const respBody: unknown = await respRes.json();
   assert.equal((asParam<ApiErrorBody>(respBody)).error.code, 'GENERATION_FAILED');
   assert.equal((asParam<ApiErrorBody>(respBody)).error.client_action, 'stop_turn');
 });
 
-test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-frame hallucination, call+bad-call precedence, and shortOutput cap', async t => {
+void test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-frame hallucination, call+bad-call precedence, and shortOutput cap', async t => {
   const badLine = '```tool_call\nnot json\n```\n';
   const incompleteFrame = (text: string) => m(1003, m(1, Buffer.concat([
     m(1, m(2, m(1, Buffer.from(text)))),
@@ -854,18 +856,18 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
         // Keep stream open without trailers/end so real transport.getSafeStatus().ended stays false.
         return;
       }
-      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.on('wantTrailers', () => { stream.sendTrailers({ 'grpc-status': '0' }); });
       stream.end(frameGrpcMessage(textFrame(toolBlock + '\n')));
     });
   });
-  await new Promise<void>(r => h2Server.listen(0, '127.0.0.1', () => r(undefined)));
+  await new Promise<void>(r => h2Server.listen(0, '127.0.0.1', () => { r(undefined); }));
   t.after(async () => {
-    for (const s of openStreams) try { s.close(); } catch {}
-    await new Promise<void>(r => h2Server.close(() => r(undefined)));
+    for (const s of openStreams) bestEffort(() => { s.close(); });
+    await new Promise<void>(r => h2Server.close(() => { r(undefined); }));
   });
-  const connect = () => http2.connect(`http://127.0.0.1:${(h2Server.address() as AddressInfo).port}`);
+  const connect = () => http2.connect(`http://127.0.0.1:${textValue((h2Server.address() as AddressInfo).port)}`);
   const fH2 = await fixture({ ...options, accountCount: 2 });
-  t.after(fH2.close);
+  t.after(() => fH2.close());
   fH2.app.provider.postToolIdleMs = 60;
   fH2.app.provider.openTurn = (token, opts) => openDirectTurn(token, toDirectOptions(opts), { connect });
   const h2Res = await fH2.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
@@ -873,13 +875,13 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   assert.match(await h2Res.text(), /fixture_lookup/);
   assert.equal(h2Attempt, 2);
   const h2Row = fH2.app.overview().requests[0];
-  assert.equal(h2Row!.providerAttempts, 2);
-  assert.equal(h2Row!.providerFailures[0]!.code, 'INVALID_TOOL_JSON');
-  assert.equal(h2Row!.providerFailures[0]!.nativeEvidence!.wireEnded, false);
-  assert.equal(h2Row!.providerFailures[0]!.nativeEvidence!.toolErrorEarlyStop, true);
+  assert.equal(must(h2Row).providerAttempts, 2);
+  assert.equal(must(must(h2Row).providerFailures[0]).code, 'INVALID_TOOL_JSON');
+  assert.equal(must(must(must(h2Row).providerFailures[0]).nativeEvidence).wireEnded, false);
+  assert.equal(must(must(must(h2Row).providerFailures[0]).nativeEvidence).toolErrorEarlyStop, true);
 
   // 2. Same-frame [Caller tool result] right after broken tool_call cancels immediately without waiting for postToolIdleMs.
-  const fSameFrame = await fixture({ ...options, accountCount: 2 }); t.after(fSameFrame.close);
+  const fSameFrame = await fixture({ ...options, accountCount: 2 }); t.after(() => fSameFrame.close());
   fSameFrame.app.provider.postToolIdleMs = 5000;
   let sameAttempts = 0, sameCancelled = false;
   fSameFrame.app.provider.openTurn = () => {
@@ -895,10 +897,10 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
       };
     }
     return {
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: textFrame(toolBlock + '\n') };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
       cancel() {},
     };
   };
@@ -911,7 +913,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   assert.ok(Date.now() - t0 < 2000, 'same-frame hallucination must cancel immediately without waiting 5s');
 
   // 3. Valid call #1 committed in frame 1 + bad call #2 in frame 2 + stall must surface INVALID_TOOL_JSON (not NATIVE_TURN_TIMEOUT) with call #1 preserved.
-  const fMixed = await fixture({ ...options, accountCount: 2 }); t.after(fMixed.close);
+  const fMixed = await fixture({ ...options, accountCount: 2 }); t.after(() => fMixed.close());
   fMixed.app.provider.postToolIdleMs = 60;
   let mixedAttempts = 0;
   fMixed.app.provider.openTurn = () => {
@@ -937,25 +939,25 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   // 4. Held <2KB prefix in frame 1 + bad tool call in frame 2 + HTTP 200 end without grpc-status on attempt 3
   //    (exercising shortOutput=true when automaticRecoveryKind returns null) must still stop at 3 attempts (2 retries).
   const fCap = await fixture({ ...options, accountCount: 4 });
-  t.after(fCap.close);
+  t.after(() => fCap.close());
   let capAttempts = 0;
   fCap.app.provider.openTurn = () => {
     capAttempts++;
     if (capAttempts <= 2) {
       return {
-        events: (async function* () {
+        events: (function() { return asyncFromSync((function* () {
           yield { type: 'frame', bytes: textFrame(badLine) };
           yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-        })(),
+        })()); })(),
         cancel() {},
       };
     }
     return {
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: incompleteFrame('Short prefix\n') };
         yield { type: 'frame', bytes: textFrame('Short prefix\n' + badLine) };
         yield { type: 'end', httpStatus: 200, grpcStatus: null };
-      })(),
+      })()); })(),
       cancel() {},
     };
   };
@@ -964,7 +966,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   const capWire = await capRes.text();
   assert.match(capWire, /INVALID_TOOL_JSON/);
   assert.equal(capAttempts, 3);
-  assert.equal(fCap.app.overview().requests[0]!.providerAttempts, 3);
+  assert.equal(must(fCap.app.overview().requests[0]).providerAttempts, 3);
 
   // 5. Real HTTP/2 completed=true bad tool call with NO trailers/END_STREAM still recovers on attempt 2 with wireEnded=false.
   let h2CompAttempt = 0;
@@ -981,33 +983,33 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
         stream.write(frameGrpcMessage(textFrame(badLine))); // completed=true, stream kept open
         return;
       }
-      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.on('wantTrailers', () => { stream.sendTrailers({ 'grpc-status': '0' }); });
       stream.end(frameGrpcMessage(textFrame(toolBlock + '\n')));
     });
   });
-  await new Promise<void>(r => h2CompServer.listen(0, '127.0.0.1', () => r(undefined)));
+  await new Promise<void>(r => h2CompServer.listen(0, '127.0.0.1', () => { r(undefined); }));
   t.after(async () => {
-    for (const s of openCompStreams) try { s.close(); } catch {}
-    await new Promise<void>(r => h2CompServer.close(() => r(undefined)));
+    for (const s of openCompStreams) bestEffort(() => { s.close(); });
+    await new Promise<void>(r => h2CompServer.close(() => { r(undefined); }));
   });
   const fH2Comp = await fixture({ ...options, accountCount: 2 });
-  t.after(fH2Comp.close);
+  t.after(() => fH2Comp.close());
   fH2Comp.app.provider.postCompleteGraceMs = 40;
   fH2Comp.app.provider.postToolIdleMs = 60;
-  fH2Comp.app.provider.openTurn = (token, opts) => openDirectTurn(token, toDirectOptions(opts), { connect: () => http2.connect(`http://127.0.0.1:${(h2CompServer.address() as AddressInfo).port}`) });
+  fH2Comp.app.provider.openTurn = (token, opts) => openDirectTurn(token, toDirectOptions(opts), { connect: () => http2.connect(`http://127.0.0.1:${textValue((h2CompServer.address() as AddressInfo).port)}`) });
   const h2CompRes = await fH2Comp.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
   assert.equal(h2CompRes.status, 200);
   assert.match(await h2CompRes.text(), /fixture_lookup/);
   assert.equal(h2CompAttempt, 2);
-  const h2CompFail = fH2Comp.app.overview().requests[0]!.providerFailures[0];
-  assert.equal(h2CompFail!.code, 'INVALID_TOOL_JSON');
-  assert.equal(h2CompFail!.nativeEvidence!.wireEnded, false);
-  assert.equal(h2CompFail!.nativeEvidence!.modelCompleted, true);
-  assert.equal(h2CompFail!.nativeEvidence!.toolErrorEarlyStop, true);
+  const h2CompFail = must(fH2Comp.app.overview().requests[0]).providerFailures[0];
+  assert.equal(must(h2CompFail).code, 'INVALID_TOOL_JSON');
+  assert.equal(must(must(h2CompFail).nativeEvidence).wireEnded, false);
+  assert.equal(must(must(h2CompFail).nativeEvidence).modelCompleted, true);
+  assert.equal(must(must(h2CompFail).nativeEvidence).toolErrorEarlyStop, true);
 
   // 6. Closed bad tool block WITHOUT trailing LF recovers via post_tool_error, while still-streaming (unclosed) valid tool call is NOT falsely killed.
   const badNoLf = '```tool_call\nnot json\n```';
-  const fNoLf = await fixture({ ...options, accountCount: 2 }); t.after(fNoLf.close);
+  const fNoLf = await fixture({ ...options, accountCount: 2 }); t.after(() => fNoLf.close());
   fNoLf.app.provider.postToolIdleMs = 60;
   let noLfAttempts = 0;
   fNoLf.app.provider.openTurn = () => {
@@ -1039,7 +1041,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   assert.equal(noLfAttempts, 2);
 
   // 7. Same-frame [Caller tool result] followed by a fenced code block still triggers immediate early-stop via exact postFenceOffset.
-  const fFenceTail = await fixture({ ...options, accountCount: 2 }); t.after(fFenceTail.close);
+  const fFenceTail = await fixture({ ...options, accountCount: 2 }); t.after(() => fFenceTail.close());
   fFenceTail.app.provider.postToolIdleMs = null; // no idle timer; must cancel via postFenceOffset marker check
   let fenceAttempts = 0, fenceCancelled = false;
   fFenceTail.app.provider.openTurn = () => {
@@ -1055,10 +1057,10 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
       };
     }
     return {
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: textFrame(toolBlock + '\n') };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
       cancel() {},
     };
   };
@@ -1072,14 +1074,12 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   const fShut = await fixture({ ...options, accountCount: 2, keepaliveHeadersDelayMs: 40 });
   let releaseShut: (() => void) | undefined;
   fShut.app.provider.openTurn = (_token, opts) => ({
-    events: (async function* () {
-      await new Promise((resolve, reject) => {
-        releaseShut = () => resolve(undefined);
-        const onAbort = () => reject(Object.assign(new Error('fixture'), { code: 'REQUEST_CANCELLED', status: 499 }));
-        if (opts?.signal?.aborted) return onAbort();
-        opts?.signal?.addEventListener('abort', onAbort, { once: true });
-      });
-    })(),
+    events: lazyAsyncIterable<never>(() => new Promise<IteratorResult<never>>((resolve, reject) => {
+      releaseShut = () => { resolve({ done: true, value: undefined }); };
+      const onAbort = () => { reject(Object.assign(new Error('fixture'), { code: 'REQUEST_CANCELLED', status: 499 })); };
+      if (opts.signal?.aborted) { onAbort(); return; }
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+    })),
     cancel() { releaseShut?.(); },
   });
   let shutClosing: Promise<void> | undefined;
@@ -1094,7 +1094,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
     assert.match(shutWire, /: keepalive/);
     const shutErrLine = shutWire.split('\n').find(l => l.startsWith('data: {'));
     assert.ok(shutErrLine);
-    const shutErr = JSON.parse(shutErrLine.slice(6)).error;
+    const shutErr = parseJson<ApiErrorBody>(shutErrLine.slice(6)).error;
     assert.equal(shutErr.code, 'SERVER_SHUTDOWN');
     assert.equal(shutErr.retryable, true);
     assert.equal(shutErr.terminal, undefined);
@@ -1106,7 +1106,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   }
 
   // 9. Repeated no-op / duplicate-text frames after output stops must NOT reset post_output or post_tool idle timers.
-  const fNoop = await fixture({ ...options, accountCount: 2 }); t.after(fNoop.close);
+  const fNoop = await fixture({ ...options, accountCount: 2 }); t.after(() => fNoop.close());
   fNoop.app.provider.postOutputIdleMs = 90;
   let noopCancelled = false;
   fNoop.app.provider.openTurn = () => ({
@@ -1132,12 +1132,12 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   assert.match(noopWire, /Finished answer ready to deliver/);
   assert.match(noopWire, /data: \[DONE\]/);
   assert.equal(noopCancelled, true);
-  assert.ok(Date.now() - tNoop < 600, `no-op frames must not extend 90ms postOutputIdleMs (took ${Date.now() - tNoop}ms)`);
+  assert.ok(Date.now() - tNoop < 600, `no-op frames must not extend 90ms postOutputIdleMs (took ${textValue(Date.now() - tNoop)}ms)`);
 
   // 10. tool_choice: 'required' (and named function) with a preamble that pauses > postToolIdleMs
   //     before emitting a valid tool_call MUST NOT be falsely classified as closed_tool_error.
   for (const tc of ['required', { type: 'function', function: { name: 'fixture_lookup' } }]) {
-    const fReq = await fixture({ ...options, accountCount: 2 }); t.after(fReq.close);
+    const fReq = await fixture({ ...options, accountCount: 2 }); t.after(() => fReq.close());
     fReq.app.provider.postToolIdleMs = 60;
     fReq.app.provider.postOutputIdleMs = 60;
     let reqAttempts = 0, reqEnded = false, reqCancelledEarly = false;
@@ -1168,7 +1168,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
 
   // 11. 1st valid tool call followed by a 2nd closed bad tool block WITHOUT trailing LF (no END_STREAM)
   //     reports INVALID_TOOL_JSON (not NATIVE_TURN_TIMEOUT) promptly via post_tool_error.
-  const fSecondBad = await fixture({ ...options, accountCount: 2 }); t.after(fSecondBad.close);
+  const fSecondBad = await fixture({ ...options, accountCount: 2 }); t.after(() => fSecondBad.close());
   fSecondBad.app.provider.postToolIdleMs = 70;
   let secondBadAttempts = 0;
   fSecondBad.app.provider.openTurn = () => {
@@ -1192,16 +1192,16 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   // 1st valid call already arrived (committed); 2nd bad block without trailing LF surfaces INVALID_TOOL_JSON
   // (never NATIVE_TURN_TIMEOUT) and preserves committed-output no-retry (1 attempt).
   assert.equal(secondBadRes.status, 200);
-  const secondBadBody = await secondBadRes.json();
+  const secondBadBody: unknown = await secondBadRes.json();
   assert.equal((asParam<UntypedRecord>(secondBadBody)).status, 'incomplete');
   assert.equal((secondBadBody as { incomplete_details?: { code?: unknown } | null }).incomplete_details?.code, 'INVALID_TOOL_JSON');
-  assert.equal((asParam<ApiErrorBody>(secondBadBody)).error?.code, 'INVALID_TOOL_JSON');
-  assert.equal((secondBadBody as ChatCompletionBody).choices?.[0]?.message?.tool_calls?.[0]?.function?.name, 'fixture_lookup');
+  assert.equal((asParam<ApiErrorBody>(secondBadBody)).error.code, 'INVALID_TOOL_JSON');
+  assert.equal((secondBadBody as ChatCompletionBody).choices[0]?.message.tool_calls?.[0]?.function?.name, 'fixture_lookup');
   assert.equal(secondBadAttempts, 1);
 
   // 12. postToolIdleMs: null + postCompleteGraceMs > 0 with completed=true bad tool call (no END_STREAM)
   //     still uses postCompleteGraceMs (shortest enabled deadline) and recovers via tool_protocol.
-  const fNullToolIdle = await fixture({ ...options, accountCount: 2 }); t.after(fNullToolIdle.close);
+  const fNullToolIdle = await fixture({ ...options, accountCount: 2 }); t.after(() => fNullToolIdle.close());
   fNullToolIdle.app.provider.postToolIdleMs = null;
   fNullToolIdle.app.provider.postCompleteGraceMs = 70;
   let nullToolAttempts = 0;
@@ -1233,20 +1233,20 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
 
   // 13. Reverse order tool-error cap: Attempt 1 uses shortOutputRetry (bad tool JSON + short prefix + missing grpc-status);
   //     Attempts 2 & 3 have full trailers + bad tool JSON -> MUST NOT trigger a 4th attempt via tool_protocol.
-  const fRevCap = await fixture({ ...options, accountCount: 4 }); t.after(fRevCap.close);
+  const fRevCap = await fixture({ ...options, accountCount: 4 }); t.after(() => fRevCap.close());
   fRevCap.app.provider.postToolIdleMs = 60;
   let revCapAttempts = 0;
   fRevCap.app.provider.openTurn = () => {
     const n = ++revCapAttempts;
     return {
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         // Frame 1 delivers a held <2KB prefix so delivery.retryableShortfall is true.
         yield { type: 'frame', bytes: incompleteFrame('Short prefix\n') };
         // Frame 2 appends the bad tool block with completed=true; Attempt 1 omits grpc-status
         // so automaticRecoveryKind() is null and shortOutputRetry runs (consuming 1 of the 2 shared tool-error retries).
         yield { type: 'frame', bytes: textFrame('Short prefix\n' + badLine) };
         yield { type: 'end', httpStatus: 200, grpcStatus: n === 1 ? null : 0 };
-      })(),
+      })()); })(),
       getSafeStatus: () => ({ httpStatus: 200, grpcStatus: n === 1 ? null : 0, ended: true, receivedBytes: 100 }),
       cancel() {},
     };
@@ -1262,7 +1262,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
 
   // 14. Keepalive + NATIVE_QUOTA_INSUFFICIENT and Keepalive + short unreleased prefix + SERVER_SHUTDOWN both emit retryable: true.
   const fQuotaInsuff = await fixture({ ...options, accountCount: 1, keepaliveHeadersDelayMs: 40 });
-  t.after(fQuotaInsuff.close);
+  t.after(() => fQuotaInsuff.close());
   const quotaDowngradeFrame = m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from('Do not release')))), v(9, 1), v(11, 1), v(31, 8), v(41, 6), v(42, 1)])));
   fQuotaInsuff.app.provider.openTurn = () => ({
     events: (async function* () {
@@ -1277,14 +1277,14 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   });
   assert.equal(qInsuffRes.status, 200);
   const qInsuffWire = await qInsuffRes.text();
-  const qInsuffErr = JSON.parse(qInsuffWire.split('\n').find(l => l.startsWith('data: {'))!.slice(6)).error;
+  const qInsuffErr = parseJson<ApiErrorBody>(must(qInsuffWire.split('\n').find(l => l.startsWith('data: {'))).slice(6)).error;
   assert.equal(qInsuffErr.code, 'NATIVE_QUOTA_INSUFFICIENT');
   assert.equal(qInsuffErr.retryable, true);
   assert.equal(qInsuffErr.terminal, undefined);
 
   const fShutPrefix = await fixture({ ...options, accountCount: 2, keepaliveHeadersDelayMs: 40 });
   let releaseShutPrefix: (() => void) | undefined, markPrefixYielded: (() => void) | undefined;
-  const prefixYielded = new Promise<void>(r => { markPrefixYielded = () => r(undefined); });
+  const prefixYielded = new Promise<void>(r => { markPrefixYielded = () => { r(undefined); }; });
   fShutPrefix.app.provider.openTurn = (_token, opts) => ({
     events: (async function* () {
       await new Promise(r => setTimeout(r, 55));
@@ -1292,10 +1292,10 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
       await new Promise(r => setImmediate(r));
       markPrefixYielded?.();
       await new Promise((resolve, reject) => {
-        releaseShutPrefix = () => resolve(undefined);
-        const onAbort = () => reject(Object.assign(new Error('fixture'), { code: 'REQUEST_CANCELLED', status: 499 }));
-        if (opts?.signal?.aborted) return onAbort();
-        opts?.signal?.addEventListener('abort', onAbort, { once: true });
+        releaseShutPrefix = () => { resolve(undefined); };
+        const onAbort = () => { reject(Object.assign(new Error('fixture'), { code: 'REQUEST_CANCELLED', status: 499 })); };
+        if (opts.signal?.aborted) { onAbort(); return; }
+        opts.signal?.addEventListener('abort', onAbort, { once: true });
       });
     })(),
     cancel() { releaseShutPrefix?.(); },
@@ -1313,7 +1313,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
     assert.match(spWire, /Tiny held prefix/, 'SSE must include the held prefix to prove non-zero-output branch');
     const spErrLine = spWire.split('\n').filter(l => l.startsWith('data: {')).find(l => l.includes('SERVER_SHUTDOWN'));
     assert.ok(spErrLine);
-    const spErr = JSON.parse(spErrLine.slice(6)).error;
+    const spErr = parseJson<ApiErrorBody>(spErrLine.slice(6)).error;
     assert.equal(spErr.code, 'SERVER_SHUTDOWN');
     assert.equal(spErr.retryable, true);
     assert.equal(spErr.terminal, undefined);
@@ -1324,7 +1324,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
 
   // 15. 1st valid tool call followed by a 2nd still-streaming open tool block (TRUNCATED_TOOL_CALL)
   //     pausing > postToolIdleMs MUST NOT trip post_tool timeout; both calls succeed on attempt 1.
-  const fSecondStreaming = await fixture({ ...options, accountCount: 2 }); t.after(fSecondStreaming.close);
+  const fSecondStreaming = await fixture({ ...options, accountCount: 2 }); t.after(() => fSecondStreaming.close());
   fSecondStreaming.app.provider.postToolIdleMs = 60;
   let secondStreamAttempts = 0, secondStreamEnded = false, secondStreamCancelledEarly = false;
   const secondToolBlock = '```tool_call\n{"name":"fixture_lookup","arguments":{"key":"second_sample"}}\n```';
@@ -1348,19 +1348,21 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   });
   assert.equal(secondStreamRes.status, 200);
   const secondStreamWire = await secondStreamRes.text();
-  const streamedCalls = new Map();
+  const streamedCalls = new Map<number, { name: string; args: string }>();
   for (const line of secondStreamWire.split('\n')) {
     if (!line.startsWith('data: {')) continue;
-    for (const tc of JSON.parse(line.slice(6)).choices?.[0]?.delta?.tool_calls ?? []) {
-      const entry = streamedCalls.get(tc.index) ?? { name: '', args: '' };
+    const chunk = parseJson<NativeSearchResponseBody>(line.slice(6));
+    for (const tc of must(chunk.choices[0]).delta?.tool_calls ?? []) {
+      const index = tc.index ?? 0;
+      const entry = streamedCalls.get(index) ?? { name: '', args: '' };
       if (tc.function?.name) entry.name += tc.function.name;
       if (tc.function?.arguments) entry.args += tc.function.arguments;
-      streamedCalls.set(tc.index, entry);
+      streamedCalls.set(index, entry);
     }
   }
   const deliveredCalls = [...streamedCalls.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => ({
     name: v.name,
-    key: JSON.parse(v.args).key,
+    key: parseJson<{ key: string }>(v.args).key,
   }));
   assert.deepEqual(deliveredCalls, [
     { name: 'fixture_lookup', key: 'sample' },
@@ -1370,7 +1372,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   assert.equal(secondStreamCancelledEarly, false);
 });
 
-test('pure refactored units: selectIdleDeadline, planRetry, wirePhase/attemptDisposition/classifyInterruptEnding, and targeted toolRecoveryInstruction', async () => {
+void test('pure refactored units: selectIdleDeadline, planRetry, wirePhase/attemptDisposition/classifyInterruptEnding, and targeted toolRecoveryInstruction', async () => {
   const { selectIdleDeadline } = await import('../src/native-provider.ts');
   const { planRetry } = await import('../src/gateway/pool.ts');
   const { createResponseDelivery, classifyInterruptEnding } = await import('../src/gateway/response-delivery.ts');
@@ -1608,7 +1610,7 @@ test('pure refactored units: selectIdleDeadline, planRetry, wirePhase/attemptDis
     once() {},
     off() {},
   };
-  const delivery = createResponseDelivery(fakeRes as Parameters<typeof createResponseDelivery>[0], {
+  const delivery = createResponseDelivery(fakeRes, {
     route: 'chat',
     stream: true,
     model: 'gemini-argon',
@@ -1645,8 +1647,8 @@ test('pure refactored units: selectIdleDeadline, planRetry, wirePhase/attemptDis
   const genericHint = toolRecoveryInstruction('INVALID_TOOL_JSON');
   const newlineHint = toolRecoveryInstruction('INVALID_TOOL_JSON', 'raw_newline_in_string');
   const multiHint = toolRecoveryInstruction('INVALID_TOOL_JSON', 'multiple_root_values');
-  assert.match(newlineHint!, /encode all newlines.*\\n/i);
-  assert.match(multiHint!, /open a separate ```tool_call block for each call/i);
+  assert.match(must(newlineHint), /encode all newlines.*\\n/i);
+  assert.match(must(multiHint), /open a separate ```tool_call block for each call/i);
   assert.notEqual(newlineHint, genericHint);
   assert.equal(toolRecoveryInstruction('INVALID_TOOL_JSON', 'untrusted_reason'), genericHint);
 });

@@ -7,9 +7,20 @@ import { spawnSync } from "node:child_process";
 import { fixture, textFrame } from "./gateway-fixture.ts";
 import { StateStore, parseQueueWaitMsEnv, parseQueueMaxPendingEnv, parseDowngradeBackoffRetriesEnv } from "../src/gateway/state.ts";
 import { lengthDelimited as m, varintField as v } from "../native-wire/protobuf.ts";
-import type { UntypedRecord, TestStateStore, ApiErrorBody, GatewayFixture } from "./gateway-fixture-types.ts";
+import type { UntypedRecord, TestStateStore, ApiErrorBody, GatewayFixture, ChatCompletionBody } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, responseJson, textValue } from './strict-helpers.ts';
 
 interface McpResultBody { result?: { isError?: boolean; content?: Array<{ text?: string; [key: string]: unknown }>; [key: string]: unknown }; [key: string]: unknown }
+// 输入：聊天完成响应；输出：字符串正文；预期：响应体含文本 message.content，非字符串立即断言失败。
+function chatText(body: ChatCompletionBody): string {
+  const content = must(must(body.choices[0]).message.content);
+  if (typeof content !== "string") assert.fail("Expected chat text content");
+  return content;
+}
+// 输入：错误响应；输出：网关错误码；预期：通过严格 JSON 边界读取 error.code。
+async function errorCode(res: Response): Promise<string> {
+  return (await responseJson<ApiErrorBody>(res)).error.code;
+}
 
 const neonBody = (content: string = "Synthetic traffic shaping prompt") => ({
   model: "gemini-neon",
@@ -32,23 +43,22 @@ const downgradeFrame = (reason: number | undefined, text: string = "Do not relea
 interface GateControl { promise: Promise<void>; release: () => void }
 function gateControl(): GateControl {
   let release: () => void = () => {};
-  const promise = new Promise<void>((r) => { release = () => r(undefined); });
+  const promise = new Promise<void>((r) => { release = () => { r(undefined); }; });
   return { promise, release };
 }
 
-test("queueing ON: single account with maxConcurrent=8 smoothly queues 5 concurrent requests with max 2 in-flight and ready=200", async (t) => {
+void test("queueing ON: single account with maxConcurrent=8 smoothly queues 5 concurrent requests with max 2 in-flight and ready=200", async (t) => {
   const f = await fixture({
     accountCount: 1,
     queueWaitMs: 5000,
     queueMaxPending: 8,
   });
-  t.after(f.close);
+  t.after(() => f.close());
 
   let inFlight = 0;
   let peakInFlight = 0;
   let started = 0;
   const gates: GateControl[] = [];
-  let readyWhileBusy = null;
 
   f.app.provider.openTurn = () => {
     const idx = started++;
@@ -61,7 +71,7 @@ test("queueing ON: single account with maxConcurrent=8 smoothly queues 5 concurr
           peakInFlight = Math.max(peakInFlight, inFlight);
           try {
             await gate.promise;
-            yield { type: "frame", bytes: textFrame(`Reply ${idx}`, 3, 2) };
+            yield { type: "frame", bytes: textFrame(`Reply ${textValue(idx)}`, 3, 2) };
           } finally {
             inFlight--;
           }
@@ -72,53 +82,52 @@ test("queueing ON: single account with maxConcurrent=8 smoothly queues 5 concurr
   };
 
   // Fire 5 concurrent requests simultaneously on a 1-account gateway (per-account cap = 2).
-  const reqs = Array.from({ length: 5 }, (_, i) => sendChat(f, neonBody(`Burst #${i}`)));
+  const reqs = Array.from({ length: 5 }, (_, i) => sendChat(f, neonBody(`Burst #${textValue(i)}`)));
 
   // Wait until 2 are actively running and 3 are queued.
   const deadline = Date.now() + 2000;
-  while ((started < 2 || (f.app.overview().metrics!.queued!) < 3) && Date.now() < deadline) {
+  while ((started < 2 || (must(must(f.app.overview().metrics).queued)) < 3) && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal(started, 2);
   assert.equal(peakInFlight, 2);
-  assert.equal((f.app.overview().metrics!.queued!), 3);
+  assert.equal((must(must(f.app.overview().metrics).queued)), 3);
 
   // /ready remains 200 while queueing is enabled and queue still has room.
   const readyRes = await f.request("/ready");
-  readyWhileBusy = readyRes.status;
-  assert.equal(readyWhileBusy, 200);
+  assert.equal(readyRes.status, 200);
 
   // Release requests sequentially as they arrive.
   for (let i = 0; i < 5; i++) {
     while (gates.length <= i) await new Promise((r) => setTimeout(r, 10));
     await new Promise((r) => setTimeout(r, 15));
-    gates[i]!.release();
+    must(gates[i]).release();
   }
 
   const responses = await Promise.all(reqs);
   for (const res of responses) {
     assert.equal(res.status, 200);
-    const data = await res.json();
-    assert.match(data.choices[0].message.content, /^Reply \d$/);
+    const data = await responseJson<ChatCompletionBody>(res);
+    assert.match(chatText(data), /^Reply \d$/);
   }
   assert.equal(peakInFlight, 2);
-  assert.equal((f.app.overview().metrics!.queued!), 0);
-  assert.equal((f.app.overview().trafficShaping!.queuedBytes!), 0);
-  assert.ok((f.app.overview().trafficShaping!.totalQueued!) >= 3);
+  assert.equal((must(must(f.app.overview().metrics).queued)), 0);
+  assert.equal((must(must(f.app.overview().trafficShaping).queuedBytes)), 0);
+  assert.ok((must(must(f.app.overview().trafficShaping).totalQueued)) >= 3);
   const waitedHeaders = responses.map((r) => Number(r.headers.get("x-gemini-queue-wait-ms") || 0));
   assert.ok(waitedHeaders.filter((ms) => ms > 0).length >= 3);
 });
 
-test("queueing ON: structural ineligibility fails immediately with 503 without waiting", async (t) => {
+void test("queueing ON: structural ineligibility fails immediately with 503 without waiting", async (t) => {
   const f = await fixture({
     accountCount: 1,
     queueWaitMs: 5000,
     queueMaxPending: 8,
   });
-  t.after(f.close);
+  t.after(() => f.close());
 
   // Mark the sole account as confirmed Plus tier -> ineligible for gemini-carbon.
-  f.store.data.accounts[0]!.subscription = {
+  must(f.store.data.accounts[0]).subscription = {
     source: "official",
     provider: "google-robin",
     rpc: "GetUserStatus",
@@ -134,27 +143,27 @@ test("queueing ON: structural ineligibility fails immediately with 503 without w
   });
   const elapsed = Date.now() - t0;
   assert.equal(res.status, 503);
-  assert.equal((await res.json()).error.code, "NO_AVAILABLE_ACCOUNTS");
-  assert.ok(elapsed < 1000, `Expected immediate 503 without queueing, took ${elapsed}ms`);
+  assert.equal(await errorCode(res), "NO_AVAILABLE_ACCOUNTS");
+  assert.ok(elapsed < 1000, `Expected immediate 503 without queueing, took ${textValue(elapsed)}ms`);
 });
 
-test("queueing ON: cross-model non-HoL wakeup lets idle hydrogen account bypass blocked carbon waiter", async (t) => {
+void test("queueing ON: cross-model non-HoL wakeup lets idle hydrogen account bypass blocked carbon waiter", async (t) => {
   const f = await fixture({
     accountCount: 2,
     queueWaitMs: 5000,
     queueMaxPending: 8,
   });
-  t.after(f.close);
+  t.after(() => f.close());
 
   // acc-0: Ultra (Carbon + Neon + Hydrogen); acc-1: Plus (Hydrogen / Flash Lite only).
-  f.store.data.accounts[0]!.subscription = {
+  must(f.store.data.accounts[0]).subscription = {
     source: "official",
     provider: "google-robin",
     rpc: "GetUserStatus",
     status: "ok",
     nativeTier: 3,
   };
-  f.store.data.accounts[1]!.subscription = {
+  must(f.store.data.accounts[1]).subscription = {
     source: "official",
     provider: "google-robin",
     rpc: "GetUserStatus",
@@ -180,9 +189,9 @@ test("queueing ON: cross-model non-HoL wakeup lets idle hydrogen account bypass 
     }
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           yield { type: "frame", bytes: textFrame("Hydrogen fast", 1, 2) };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -194,39 +203,40 @@ test("queueing ON: cross-model non-HoL wakeup lets idle hydrogen account bypass 
   const c3 = sendChat(f, { model: "gemini-carbon", messages: [{ role: "user", content: "c3" }] });
 
   const waitUntil = Date.now() + 2000;
-  while ((carbonGates.length < 2 || (f.app.overview().metrics!.queued!) < 1) && Date.now() < waitUntil) {
+  while ((carbonGates.length < 2 || (must(must(f.app.overview().metrics).queued)) < 1) && Date.now() < waitUntil) {
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal(carbonGates.length, 2);
-  assert.equal((f.app.overview().metrics!.queued!), 1);
+  assert.equal((must(must(f.app.overview().metrics).queued)), 1);
 
   // Now send a gemini-hydrogen request: must run IMMEDIATELY on idle acc-1 without waiting for Carbon!
   const t0 = Date.now();
   const hydrogenRes = await sendChat(f, { model: "gemini-hydrogen", messages: [{ role: "user", content: "hydrogen bypass" }] });
   const hydrogenElapsed = Date.now() - t0;
   assert.equal(hydrogenRes.status, 200);
-  assert.equal((await hydrogenRes.json()).choices[0].message.content, "Hydrogen fast");
-  assert.ok(hydrogenElapsed < 1000, `Hydrogen should not be HoL-blocked by Carbon waiter, took ${hydrogenElapsed}ms`);
+  assert.equal(chatText(await responseJson<ChatCompletionBody>(hydrogenRes)), "Hydrogen fast");
+  assert.ok(hydrogenElapsed < 1000, `Hydrogen should not be HoL-blocked by Carbon waiter, took ${textValue(hydrogenElapsed)}ms`);
 
   // Release Carbon turns cleanly.
-  carbonGates[0]!.release();
-  carbonGates[1]!.release();
-  while (carbonGates.length < 3) await new Promise((r) => setTimeout(r, 10));
-  carbonGates[2]!.release();
+  must(carbonGates[0]).release();
+  must(carbonGates[1]).release();
+  const carbonGateCount = () => carbonGates.length;
+  while (carbonGateCount() < 3) await new Promise((r) => setTimeout(r, 10));
+  must(carbonGates[2]).release();
   const [r1, r2, r3] = await Promise.all([c1, c2, c3]);
   assert.equal(r1.status, 200);
   assert.equal(r2.status, 200);
   assert.equal(r3.status, 200);
 });
 
-test("queueing ON: enforces maxPending, maxQueuedRawBytes, timeout, client disconnect cleanup, and shutdown 503", async (t) => {
+void test("queueing ON: enforces maxPending, maxQueuedRawBytes, timeout, client disconnect cleanup, and shutdown 503", async (t) => {
   const f = await fixture({
     accountCount: 1,
     queueWaitMs: 300,
     queueMaxPending: 2,
     maxQueuedRawBytes: 4096,
   });
-  t.after(f.close);
+  t.after(() => f.close());
 
   const gates: GateControl[] = [];
   let providerStarts = 0;
@@ -253,7 +263,7 @@ test("queueing ON: enforces maxPending, maxQueuedRawBytes, timeout, client disco
   // Oversized queued body (> 4096 bytes) fails fast with 429 GATEWAY_BUSY.
   const bigRes = await sendChat(f, neonBody("X".repeat(5000)));
   assert.equal(bigRes.status, 429);
-  assert.equal((await bigRes.json()).error.code, "GATEWAY_BUSY");
+  assert.equal(await errorCode(bigRes), "GATEWAY_BUSY");
   assert.equal(bigRes.headers.get("retry-after"), null);
 
   // Client disconnect while queued removes waiter immediately and never invokes provider.
@@ -266,31 +276,31 @@ test("queueing ON: enforces maxPending, maxQueuedRawBytes, timeout, client disco
     },
     body: JSON.stringify(neonBody("will cancel while queued")),
     signal: ac.signal,
-  }).catch((err) => err);
-  while ((f.app.overview().metrics!.queued!) < 1) await new Promise((r) => setTimeout(r, 10));
+  }).catch((err: unknown) => err);
+  while ((must(must(f.app.overview().metrics).queued)) < 1) await new Promise((r) => setTimeout(r, 10));
   ac.abort();
   await cancelledReq;
   const drainDeadline = Date.now() + 1000;
-  while ((f.app.overview().metrics!.queued!) > 0 && Date.now() < drainDeadline) {
+  while ((must(must(f.app.overview().metrics).queued)) > 0 && Date.now() < drainDeadline) {
     await new Promise((r) => setTimeout(r, 10));
   }
-  assert.equal((f.app.overview().metrics!.queued!), 0);
-  assert.equal((f.app.overview().trafficShaping!.queuedBytes!), 0);
+  assert.equal((must(must(f.app.overview().metrics).queued)), 0);
+  assert.equal((must(must(f.app.overview().trafficShaping).queuedBytes)), 0);
 
   // Enqueue 2 waiters (hitting maxPending=2), 3rd fails fast with 429, first 2 time out cleanly.
   const q1 = sendChat(f, neonBody("q1"));
   const q2 = sendChat(f, neonBody("q2"));
-  while ((f.app.overview().metrics!.queued!) < 2) await new Promise((r) => setTimeout(r, 10));
+  while ((must(must(f.app.overview().metrics).queued)) < 2) await new Promise((r) => setTimeout(r, 10));
   const q3 = await sendChat(f, neonBody("q3-overflow"));
   assert.equal(q3.status, 429);
-  assert.equal((await q3.json()).error.code, "GATEWAY_BUSY");
+  assert.equal(await errorCode(q3), "GATEWAY_BUSY");
 
   const [rQ1, rQ2] = await Promise.all([q1, q2]);
   assert.equal(rQ1.status, 429);
   assert.equal(rQ2.status, 429);
-  assert.equal((await rQ1.json()).error.code, "GATEWAY_BUSY");
-  assert.equal((f.app.overview().metrics!.queued!), 0);
-  assert.equal((f.app.overview().trafficShaping!.queuedBytes!), 0);
+  assert.equal(await errorCode(rQ1), "GATEWAY_BUSY");
+  assert.equal((must(must(f.app.overview().metrics).queued)), 0);
+  assert.equal((must(must(f.app.overview().trafficShaping).queuedBytes)), 0);
 
   // Verify admin account test stays try-only 409 ACCOUNT_BUSY even with queueing ON.
   const testRes = await f.admin("accounts/acc-0/test", {
@@ -301,15 +311,15 @@ test("queueing ON: enforces maxPending, maxQueuedRawBytes, timeout, client disco
   assert.equal(((await testRes.json()) as ApiErrorBody).error.code, "ACCOUNT_BUSY");
 
   // Release active turns; providerStarts must still be exactly 2 (cancelled/timed-out waiters never ran!).
-  gates[0]!.release();
-  gates[1]!.release();
+  must(gates[0]).release();
+  must(gates[1]).release();
   const [rA1, rA2] = await Promise.all([a1, a2]);
   assert.equal(rA1.status, 200);
   assert.equal(rA2.status, 200);
   assert.equal(providerStarts, 2);
 });
 
-test("queueing ON: gateway.close() immediately rejects queued waiters with 503 SERVER_SHUTDOWN and Retry-After: 2", async (t) => {
+void test("queueing ON: gateway.close() immediately rejects queued waiters with 503 SERVER_SHUTDOWN and Retry-After: 2", async () => {
   const f = await fixture({
     accountCount: 1,
     queueWaitMs: 10000,
@@ -335,24 +345,24 @@ test("queueing ON: gateway.close() immediately rejects queued waiters with 503 S
   const a2 = sendChat(f, neonBody("a2"));
   while (gates.length < 2) await new Promise((r) => setTimeout(r, 10));
   const q1 = sendChat(f, neonBody("queued-at-shutdown"));
-  while ((f.app.overview().metrics!.queued!) < 1) await new Promise((r) => setTimeout(r, 10));
+  while ((must(must(f.app.overview().metrics).queued)) < 1) await new Promise((r) => setTimeout(r, 10));
 
   const closePromise = f.close();
   const q1Res = await q1;
   assert.equal(q1Res.status, 503);
   assert.equal(q1Res.headers.get("retry-after"), "2");
-  assert.equal((await q1Res.json()).error.code, "SERVER_SHUTDOWN");
+  assert.equal(await errorCode(q1Res), "SERVER_SHUTDOWN");
   await Promise.allSettled([a1, a2]);
   await closePromise;
 });
 
-test("queueing ON: disabling last eligible account wakes queued waiter immediately with 503", async (t) => {
+void test("queueing ON: disabling last eligible account wakes queued waiter immediately with 503", async (t) => {
   const f = await fixture({
     accountCount: 1,
     queueWaitMs: 10000,
     queueMaxPending: 4,
   });
-  t.after(f.close);
+  t.after(() => f.close());
 
   const gates: GateControl[] = [];
   f.app.provider.openTurn = () => {
@@ -373,7 +383,7 @@ test("queueing ON: disabling last eligible account wakes queued waiter immediate
   const a2 = sendChat(f, neonBody("a2"));
   while (gates.length < 2) await new Promise((r) => setTimeout(r, 10));
   const q1 = sendChat(f, neonBody("waiter-before-disable"));
-  while ((f.app.overview().metrics!.queued!) < 1) await new Promise((r) => setTimeout(r, 10));
+  while ((must(must(f.app.overview().metrics).queued)) < 1) await new Promise((r) => setTimeout(r, 10));
 
   const patchRes = await f.admin("accounts/acc-0", {
     method: "PATCH",
@@ -383,14 +393,14 @@ test("queueing ON: disabling last eligible account wakes queued waiter immediate
 
   const q1Res = await q1;
   assert.equal(q1Res.status, 503);
-  assert.equal((await q1Res.json()).error.code, "NO_AVAILABLE_ACCOUNTS");
+  assert.equal(await errorCode(q1Res), "NO_AVAILABLE_ACCOUNTS");
 
-  gates[0]!.release();
-  gates[1]!.release();
+  must(gates[0]).release();
+  must(gates[1]).release();
   await Promise.all([a1, a2]);
 });
 
-test("reason-8 downgrade backoff ON: recovers on single account, paces queued requests without slot stealing, and never retries exhausted reasons 2/3/6", async (t) => {
+void test("reason-8 downgrade backoff ON: recovers on single account, paces queued requests without slot stealing, and never retries exhausted reasons 2/3/6", async (t) => {
   const f = await fixture({
     accountCount: 1,
     queueWaitMs: 5000,
@@ -399,7 +409,7 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
     downgradeBackoffScheduleMs: [120, 180],
     downgradeBackoffJitter: 0,
   });
-  t.after(f.close);
+  t.after(() => f.close());
 
   // 1) Reason 8 twice -> succeeds on 3rd attempt cleanly.
   let attempts = 0;
@@ -407,13 +417,13 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
     const n = ++attempts;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           if (n <= 2) {
             yield { type: "frame", bytes: downgradeFrame(8) };
             return;
           }
           yield { type: "frame", bytes: textFrame("Recovered after backoff", 3, 2) };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -423,8 +433,8 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
   const elapsed = Date.now() - t0;
   assert.equal(okRes.status, 200);
   assert.equal(okRes.headers.get("x-gemini-provider-attempts"), "3");
-  assert.equal((await okRes.json()).choices[0].message.content, "Recovered after backoff");
-  assert.ok(elapsed >= 250, `Expected ~300ms total backoff across 2 retries, got ${elapsed}ms`);
+  assert.equal(chatText(await responseJson<ChatCompletionBody>(okRes)), "Recovered after backoff");
+  assert.ok(elapsed >= 250, `Expected ~300ms total backoff across 2 retries, got ${textValue(elapsed)}ms`);
 
   // 2) Persistent reason 8 exhausts cleanly after 3 attempts and preserves real 429 (never 503, no Retry-After).
   attempts = 0;
@@ -432,9 +442,9 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
     attempts++;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           yield { type: "frame", bytes: downgradeFrame(8) };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -443,7 +453,7 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
   assert.equal(failRes.status, 429);
   assert.equal(failRes.headers.get("retry-after"), null);
   assert.equal(failRes.headers.get("x-gemini-provider-attempts"), "3");
-  assert.equal((await failRes.json()).error.code, "NATIVE_QUOTA_INSUFFICIENT");
+  assert.equal(await errorCode(failRes), "NATIVE_QUOTA_INSUFFICIENT");
   assert.equal(attempts, 3);
 
   // 3) Exhausted reasons 2, 3, 6 NEVER trigger same-account backoff (1 attempt only).
@@ -453,23 +463,23 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
       attempts++;
       return {
         events: {
-          async *[Symbol.asyncIterator]() {
+          [Symbol.asyncIterator]() { return asyncFromSync((function* () {
             yield { type: "frame", bytes: downgradeFrame(reason) };
-          },
+          })()); },
         },
         cancel() {},
       };
     };
-    const res = await sendChat(f, neonBody(`exhausted-${reason}`));
+    const res = await sendChat(f, neonBody(`exhausted-${textValue(reason)}`));
     assert.equal(res.status, 429);
-    assert.equal((await res.json()).error.code, "NATIVE_QUOTA_EXHAUSTED");
-    assert.equal(attempts, 1, `Reason ${reason} must not trigger same-account backoff`);
+    assert.equal(await errorCode(res), "NATIVE_QUOTA_EXHAUSTED");
+    assert.equal(attempts, 1, `Reason ${textValue(reason)} must not trigger same-account backoff`);
   }
 
   // 4) Pacing prevents thundering herd on same (account, model) while allowing hydrogen through immediately!
   const r1Gate = gateControl();
   const slot2Gate = gateControl();
-  let neonCallTimestamps: UntypedRecord[] = [];
+  const neonCallTimestamps: UntypedRecord[] = [];
   let downgradeTriggeredAt = 0;
   let hydrogenRanDuringPacing = false;
   let neonTurnCount = 0;
@@ -478,9 +488,9 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
       hydrogenRanDuringPacing = true;
       return {
         events: {
-          async *[Symbol.asyncIterator]() {
+          [Symbol.asyncIterator]() { return asyncFromSync((function* () {
             yield { type: "frame", bytes: textFrame("Hydrogen ok", 1, 2) };
-          },
+          })()); },
         },
         cancel() {},
       };
@@ -502,7 +512,7 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
             yield { type: "frame", bytes: textFrame("Req2 ok", 3, 2) };
             return;
           }
-          yield { type: "frame", bytes: textFrame(`Neon ok #${seq}`, 3, 2) };
+          yield { type: "frame", bytes: textFrame(`Neon ok #${textValue(seq)}`, 3, 2) };
         },
       },
       cancel() { r1Gate.release(); slot2Gate.release(); },
@@ -514,7 +524,7 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
   while (neonTurnCount < 2) await new Promise((r) => setTimeout(r, 5));
   // Both slots are now in-flight on acc-0. Enqueue r3 (neon), then trigger r1's reason-8 downgrade.
   const r3 = sendChat(f, neonBody("r3-queued-during-pacing"));
-  while ((f.app.overview().metrics!.queued!) < 1) await new Promise((r) => setTimeout(r, 5));
+  while ((must(must(f.app.overview().metrics).queued)) < 1) await new Promise((r) => setTimeout(r, 5));
   r1Gate.release();
   while (!downgradeTriggeredAt) await new Promise((r) => setTimeout(r, 5));
   await new Promise((r) => setTimeout(r, 15));
@@ -535,11 +545,11 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
   assert.equal(res3.status, 200);
   // Call 3 (r1 retry or r3) MUST NOT have started before the 120ms pacing window elapsed.
   assert.equal(neonCallTimestamps.length, 4);
-  const gapMs = (neonCallTimestamps[2]!.now as number) - downgradeTriggeredAt;
-  assert.ok(gapMs >= 95, `Expected pacing gap >= 95ms before next neon attempt, got ${gapMs}ms`);
+  const gapMs = (must(neonCallTimestamps[2]).now as number) - downgradeTriggeredAt;
+  assert.ok(gapMs >= 95, `Expected pacing gap >= 95ms before next neon attempt, got ${textValue(gapMs)}ms`);
 });
 
-test("reason-8 downgrade backoff: multi-account fails over in 0ms, deadline guard surfaces 429, live validation disables backoff", async (t) => {
+void test("reason-8 downgrade backoff: multi-account fails over in 0ms, deadline guard surfaces 429, live validation disables backoff", async (t) => {
   // 1) Multi-account: immediately tries acc-1 with 0ms delay (never sleeps 5000ms).
   const fMulti = await fixture({
     accountCount: 2,
@@ -547,20 +557,20 @@ test("reason-8 downgrade backoff: multi-account fails over in 0ms, deadline guar
     downgradeBackoffScheduleMs: [5000, 9000],
     downgradeBackoffJitter: 0,
   });
-  t.after(fMulti.close);
+  t.after(() => fMulti.close());
 
   let calls = 0;
   fMulti.app.provider.openTurn = () => {
     calls++;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           if (calls === 1) {
             yield { type: "frame", bytes: downgradeFrame(8) };
             return;
           }
           yield { type: "frame", bytes: textFrame("Alternative ok", 3, 2) };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -570,7 +580,7 @@ test("reason-8 downgrade backoff: multi-account fails over in 0ms, deadline guar
   const elapsed = Date.now() - t0;
   assert.equal(multiRes.status, 200);
   assert.equal(calls, 2);
-  assert.ok(elapsed < 1000, `Multi-account failover must not sleep, took ${elapsed}ms`);
+  assert.ok(elapsed < 1000, `Multi-account failover must not sleep, took ${textValue(elapsed)}ms`);
 
   // 2) Insufficient remaining deadline headroom -> surfaces 429 immediately instead of sleeping into 422 timeout.
   const fShort = await fixture({
@@ -579,23 +589,23 @@ test("reason-8 downgrade backoff: multi-account fails over in 0ms, deadline guar
     downgradeBackoffScheduleMs: [4000, 9000],
     downgradeBackoffJitter: 0,
   });
-  t.after(fShort.close);
+  t.after(() => fShort.close());
   fShort.store.updateSettings({ timeoutMs: 2000 });
   let shortAttempts = 0;
   fShort.app.provider.openTurn = () => {
     shortAttempts++;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           yield { type: "frame", bytes: downgradeFrame(8) };
-        },
+        })()); },
       },
       cancel() {},
     };
   };
   const shortRes = await sendChat(fShort, neonBody("tight deadline"));
   assert.equal(shortRes.status, 429);
-  assert.equal((await shortRes.json()).error.code, "NATIVE_QUOTA_INSUFFICIENT");
+  assert.equal(await errorCode(shortRes), "NATIVE_QUOTA_INSUFFICIENT");
   assert.equal(shortAttempts, 1);
 
   // 3) Live validation mode (allowFailover: false) disables downgrade backoff strictly.
@@ -606,15 +616,15 @@ test("reason-8 downgrade backoff: multi-account fails over in 0ms, deadline guar
     downgradeBackoffScheduleMs: [50, 100],
     downgradeBackoffJitter: 0,
   });
-  t.after(fLive.close);
+  t.after(() => fLive.close());
   let liveAttempts = 0;
   fLive.app.provider.openTurn = () => {
     liveAttempts++;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           yield { type: "frame", bytes: downgradeFrame(8) };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -624,14 +634,14 @@ test("reason-8 downgrade backoff: multi-account fails over in 0ms, deadline guar
   assert.equal(liveAttempts, 1);
 });
 
-test("queueing ON: MCP ask_gemini queues cleanly and RequestResumption followers bypass queue", async (t) => {
+void test("queueing ON: MCP ask_gemini queues cleanly and RequestResumption followers bypass queue", async (t) => {
   const f = await fixture({
     accountCount: 1,
     allowAutomaticRecovery: true,
     queueWaitMs: 5000,
     queueMaxPending: 1,
   });
-  t.after(f.close);
+  t.after(() => f.close());
 
   const gates: GateControl[] = [];
   f.app.provider.openTurn = () => {
@@ -664,17 +674,17 @@ test("queueing ON: MCP ask_gemini queues cleanly and RequestResumption followers
       params: { name: "ask_gemini", arguments: { prompt: "mcp queued prompt", model: "gemini-neon" } },
     },
   });
-  while ((f.app.overview().metrics!.queued!) < 1) await new Promise((r) => setTimeout(r, 5));
+  while ((must(must(f.app.overview().metrics).queued)) < 1) await new Promise((r) => setTimeout(r, 5));
 
   // Queue is now FULL (1/1). A RequestResumption follower for r1 MUST STILL bypass the queue!
   const follower = sendChat(f, resumableBody, { "X-Session-ID": "sess-resumable" });
   await new Promise((r) => setTimeout(r, 40));
 
   // Release both active turns -> follower shares r1's output, MCP dequeues and completes cleanly.
-  gates[0]!.release();
-  gates[1]!.release();
+  must(gates[0]).release();
+  must(gates[1]).release();
   while (gates.length < 3) await new Promise((r) => setTimeout(r, 5));
-  gates[2]!.release();
+  must(gates[2]).release();
 
   const [res1, res2, resFollower, resMcp] = await Promise.all([r1, r2, follower, mcpReq]);
   assert.equal(res1.status, 200);
@@ -682,13 +692,13 @@ test("queueing ON: MCP ask_gemini queues cleanly and RequestResumption followers
   assert.equal(resFollower.status, 200);
   assert.equal(resFollower.headers.get("x-gemini-request-resumed"), "true");
   assert.equal(resMcp.status, 200);
-  const mcpJson = await resMcp.json();
-  assert.equal((mcpJson as McpResultBody).result?.isError, undefined);
-  assert.match((mcpJson as McpResultBody).result!.content![0]!.text!, /Queued MCP & follower ok/);
+  const mcpJson = await responseJson<McpResultBody>(resMcp);
+  assert.equal(mcpJson.result?.isError, undefined);
+  assert.match(must(must(must(must(mcpJson.result).content)[0]).text), /Queued MCP & follower ok/);
   assert.equal(gates.length, 3);
 });
 
-test("gateway-server rejects invalid traffic-shaping env vars at startup", () => {
+void test("gateway-server rejects invalid traffic-shaping env vars at startup", () => {
   const dir = fs.realpathSync(
     fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir()), "gateway-ts-env-")),
   );
@@ -717,7 +727,7 @@ test("gateway-server rejects invalid traffic-shaping env vars at startup", () =>
         timeout: 5000,
       });
       assert.notEqual(child.status, 0, `Expected startup failure for ${JSON.stringify(envOverrides)}`);
-      assert.match(child.stderr!, new RegExp(expectedCode));
+      assert.match(must(child.stderr), new RegExp(expectedCode));
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -725,7 +735,7 @@ test("gateway-server rejects invalid traffic-shaping env vars at startup", () =>
 });
 
 
-test("P1 regressions: identical queued resumable waiter attaches immediately when leader starts, boundary recovery avoids failed account under queueing, and queued /mcp gets 503 on shutdown", async (t) => {
+void test("P1 regressions: identical queued resumable waiter attaches immediately when leader starts, boundary recovery avoids failed account under queueing, and queued /mcp gets 503 on shutdown", async (t) => {
   // 1) Two identical resumable requests both queue while full; as soon as #1 starts,
   // #2 attaches as a follower immediately without needing a second slot!
   const f1 = await fixture({
@@ -734,7 +744,7 @@ test("P1 regressions: identical queued resumable waiter attaches immediately whe
     queueWaitMs: 5000,
     queueMaxPending: 4,
   });
-  t.after(f1.close);
+  t.after(() => f1.close());
 
   const gates1: GateControl[] = [];
   f1.app.provider.openTurn = () => {
@@ -761,27 +771,27 @@ test("P1 regressions: identical queued resumable waiter attaches immediately whe
   const twinBody = neonBody("twin-resumable");
   const t1 = sendChat(f1, twinBody, { "X-Session-ID": "sess-twin" });
   const t2 = sendChat(f1, twinBody, { "X-Session-ID": "sess-twin" });
-  while ((f1.app.overview().metrics!.queued!) < 2) await new Promise((r) => setTimeout(r, 5));
+  while ((must(must(f1.app.overview().metrics).queued)) < 2) await new Promise((r) => setTimeout(r, 5));
 
   // Release ONLY ONE busy slot (b1); b2 stays occupied!
   // t1 enters execution -> t2 MUST wake immediately as a follower (queued drops 2 -> 0) while b2 is still running!
-  gates1[0]!.release();
+  must(gates1[0]).release();
   await b1;
   const deadline = Date.now() + 2000;
-  while ((gates1.length < 3 || (f1.app.overview().metrics!.queued!) > 0) && Date.now() < deadline) {
+  while ((gates1.length < 3 || (must(must(f1.app.overview().metrics).queued)) > 0) && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal(gates1.length, 3);
-  assert.equal((f1.app.overview().metrics!.queued!), 0);
+  assert.equal((must(must(f1.app.overview().metrics).queued)), 0);
 
   // Release t1 (gates1[2]) while b2 (gates1[1]) is still held -> BOTH t1 and t2 finish with 200!
-  gates1[2]!.release();
+  must(gates1[2]).release();
   const [rt1, rt2] = await Promise.all([t1, t2]);
   assert.equal(rt1.status, 200);
   assert.equal(rt2.status, 200);
   assert.equal(rt2.headers.get("x-gemini-request-resumed"), "true");
   assert.equal(gates1.length, 3);
-  gates1[1]!.release();
+  must(gates1[1]).release();
   await b2;
 
   // 2) Cross-request boundary recovery with queueing ON avoids previously failed account.
@@ -791,15 +801,14 @@ test("P1 regressions: identical queued resumable waiter attaches immediately whe
     queueWaitMs: 5000,
     queueMaxPending: 4,
   });
-  t.after(f2.close);
+  t.after(() => f2.close());
 
   const usedAccounts = [];
   let failFirst = true;
-  f2.app.provider.openTurn = (token) => {
-    const acc = f2.store.data.accounts.find((a) => token.includes(a.id) || true);
+  f2.app.provider.openTurn = () => {
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           if (failFirst) {
             failFirst = false;
             yield { type: "frame", bytes: downgradeFrame(8) };
@@ -807,21 +816,21 @@ test("P1 regressions: identical queued resumable waiter attaches immediately whe
           }
           yield { type: "frame", bytes: textFrame("Recovered on alt", 3, 2) };
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        },
+        })()); },
       },
       cancel() {},
     };
   };
   const firstTurn = await sendChat(f2, neonBody("fail-turn-1"), { "X-Session-ID": "sess-boundary" });
   assert.equal(firstTurn.status, 429);
-  const firstAcc = f2.app.overview().requests[0]!.accountId;
+  const firstAcc = must(f2.app.overview().requests[0]).accountId;
   usedAccounts.push(firstAcc);
 
   const secondTurn = await sendChat(f2, neonBody("retry-turn-2"), { "X-Session-ID": "sess-boundary" });
   assert.equal(secondTurn.status, 200);
-  const secondAcc = f2.app.overview().requests[0]!.accountId;
+  const secondAcc = must(f2.app.overview().requests[0]).accountId;
   usedAccounts.push(secondAcc);
-  assert.notEqual(secondAcc, firstAcc, `Expected boundary recovery to switch away from ${firstAcc}`);
+  assert.notEqual(secondAcc, firstAcc, `Expected boundary recovery to switch away from ${textValue(firstAcc)}`);
 
   // 3) Queued /mcp ask_gemini receives HTTP 503 SERVER_SHUTDOWN + Retry-After: 2 on shutdown.
   const f3 = await fixture({
@@ -856,7 +865,7 @@ test("P1 regressions: identical queued resumable waiter attaches immediately whe
       params: { name: "ask_gemini", arguments: { prompt: "mcp shutdown test", model: "gemini-neon" } },
     },
   });
-  while ((f3.app.overview().metrics!.queued!) < 1) await new Promise((r) => setTimeout(r, 5));
+  while ((must(must(f3.app.overview().metrics).queued)) < 1) await new Promise((r) => setTimeout(r, 5));
 
   const close3 = f3.close();
   const mcpRes = await queuedMcp;
@@ -867,11 +876,11 @@ test("P1 regressions: identical queued resumable waiter attaches immediately whe
   await close3;
 });
 
-test("Admin API PATCH /admin/api/settings toggles queueing and downgrade backoff live without restart, rejects invalid bounds, and respects env defaults", async (t) => {
+void test("Admin API PATCH /admin/api/settings toggles queueing and downgrade backoff live without restart, rejects invalid bounds, and respects env defaults", async (t) => {
   // 1) Env default precedence in StateStore (fresh state omits overrides until explicitly saved).
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "g2a-ts-state-"));
   fs.chmodSync(dir, 0o700);
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
   assert.equal(parseQueueWaitMsEnv("15000"), 15000);
   assert.equal(parseQueueMaxPendingEnv("20"), 20);
   assert.equal(parseDowngradeBackoffRetriesEnv("2"), 2);
@@ -902,21 +911,21 @@ test("Admin API PATCH /admin/api/settings toggles queueing and downgrade backoff
     downgradeBackoffScheduleMs: [40, 80],
     downgradeBackoffJitter: 0,
   });
-  t.after(f.close);
+  t.after(() => f.close());
 
   // Initially OFF by default.
   const initialGet = await f.admin("settings");
   assert.equal(initialGet.status, 200);
-  const initialSettings = await initialGet.json();
-  assert.equal((initialSettings as UntypedRecord).queueWaitMs, 0);
-  assert.equal((initialSettings as UntypedRecord).queueMaxPending, 16);
-  assert.equal((initialSettings as UntypedRecord).downgradeBackoffRetries, 0);
+  const initialSettings = await responseJson<UntypedRecord>(initialGet);
+  assert.equal(initialSettings.queueWaitMs, 0);
+  assert.equal(initialSettings.queueMaxPending, 16);
+  assert.equal(initialSettings.downgradeBackoffRetries, 0);
 
   // Reject out-of-range Admin PATCH values cleanly.
   for (const bad of [{ queueWaitMs: 50 }, { queueWaitMs: 90001 }, { queueMaxPending: 0 }, { queueMaxPending: 33 }, { downgradeBackoffRetries: 3 }]) {
     const res = await f.admin("settings", { method: "PATCH", body: bad });
     assert.equal(res.status, 400);
-    assert.equal(((await res.json()) as ApiErrorBody).error.code, "INVALID_SETTINGS");
+    assert.equal(await errorCode(res), "INVALID_SETTINGS");
   }
 
   // Enable queueing + backoff live via Admin UI PATCH.
@@ -925,12 +934,12 @@ test("Admin API PATCH /admin/api/settings toggles queueing and downgrade backoff
     body: { queueWaitMs: 10000, queueMaxPending: 4, downgradeBackoffRetries: 1 },
   });
   assert.equal(enableRes.status, 200);
-  const enabledBody = await enableRes.json();
-  assert.equal((enabledBody as UntypedRecord).queueWaitMs, 10000);
-  assert.equal((enabledBody as UntypedRecord).queueMaxPending, 4);
-  assert.equal((enabledBody as UntypedRecord).downgradeBackoffRetries, 1);
-  assert.equal((f.app.overview().trafficShaping!.queueEnabled!), true);
-  assert.equal((f.app.overview().trafficShaping!.downgradeBackoffRetries!), 1);
+  const enabledBody = await responseJson<UntypedRecord>(enableRes);
+  assert.equal(enabledBody.queueWaitMs, 10000);
+  assert.equal(enabledBody.queueMaxPending, 4);
+  assert.equal(enabledBody.downgradeBackoffRetries, 1);
+  assert.equal((must(must(f.app.overview().trafficShaping).queueEnabled)), true);
+  assert.equal((must(must(f.app.overview().trafficShaping).downgradeBackoffRetries)), 1);
 
   // Prove downgradeBackoffRetries=1 took effect live (1st attempt reason-8 -> retries same account -> 200).
   let backoffCalls = 0;
@@ -938,14 +947,14 @@ test("Admin API PATCH /admin/api/settings toggles queueing and downgrade backoff
     backoffCalls++;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           if (backoffCalls === 1) {
             yield { type: "frame", bytes: downgradeFrame(8) };
             return;
           }
           yield { type: "frame", bytes: textFrame("Live backoff ok", 3, 2) };
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -974,7 +983,7 @@ test("Admin API PATCH /admin/api/settings toggles queueing and downgrade backoff
   const r2 = sendChat(f, neonBody("slot-2"));
   while (gates.length < 2) await new Promise((r) => setTimeout(r, 5));
   const r3Queued = sendChat(f, neonBody("queued-then-disabled"));
-  while ((f.app.overview().metrics!.queued!) < 1) await new Promise((r) => setTimeout(r, 5));
+  while ((must(must(f.app.overview().metrics).queued)) < 1) await new Promise((r) => setTimeout(r, 5));
 
   // Admin disables queueing live -> queued r3 must be rejected immediately with 429 GATEWAY_BUSY (not stranded).
   const disableRes = await f.admin("settings", {
@@ -984,8 +993,8 @@ test("Admin API PATCH /admin/api/settings toggles queueing and downgrade backoff
   assert.equal(disableRes.status, 200);
   const r3Res = await r3Queued;
   assert.equal(r3Res.status, 429);
-  assert.equal((await r3Res.json()).error.code, "GATEWAY_BUSY");
-  assert.equal((f.app.overview().metrics!.queued!), 0);
+  assert.equal(await errorCode(r3Res), "GATEWAY_BUSY");
+  assert.equal((must(must(f.app.overview().metrics).queued)), 0);
 
   for (const g of gates) g.release();
   const [res1, res2] = await Promise.all([r1, r2]);

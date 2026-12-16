@@ -2,6 +2,7 @@ import http from "node:http";
 import type { EventEmitter } from "node:events";
 import fs from "node:fs";
 import crypto from "node:crypto";
+import { stripTypeScriptTypes } from "node:module";
 import * as protocol from "../native-provider.ts";
 import { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from "../openai-contract.ts";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.ts";
@@ -276,7 +277,7 @@ const assets = new Map([
   ["/admin", "index.html"],
   ["/admin/", "index.html"],
   ["/admin/index.html", "index.html"],
-  ["/admin/app.js", "app.js"],
+  ["/admin/app.js", "app.ts"],
   ["/admin/styles.css", "styles.css"],
   ["/admin/logo.png", "logo.png"],
 ]);
@@ -1069,18 +1070,21 @@ export function createGateway({
       }
       if (req.method === "GET" && assets.has(p)) {
         const filename = assets.get(p) as string;
-        let bytes;
+        let bytes: Buffer | string;
         try {
-          bytes = fs.readFileSync(new URL(filename, uiRoot));
+          const assetUrl = new URL(filename, uiRoot);
+          bytes = filename.endsWith(".ts")
+            ? stripTypeScriptTypes(fs.readFileSync(assetUrl, "utf8"))
+            : fs.readFileSync(assetUrl);
         } catch {
           throw fault("ADMIN_ASSET_UNAVAILABLE", 503);
         }
         res.writeHead(200, {
-          "Content-Type": filename.endsWith(".html")
+          "Content-Type": p.endsWith(".html")
             ? "text/html; charset=utf-8"
-            : filename.endsWith(".js")
+            : p.endsWith(".js")
               ? "text/javascript; charset=utf-8"
-              : filename.endsWith(".png")
+              : p.endsWith(".png")
                 ? "image/png"
                 : "text/css; charset=utf-8",
         });

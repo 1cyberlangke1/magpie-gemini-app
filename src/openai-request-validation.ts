@@ -79,8 +79,9 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
       imageSlots.set(part, { key: 'file_data', kind: 'media' });
     }
   };
-  const rootRecord = root as Record<string, unknown>;
-  for (const message of Array.isArray(rootRecord.messages) ? (rootRecord.messages as Record<string, unknown>[]).slice(0, MAX_MESSAGES) : []) {
+  const rootRecord: Record<string, unknown> = plainObject(root) ? root : {};
+  for (const message of Array.isArray(rootRecord.messages) ? (rootRecord.messages as unknown[]).slice(0, MAX_MESSAGES) : []) {
+    if (!plainObject(message)) continue;
     if (message.role === 'user' && Array.isArray(message.content) && message.content.length <= 1024) for (const part of message.content) mark(part);
     if (message.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length <= 32) {
       for (const call of message.tool_calls) {
@@ -90,11 +91,12 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
       }
     }
   }
-  for (const item of Array.isArray(rootRecord.input) ? (rootRecord.input as Record<string, unknown>[]).slice(0, MAX_MESSAGES) : []) {
+  for (const item of Array.isArray(rootRecord.input) ? (rootRecord.input as unknown[]).slice(0, MAX_MESSAGES) : []) {
+    if (!plainObject(item)) continue;
     if (item.type === 'input_image' || item.type === 'input_file') mark(item, true);
     if (item.role === 'user' && Array.isArray(item.content) && item.content.length <= 1024) for (const part of item.content) mark(part, true);
     if ((item.type === 'function_call_output' || item.type === 'custom_tool_call_output') && Array.isArray(item.output) && item.output.length <= 1024) for (const part of item.output) mark(part, true);
-    if (plainObject(item) && item.type === 'reasoning') strippedSlots.set(item, 'encrypted_content');
+    if (item.type === 'reasoning') strippedSlots.set(item, 'encrypted_content');
   }
   const ancestors = new Set<unknown>();
   const visit = (value: unknown, depth: number, slot: string | null = null): void => {

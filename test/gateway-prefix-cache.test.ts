@@ -7,7 +7,8 @@ import { fixture } from "./gateway-fixture.ts";
 import { StateStore, parsePrefixCacheEnv } from "../src/gateway/state.ts";
 import { ContinuationCache, buildContinuationPlan } from "../src/gateway/continuation-cache.ts";
 import { lengthDelimited as m, varintField as v } from "../native-wire/protobuf.ts";
-import type { UntypedRecord, TestStateStore, ApiErrorBody, GatewayFixture, UnknownFunction } from "./gateway-fixture-types.ts";
+import type { UntypedRecord, TestStateStore, ApiErrorBody, GatewayFixture, ChatCompletionBody, ResponsesBody } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, responseJson, textValue } from './strict-helpers.ts';
 
 const contFrame = (convId: string, token: string = "tok_opaque_1") =>
   m(1014, m(1, Buffer.concat([
@@ -37,14 +38,14 @@ const sendResponses = (f: GatewayFixture, body: unknown, headers: Record<string,
 interface GateControl { promise: Promise<void>; release: () => void }
 function gateControl(): GateControl {
   let release: () => void = () => {};
-  const promise = new Promise<void>((resolve) => { release = () => resolve(undefined); });
+  const promise = new Promise<void>((resolve) => { release = () => { resolve(undefined); }; });
   return { promise, release };
 }
 
-test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE env precedence, and toggles live via Admin API", async (t) => {
+void test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE env precedence, and toggles live via Admin API", async (t) => {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "g2a-pc-state-"));
   fs.chmodSync(dir, 0o700);
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
   assert.equal(parsePrefixCacheEnv(undefined), undefined);
   assert.equal(parsePrefixCacheEnv("1"), true);
@@ -58,7 +59,7 @@ test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE env precede
   assert.equal(sEnv.settings().prefixCacheEnabled, false);
 
   const f = await fixture({ accountCount: 1 });
-  t.after(f.close);
+  t.after(() => f.close());
   assert.equal(f.store.settings().prefixCacheEnabled, false);
 
   // Invalid type rejected cleanly.
@@ -72,11 +73,11 @@ test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE env precede
     seen.push(opts);
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           yield { type: "frame", bytes: contFrame("c_off_1") };
           yield { type: "frame", bytes: responseFrame("Hello!", { convId: "c_off_1" }) };
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -84,30 +85,30 @@ test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE env precede
   const offRes = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Hi" }] });
   assert.equal(offRes.status, 200);
   assert.equal(offRes.headers.get("x-gemini-prefix-cache"), null);
-  assert.equal(seen[0]!.continuation, undefined);
-  assert.equal((f.app.overview().prefixCache!).enabled!, false);
-  assert.equal((f.app.overview().prefixCache!).entries!, 0);
+  assert.equal(must(seen[0]).continuation, undefined);
+  assert.equal(must((must(f.app.overview().prefixCache)).enabled), false);
+  assert.equal(must((must(f.app.overview().prefixCache)).entries), 0);
 
   // Toggle ON live via Admin API.
   const onPatch = await f.admin("settings", { method: "PATCH", body: { prefixCacheEnabled: true } });
   assert.equal(onPatch.status, 200);
   assert.equal(((await onPatch.json()) as UntypedRecord).prefixCacheEnabled, true);
-  assert.equal((f.app.overview().prefixCache!).enabled!, true);
+  assert.equal(must((must(f.app.overview().prefixCache)).enabled), true);
 
   const r1 = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Seed turn" }] });
   assert.equal(r1.status, 200);
   assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
-  assert.equal((f.app.overview().prefixCache!).entries!, 1);
+  assert.equal(must((must(f.app.overview().prefixCache)).entries), 1);
 
   // Toggle OFF live -> clears in-memory cursors immediately.
   const offPatch = await f.admin("settings", { method: "PATCH", body: { prefixCacheEnabled: false } });
   assert.equal(offPatch.status, 200);
-  assert.equal((f.app.overview().prefixCache!).entries!, 0);
+  assert.equal(must((must(f.app.overview().prefixCache)).entries), 0);
 });
 
-test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, keeps full prompt_tokens + cached_tokens across Chat/Responses & stream/buffered", async (t) => {
+void test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, keeps full prompt_tokens + cached_tokens across Chat/Responses & stream/buffered", async (t) => {
   const f = await fixture({ accountCount: 1 });
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.updateSettings({ prefixCacheEnabled: true });
 
   const calls: UntypedRecord[] = [];
@@ -115,16 +116,16 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
     calls.push({
       temporaryChat: opts.temporaryChat,
       hasContinuation: Buffer.isBuffer(opts.continuation),
-      wireText: opts.messages![0]!.content,
+      wireText: must(must(opts.messages)[0]).content,
     });
     const idx = calls.length;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
-          yield { type: "frame", bytes: contFrame("c_conv_alpha", `tok_${idx}`) };
-          yield { type: "frame", bytes: responseFrame(`Reply #${idx}`, { convId: "c_conv_alpha" }) };
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
+          yield { type: "frame", bytes: contFrame("c_conv_alpha", `tok_${textValue(idx)}`) };
+          yield { type: "frame", bytes: responseFrame(`Reply #${textValue(idx)}`, { convId: "c_conv_alpha" }) };
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -141,12 +142,12 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   });
   assert.equal(r1.status, 200);
   assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
-  const j1 = await r1.json();
-  assert.equal(j1.choices[0].message.content, "Reply #1");
+  const j1 = await responseJson<ChatCompletionBody>(r1);
+  assert.equal(must(j1.choices[0]).message.content, "Reply #1");
   assert.equal(j1.usage.prompt_tokens_details, undefined);
-  assert.equal(calls[0]!.temporaryChat, true);
-  assert.equal(calls[0]!.hasContinuation, false);
-  assert.ok((calls[0]!.wireText as string).includes(bigSystem));
+  assert.equal(must(calls[0]).temporaryChat, true);
+  assert.equal(must(calls[0]).hasContinuation, false);
+  assert.ok((must(calls[0]).wireText as string).includes(bigSystem));
 
   // Turn 2: buffered Chat hit (delta only, full prompt_tokens + cached_tokens > 0!)
   const r2 = await sendChat(f, {
@@ -160,15 +161,15 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   });
   assert.equal(r2.status, 200);
   assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
-  const j2 = await r2.json();
-  assert.equal(j2.choices[0].message.content, "Reply #2");
-  assert.equal(calls[1]!.temporaryChat, true);
-  assert.equal(calls[1]!.hasContinuation, true);
-  assert.ok(!(calls[1]!.wireText as string).includes(bigSystem), "Delta wire prompt must NOT resend full system ledger");
-  assert.ok((calls[1]!.wireText as string).includes("Second question"));
-  assert.ok(j2.usage.prompt_tokens > 1100, `Full prompt_tokens preserved for auto-compaction: ${j2.usage.prompt_tokens}`);
-  assert.ok(j2.usage.prompt_tokens_details?.cached_tokens > 900, `Expected cached_tokens > 900, got ${j2.usage.prompt_tokens_details?.cached_tokens}`);
-  assert.ok(j2.usage.prompt_tokens_details.cached_tokens <= j2.usage.prompt_tokens);
+  const j2 = await responseJson<ChatCompletionBody>(r2);
+  assert.equal(must(j2.choices[0]).message.content, "Reply #2");
+  assert.equal(must(calls[1]).temporaryChat, true);
+  assert.equal(must(calls[1]).hasContinuation, true);
+  assert.ok(!(must(calls[1]).wireText as string).includes(bigSystem), "Delta wire prompt must NOT resend full system ledger");
+  assert.ok((must(calls[1]).wireText as string).includes("Second question"));
+  assert.ok(must(j2.usage.prompt_tokens) > 1100, `Full prompt_tokens preserved for auto-compaction: ${textValue(j2.usage.prompt_tokens)}`);
+  assert.ok(must(j2.usage.prompt_tokens_details?.cached_tokens) > 900, `Expected cached_tokens > 900, got ${textValue(j2.usage.prompt_tokens_details?.cached_tokens)}`);
+  assert.ok(must(must(j2.usage.prompt_tokens_details).cached_tokens) <= must(j2.usage.prompt_tokens));
 
   // Turn 3: streaming Chat hit from buffered Turn 2 (stream excluded from hash!)
   const r3 = await sendChat(f, {
@@ -188,7 +189,7 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
   const sse3 = await r3.text();
   assert.match(sse3, /"cached_tokens":\s*[1-9]\d*/);
-  assert.equal(calls[2]!.hasContinuation, true);
+  assert.equal(must(calls[2]).hasContinuation, true);
 
   // Turn 4: /v1/responses non-stream hit -> input_tokens_details.cached_tokens populated!
   const r4 = await sendResponses(f, {
@@ -206,16 +207,16 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   });
   assert.equal(r4.status, 200);
   assert.equal(r4.headers.get("x-gemini-prefix-cache"), "hit");
-  const j4 = await r4.json();
-  assert.ok(j4.usage.input_tokens > 1100);
-  assert.ok(j4.usage.input_tokens_details?.cached_tokens > 900);
-  assert.equal((f.app.overview().prefixCache!).hits!, 3);
-  assert.ok((f.app.overview().prefixCache!).savedWireBytes! > 10000);
+  const j4 = await responseJson<ResponsesBody>(r4);
+  assert.ok(must(j4.usage.input_tokens) > 1100);
+  assert.ok(must(j4.usage.input_tokens_details?.cached_tokens) > 900);
+  assert.equal(must((must(f.app.overview().prefixCache)).hits), 3);
+  assert.ok(must((must(f.app.overview().prefixCache)).savedWireBytes) > 10000);
 });
 
-test("parallel same-name prompt tools: content:null normalization, canonical arg key order, reversed call_index+name enrichment, and Tool Protocol Reminder", async (t) => {
+void test("parallel same-name prompt tools: content:null normalization, canonical arg key order, reversed call_index+name enrichment, and Tool Protocol Reminder", async (t) => {
   const f = await fixture({ accountCount: 1 });
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.updateSettings({ prefixCacheEnabled: true });
 
   const tools = [
@@ -238,12 +239,12 @@ test("parallel same-name prompt tools: content:null normalization, canonical arg
   let turnNum = 0;
   f.app.provider.openTurn = (_token, opts) => {
     turnNum++;
-    seenWire.push({ hasCont: Buffer.isBuffer(opts.continuation), text: opts.messages![0]!.content });
+    seenWire.push({ hasCont: Buffer.isBuffer(opts.continuation), text: must(must(opts.messages)[0]).content });
     const n = turnNum;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
-          yield { type: "frame", bytes: contFrame("c_tools_1", `tt_${n}`) };
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
+          yield { type: "frame", bytes: contFrame("c_tools_1", `tt_${textValue(n)}`) };
           if (n === 1) {
             const fence = [
               "```tool_call",
@@ -258,7 +259,7 @@ test("parallel same-name prompt tools: content:null normalization, canonical arg
             yield { type: "frame", bytes: responseFrame("Both files verified.", { convId: "c_tools_1" }) };
           }
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -270,11 +271,13 @@ test("parallel same-name prompt tools: content:null normalization, canonical arg
     messages: [{ role: "user", content: "Read alpha and beta" }],
   });
   assert.equal(r1.status, 200);
-  const j1 = await r1.json();
-  const [c0, c1] = j1.choices[0].message.tool_calls;
+  const j1 = await responseJson<ChatCompletionBody>(r1);
+  const parallelCalls = must(must(j1.choices[0]).message.tool_calls);
+  const c0 = must(parallelCalls[0]), c1 = must(parallelCalls[1]);
   // Parallel fences separated by "\n" produce whitespace-only content; replaying
   // content: null (as OpenAI SDKs do) must still match the seeded prefix hash!
-  assert.equal((j1.choices[0].message.content ?? "").trim(), "");
+  const assistantContent = must(j1.choices[0]).message.content;
+  assert.equal(typeof assistantContent === "string" ? assistantContent.trim() : assistantContent, "");
 
   // Turn 2: Client replays content: null (vs ""), reorders JSON argument keys, and returns tool results in REVERSE order!
   const r2 = await sendChat(f, {
@@ -296,10 +299,10 @@ test("parallel same-name prompt tools: content:null normalization, canonical arg
   });
   assert.equal(r2.status, 200);
   assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
-  assert.equal(seenWire[1]!.hasCont, true);
-  assert.ok((seenWire[1]!.text as string).includes(`"tool_call_id":"${c1.id}","call_index":1,"name":"read_file"`));
-  assert.ok((seenWire[1]!.text as string).includes(`"tool_call_id":"${c0.id}","call_index":0,"name":"read_file"`));
-  assert.ok((seenWire[1]!.text as string).includes("[Tool Protocol Reminder]"));
+  assert.equal(must(seenWire[1]).hasCont, true);
+  assert.ok((must(seenWire[1]).text as string).includes(`"tool_call_id":"${textValue(c1.id)}","call_index":1,"name":"read_file"`));
+  assert.ok((must(seenWire[1]).text as string).includes(`"tool_call_id":"${textValue(c0.id)}","call_index":0,"name":"read_file"`));
+  assert.ok((must(seenWire[1]).text as string).includes("[Tool Protocol Reminder]"));
 
   // Turn 3: Changing tool_choice to "none" alters policy hash -> misses cleanly (Full Replay).
   const r3 = await sendChat(f, {
@@ -317,23 +320,23 @@ test("parallel same-name prompt tools: content:null normalization, canonical arg
   });
   assert.equal(r3.status, 200);
   assert.equal(r3.headers.get("x-gemini-prefix-cache"), "miss");
-  assert.equal(seenWire[2]!.hasCont, false);
+  assert.equal(must(seenWire[2]).hasCont, false);
 });
 
-test("pre-output stale handle (Frame 3 convId swap) and pre-output rejection fall back seamlessly to Full Replay without tainting account health", async (t) => {
+void test("pre-output stale handle (Frame 3 convId swap) and pre-output rejection fall back seamlessly to Full Replay without tainting account health", async (t) => {
   const f = await fixture({ accountCount: 1 });
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.updateSettings({ prefixCacheEnabled: true });
 
   let step = 0;
   const openOpts: UntypedRecord[] = [];
   f.app.provider.openTurn = (_token, opts) => {
     step++;
-    openOpts.push({ hasCont: Buffer.isBuffer(opts.continuation), len: opts.messages![0]!.content!.length });
+    openOpts.push({ hasCont: Buffer.isBuffer(opts.continuation), len: must(must(must(opts.messages)[0]).content).length });
     const current = step;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           if (current === 1) {
             // Seed with c_original_1
             yield { type: "frame", bytes: contFrame("c_original_1", "tok_1") };
@@ -352,7 +355,7 @@ test("pre-output stale handle (Frame 3 convId swap) and pre-output rejection fal
           yield { type: "frame", bytes: contFrame("c_reseeded_2", "tok_2") };
           yield { type: "frame", bytes: responseFrame("Recovered via full replay!", { convId: "c_reseeded_2" }) };
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -375,35 +378,35 @@ test("pre-output stale handle (Frame 3 convId swap) and pre-output rejection fal
   });
   assert.equal(r2.status, 200);
   assert.equal(r2.headers.get("x-gemini-prefix-cache"), "fallback");
-  const j2 = await r2.json();
-  assert.equal(j2.choices[0].message.content, "Recovered via full replay!");
+  const j2 = await responseJson<ChatCompletionBody>(r2);
+  assert.equal(must(j2.choices[0]).message.content, "Recovered via full replay!");
   // Fallback must reset cached_tokens (no fake cache credit on Full Replay!).
   assert.equal(j2.usage.prompt_tokens_details, undefined);
   assert.equal(openOpts.length, 3);
-  assert.equal(openOpts[1]!.hasCont, true);
-  assert.equal(openOpts[2]!.hasCont, false);
-  assert.ok((openOpts[2]!.len as UntypedRecord) > (openOpts[1]!.len as UntypedRecord));
+  assert.equal(must(openOpts[1]).hasCont, true);
+  assert.equal(must(openOpts[2]).hasCont, false);
+  assert.ok((must(openOpts[2]).len as UntypedRecord) > (must(openOpts[1]).len as UntypedRecord));
   // P0-3: Account must NOT be tainted by the stale handle fallback!
-  const acc = f.app.accounts.list()[0]!;
-  assert.equal(f.app.accounts.record(acc.id!).lastError ?? null, null);
-  assert.equal((f.app.overview().prefixCache!).fallbacks!, 1);
+  const acc = must(f.app.accounts.list()[0]);
+  assert.equal(f.app.accounts.record(must(acc.id)).lastError ?? null, null);
+  assert.equal(must((must(f.app.overview().prefixCache)).fallbacks), 1);
   // Fallback re-seeded c_reseeded_2 -> entry is ready for Turn 3!
-  assert.equal((f.app.overview().prefixCache!).entries!, 1);
+  assert.equal(must((must(f.app.overview().prefixCache)).entries), 1);
 });
 
-test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasses, mid-turn developer hoist, multi-owner isolation, concurrent fork, churn breaker, and evictions", async (t) => {
+void test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasses, mid-turn developer hoist, multi-owner isolation, concurrent fork, churn breaker, and evictions", async (t) => {
   const f = await fixture({ accountCount: 1 });
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.updateSettings({ prefixCacheEnabled: true });
 
   // 1) store: false -> bypass
   f.app.provider.openTurn = () => ({
     events: {
-      async *[Symbol.asyncIterator]() {
+      [Symbol.asyncIterator]() { return asyncFromSync((function* () {
         yield { type: "frame", bytes: contFrame("c_bypass_1") };
         yield { type: "frame", bytes: responseFrame("Bypassed ok", { convId: "c_bypass_1" }) };
         yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-      },
+      })()); },
     },
     cancel() {},
   });
@@ -414,16 +417,16 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
   });
   assert.equal(bypassRes.status, 200);
   assert.equal(bypassRes.headers.get("x-gemini-prefix-cache"), "bypass");
-  assert.equal((f.app.overview().prefixCache!).entries!, 0);
+  assert.equal(must((must(f.app.overview().prefixCache)).entries), 0);
 
   // 2) convId mismatch between 1014 and 1003 -> fail-closed non-commit (P1-4)
   f.app.provider.openTurn = () => ({
     events: {
-      async *[Symbol.asyncIterator]() {
+      [Symbol.asyncIterator]() { return asyncFromSync((function* () {
         yield { type: "frame", bytes: contFrame("c_1014_id") };
         yield { type: "frame", bytes: responseFrame("Mismatch reply", { convId: "c_1003_different" }) };
         yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-      },
+      })()); },
     },
     cancel() {},
   });
@@ -432,12 +435,12 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
     messages: [{ role: "user", content: "Check mismatch" }],
   });
   assert.equal(mismatchRes.status, 200);
-  assert.equal((f.app.overview().prefixCache!).entries!, 0);
+  assert.equal(must((must(f.app.overview().prefixCache)).entries), 0);
 
   // 3) suppressed_after_valid_call -> fail-closed non-commit (P0-2)
   f.app.provider.openTurn = () => ({
     events: {
-      async *[Symbol.asyncIterator]() {
+      [Symbol.asyncIterator]() { return asyncFromSync((function* () {
         yield { type: "frame", bytes: contFrame("c_supp_1") };
         const hallu = [
           "```tool_call",
@@ -448,7 +451,7 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
         ].join("\n");
         yield { type: "frame", bytes: responseFrame(hallu, { convId: "c_supp_1" }) };
         yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-      },
+      })()); },
     },
     cancel() {},
   });
@@ -458,7 +461,7 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
     messages: [{ role: "user", content: "Call ping" }],
   });
   assert.equal(suppRes.status, 200);
-  assert.equal((f.app.overview().prefixCache!).entries!, 0);
+  assert.equal(must((must(f.app.overview().prefixCache)).entries), 0);
 
   // 4) Seed valid cursor, then test:
   //    (a) Different API key (multi-owner isolation) misses
@@ -475,9 +478,9 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
       events: {
         async *[Symbol.asyncIterator]() {
           if (gate) await gate.promise;
-          const cid = opts.continuation ? "c_shared_1" : `c_shared_${mySeq}`;
-          yield { type: "frame", bytes: contFrame(cid, `t_${mySeq}`) };
-          yield { type: "frame", bytes: responseFrame(`Answer ${mySeq}`, { convId: cid }) };
+          const cid = opts.continuation ? "c_shared_1" : `c_shared_${textValue(mySeq)}`;
+          yield { type: "frame", bytes: contFrame(cid, `t_${textValue(mySeq)}`) };
+          yield { type: "frame", bytes: responseFrame(`Answer ${textValue(mySeq)}`, { convId: cid }) };
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
         },
       },
@@ -539,7 +542,7 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
     ],
   });
   while (gates.length < 2) await new Promise((r) => setTimeout(r, 5));
-  for (const g of gates) (g.release as UnknownFunction)();
+  for (const g of gates) (g.release)();
   const [resA, resB] = await Promise.all([forkA, forkB]);
   assert.equal(resA.status, 200);
   assert.equal(resB.status, 200);
@@ -547,17 +550,17 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
   assert.equal(resB.headers.get("x-gemini-prefix-cache"), "miss");
 
   // (d) Revoking key2 evicts key2's entries immediately.
-  assert.ok((f.app.overview().prefixCache!).entries! >= 2);
+  assert.ok(must((must(f.app.overview().prefixCache)).entries) >= 2);
   const revokeRes = await f.admin(`keys/${key2.id}`, { method: "DELETE" });
   assert.equal(revokeRes.status, 200);
   // Disabling account evicts all remaining account entries.
-  const accId = f.app.accounts.list()[0]!.id;
-  const disableAcc = await f.admin(`accounts/${accId}`, { method: "PATCH", body: { enabled: false } });
+  const accId = must(f.app.accounts.list()[0]).id;
+  const disableAcc = await f.admin(`accounts/${textValue(accId)}`, { method: "PATCH", body: { enabled: false } });
   assert.equal(disableAcc.status, 200);
-  assert.equal((f.app.overview().prefixCache!).entries!, 0);
+  assert.equal(must((must(f.app.overview().prefixCache)).entries), 0);
 });
 
-test("ContinuationCache unit: per-owner LRU bounds, 1-head-per-conversation, maxTurnsPerConversation, and churn circuit breaker", () => {
+void test("ContinuationCache unit: per-owner LRU bounds, 1-head-per-conversation, maxTurnsPerConversation, and churn circuit breaker", () => {
   let now = 1_000_000;
   const cache = new ContinuationCache({
     maxEntries: 4,
@@ -594,10 +597,10 @@ test("ContinuationCache unit: per-owner LRU bounds, 1-head-per-conversation, max
   assert.equal(cache.peekAccountId("k1", "", "p3"), null);
 });
 
-test("review regressions: missing delta convId triggers pre-output fallback, EOF flush suppression blocks commit, in-flight revoke/disable blocks late seed, recovery retry skips seed, and failover updates header", async (t) => {
+void test("review regressions: missing delta convId triggers pre-output fallback, EOF flush suppression blocks commit, in-flight revoke/disable blocks late seed, recovery retry skips seed, and failover updates header", async (t) => {
   // 1) Missing 1014 and missing 1003.conversationId on delta -> pre-output fallback before any text!
   const f1 = await fixture({ accountCount: 1 });
-  t.after(f1.close);
+  t.after(() => f1.close());
   f1.store.updateSettings({ prefixCacheEnabled: true });
   let step1 = 0;
   f1.app.provider.openTurn = () => {
@@ -605,7 +608,7 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
     const n = step1;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           if (n === 1) {
             yield { type: "frame", bytes: contFrame("c_missing_1") };
             yield { type: "frame", bytes: responseFrame("Seed ok", { convId: "c_missing_1" }) };
@@ -617,7 +620,7 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
             yield { type: "frame", bytes: responseFrame("Verified full replay", { convId: "c_missing_reseed" }) };
           }
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -633,21 +636,21 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
   });
   assert.equal(rMissing.status, 200);
   assert.equal(rMissing.headers.get("x-gemini-prefix-cache"), "fallback");
-  assert.equal((await rMissing.json()).choices[0].message.content, "Verified full replay");
+  assert.equal(must((await responseJson<ChatCompletionBody>(rMissing)).choices[0]).message.content, "Verified full replay");
 
   // 2) EOF flush-only suppression (no trailing newline on hallucinated [Caller tool result]) -> must NOT commit cursor!
   const f2 = await fixture({ accountCount: 1 });
-  t.after(f2.close);
+  t.after(() => f2.close());
   f2.store.updateSettings({ prefixCacheEnabled: true });
   f2.app.provider.openTurn = () => ({
     events: {
-      async *[Symbol.asyncIterator]() {
+      [Symbol.asyncIterator]() { return asyncFromSync((function* () {
         yield { type: "frame", bytes: contFrame("c_eof_supp") };
         // No trailing LF after the marker line -> suppressed only inside flush()!
         const eofHallu = '```tool_call\n{"name":"ping","arguments":{}}\n```\n[Caller tool result]';
         yield { type: "frame", bytes: responseFrame(eofHallu, { convId: "c_eof_supp" }) };
         yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-      },
+      })()); },
     },
     cancel() {},
   });
@@ -657,11 +660,11 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
     messages: [{ role: "user", content: "Ping" }],
   });
   assert.equal(eofRes.status, 200);
-  assert.equal((f2.app.overview().prefixCache!).entries!, 0);
+  assert.equal(must((must(f2.app.overview().prefixCache)).entries), 0);
 
   // 3) Revoking API key mid-flight blocks late seed write-back via per-owner epoch guard!
   const f3 = await fixture({ accountCount: 1 });
-  t.after(f3.close);
+  t.after(() => f3.close());
   f3.store.updateSettings({ prefixCacheEnabled: true });
   const gate3 = gateControl();
   const tempKey = f3.store.createKey("ephemeral-owner");
@@ -686,11 +689,11 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
   assert.equal(delKey.status, 200);
   gate3.release();
   assert.equal((await inflightSeed).status, 200);
-  assert.equal((f3.app.overview().prefixCache!).entries!, 0);
+  assert.equal(must((must(f3.app.overview().prefixCache)).entries), 0);
 
   // 4) Tool recovery retry (allowAutomaticRecovery: true) succeeds WITHOUT seeding polluted prompt!
   const f4 = await fixture({ accountCount: 1, allowAutomaticRecovery: true });
-  t.after(f4.close);
+  t.after(() => f4.close());
   f4.store.updateSettings({ prefixCacheEnabled: true });
   let recCalls = 0;
   f4.app.provider.openTurn = () => {
@@ -698,15 +701,15 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
     const n = recCalls;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
-          yield { type: "frame", bytes: contFrame(`c_rec_${n}`) };
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
+          yield { type: "frame", bytes: contFrame(`c_rec_${textValue(n)}`) };
           if (n === 1) {
-            yield { type: "frame", bytes: responseFrame('```tool_call\n{"name":"ping","arguments":{bad}}\n```', { convId: `c_rec_${n}` }) };
+            yield { type: "frame", bytes: responseFrame('```tool_call\n{"name":"ping","arguments":{bad}}\n```', { convId: `c_rec_${textValue(n)}` }) };
           } else {
-            yield { type: "frame", bytes: responseFrame('```tool_call\n{"name":"ping","arguments":{}}\n```', { convId: `c_rec_${n}` }) };
+            yield { type: "frame", bytes: responseFrame('```tool_call\n{"name":"ping","arguments":{}}\n```', { convId: `c_rec_${textValue(n)}` }) };
           }
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -718,11 +721,11 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
   });
   assert.equal(recRes.status, 200);
   assert.equal(recCalls, 2);
-  assert.equal((f4.app.overview().prefixCache!).entries!, 0);
+  assert.equal(must((must(f4.app.overview().prefixCache)).entries), 0);
 
   // 5) Pool failover after delta 429 updates X-Gemini-Prefix-Cache from "hit" to "miss"!
   const f5 = await fixture({ accountCount: 2, allowQuotaFailover: true });
-  t.after(f5.close);
+  t.after(() => f5.close());
   f5.store.updateSettings({ prefixCacheEnabled: true });
   let step5 = 0;
   f5.app.provider.openTurn = (_token, opts) => {
@@ -730,7 +733,7 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
     const n = step5;
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
           if (n === 1) {
             yield { type: "frame", bytes: contFrame("c_fo_1") };
             yield { type: "frame", bytes: responseFrame("Seeded on acc0", { convId: "c_fo_1" }) };
@@ -746,7 +749,7 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
           yield { type: "frame", bytes: contFrame("c_fo_2") };
           yield { type: "frame", bytes: responseFrame("Succeeded on acc1", { convId: "c_fo_2" }) };
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -762,12 +765,12 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
   });
   assert.equal(foRes.status, 200);
   assert.equal(foRes.headers.get("x-gemini-prefix-cache"), "miss");
-  assert.equal((await foRes.json()).usage.prompt_tokens_details, undefined);
+  assert.equal((await responseJson<ChatCompletionBody>(foRes)).usage.prompt_tokens_details, undefined);
 });
 
-test("prefix cache hits across tool-call replay when client strips underscores from call_<hex> IDs (OpenClaw strict mode)", async (t) => {
+void test("prefix cache hits across tool-call replay when client strips underscores from call_<hex> IDs (OpenClaw strict mode)", async (t) => {
   const f = await fixture({ accountCount: 1 });
-  t.after(f.close);
+  t.after(() => f.close());
   f.store.updateSettings({ prefixCacheEnabled: true });
 
   const tools = [
@@ -791,12 +794,12 @@ test("prefix cache hits across tool-call replay when client strips underscores f
     const n = turn;
     seenTurns.push({
       continued: Boolean(opts.continuation),
-      text: opts.messages!.map((m) => m.content).join("\n"),
+      text: must(opts.messages).map((m) => typeof m.content === "string" ? m.content : textValue(m.content)).join("\n"),
     });
     return {
       events: {
-        async *[Symbol.asyncIterator]() {
-          yield { type: "frame", bytes: contFrame("c_strict_id", `t_${n}`) };
+        [Symbol.asyncIterator]() { return asyncFromSync((function* () {
+          yield { type: "frame", bytes: contFrame("c_strict_id", `t_${textValue(n)}`) };
           if (n === 1) {
             const callBlock = '```tool_call\n{"name":"read_file","arguments":{"path":"README.md"}}\n```';
             yield { type: "frame", bytes: responseFrame(callBlock, { convId: "c_strict_id" }) };
@@ -806,7 +809,7 @@ test("prefix cache hits across tool-call replay when client strips underscores f
             yield { type: "frame", bytes: responseFrame("Follow-up after strict replay.", { convId: "c_strict_id" }) };
           }
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
-        },
+        })()); },
       },
       cancel() {},
     };
@@ -820,8 +823,8 @@ test("prefix cache hits across tool-call replay when client strips underscores f
   });
   assert.equal(r1.status, 200);
   assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
-  const j1 = await r1.json();
-  const emittedCall = j1.choices[0].message.tool_calls[0];
+  const j1 = await responseJson<ChatCompletionBody>(r1);
+  const emittedCall = must(must(must(j1.choices[0]).message.tool_calls)[0]);
   assert.match(emittedCall.id, /^call_[0-9a-f]{24}$/);
 
   // Turn 2: client replays with OpenClaw strict mode (underscore stripped: call<24hex>) -> MUST HIT & link call_index/name!
@@ -842,7 +845,7 @@ test("prefix cache hits across tool-call replay when client strips underscores f
   });
   assert.equal(r2.status, 200);
   assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
-  assert.ok((seenTurns[1]!.text as string).includes(`"tool_call_id":"${strippedId}","call_index":0,"name":"read_file"`));
+  assert.ok((must(seenTurns[1]).text as string).includes(`"tool_call_id":"${textValue(strippedId)}","call_index":0,"name":"read_file"`));
 
   // Turn 3: switching both historical call + tool result back to original `call_<24hex>` spelling -> MUST STILL HIT!
   const r3 = await sendChat(f, {
@@ -863,7 +866,7 @@ test("prefix cache hits across tool-call replay when client strips underscores f
   assert.equal(r3.status, 200);
   assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
   assert.deepEqual(seenTurns.map((t) => t.continued), [false, true, true]);
-  assert.equal((f.app.overview().prefixCache!).hits!, 2);
+  assert.equal(must((must(f.app.overview().prefixCache)).hits), 2);
   assert.equal((f.app.overview().prefixCache as UntypedRecord).misses, 0);
 
   // Arbitrary distinct caller IDs (`a-b` vs `ab`) with swapped tool results MUST NOT collide!

@@ -2,10 +2,11 @@
 import { test, expect, type Page } from '@playwright/test';
 import { PASSWORD } from '../gateway-fixture.ts';
 import { typedFixture, type GatewayFixture } from './fixture-types.ts';
+import { must, parseJson } from '../strict-helpers.ts';
 let f: GatewayFixture;
 let errors: string[];
 test.beforeEach(async ({ page, context }) => {
-  await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
+  await context.addInitScript(() => { localStorage.setItem('gemini_quota_auto', 'false'); });
   f = await typedFixture({ turns: ['Final Argon answer', 'Next Argon answer'], allowAutomaticRecovery: true, allowFailover: false });
   errors = []; page.on('pageerror', e => errors.push(e.message));
 });
@@ -19,7 +20,7 @@ async function route(page: Page, name: string) {
   await expect(page.locator(`[data-page="${name}"]`)).toHaveAttribute('aria-busy', 'false');
 }
 for (const locale of ['en', 'zh-HK']) test(`removed compact settings stay absent; current setting draft/save/reload still works ${locale}`, async ({ page, context }) => {
-  await context.addInitScript(locale => localStorage.setItem('gemini_lang', locale), locale);
+  await context.addInitScript(locale => { localStorage.setItem('gemini_lang', locale); }, locale);
   await page.setViewportSize({ width: 390, height: 844 });
   await login(page); await route(page, 'settings');
   for (const selector of ['#setting-contextCompaction', '#setting-compactionThresholdKiB', '#context-compaction-help', '#compaction-threshold-help']) await expect(page.locator(selector)).toHaveCount(0);
@@ -40,24 +41,24 @@ for (const locale of ['en', 'zh-HK']) test(`removed compact settings stay absent
 
 test('full-history Argon metadata has no compaction UI/export fields or private contents at mobile width', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 }); await login(page);
-  const body = { model: 'gemini-argon', messages: [{ role: 'system', content: 'PRIVATE_SYSTEM_SENTINEL' }, { role: 'user', content: 'PRIVATE_LATEST_TASK' }, { role: 'assistant', content: 'PRIVATE_OLD_HISTORY_' + 'x'.repeat(150000) }, ...Array.from({ length: 10 }, (_, i) => ({ role: 'assistant', content: 'Recent progress ' + i }))] };
+  const body = { model: 'gemini-argon', messages: [{ role: 'system', content: 'PRIVATE_SYSTEM_SENTINEL' }, { role: 'user', content: 'PRIVATE_LATEST_TASK' }, { role: 'assistant', content: 'PRIVATE_OLD_HISTORY_' + 'x'.repeat(150000) }, ...Array.from({ length: 10 }, (_, i) => ({ role: 'assistant', content: 'Recent progress ' + String(i) }))] };
   const send = (value: unknown) => f.api('/v1/chat/completions', { method: 'POST', body: value, headers: { 'X-Session-ID': 'browser_full_history' } });
   const r = await send(body); expect(r.status).toBe(200); expect(await r.text()).toContain('Final Argon answer');
-  expect(r.headers.get('x-gemini-compaction')).toBeNull(); const applied = f.app.overview().requests[0]!;
+  expect(r.headers.get('x-gemini-compaction')).toBeNull(); const applied = must(f.app.overview().requests[0]);
   expect(applied).not.toHaveProperty('contextCompaction');
-  for (const m of body.messages) expect(f.seen[0]!.messages![0]!.content).toContain(m.content);
+  for (const m of body.messages) expect(must(must(must(f.seen[0]).messages)[0]).content).toContain(m.content);
   await route(page, 'requests'); await page.locator(`[data-request-id="${applied.id}"]`).click();
   await expect(page.locator('[data-context-compaction]')).toHaveCount(0); await expect(page.locator('#action-dialog')).not.toContainText('PRIVATE_');
   const downloadPromise = page.waitForEvent('download'); await page.locator('#export-one-request').click();
-  const download = await downloadPromise; const stream = await download.createReadStream(); let exported = ''; for await (const chunk of stream) exported += chunk;
-  const record = JSON.parse(exported).request; expect(record.id).toBe(applied.id); expect(record.status).toBe(200); expect(record.model).toBe('gemini-neon'); expect(f.seen).toHaveLength(1); expect(record).not.toHaveProperty('contextCompaction');
+  const download = await downloadPromise; const stream = await download.createReadStream(); let exported = ''; for await (const rawChunk of stream) { const chunk: unknown = rawChunk; if (typeof chunk === 'string') exported += chunk; else if (chunk instanceof Uint8Array) exported += Buffer.from(chunk).toString('utf8'); }
+  const record = parseJson<{ request: { id?: unknown; status?: unknown; model?: string; [key: string]: unknown } }>(exported).request; expect(record.id).toBe(applied.id); expect(record.status).toBe(200); expect(record.model).toBe('gemini-neon'); expect(f.seen).toHaveLength(1); expect(record).not.toHaveProperty('contextCompaction');
   expect(exported).not.toMatch(/PRIVATE_|summary"\s*:|contextCompaction/);
   await page.keyboard.press('Escape');
   const nextBody = { ...body, messages: [...body.messages, { role: 'assistant', content: 'Final Argon answer' }, { role: 'user', content: 'Continue in the same conversation' }] };
   const next = await send(nextBody); expect(next.status).toBe(200); expect(await next.text()).toContain('Next Argon answer');
   await route(page, 'settings'); await route(page, 'requests');
-  await page.locator(`[data-request-id="${f.app.overview().requests[0]!.id}"]`).click(); await expect(page.locator('[data-context-compaction]')).toHaveCount(0);
+  await page.locator(`[data-request-id="${must(f.app.overview().requests[0]).id}"]`).click(); await expect(page.locator('[data-context-compaction]')).toHaveCount(0);
   expect(f.seen.map(x => x.modeCategory)).toEqual([3, 3]);
-  for (const m of nextBody.messages) expect(f.seen[1]!.messages![0]!.content).toContain(m.content);
+  for (const m of nextBody.messages) expect(must(must(must(f.seen[1]).messages)[0]).content).toContain(m.content);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });

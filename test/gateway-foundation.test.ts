@@ -5,11 +5,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { StateStore, DEFAULT_OAUTH_PROFILE, defaults } from "../src/gateway/state.ts";
+import { StateStore, DEFAULT_OAUTH_PROFILE } from "../src/gateway/state.ts";
 import { Security } from "../src/gateway/security.ts";
 import { Accounts } from "../src/gateway/accounts.ts";
 import { AccountPool } from "../src/gateway/pool.ts";
 import type { UntypedRecord, TestStateStore } from "./gateway-fixture-types.ts";
+import { must, parseJson, runAsync, textValue } from './strict-helpers.ts';
+import { bestEffort } from '../src/best-effort.ts';
 const root = () =>
   fs.mkdtempSync(
     path.join(
@@ -19,7 +21,7 @@ const root = () =>
   );
 function storeFor(t: TestContext) {
   const directory = root();
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(directory, { recursive: true, force: true }); });
   return (new StateStore({
     directory,
     adminPassword: "fixture-password-not-real",
@@ -33,10 +35,12 @@ const syntheticProfile = {
   scopes: ["https://www.googleapis.com/auth/assistant"],
 };
 
-test("new state is private, atomic, idempotent; old config never read", (t) => {
+void test("new state is private, atomic, idempotent; old config never read", (t) => {
   const s = storeFor(t);
-  assert.equal(fs.statSync(s.file).mode & 0o777, 0o600);
-  assert.equal(fs.statSync(s.directory).mode & 0o777, 0o700);
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(s.file).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(s.directory).mode & 0o777, 0o700);
+  }
   s.updateSettings({ maxConcurrent: 4 });
   const before = fs.readFileSync(s.file);
   const again = (new StateStore({
@@ -53,84 +57,86 @@ test("new state is private, atomic, idempotent; old config never read", (t) => {
   );
   assert.throws(() => s.updateSettings({ maxConcurrent: 0 }));
 });
-test("missing admin password creates local state without a generated default credential", (t) => {
+void test("missing admin password creates local state without a generated default credential", (t) => {
   const d = root();
-  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(d, { recursive: true, force: true }); });
   const store = (new StateStore({directory:d, adminPassword:""}) as TestStateStore);
   assert.equal(store.data.admin, null);
   assert.equal(store.runtimeAdminRequired, false);
   assert.equal(store.verifyPassword("any-default-password"), false);
   assert.equal(fs.existsSync(path.join(d,"state.json")), true);
 });
-test("state rejects symlink/hardlink and unsafe permissions", (t) => {
+void test("state rejects symlink/hardlink and unsafe permissions", (t) => {
   const s = storeFor(t),
     other = path.join(s.directory, "other");
   fs.linkSync(s.file, other);
   assert.throws(
-    () => (new StateStore({ directory: s.directory }) as TestStateStore),
+    () => (new StateStore({ directory: s.directory })),
     (e) => (e as UntypedRecord).code === "UNSAFE_STATE_PERMISSIONS",
   );
   fs.unlinkSync(other);
-  fs.chmodSync(s.file, 0o644);
-  assert.throws(
-    () => (new StateStore({ directory: s.directory }) as TestStateStore),
-    (e) => (e as UntypedRecord).code === "UNSAFE_STATE_PERMISSIONS",
-  );
+  if (process.platform !== "win32") {
+    fs.chmodSync(s.file, 0o644);
+    assert.throws(
+      () => (new StateStore({ directory: s.directory })),
+      (e) => (e as UntypedRecord).code === "UNSAFE_STATE_PERMISSIONS",
+    );
+  }
 });
-test("runtime lock is exclusive and released normally", (t) => {
+void test("runtime lock is exclusive and released normally", (t) => {
   const s = storeFor(t),
     other = (new StateStore({ directory: s.directory }) as TestStateStore);
   s.lock();
   assert.throws(
-    () => other.lock(),
+    () => { other.lock(); },
     (e) => (e as UntypedRecord).code === "STATE_IN_USE",
   );
   s.unlock();
   other.lock();
   other.unlock();
 });
-test("API keys are copyable from local 0600 state via revealKey, hashed for lookup, revocable and backward-compatible with hash-only records", (t) => {
+void test("API keys are copyable from local 0600 state via revealKey, hashed for lookup, revocable and backward-compatible with hash-only records", (t) => {
   const s = storeFor(t),
     key = s.createKey("fixture"),
     other = s.createKey("remaining client");
   assert.equal(key.copyable, true);
-  assert.match(key.preview!, /^gsk_.+••••••/);
+  assert.match(must(key.preview), /^gsk_.+••••••/);
   assert.equal(fs.readFileSync(s.file, "utf8").includes(key.key), true);
-  assert.equal(fs.statSync(s.file).mode & 0o077, 0);
+  if (process.platform !== "win32") assert.equal(fs.statSync(s.file).mode & 0o077, 0);
   assert.doesNotMatch(JSON.stringify(s.listKeys()), /"hash"|"key"/);
   assert.deepEqual(
     s.revealKey(key.id),
     { id: key.id, label: "fixture", key: key.key },
   );
-  assert.equal(s.authenticate(key.key)!.id, key.id);
+  assert.equal(must(s.authenticate(key.key)).id, key.id);
   assert.equal(s.authenticate("fixture-password-not-real"), null);
   s.revokeKey(key.id);
   assert.equal(s.authenticate(key.key), null);
   assert.equal(fs.readFileSync(s.file, "utf8").includes(key.key), false);
   assert.throws(() => s.revealKey(key.id), (e) => (e as UntypedRecord).code === "KEY_NOT_FOUND" && (e as UntypedRecord).status === 404);
   assert.deepEqual(s.listKeys().map(k => k.id), [other.id]);
-  assert.equal(s.authenticate(other.key)!.id, other.id);
+  assert.equal(must(s.authenticate(other.key)).id, other.id);
 
   // Legacy hash-only key record (created before persisted copyable key support)
   const legacyCreated = s.createKey("legacy client");
-  delete (s.data.keys.find((k) => k.id === legacyCreated.id)! as { key?: string }).key;
+  delete (must(s.data.keys.find((k) => k.id === legacyCreated.id)) as { key?: string }).key;
   s.save();
 
   const restarted = (new StateStore({ directory: s.directory }) as TestStateStore);
   assert.equal(restarted.authenticate(key.key), null);
-  assert.equal(restarted.authenticate(other.key)!.id, other.id);
-  assert.equal(restarted.authenticate(legacyCreated.key)!.id, legacyCreated.id);
+  assert.equal(must(restarted.authenticate(other.key)).id, other.id);
+  assert.equal(must(restarted.authenticate(legacyCreated.key)).id, legacyCreated.id);
   assert.deepEqual(restarted.revealKey(other.id), { id: other.id, label: "remaining client", key: other.key });
   assert.throws(() => restarted.revealKey(legacyCreated.id), (e) => (e as UntypedRecord).code === "KEY_SECRET_UNAVAILABLE" && (e as UntypedRecord).status === 409);
   const listed = restarted.listKeys();
   assert.deepEqual(listed.map(k => k.id), [other.id, legacyCreated.id]);
-  assert.equal(listed[0]!.copyable, true);
-  assert.equal(listed[0]!.preview, other.preview);
-  assert.equal(listed[1]!.copyable, false);
-  assert.equal(listed[1]!.preview, null);
+  assert.equal(must(listed[0]).copyable, true);
+  assert.equal(must(listed[0]).preview, other.preview);
+  assert.equal(must(listed[1]).copyable, false);
+  assert.equal(must(listed[1]).preview, null);
   assert.doesNotMatch(JSON.stringify(listed), /"hash"|"key"/);
 });
-test("admin cookie csrf origin logout expiry and throttling", (t) => {
+void test("admin cookie csrf origin logout expiry and throttling", (t) => {
   const s = storeFor(t);
   let now = 1000;
   const auth = new Security(s, { now: () => now });
@@ -170,7 +176,7 @@ test("admin cookie csrf origin logout expiry and throttling", (t) => {
   now += 61000;
   assert.ok(auth.login("fixture-password-not-real", "attacker"));
 });
-test("account refresh is deduplicated and secrets never appear in public list", async (t) => {
+void test("account refresh is deduplicated and secrets never appear in public list", async (t) => {
   const s = storeFor(t);
   s.importProfile(syntheticProfile);
   s.data.accounts.push({
@@ -188,7 +194,7 @@ test("account refresh is deduplicated and secrets never appear in public list", 
       await new Promise((r) => setTimeout(r, 5));
       return { accessToken: "SYNTHETIC_ACCESS", expiresInSeconds: 3600 };
     },
-  } as ConstructorParameters<typeof Accounts>[1]));
+  }));
   assert.deepEqual(
     await Promise.all([
       a.getValidAccessToken("acc-fixture"),
@@ -202,9 +208,9 @@ test("account refresh is deduplicated and secrets never appear in public list", 
     false,
   );
   assert.equal(JSON.stringify(a.list()).includes("SYNTHETIC"), false);
-  a.close();
+  void a.close();
 });
-test("rejected refresh marks account unavailable without exposing endpoint details", async (t) => {
+void test("rejected refresh marks account unavailable without exposing endpoint details", async (t) => {
   const s = storeFor(t);
   s.importProfile(syntheticProfile);
   s.data.accounts.push({
@@ -215,20 +221,20 @@ test("rejected refresh marks account unavailable without exposing endpoint detai
     refreshToken: "fixture",
   });
   const a = new Accounts(s, ({
-    refresh: async () => {
+    refresh: () => runAsync(() => {
       throw Object.assign(new Error("SYNTHETIC_PRIVATE_DETAIL"), {
         code: "invalid_grant",
       });
-    },
-  } as ConstructorParameters<typeof Accounts>[1]));
+    }),
+  }));
   await assert.rejects(
     a.getValidAccessToken("a"),
     (e) =>
       (e as UntypedRecord).code === "NATIVE_PERMISSION_OR_AUTH" && !((e as UntypedRecord).message as string).includes("PRIVATE"),
   );
-  assert.equal(a.list()[0]!.status, "auth_error");
+  assert.equal(must(a.list()[0]).status, "auth_error");
 });
-test("transient refresh failure retries once while permanent OAuth rejection fails immediately", async (t) => {
+void test("transient refresh failure retries once while permanent OAuth rejection fails immediately", async (t) => {
   // Case A: transient network failure recovers on single retry
   {
     const s = storeFor(t);
@@ -237,15 +243,15 @@ test("transient refresh failure retries once while permanent OAuth rejection fai
     let calls = 0;
     const a = new Accounts(s, ({
       refreshRetryDelayMs: 1,
-      refresh: async () => {
+      refresh: () => runAsync(() => {
         calls++;
         if (calls === 1) throw new TypeError("fetch failed");
         return { accessToken: "RECOVERED_ACCESS", expiresInSeconds: 3600 };
-      },
-    } as ConstructorParameters<typeof Accounts>[1]));
+      }),
+    }));
     assert.equal(await a.getValidAccessToken("a"), "RECOVERED_ACCESS");
     assert.equal(calls, 2);
-    assert.equal(a.list()[0]!.status, "ready");
+    assert.equal(must(a.list()[0]).status, "ready");
     await a.close();
   }
   // Case B: persistent HTTP 503 retries once then throws 502 OAUTH_REFRESH_FAILED without auth_error
@@ -256,17 +262,17 @@ test("transient refresh failure retries once while permanent OAuth rejection fai
     let calls = 0;
     const a = new Accounts(s, ({
       refreshRetryDelayMs: 1,
-      refresh: async () => {
+      refresh: () => runAsync(() => {
         calls++;
         throw new Error("OAuth exchange rejected (HTTP 503)");
-      },
-    } as ConstructorParameters<typeof Accounts>[1]));
+      }),
+    }));
     await assert.rejects(
       a.getValidAccessToken("a"),
       (e) => (e as UntypedRecord).code === "OAUTH_REFRESH_FAILED" && (e as UntypedRecord).status === 502,
     );
     assert.equal(calls, 2);
-    assert.equal(a.list()[0]!.status, "ready");
+    assert.equal(must(a.list()[0]).status, "ready");
     await a.close();
   }
   // Case C: non-retryable HTTP 400 rejection fails immediately on first attempt
@@ -277,21 +283,21 @@ test("transient refresh failure retries once while permanent OAuth rejection fai
     let calls = 0;
     const a = new Accounts(s, ({
       refreshRetryDelayMs: 1,
-      refresh: async () => {
+      refresh: () => runAsync(() => {
         calls++;
         throw Object.assign(new Error("OAuth exchange rejected (HTTP 400)"), { code: "OAUTH_REJECTED" });
-      },
-    } as ConstructorParameters<typeof Accounts>[1]));
+      }),
+    }));
     await assert.rejects(
       a.getValidAccessToken("a"),
       (e) => (e as UntypedRecord).code === "OAUTH_REFRESH_FAILED" && (e as UntypedRecord).status === 502,
     );
     assert.equal(calls, 1);
-    assert.equal(a.list()[0]!.status, "ready");
+    assert.equal(must(a.list()[0]).status, "ready");
     await a.close();
   }
 });
-test("OAuth login saves only refresh, can cancel, requires explicit profile", async (t) => {
+void test("OAuth login saves only refresh, can cancel, requires explicit profile", async (t) => {
   const s = storeFor(t),
     a = new Accounts(s);
   s.data.profile = null;
@@ -303,12 +309,12 @@ test("OAuth login saves only refresh, can cancel, requires explicit profile", as
   let done: (value: { refreshToken: string; accessToken: string; expiresInSeconds: number }) => void = () => {},
     closed = 0;
   const b = new Accounts(s, ({
-    termsAccept: async () => ({ status: "accepted", version: 1, acceptedAt: new Date().toISOString() }),
-    identify: async () => ({
+    termsAccept: () => runAsync(() => ({ status: "accepted", version: 1, acceptedAt: new Date().toISOString() })),
+    identify: () => runAsync(() => ({
       email: "synthetic@example.invalid",
       subject: "synthetic-subject",
-    }),
-    login: async () => ({
+    })),
+    login: () => runAsync(() => ({
       authorizationUrl: "https://accounts.google.com/o/oauth2/auth?fixture",
       done: new Promise<{ refreshToken: string; accessToken: string; expiresInSeconds: number }>((r) => {
         done = r;
@@ -316,8 +322,8 @@ test("OAuth login saves only refresh, can cancel, requires explicit profile", as
       close() {
         closed++;
       },
-    }),
-  } as ConstructorParameters<typeof Accounts>[1]));
+    })),
+  }));
   const flow = await b.beginLogin("fixture");
   await assert.rejects(
     b.beginLogin("other"),
@@ -334,7 +340,7 @@ test("OAuth login saves only refresh, can cancel, requires explicit profile", as
   const second = await b.beginLogin("other");
   b.cancelFlow(second.flowId);
   assert.equal(closed, 1);
-  b.close();
+  void b.close();
 });
 function fakeAccounts() {
   const list = [
@@ -344,34 +350,34 @@ function fakeAccounts() {
   return {
     list: () => list.map((v) => ({ ...v })),
     invalidate(id: string) {
-      list.find((v) => v.id === id)!.status = "auth_error";
+      must(list.find((v) => v.id === id)).status = "auth_error";
     },
   };
 }
-test("soft affinity preserves owner isolation; removed cooldowns do not mask actual eligibility", async () => {
+void test("soft affinity preserves owner isolation; removed cooldowns do not mask actual eligibility", async () => {
   const a = fakeAccounts(),
     p = new AccountPool(a);
-  const x = await p.run({ owner: "one", sessionId: "s" }, async (id) => id);
-  const y = await p.run({ owner: "one", sessionId: "s" }, async (id) => id);
+  const x = await p.run({ owner: "one", sessionId: "s" }, (id) => runAsync(() => id));
+  const y = await p.run({ owner: "one", sessionId: "s" }, (id) => runAsync(() => id));
   assert.equal(x.accountId, y.accountId);
-  const z = await p.run({ owner: "two", sessionId: "s" }, async (id) => id);
+  const z = await p.run({ owner: "two", sessionId: "s" }, (id) => runAsync(() => id));
   assert.notEqual(x.accountId, z.accountId);
   assert.equal(Object.hasOwn(p.stats("a"), "cooldownUntil"), false);
   assert.equal(Object.hasOwn(p.stats("b"), "cooldownUntil"), false);
   a.invalidate("a"); a.invalidate("b");
   await assert.rejects(
-    p.run({ owner: "one" }, async () => {
+    p.run({ owner: "one" }, () => runAsync(() => {
       throw Error("must not run");
-    }),
+    })),
     (e) => (e as UntypedRecord).code === "NO_AVAILABLE_ACCOUNTS",
   );
 });
-test("injected quota fails over once before any output and rebinds session", async () => {
+void test("injected quota fails over once before any output and rebinds session", async () => {
   const p = new AccountPool(fakeAccounts());
   let attempts = 0;
   const out = await p.run(
     { owner: "one", sessionId: "sticky" },
-    async (id, ctx) => {
+    (id, ctx) => runAsync(() => {
       attempts++;
       if (attempts === 1)
         throw Object.assign(Error("fixture"), {
@@ -380,37 +386,37 @@ test("injected quota fails over once before any output and rebinds session", asy
         });
       assert.equal(ctx.failover, true);
       return "ok";
-    },
+    }),
   );
   assert.equal(attempts, 2);
   assert.equal(out.result, "ok");
   assert.equal(p.failovers.length, 1);
   const again = await p.run(
     { owner: "one", sessionId: "sticky" },
-    async (id) => id,
+    (id) => runAsync(() => id),
   );
   assert.equal(again.accountId, out.accountId);
 });
-test("auth rejection not silently retried; live-validation option forbids quota switching", async () => {
+void test("auth rejection not silently retried; live-validation option forbids quota switching", async () => {
   const p = new AccountPool(fakeAccounts());
   let count = 0;
   await assert.rejects(
-    p.run({ owner: "a" }, async () => {
+    p.run({ owner: "a" }, () => runAsync(() => {
       count++;
       throw Object.assign(Error("fixture"), { status: 401 });
-    }),
+    })),
   );
   assert.equal(count, 1);
   const live = new AccountPool(fakeAccounts(), { allowFailover: false });
   await assert.rejects(
-    live.run({ owner: "a" }, async () => {
+    live.run({ owner: "a" }, () => runAsync(() => {
       count++;
       throw Object.assign(Error("fixture"), { status: 429 });
-    }),
+    })),
   );
   assert.equal(live.failovers.length, 0);
 });
-test("same-session work runs concurrently; newer routing wins and transient retries release resources", async () => {
+void test("same-session work runs concurrently; newer routing wins and transient retries release resources", async () => {
   const p = new AccountPool(fakeAccounts());
   let release: (value: string) => void = () => {};
   const first = p.run(
@@ -420,22 +426,22 @@ test("same-session work runs concurrently; newer routing wins and transient retr
         release = r;
       }),
   );
-  assert.equal(p.listSessions()[0]!.inFlightCount, 1);
-  const second = await p.run({ owner: "one", sessionId: "same" }, async id => id);
-  assert.equal(p.listSessions()[0]!.inFlightCount, 1);
-  assert.equal(p.listSessions()[0]!.accountId, second.accountId);
+  assert.equal(must(p.listSessions()[0]).inFlightCount, 1);
+  const second = await p.run({ owner: "one", sessionId: "same" }, id => runAsync(() => id));
+  assert.equal(must(p.listSessions()[0]).inFlightCount, 1);
+  assert.equal(must(p.listSessions()[0]).accountId, second.accountId);
   release("ok");
   await first;
-  assert.equal(p.listSessions()[0]!.accountId, second.accountId, "late older completion cannot replace the newer route");
-  assert.equal(p.listSessions()[0]!.inFlightCount, 0);
+  assert.equal(must(p.listSessions()[0]).accountId, second.accountId, "late older completion cannot replace the newer route");
+  assert.equal(must(p.listSessions()[0]).inFlightCount, 0);
   let count = 0;
   await assert.rejects(
-    p.run({ owner: "another" }, async () => {
+    p.run({ owner: "another" }, () => runAsync(() => {
       count++;
       throw Object.assign(Error("fixture"), {
         code: "NATIVE_CONNECTION_FAILED",
       });
-    }),
+    })),
   );
   assert.equal(count, 2);
   assert.equal(
@@ -443,25 +449,25 @@ test("same-session work runs concurrently; newer routing wins and transient retr
     true,
   );
 });
-test("sticky TTL/capacity eviction and in-flight capacity never attach old routing state", async () => {
+void test("sticky TTL/capacity eviction and in-flight capacity never attach old routing state", async () => {
   let now = 1000;
   const p = new AccountPool(fakeAccounts(), {
     now: () => now,
     settings: () => ({ maxSessions: 1, sessionTtlMs: 1000 }),
   });
-  const run = (id: string) => p.run({ owner: "one", sessionId: id }, async (a) => a);
+  const run = (id: string) => p.run({ owner: "one", sessionId: id }, (a) => runAsync(() => a));
   await run("first");
-  const old = p.listSessions()[0]!.id;
+  const old = must(p.listSessions()[0]).id;
   await run("first");
-  assert.equal(p.listSessions()[0]!.turns, 2);
+  assert.equal(must(p.listSessions()[0]).turns, 2);
   now += 1001;
   await run("first");
-  assert.notEqual(p.listSessions()[0]!.id, old);
-  assert.equal(p.listSessions()[0]!.turns, 1);
-  const expired = p.listSessions()[0]!.id;
+  assert.notEqual(must(p.listSessions()[0]).id, old);
+  assert.equal(must(p.listSessions()[0]).turns, 1);
+  const expired = must(p.listSessions()[0]).id;
   await run("replacement");
   assert.equal(p.sessions.size, 1);
-  assert.notEqual(p.listSessions()[0]!.id, expired);
+  assert.notEqual(must(p.listSessions()[0]).id, expired);
   let release: (value: string) => void = () => {};
   const busy = p.run(
     { owner: "one", sessionId: "replacement" },
@@ -479,9 +485,9 @@ test("sticky TTL/capacity eviction and in-flight capacity never attach old routi
   assert.equal(p.sessions.size, 1);
 });
 
-test("valid admin logins do not self-lockout, reset prior failed counts, and session() skips stale duplicate cookies", (t) => {
+void test("valid admin logins do not self-lockout, reset prior failed counts, and session() skips stale duplicate cookies", (t) => {
   const s = storeFor(t);
-  let now = 5000;
+  const now = 5000;
   const auth = new Security(s, { now: () => now });
   for (let i = 0; i < 12; i++) {
     const res = auth.login("fixture-password-not-real", "legit-admin");
@@ -504,7 +510,7 @@ test("valid admin logins do not self-lockout, reset prior failed counts, and ses
   const validCookie = auth.cookie(valid.token).split(";")[0];
   const resolved = auth.session({
     headers: {
-      cookie: `gateway_admin=stale_tossed_token; theme=dark; ${validCookie}; gateway_admin=another_stale`,
+      cookie: `gateway_admin=stale_tossed_token; theme=dark; ${textValue(validCookie)}; gateway_admin=another_stale`,
     },
   });
   assert.ok(resolved);
@@ -512,12 +518,12 @@ test("valid admin logins do not self-lockout, reset prior failed counts, and ses
   assert.equal(resolved.csrf, valid.csrf);
 });
 
-test("StateStore fences save() after unlock() with STATE_CLOSED until re-locked", (t) => {
+void test("StateStore fences save() after unlock() with STATE_CLOSED until re-locked", (t) => {
   const s = storeFor(t);
   s.lock();
   s.updateSettings({ maxConcurrent: 6 });
   s.unlock();
-  assert.throws(() => s.save(), (e) => (e as UntypedRecord).code === "STATE_CLOSED" && (e as UntypedRecord).status === 503);
+  assert.throws(() => { s.save(); }, (e) => (e as UntypedRecord).code === "STATE_CLOSED" && (e as UntypedRecord).status === 503);
   assert.throws(() => s.createKey("after-unlock"), (e) => (e as UntypedRecord).code === "STATE_CLOSED" && (e as UntypedRecord).status === 503);
   s.lock();
   const key = s.createKey("after-relock");
@@ -525,29 +531,29 @@ test("StateStore fences save() after unlock() with STATE_CLOSED until re-locked"
   s.unlock();
 });
 
-test("AccountPool skips session map persistence when sessionId is absent, maintains true LRU, and rechecks live inFlight on failover", async () => {
+void test("AccountPool skips session map persistence when sessionId is absent, maintains true LRU, and rechecks live inFlight on failover", async () => {
   let now = 1000;
   const p = new AccountPool(fakeAccounts(), {
     now: () => now++,
     settings: () => ({ maxSessions: 2, sessionTtlMs: 60000 }),
   });
-  await p.run({ owner: "one", sessionId: "s1" }, async (id) => id);
-  const s1InternalId = p.listSessions()[0]!.id;
-  await p.run({ owner: "one", sessionId: "s2" }, async (id) => id);
-  const s2InternalId = p.listSessions().find((s) => s.id !== s1InternalId)!.id;
+  await p.run({ owner: "one", sessionId: "s1" }, (id) => runAsync(() => id));
+  const s1InternalId = must(p.listSessions()[0]).id;
+  await p.run({ owner: "one", sessionId: "s2" }, (id) => runAsync(() => id));
+  const s2InternalId = must(p.listSessions().find((s) => s.id !== s1InternalId)).id;
   assert.equal(p.sessions.size, 2);
 
   for (let i = 0; i < 6; i++) {
-    const stateless = await p.run({ owner: "one" }, async (id) => id);
+    const stateless = await p.run({ owner: "one" }, (id) => runAsync(() => id));
     assert.match(stateless.sessionId, /^[0-9a-f-]{36}$/i);
   }
   assert.equal(p.sessions.size, 2);
 
   // Touch s1 so s1 becomes MRU and s2 becomes LRU.
-  await p.run({ owner: "one", sessionId: "s1" }, async (id) => id);
-  await p.run({ owner: "one", sessionId: "s3" }, async (id) => id);
+  await p.run({ owner: "one", sessionId: "s1" }, (id) => runAsync(() => id));
+  await p.run({ owner: "one", sessionId: "s3" }, (id) => runAsync(() => id));
   assert.equal(p.sessions.size, 2);
-  await p.run({ owner: "one", sessionId: "s1" }, async (id) => id);
+  await p.run({ owner: "one", sessionId: "s1" }, (id) => runAsync(() => id));
   const listed = p.listSessions();
   const retainedS1 = listed.find((s) => s.id === s1InternalId);
   const evictedS2 = listed.find((s) => s.id === s2InternalId);
@@ -559,7 +565,7 @@ test("AccountPool skips session map persistence when sessionId is absent, mainta
   const livePool = new AccountPool(fakeAccounts());
   livePool.stats("b").inFlight = 2;
   const seenAccounts: UntypedRecord[] = [];
-  const recovered = await livePool.run({ owner: "caller", sessionId: "live-failover" }, async (id, ctx) => {
+  const recovered = await livePool.run({ owner: "caller", sessionId: "live-failover" }, (id, ctx) => runAsync(() => {
     seenAccounts.push({ id, failover: ctx.failover });
     if (id === "a") {
       // Account b finishes its busy turns while attempt 0 is running on account a.
@@ -567,7 +573,7 @@ test("AccountPool skips session map persistence when sessionId is absent, mainta
       throw Object.assign(new Error("quota"), { status: 429, code: "NATIVE_QUOTA_EXHAUSTED" });
     }
     return "recovered-on-" + id;
-  });
+  }));
   assert.equal(recovered.result, "recovered-on-b");
   assert.equal(recovered.accountId, "b");
   assert.deepEqual(seenAccounts, [
@@ -576,19 +582,19 @@ test("AccountPool skips session map persistence when sessionId is absent, mainta
   ]);
 });
 
-test("Accounts.cancelFlow and Accounts.close drain backgroundTasks immediately when login.done never settles", async (t) => {
+void test("Accounts.cancelFlow and Accounts.close drain backgroundTasks immediately when login.done never settles", async (t) => {
   const s = storeFor(t);
   s.importProfile(syntheticProfile);
   let closedCalls = 0;
   const accounts = new Accounts(s, ({
-    login: async () => ({
+    login: () => runAsync(() => ({
       authorizationUrl: "https://accounts.google.com/o/oauth2/auth?synthetic",
       done: new Promise(() => {}),
       close() {
         closedCalls++;
       },
-    }),
-  } as ConstructorParameters<typeof Accounts>[1]));
+    })),
+  }));
 
   const first = await accounts.beginLogin("first-never-settles");
   assert.equal(accounts.backgroundTasks.size, 1);
@@ -602,7 +608,7 @@ test("Accounts.cancelFlow and Accounts.close drain backgroundTasks immediately w
   assert.equal(accounts.backgroundTasks.size, 1);
   const drained = await Promise.race([
     accounts.close().then(() => "drained"),
-    new Promise((resolve) => setTimeout(() => resolve("hung"), 500)),
+    new Promise((resolve) => setTimeout(() => { resolve("hung"); }, 500)),
   ]);
   assert.equal(drained, "drained");
   assert.equal(accounts.flow(second.flowId).status, "cancelled");
@@ -610,24 +616,24 @@ test("Accounts.cancelFlow and Accounts.close drain backgroundTasks immediately w
   assert.equal(closedCalls, 2);
 });
 
-test("default OAuth profile enables fresh installs and heals legacy null-profile empty states cleanly", async (t) => {
+void test("default OAuth profile enables fresh installs and heals legacy null-profile empty states cleanly", async (t) => {
   // DEFAULT_OAUTH_PROFILE (unfilled template or populated constant) never fails store construction.
   assert.equal(typeof DEFAULT_OAUTH_PROFILE, "object");
   const defaultDir = root();
-  t.after(() => fs.rmSync(defaultDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(defaultDir, { recursive: true, force: true }); });
   const defaultStore = (new StateStore({
     directory: defaultDir,
     adminPassword: "fixture-password-not-real",
   }) as TestStateStore);
   assert.ok(
     defaultStore.data.profile === null ||
-      (typeof defaultStore.data.profile?.clientId === "string" &&
+      (typeof defaultStore.data.profile.clientId === "string" &&
         defaultStore.data.profile.clientId.length > 0),
   );
 
   // Fresh install with populated defaultProfile persists it and allows login immediately.
   const freshDir = root();
-  t.after(() => fs.rmSync(freshDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(freshDir, { recursive: true, force: true }); });
   const fresh = (new StateStore({
     directory: freshDir,
     adminPassword: "fixture-password-not-real",
@@ -635,11 +641,11 @@ test("default OAuth profile enables fresh installs and heals legacy null-profile
   }) as TestStateStore);
   assert.deepEqual(fresh.data.profile, syntheticProfile);
   assert.deepEqual(
-    JSON.parse(fs.readFileSync(fresh.file, "utf8")).profile,
+    parseJson<{ profile?: unknown }>(fs.readFileSync(fresh.file, "utf8")).profile,
     syntheticProfile,
   );
   const freshAccounts = new Accounts(fresh, asParam<ConstructorParameters<typeof Accounts>[1]>({
-    login: async (cfg: { clientId: string; clientSecret: string; refreshScopes: string[]; [key: string]: unknown }) => {
+    login: (cfg: { clientId: string; clientSecret: string; refreshScopes: string[]; [key: string]: unknown }) => runAsync(() => {
       assert.equal(cfg.clientId, syntheticProfile.clientId);
       assert.equal(cfg.clientSecret, syntheticProfile.clientSecret);
       assert.deepEqual(cfg.refreshScopes, syntheticProfile.scopes);
@@ -648,7 +654,7 @@ test("default OAuth profile enables fresh installs and heals legacy null-profile
         done: new Promise(() => {}),
         close() {},
       };
-    },
+    }),
   }));
   const loginFlow = await freshAccounts.beginLogin("zero-config");
   freshAccounts.cancelFlow(loginFlow.flowId);
@@ -657,7 +663,7 @@ test("default OAuth profile enables fresh installs and heals legacy null-profile
   // Upgrade healing: legacy 0600 state with profile: null and empty accounts receives defaultProfile
   // in memory on passive open without mutating state.json bytes, and preserves API keys & settings.
   const upgradeDir = root();
-  t.after(() => fs.rmSync(upgradeDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(upgradeDir, { recursive: true, force: true }); });
   const legacy = (new StateStore({
     directory: upgradeDir,
     adminPassword: "fixture-password-not-real",
@@ -665,7 +671,7 @@ test("default OAuth profile enables fresh installs and heals legacy null-profile
   }) as TestStateStore);
   const createdKey = legacy.createKey("legacy-operator-key");
   legacy.updateSettings({ maxConcurrent: 5 });
-  assert.equal(JSON.parse(fs.readFileSync(legacy.file, "utf8")).profile, null);
+  assert.equal(parseJson<{ profile?: unknown }>(fs.readFileSync(legacy.file, "utf8")).profile, null);
   const beforeUpgradeBytes = fs.readFileSync(legacy.file);
 
   const reopened = (new StateStore({
@@ -675,14 +681,14 @@ test("default OAuth profile enables fresh installs and heals legacy null-profile
   assert.deepEqual(reopened.data.profile, syntheticProfile);
   assert.deepEqual(fs.readFileSync(reopened.file), beforeUpgradeBytes);
   assert.equal(reopened.settings().maxConcurrent, 5);
-  assert.equal(reopened.authenticate(createdKey.key)!.id, createdKey.id);
+  assert.equal(must(reopened.authenticate(createdKey.key)).id, createdKey.id);
 
   // Subsequent state mutation persists the healed profile alongside preserved state.
   reopened.updateSettings({ maxConcurrent: 6 });
-  const persistedAfterSave = JSON.parse(fs.readFileSync(reopened.file, "utf8"));
+  const persistedAfterSave = parseJson<{ profile?: unknown; settings?: { maxConcurrent?: number } }>(fs.readFileSync(reopened.file, "utf8"));
   assert.deepEqual(persistedAfterSave.profile, syntheticProfile);
-  assert.equal(persistedAfterSave.settings.maxConcurrent, 6);
-  assert.equal(reopened.authenticate(createdKey.key)!.id, createdKey.id);
+  assert.equal(must(persistedAfterSave.settings).maxConcurrent, 6);
+  assert.equal(must(reopened.authenticate(createdKey.key)).id, createdKey.id);
 
   // Custom profiles and non-empty account stores are never overwritten by defaultProfile,
   // while importProfile can still override a default profile before accounts are added.
@@ -694,7 +700,7 @@ test("default OAuth profile enables fresh installs and heals legacy null-profile
     scopes: ["openid", "email"],
   };
   const customDir = root();
-  t.after(() => fs.rmSync(customDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(customDir, { recursive: true, force: true }); });
   const customStore = (new StateStore({
     directory: customDir,
     adminPassword: "fixture-password-not-real",
@@ -708,7 +714,7 @@ test("default OAuth profile enables fresh installs and heals legacy null-profile
   assert.deepEqual(reopenedCustom.data.profile, customProfile);
 
   const nonEmptyNullDir = root();
-  t.after(() => fs.rmSync(nonEmptyNullDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(nonEmptyNullDir, { recursive: true, force: true }); });
   const nonEmptyNull = (new StateStore({
     directory: nonEmptyNullDir,
     adminPassword: "fixture-password-not-real",
@@ -736,15 +742,15 @@ test("default OAuth profile enables fresh installs and heals legacy null-profile
     { context: 2, enableFst: false, clientId: "", clientSecret: "", scopes: [] },
   ]) {
     const badDir = root();
-    t.after(() => fs.rmSync(badDir, { recursive: true, force: true }));
+    t.after(() => { fs.rmSync(badDir, { recursive: true, force: true }); });
     assert.throws(
-      () => (new StateStore({ directory: badDir, defaultProfile: invalidDefault }) as TestStateStore),
+      () => (new StateStore({ directory: badDir, defaultProfile: invalidDefault })),
       (e) => (e as UntypedRecord).code === "INVALID_OAUTH_PROFILE",
     );
   }
 });
 
-test("runtime lock uses kernel directory locking across threads/processes, races safely, fails closed on unsafe locks, and preserves unlock ownership", async (t) => {
+void test("runtime lock uses kernel directory locking across threads/processes, races safely, fails closed on unsafe locks, and preserves unlock ownership", async (t) => {
   const { spawn, spawnSync } = await import("node:child_process");
   const { Worker } = await import("node:worker_threads");
   const { pathToFileURL } = await import("node:url");
@@ -752,7 +758,7 @@ test("runtime lock uses kernel directory locking across threads/processes, races
     path.resolve(import.meta.dirname, "../src/gateway/state.ts"),
   ).href;
   const dir = root();
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
   const s = (new StateStore({ directory: dir, adminPassword: "fixture-password-not-real" }) as TestStateStore);
   const other = (new StateStore({ directory: dir }) as TestStateStore);
   const lockFile = path.join(dir, "runtime.lock");
@@ -799,7 +805,7 @@ test("runtime lock uses kernel directory locking across threads/processes, races
   s.unlock();
   assert.equal(fs.existsSync(lockFile), true);
   assert.equal(fs.lstatSync(lockFile).ino, lockStat.ino);
-  assert.throws(() => (new StateStore({ directory: dir }) as TestStateStore).lock(), (e) => (e as UntypedRecord).code === "STATE_IN_USE");
+  assert.throws(() => { (new StateStore({ directory: dir }) as TestStateStore).lock(); }, (e) => (e as UntypedRecord).code === "STATE_IN_USE");
   other.unlock();
   assert.deepEqual(await runWorkerLock(), { ok: true });
 
@@ -820,16 +826,16 @@ test("runtime lock uses kernel directory locking across threads/processes, races
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
-  t.after(() => { try { holder.kill("SIGKILL"); } catch {} });
+  t.after(() => { bestEffort(() => { holder.kill("SIGKILL"); }); });
   await new Promise<void>((resolve, reject) => {
     let out = "";
-    holder.stdout.on("data", (c) => {
-      out += c;
+    holder.stdout.on("data", (c: Buffer | string) => {
+      out += c.toString("utf8");
       if (out.includes("LOCKED\n")) resolve();
     });
-    holder.once("exit", (code) => reject(new Error(`holder exited early: ${code}`)));
+    holder.once("exit", (code) => { reject(new Error(`holder exited early: ${textValue(code)}`)); });
   });
-  assert.throws(() => s.lock(), (e) => (e as UntypedRecord).code === "STATE_IN_USE");
+  assert.throws(() => { s.lock(); }, (e) => (e as UntypedRecord).code === "STATE_IN_USE");
   holder.kill("SIGKILL");
   await new Promise((resolve) => holder.once("exit", resolve));
   assert.equal(fs.existsSync(lockFile), true);
@@ -869,7 +875,7 @@ test("runtime lock uses kernel directory locking across threads/processes, races
   );
   t.after(() => {
     for (const r of racers) {
-      try { r.kill("SIGKILL"); } catch {}
+      bestEffort(() => { r.kill("SIGKILL"); });
     }
   });
   interface RaceResult { child: typeof racers[number]; type?: string; ok?: boolean; code?: string | null; pid?: number; [key: string]: unknown }
@@ -879,12 +885,12 @@ test("runtime lock uses kernel directory locking across threads/processes, races
     for (const r of racers) {
       r.on("message", (rawMsg) => {
         const msg = rawMsg as { type?: string; ok?: boolean; code?: string | null; pid?: number; [key: string]: unknown };
-        if (msg?.type === "ready") {
+        if (msg.type === "ready") {
           readyCount++;
           if (readyCount === racers.length) {
             for (const target of racers) target.send("go");
           }
-        } else if (msg?.type === "result") {
+        } else if (msg.type === "result") {
           out.push({ child: r, ...msg });
           if (out.length === racers.length) resolve(out);
         }
@@ -897,9 +903,9 @@ test("runtime lock uses kernel directory locking across threads/processes, races
   assert.equal(winners.length, 1);
   assert.equal(losers.length, 3);
   assert.ok(losers.every((r) => r.code === "STATE_IN_USE"));
-  assert.equal(fs.readFileSync(lockFile, "utf8"), String(winners[0]!.pid));
-  winners[0]!.child.kill("SIGKILL");
-  await new Promise((resolve) => winners[0]!.child.once("exit", resolve));
+  assert.equal(fs.readFileSync(lockFile, "utf8"), String(must(winners[0]).pid));
+  must(winners[0]).child.kill("SIGKILL");
+  await new Promise((resolve) => must(winners[0]).child.once("exit", resolve));
   s.lock();
   s.unlock();
 
@@ -907,30 +913,32 @@ test("runtime lock uses kernel directory locking across threads/processes, races
   const target = path.join(dir, "do-not-delete.txt");
   fs.writeFileSync(target, String(dead), { mode: 0o600 });
   fs.symlinkSync(target, lockFile);
-  assert.throws(() => s.lock(), (e) => (e as UntypedRecord).code === "STATE_IN_USE");
+  assert.throws(() => { s.lock(); }, (e) => (e as UntypedRecord).code === "STATE_IN_USE");
   assert.equal(fs.existsSync(target), true);
   fs.unlinkSync(lockFile);
 
   fs.linkSync(target, lockFile);
-  assert.throws(() => s.lock(), (e) => (e as UntypedRecord).code === "STATE_IN_USE");
+  assert.throws(() => { s.lock(); }, (e) => (e as UntypedRecord).code === "STATE_IN_USE");
   assert.equal(fs.existsSync(lockFile), true);
   fs.unlinkSync(lockFile);
   fs.unlinkSync(target);
 
-  fs.writeFileSync(lockFile, String(dead), { mode: 0o644 });
-  assert.throws(() => s.lock(), (e) => (e as UntypedRecord).code === "STATE_IN_USE");
-  assert.equal(fs.existsSync(lockFile), true);
-  fs.unlinkSync(lockFile);
+  if (process.platform !== "win32") {
+    fs.writeFileSync(lockFile, String(dead), { mode: 0o644 });
+    assert.throws(() => { s.lock(); }, (e) => (e as UntypedRecord).code === "STATE_IN_USE");
+    assert.equal(fs.existsSync(lockFile), true);
+    fs.unlinkSync(lockFile);
+  }
 
   fs.writeFileSync(lockFile, "1".repeat(100), { mode: 0o600 });
-  assert.throws(() => s.lock(), (e) => (e as UntypedRecord).code === "STATE_IN_USE");
+  assert.throws(() => { s.lock(); }, (e) => (e as UntypedRecord).code === "STATE_IN_USE");
   assert.equal(fs.existsSync(lockFile), true);
   fs.unlinkSync(lockFile);
 
   const fifo = spawnSync("mkfifo", ["-m", "0600", lockFile]);
-  if (fifo.status === 0) {
+  if (process.platform !== "win32" && fifo.status === 0) {
     const startedAt = Date.now();
-    assert.throws(() => s.lock(), (e) => (e as UntypedRecord).code === "STATE_IN_USE");
+    assert.throws(() => { s.lock(); }, (e) => (e as UntypedRecord).code === "STATE_IN_USE");
     assert.ok(Date.now() - startedAt < 1000, "FIFO lock must not block");
     assert.equal(fs.existsSync(lockFile), true);
     fs.unlinkSync(lockFile);
@@ -941,17 +949,19 @@ test("runtime lock uses kernel directory locking across threads/processes, races
     directory: dir,
     flockHelper: { command: "/nonexistent/flock-binary", args: [] },
   }) as TestStateStore);
-  assert.throws(
-    () => noHelper.lock(),
-    (e) => (e as UntypedRecord).code === "STATE_LOCK_UNAVAILABLE" && (e as UntypedRecord).status === 503,
-  );
-  assert.equal(fs.existsSync(lockFile), false);
-  const unsupportedHelper = (new StateStore(asParam<ConstructorParameters<typeof StateStore>[0]>({ directory: dir, flockHelper: false })) as TestStateStore);
-  assert.throws(
-    () => unsupportedHelper.lock(),
-    (e) => (e as UntypedRecord).code === "STATE_LOCK_UNAVAILABLE" && (e as UntypedRecord).status === 503,
-  );
-  assert.equal(fs.existsSync(lockFile), false);
+  if (process.platform !== "win32") {
+    assert.throws(
+      () => { noHelper.lock(); },
+      (e) => (e as UntypedRecord).code === "STATE_LOCK_UNAVAILABLE" && (e as UntypedRecord).status === 503,
+    );
+    assert.equal(fs.existsSync(lockFile), false);
+    const unsupportedHelper = (new StateStore(asParam<ConstructorParameters<typeof StateStore>[0]>({ directory: dir, flockHelper: false })) as TestStateStore);
+    assert.throws(
+      () => { unsupportedHelper.lock(); },
+      (e) => (e as UntypedRecord).code === "STATE_LOCK_UNAVAILABLE" && (e as UntypedRecord).status === 503,
+    );
+    assert.equal(fs.existsSync(lockFile), false);
+  }
 
   // 8. Live pre-flock legacy PID-only holder holding runtime.lock open blocks lock(); dead PID or invalid PID content fails closed properly.
   const legacyHolder = spawn(
@@ -969,17 +979,19 @@ test("runtime lock uses kernel directory locking across threads/processes, races
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
-  t.after(() => { try { legacyHolder.kill("SIGKILL"); } catch {} });
+  t.after(() => { bestEffort(() => { legacyHolder.kill("SIGKILL"); }); });
   await new Promise<void>((resolve, reject) => {
     let out = "";
-    legacyHolder.stdout.on("data", (c) => {
-      out += c;
+    legacyHolder.stdout.on("data", (c: Buffer | string) => {
+      out += c.toString("utf8");
       if (out.includes("LEGACY_LOCKED\n")) resolve();
     });
-    legacyHolder.once("exit", (code) => reject(new Error(`legacy holder exited early: ${code}`)));
+    legacyHolder.once("exit", (code) => { reject(new Error(`legacy holder exited early: ${textValue(code)}`)); });
   });
-  assert.throws(() => s.lock(), (e) => (e as UntypedRecord).code === "STATE_IN_USE");
-  assert.equal(fs.readFileSync(lockFile, "utf8"), String(legacyHolder.pid));
+  if (process.platform !== "win32") {
+    assert.throws(() => { s.lock(); }, (e) => (e as UntypedRecord).code === "STATE_IN_USE");
+    assert.equal(fs.readFileSync(lockFile, "utf8"), String(legacyHolder.pid));
+  }
   legacyHolder.kill("SIGKILL");
   await new Promise((resolve) => legacyHolder.once("exit", resolve));
   s.lock();
@@ -987,7 +999,7 @@ test("runtime lock uses kernel directory locking across threads/processes, races
 
   for (const badContent of ["", "not-a-pid"]) {
     fs.writeFileSync(lockFile, badContent, { mode: 0o600 });
-    assert.throws(() => s.lock(), (e) => (e as UntypedRecord).code === "STATE_IN_USE");
+    assert.throws(() => { s.lock(); }, (e) => (e as UntypedRecord).code === "STATE_IN_USE");
     assert.equal(fs.existsSync(lockFile), true);
     fs.unlinkSync(lockFile);
   }
@@ -1012,7 +1024,7 @@ test("runtime lock uses kernel directory locking across threads/processes, races
     s.lock();
     if (i === 0) {
       const heldFd = s.lockFd;
-      assert.equal(Number.isInteger(heldFd) && heldFd! > 2, true);
+      assert.equal(Number.isInteger(heldFd) && must(heldFd) > 2, true);
       const cloexec = spawnSync(
         process.execPath,
         [
@@ -1024,8 +1036,8 @@ test("runtime lock uses kernel directory locking across threads/processes, races
       );
       assert.equal(cloexec.status, 0, "dirFd must have O_CLOEXEC and not leak into child processes");
     }
-    assert.throws(() => other.lock(), (e) => (e as UntypedRecord).code === "STATE_IN_USE");
-    assert.throws(() => noHelper.lock(), (e) => (e as UntypedRecord).code === "STATE_LOCK_UNAVAILABLE");
+    assert.throws(() => { other.lock(); }, (e) => (e as UntypedRecord).code === "STATE_IN_USE");
+    if (process.platform !== "win32") assert.throws(() => { noHelper.lock(); }, (e) => (e as UntypedRecord).code === "STATE_LOCK_UNAVAILABLE");
     s.unlock();
   }
   const afterFds = countFds();

@@ -14,13 +14,17 @@ import {
 } from "../native-wire/protobuf.ts";
 import { asParam } from "./gateway-fixture-types.ts";
 import type {
+  FixtureDownloadImage,
   FixtureOptions,
+  FixtureRequestOptions,
   FixtureTurnCandidate,
   FixtureTurnEvent,
+  GatewayFixture,
   SeenTurnOptions,
   TestGatewayApp,
   TestStateStore,
 } from "./gateway-fixture-types.ts";
+import { runAsync, textValue } from './strict-helpers.ts';
 
 export { asParam } from "./gateway-fixture-types.ts";
 export type {
@@ -164,7 +168,7 @@ export async function fixture({
   quotaFetch,
   subscriptionFetch,
   downloadImages,
-  termsAccept = async () => ({
+  termsAccept = () => Promise.resolve({
     status: "accepted",
     version: 1,
     legacyVersion: null,
@@ -174,14 +178,14 @@ export async function fixture({
   keepaliveHeadersDelayMs = 45000,
   maxInFlightBodyBytes = null,
   queueWaitMs = 0,
-  queueMaxPending = undefined,
-  maxQueuedRawBytes = undefined,
-  maxTotalSockets = undefined,
+  queueMaxPending,
+  maxQueuedRawBytes,
+  maxTotalSockets,
   downgradeBackoffRetries = 0,
-  downgradeBackoffScheduleMs = undefined,
-  downgradeBackoffJitter = undefined,
+  downgradeBackoffScheduleMs,
+  downgradeBackoffJitter,
 }: FixtureOptions = {}): Promise<
-  import("./gateway-fixture-types.ts").GatewayFixture
+  GatewayFixture
 > {
   const directory = fs.mkdtempSync(
     path.join(
@@ -200,39 +204,39 @@ export async function fixture({
   };
   for (let i = 0; i < accountCount; i++)
     store.data.accounts.push({
-      id: `acc-${i}`,
-      label: `Fixture ${i}`,
+      id: `acc-${textValue(i)}`,
+      label: `Fixture ${textValue(i)}`,
       enabled: true,
       status: "ready",
-      refreshToken: `synthetic-refresh-${i}`,
+      refreshToken: `synthetic-refresh-${textValue(i)}`,
       createdAt: Date.now(),
     });
   store.save();
   const accounts = new Accounts(
     store,
     {
-      identify: async (): Promise<{ email: string; subject: string }> => ({
+      identify: (): Promise<{ email: string; subject: string }> => runAsync(() => ({
         email: "synthetic@example.invalid",
         subject: "synthetic-subject",
-      }),
-      refresh: async (): Promise<{
+      })),
+      refresh: (): Promise<{
         accessToken: string;
         expiresInSeconds: number;
-      }> => ({
+      }> => runAsync(() => ({
         accessToken: "synthetic-access",
         expiresInSeconds: 3600,
-      }),
+      })),
       // Automatic UI quota refresh must remain offline even when a test does not
       // explicitly supply a quota fixture. An empty snapshot means unknown, not0%.
       quotaFetch:
         quotaFetch ??
-        (async (): Promise<{ payload: Buffer; observedAt: string }> => ({
+        ((): Promise<{ payload: Buffer; observedAt: string }> => runAsync(() => ({
           payload: Buffer.alloc(0),
           observedAt: new Date().toISOString(),
-        })),
+        }))),
       ...(subscriptionFetch ? { subscriptionFetch } : {}),
       termsAccept,
-    } as ConstructorParameters<typeof Accounts>[1],
+    },
   );
   const seen: SeenTurnOptions[] = [];
   let cancelled = 0;
@@ -259,14 +263,14 @@ export async function fixture({
       : {}),
     downloadImages,
     // Explicitly synthetic uploads; fixture requests never contact Google.
-    uploadImages: async (
+    uploadImages: (
       _token: string,
-      images: import("./gateway-fixture-types.ts").FixtureDownloadImage[],
+      images: FixtureDownloadImage[],
     ) =>
-      images.map((image, index) => ({
+      runAsync(() => images.map((image, index) => ({
         mimeType: image.mimeType,
-        blobId: `synthetic_blob_${index}`,
-      })),
+        blobId: `synthetic_blob_${textValue(index)}`,
+      }))),
     openTurn: (_token: string, options: SeenTurnOptions) => {
       seen.push(options);
       const candidate = (
@@ -295,7 +299,6 @@ export async function fixture({
                 frameMode,
                 nextResult?.thinking ?? options.thinkingLevel,
                 typeof next === "object" &&
-                  next !== null &&
                   Object.hasOwn(next, "attribution")
                   ? (nextResult?.attribution ?? null)
                   : frameMode === 1
@@ -324,7 +327,7 @@ export async function fixture({
     key = store.createKey("Synthetic client");
   const request = async (
     p: string,
-    { method = "GET", body, headers = {} }: import("./gateway-fixture-types.ts").FixtureRequestOptions = {},
+    { method = "GET", body, headers = {} }: FixtureRequestOptions = {},
   ): Promise<Response> =>
     fetch(base + p, {
       method,
@@ -336,7 +339,7 @@ export async function fixture({
     });
   const api = (
     p: string,
-    options: import("./gateway-fixture-types.ts").FixtureRequestOptions = {},
+    options: FixtureRequestOptions = {},
   ): Promise<Response> =>
     request(p, {
       ...options,
@@ -351,7 +354,7 @@ export async function fixture({
     login = (await loginRes.json()) as { csrf: string };
   const admin = (
     p: string,
-    options: import("./gateway-fixture-types.ts").FixtureRequestOptions = {},
+    options: FixtureRequestOptions = {},
   ): Promise<Response> =>
     request("/admin/api/" + p, {
       ...options,

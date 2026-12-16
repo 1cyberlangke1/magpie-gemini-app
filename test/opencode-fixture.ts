@@ -2,6 +2,7 @@
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 import { PROVIDER_ID } from '../extensions/opencode/models.ts';
 import { MODEL_SPECS } from '../src/openai-contract.ts';
+import { must, runAsync } from './strict-helpers.ts';
 
 // Plus accounts keep hydrogen, flash-lite, and auto (Neon and Carbon are excluded on Free and Plus).
 export const MODEL_IDS_FOR_PLUS = Object.keys(MODEL_SPECS).filter((id) => id !== 'gemini-neon' && id !== 'gemini-carbon');
@@ -45,7 +46,7 @@ export function createMockOpenCodeV2Context({ initialCred = null }: { initialCre
 
   const ctx = {
     integration: {
-      async transform(cb: (api: {
+      transform(cb: (api: {
         list: () => MockIntegration[];
         get: (id: string) => MockIntegration | undefined;
         update: (id: string, fn: (cur: MockIntegration) => void) => void;
@@ -55,7 +56,7 @@ export function createMockOpenCodeV2Context({ initialCred = null }: { initialCre
           update: (reg: MockOAuthMethod) => void;
           remove: () => void;
         };
-      }) => void) {
+      }) => void) { return runAsync(() => {
         cb({
           list: () => [...integrations.values()],
           get: (id: string) => integrations.get(id),
@@ -78,20 +79,20 @@ export function createMockOpenCodeV2Context({ initialCred = null }: { initialCre
           },
         });
         return { async dispose() {} };
-      },
+      }); },
       async reload() {},
       connection: {
-        async active(id: string) {
+        active(id: string) { return runAsync(() => {
           if (id !== PROVIDER_ID || !activeCred) return undefined;
           return { type: 'credential', id: 'cred-1' };
-        },
-        async resolve() {
+        }); },
+        resolve() { return runAsync(() => {
           return activeCred ? structuredClone(activeCred) : undefined;
-        },
+        }); },
       },
     },
     provider: {
-      async transform(cb: (api: { add: (entry: MockProviderEntry) => void }) => void) {
+      transform(cb: (api: { add: (entry: MockProviderEntry) => void }) => void) { return runAsync(() => {
         cb({
           add(entry: MockProviderEntry) {
             // Mirror OpenCode V2 packages/core/src/provider.ts structuredClone(definition.info)
@@ -102,17 +103,17 @@ export function createMockOpenCodeV2Context({ initialCred = null }: { initialCre
           },
         });
         return { async dispose() {} };
-      },
+      }); },
       async reload() {},
     },
     model: {
-      async transform(cb: ModelTransform) {
+      transform(cb: ModelTransform) { return runAsync(() => {
         modelTransforms.push(cb);
         return { async dispose() {} };
-      },
-      async reload() {
+      }); },
+      reload() { return runAsync(() => {
         modelReloadCount++;
-      },
+      }); },
     },
     event: {
       subscribe({ signal }: { signal?: AbortSignal } = {}) {
@@ -125,7 +126,7 @@ export function createMockOpenCodeV2Context({ initialCred = null }: { initialCre
               }
               await new Promise<void>((resolve) => {
                 eventWake = resolve;
-                signal?.addEventListener('abort', () => resolve(), { once: true });
+                signal?.addEventListener('abort', () => { resolve(); }, { once: true });
               });
               eventWake = null;
             }
@@ -149,7 +150,7 @@ export function createMockOpenCodeV2Context({ initialCred = null }: { initialCre
     },
     getModelReloadCount: () => modelReloadCount,
     evaluateEnabledModels(): string[] {
-      const entry = providers.get(PROVIDER_ID)!;
+      const entry = must(providers.get(PROVIDER_ID));
       const list = structuredClone(entry.models) as MockModel[];
       for (const cb of modelTransforms) {
         cb({

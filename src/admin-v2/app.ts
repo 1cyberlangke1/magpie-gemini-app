@@ -735,7 +735,7 @@ function mcpEndpointEnabled(): boolean { return (S.settings?.mcpEnabled ?? S.ove
 function hasSignedInAccountOrActivity(): boolean {
   const accounts = Array.isArray(S.accounts) ? S.accounts : Array.isArray(S.overview?.accounts) ? S.overview.accounts : [];
   const hasSignedIn = accounts.some(a => (a.status === 'ready' || a.authenticationStatus === 'ready' || a.authenticationStatus === 'signed_in'));
-  const totalReq = S.overview?.metricstotalRequests;
+  const totalReq = S.overview?.metrics.totalRequests;
   const hasActivity = (typeof totalReq === 'number' && totalReq > 0) || (Array.isArray(S.overview?.requests) && (S.overview.requests.length || 0) > 0);
   return hasSignedIn || hasActivity;
 }

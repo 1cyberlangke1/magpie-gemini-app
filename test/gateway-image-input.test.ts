@@ -9,7 +9,7 @@ import { deflateSync } from 'node:zlib';
 import { normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, PROMPT_MAX_BYTES, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.ts';
 import { measurePromptImagePayload } from '../src/openai-usage.ts';
 import type { ValidatedImageCache } from '../src/image-input.ts';
-import { decodeImageDataUrl, decodeImageBytes, decodeMediaBytes, createValidatedImageCache, collectImageInputs, createCrc32, jsCrc32, hasCanonicalBase64Tail, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES, MAX_GIF_BLOCKS, MAX_GIF_SUBBLOCKS } from '../src/image-input.ts';
+import { decodeImageDataUrl, decodeImageBytes, decodeMediaBytes, createValidatedImageCache, collectImageInputs, createCrc32, jsCrc32, hasCanonicalBase64Tail, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_GIF_BLOCKS, MAX_GIF_SUBBLOCKS } from '../src/image-input.ts';
 import { buildConsumerToolInitial } from '../native-wire/consumer-tool-codec.ts';
 import { buildClientGenerate, GrpcMessageReader, frameGrpcMessage, NATIVE_ATTACHMENT_EXTENSIONS } from '../native-wire/robin-current.ts';
 import { parse } from '../native-wire/protobuf.ts';
@@ -20,6 +20,7 @@ import { protocolError } from '../src/tool-protocol.ts';
 import { StateStore } from '../src/gateway/state.ts';
 import { fixture, textFrame, tools, toolBlock } from './gateway-fixture.ts';
 import type { UntypedRecord, TestStateStore, TestAccounts, ApiErrorBody, ChatCompletionBody, ResponsesBody, SeenTurnOptions } from "./gateway-fixture-types.ts";
+import { asyncFromSync, must, parseJson, runAsync, textValue } from './strict-helpers.ts';
 
 const url = (data: Buffer, mime = 'image/png'): string => `data:${mime};base64,${data.toString('base64')}`;
 function pngChunk(type: string, data: Buffer): Buffer {
@@ -84,11 +85,11 @@ const normalizeChat = (body: unknown, options?: Parameters<typeof normalizeChatR
 const normalizeResp = (body: unknown, options?: Parameters<typeof normalizeResponsesRequest>[1]): ReturnType<typeof normalizeResponsesRequest> => normalizeResponsesRequest(body as Parameters<typeof normalizeResponsesRequest>[0], options);
 const image = (value: string = url(PNG), detail?: string) => ({ type: 'image_url', image_url: { url: value, ...(detail === undefined ? {} : { detail }) } });
 const user = (parts: ImageContentPart[] = [image()]) => ({ role: 'user', content: parts });
-const rejected = (fn: () => unknown, code: string, status = 400) => assert.throws(fn, (e: unknown) => (e as { code?: unknown }).code === code && (e as { status?: unknown }).status === status && !(e as { message: string }).message.includes('data:') && !(e as { message: string }).message.includes('127.0.0.1'));
+const rejected = (fn: () => unknown, code: string, status = 400) => { assert.throws(fn, (e: unknown) => (e as { code?: unknown }).code === code && (e as { status?: unknown }).status === status && !(e as { message: string }).message.includes('data:') && !(e as { message: string }).message.includes('127.0.0.1')); };
 const field = (bytes: Buffer, n: number) => parse(bytes).find(f => f.number === n)?.payload;
 const scalar = (bytes: Buffer | undefined) => bytes?.reduce((n: number, b: number, i: number) => n + (b & 127) * 2 ** (7 * i), 0);
 
-test('PNG/JPEG/WebP/GIF bytes, MIME and dimensions are validated without rendering', () => {
+void test('PNG/JPEG/WebP/GIF bytes, MIME and dimensions are validated without rendering', () => {
   for (const [bytes, mime] of [[PNG, 'image/png'], [JPEG, 'image/jpeg'], [WEBP, 'image/webp'], [GIF, 'image/gif']] as Array<[Buffer, string]>) {
     const decoded = decodeImageDataUrl(url(bytes, mime));
     assert.equal(decoded.mimeType, mime); assert.equal(decoded.width, 1); assert.equal(decoded.height, 1); assert.deepEqual(decoded.data, bytes);
@@ -97,12 +98,12 @@ test('PNG/JPEG/WebP/GIF bytes, MIME and dimensions are validated without renderi
   assert.equal(decodeImageDataUrl(url(GIF, 'IMAGE/GIF')).mimeType, 'image/gif');
 });
 
-test('remote/file URLs, noncanonical base64, MIME mismatch, truncation and animation fail safely', () => {
+void test('remote/file URLs, noncanonical base64, MIME mismatch, truncation and animation fail safely', () => {
   for (const value of ['https://127.0.0.1/private', 'http://example.invalid/a.png', 'file:///tmp/a.png', 'blob:fixture']) rejected(() => decodeImageDataUrl(value), 'UNSUPPORTED_IMAGE_URL');
   for (const value of ['data:image/png;base64,', 'data:image/png;base64,AAAA\n', 'data:image/png;base64,AB==', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:image/bmp;base64,Qk0=']) rejected(() => decodeImageDataUrl(value), 'INVALID_IMAGE_DATA_URL');
   rejected(() => decodeImageDataUrl('data:image/gif;base64,R0lGODlh'), 'INVALID_IMAGE_BYTES');
   rejected(() => decodeImageDataUrl(url(PNG, 'image/jpeg')), 'INVALID_IMAGE_BYTES');
-  const corrupt = Buffer.from(PNG); corrupt[29]! ^= 1;
+  const corrupt = Buffer.from(PNG); corrupt[29] = must(corrupt[29]) ^ 1;
   for (const bytes of [corrupt, PNG.subarray(0, -1), Buffer.concat([PNG, Buffer.from([0])])]) rejected(() => decodeImageDataUrl(url(bytes)), 'INVALID_IMAGE_BYTES');
   rejected(() => decodeImageDataUrl(url(png({ animated: true }))), 'UNSUPPORTED_ANIMATED_IMAGE');
   const animation = Buffer.alloc(30); animation.write('RIFF'); animation.writeUInt32LE(22, 4); animation.write('WEBPVP8X', 8); animation.writeUInt32LE(10, 16); animation[20] = 2;
@@ -112,42 +113,42 @@ test('remote/file URLs, noncanonical base64, MIME mismatch, truncation and anima
   rejected(() => decodeImageDataUrl(url(JPEG.subarray(0, -4), 'image/jpeg')), 'INVALID_IMAGE_BYTES');
 });
 
-test('image count, decoded byte/dimension and independent text budgets remain bounded', () => {
+void test('image count, decoded byte/dimension and independent text budgets remain bounded', () => {
   const large = png({ padding: 4 * 1024 * 1024 });
   assert.equal(decodeImageDataUrl(url(large)).data.length, large.length);
   assert.equal(normalizeChat({ messages: [user([image(url(large))])] }).messages.length, 1, 'base64 has its own bounded budget');
-  assert.equal(normalizeChat({ messages: [user(Array(32).fill(image()))] }).messages.length, 1, '32-image E2E batches pass without artificial 4-image rejection');
+  assert.equal(normalizeChat({ messages: [user(Array.from({ length: 32 }, () => image()))] }).messages.length, 1, '32-image E2E batches pass without artificial 4-image rejection');
   rejected(() => decodeImageDataUrl(url(png({ padding: MAX_IMAGE_BYTES - PNG.length - 11 }))), 'IMAGE_TOO_LARGE', 413);
-  rejected(() => normalizeChat({ messages: [user(Array(MAX_IMAGES + 1).fill(image()))] }), 'IMAGE_COUNT_EXCEEDED', 413);
-  assert.equal(collectImageInputs([user(Array(MAX_IMAGES).fill(image()))]).images.length, MAX_IMAGES);
+  rejected(() => normalizeChat({ messages: [user(Array.from({ length: MAX_IMAGES + 1 }, () => image()))] }), 'IMAGE_COUNT_EXCEEDED', 413);
+  assert.equal(collectImageInputs([user(Array.from({ length: MAX_IMAGES }, () => image()))]).images.length, MAX_IMAGES);
   const resolvedOverTotal = Array.from({ length: 13 }, () => ({ data: { length: MAX_IMAGE_BYTES }, mimeType: 'image/png', width: 1, height: 1 }));
-  rejected(() => collectImageInputs([user(Array(13).fill(image()))], asParam<Parameters<typeof collectImageInputs>[1]>(resolvedOverTotal)), 'IMAGES_TOO_LARGE', 413);
+  rejected(() => collectImageInputs([user(Array.from({ length: 13 }, () => image()))], asParam<Parameters<typeof collectImageInputs>[1]>(resolvedOverTotal)), 'IMAGES_TOO_LARGE', 413);
   rejected(() => decodeImageDataUrl(url(png({ width: 32769 }))), 'IMAGE_DIMENSIONS_TOO_LARGE', 413);
   rejected(() => decodeImageDataUrl(url(png({ width: 10000, height: 10000 }))), 'IMAGE_DIMENSIONS_TOO_LARGE', 413);
   rejected(() => normalizeChat({ messages: [user([{ type: 'text', text: 'x'.repeat(PROMPT_MAX_BYTES - 200) }, image()])] }), 'PROMPT_TOO_LARGE', 413);
-  rejected(() => normalizeChat({ messages: [{ role: 'user', content: 'x'.repeat(200000) }, ...Array(21).fill({ role: 'user', content: 'x'.repeat(200000) })] }), 'REQUEST_TOO_LARGE', 413);
+  rejected(() => normalizeChat({ messages: [{ role: 'user', content: 'x'.repeat(200000) }, ...Array.from({ length: 21 }, () => ({ role: 'user', content: 'x'.repeat(200000) }))] }), 'REQUEST_TOO_LARGE', 413);
   rejected(() => normalizeChat({ messages: [user()], tools: [{ type: 'function', function: { name: 'x', description: url(large).repeat(2) } }] }), 'REQUEST_TOO_LARGE', 413);
 });
 
-test('canonical images are idempotent and retain ordered user/history association, never base64 prompt text', () => {
+void test('canonical images are idempotent and retain ordered user/history association, never base64 prompt text', () => {
   const messages = [{ role: 'system', content: 'system fixture' }, user([{ type: 'text', text: 'first' }, image()]), { role: 'assistant', content: 'prior answer' }, user([image(url(JPEG, 'image/jpeg')), { type: 'text', text: 'second' }])];
   const body = normalizeChat({ model: 'gemini-hydrogen', messages });
   assert.deepEqual(normalizeChat(body), body);
   const prompt = buildCanonicalPrompt(body);
   assert.equal(prompt.images.length, 2); assert.deepEqual(prompt.images.map(x => x.data), [PNG, JPEG]);
   assert.ok(prompt.images.every(x => !Object.hasOwn(x, 'url')));
-  assert.match(prompt.messages[0]!.content as string, /system fixture/);
-  assert.match(prompt.messages[0]!.content as string, /first[\s\S]*image-1\.png[\s\S]*prior answer[\s\S]*image-2\.jpg[\s\S]*second/);
-  assert.equal((prompt.messages[0]!.content as string).includes('base64'), false);
-  assert.equal((prompt.messages[0]!.content as string).includes(PNG.toString('base64')), false);
+  assert.match(must(prompt.messages[0]).content as string, /system fixture/);
+  assert.match(must(prompt.messages[0]).content as string, /first[\s\S]*image-1\.png[\s\S]*prior answer[\s\S]*image-2\.jpg[\s\S]*second/);
+  assert.equal((must(prompt.messages[0]).content as string).includes('base64'), false);
+  assert.equal((must(prompt.messages[0]).content as string).includes(PNG.toString('base64')), false);
   const result = normalizeResp({ input: [{ role: 'user', content: [{ type: 'input_text', text: 'first' }, { type: 'input_image', image_url: url(PNG) }] }] });
   assert.deepEqual(result.body.messages[0], body.messages[1]);
-  assert.match(result.userPrompt!, /image-1\.png/); assert.equal(result.userPrompt!.includes('data:'), false);
+  assert.match(must(result.userPrompt), /image-1\.png/); assert.equal(must(result.userPrompt).includes('data:'), false);
   assert.deepEqual(normalizeChat(result.body), result.body);
-  assert.equal((normalizeResp({ input: [{ type: 'input_image', image_url: url(PNG) }] }).body.messages[0]!.content as Array<{ type?: string; [key: string]: unknown }>)[0]!.type, 'image_url');
+  assert.equal(must((must(normalizeResp({ input: [{ type: 'input_image', image_url: url(PNG) }] }).body.messages[0]).content as Array<{ type?: string; [key: string]: unknown }>)[0]).type, 'image_url');
 });
 
-test('unsupported image roles, details, file IDs and native search conflicts reject explicitly', () => {
+void test('unsupported image roles, details, file IDs and native search conflicts reject explicitly', () => {
   for (const role of ['system', 'developer', 'assistant', 'tool']) rejected(() => normalizeChat({ messages: [{ role, content: [image()] }] }), 'UNSUPPORTED_IMAGE_ROLE');
   for (const detail of ['low', 'high', null, 1]) rejected(() => normalizeChat({ messages: [user([image(url(PNG), detail as never)])] }), 'UNSUPPORTED_IMAGE_DETAIL');
   rejected(() => normalizeResp({ input: [{ role: 'user', content: [{ type: 'input_image', file_id: 'file_fixture' }] }] }), 'UNSUPPORTED_PARAMETER');
@@ -155,16 +156,18 @@ test('unsupported image roles, details, file IDs and native search conflicts rej
   // Static user images are supported on native_search (Chat + Responses), while native_youtube stays text-only.
   const searchImgChat = normalizeChat({ messages: [user()], native_search: true });
   assert.equal(searchImgChat.native_search, true);
-  assert.match(buildCanonicalPrompt(searchImgChat).messages[0]!.content as string, /Google Search[\s\S]*image-1\.png/);
+  assert.match(must(buildCanonicalPrompt(searchImgChat).messages[0]).content as string, /Google Search[\s\S]*image-1\.png/);
   const searchImgResp = normalizeResp({ input: [{ role: 'user', content: [{ type: 'input_text', text: 'check' }, { type: 'input_image', image_url: url(PNG) }] }], native_search: true });
   assert.equal(searchImgResp.body.native_search, true);
-  assert.match(buildCanonicalPrompt(searchImgResp.body).messages[0]!.content as string, /Google Search[\s\S]*image-1\.png/);
+  assert.match(must(buildCanonicalPrompt(searchImgResp.body).messages[0]).content as string, /Google Search[\s\S]*image-1\.png/);
   rejected(() => normalizeChat({ messages: [user([{ type: 'text', text: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }, image()])], native_youtube: true }), 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
 });
 
 function inspectWire(frames: Buffer[], expected: Array<{ mimeType: string; blobId: string }>, mode = 3) {
   assert.equal(frames.length, 3);
-  const initial = field(frames[0]!, 1000)!, template = field(initial, 1001)!, query = field(template, 1)!;
+  const initial = must(field(must(frames[0]), 1000));
+  const template = must(field(must(field(initial, 1001)), 1));
+  const query = must(field(template, 1));
   assert.equal(scalar(field(template, 47)), mode); assert.equal(scalar(field(template, 48)), 2);
   assert.equal(scalar(field(template, 15)), 1); assert.equal(scalar(field(template, 31)), 1);
   assert.equal(scalar(field(template, 55)), 0); assert.equal(scalar(field(template, 56)), 0);
@@ -172,27 +175,27 @@ function inspectWire(frames: Buffer[], expected: Array<{ mimeType: string; blobI
   assert.equal(attachments.length, expected.length);
   attachments.forEach((item, index) => {
     assert.deepEqual(parse(item.payload).map(x => x.number), [1, 2]);
-    const uploaded = expected[index]!, blob = field(item.payload, 1)!;
+    const uploaded = must(expected[index]), blob = must(field(item.payload, 1));
     const extension = uploaded.mimeType === 'image/jpeg' ? 'jpg' : uploaded.mimeType.slice(6);
-    assert.equal(field(item.payload, 2)!.toString(), `image-${index + 1}.${extension}`);
+    assert.equal(must(field(item.payload, 2)).toString(), `image-${textValue(index + 1)}.${extension}`);
     assert.deepEqual(parse(blob).map(x => [x.number, x.wire]), [[1, 2], [2, 0], [3, 2], [4, 0]]);
-    assert.equal(field(blob, 1)!.toString(), uploaded.blobId); assert.equal(scalar(field(blob, 2)), 1);
-    assert.equal(field(blob, 3)!.toString(), uploaded.mimeType); assert.equal(scalar(field(blob, 4)), 1);
+    assert.equal(must(field(blob, 1)).toString(), uploaded.blobId); assert.equal(scalar(field(blob, 2)), 1);
+    assert.equal(must(field(blob, 3)).toString(), uploaded.mimeType); assert.equal(scalar(field(blob, 4)), 1);
     assert.equal(field(item.payload, 11), undefined, 'never send rejected FileRawContents');
   });
-  const prompt = field(query, 1)!.toString();
+  const prompt = must(field(query, 1)).toString();
   assert.equal(prompt.includes('data:'), false); assert.equal(prompt.includes(PNG.toString('base64')), false);
-  assert.equal(field(field(frames[1]!, 1007)!, 1)!.toString(), prompt);
+  assert.equal(must(field(must(field(must(frames[1]), 1007)), 1)).toString(), prompt);
   return prompt;
 }
 
-test('native codec rejects invalid internal attachments instead of dropping them; text wire stays unchanged', () => {
+void test('native codec rejects invalid internal attachments instead of dropping them; text wire stays unchanged', () => {
   const options = { userText: 'text', clientMetadata: { clientType: 21 } };
   assert.deepEqual(buildClientGenerate(options), buildClientGenerate({ ...options, images: [] }));
   for (const images of [null, {}, Array(MAX_IMAGES + 1).fill({ mimeType: 'image/png', data: PNG }), [{ mimeType: 'constructor', data: PNG }], [{ mimeType: 'image/png', data: 'not a Buffer' }], [{ mimeType: 'image/png', data: Buffer.alloc(16) }]]) assert.throws(() => buildClientGenerate({ ...options, images } as Parameters<typeof buildClientGenerate>[0]), TypeError);
   for (const blobId of ['', 'invalid id', 'id\nsecret', 'x'.repeat(4097)]) assert.throws(() => buildClientGenerate({ ...options, images: [{ mimeType: 'image/png', blobId }] }), TypeError);
   const request = buildClientGenerate({ ...options, images: [{ mimeType: 'image/png', blobId: 'synthetic_blob_id' }] });
-  assert.equal(field(field(parse(field(request, 1)!).find(x => x.number === 3)!.payload, 1)!, 1)!.toString(), 'synthetic_blob_id');
+  assert.equal(must(field(must(field(must(parse(must(field(request, 1))).find(x => x.number === 3)).payload, 1)), 1)).toString(), 'synthetic_blob_id');
   assert.throws(() => buildConsumerToolInitial({ userText: 'x', images: [{ data: PNG, mimeType: 'image/png' }], allowNativeTools: true }), e => (asParam<UntypedRecord>(e)).code === 'NATIVE_SEARCH_IMAGES_UNSUPPORTED');
   assert.throws(() => buildConsumerToolInitial({ userText: 'x', images: [{ blobId: 'b1', mimeType: 'image/png' }], allowNativeTools: true }), e => (asParam<UntypedRecord>(e)).code === 'NATIVE_SEARCH_IMAGES_UNSUPPORTED');
   assert.throws(() => buildConsumerToolInitial({ userText: 'x', images: [{ blobId: 'b1', mimeType: 'image/png' }], allowNativeTools: true, nativeToolMode: 'youtube_tool' }), e => (asParam<UntypedRecord>(e)).code === 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
@@ -200,15 +203,15 @@ test('native codec rejects invalid internal attachments instead of dropping them
   assert.throws(() => buildConsumerToolInitial({ userText: 'x', images: [{ blobId: 'b1', mimeType: 'video/mp4' }], allowNativeTools: true, nativeToolMode: 'google' }), e => (asParam<UntypedRecord>(e)).code === 'NATIVE_SEARCH_MEDIA_UNSUPPORTED');
   assert.throws(() => buildConsumerToolInitial({ userText: 'x', images: [], allowNativeTools: false, nativeToolMode: 'google' }), e => (asParam<UntypedRecord>(e)).code === 'INVALID_NATIVE_TOOL_MODE');
   const searchInitial = buildConsumerToolInitial({ userText: 'x', images: [{ blobId: 'search_blob_1', mimeType: 'image/png' }], allowNativeTools: true, nativeToolMode: 'google' });
-  const searchTemplate = field(field(field(searchInitial, 1000)!, 1001)!, 1)!;
+  const searchTemplate = must(field(must(field(must(field(searchInitial, 1000)), 1001)), 1));
   assert.equal(scalar(field(searchTemplate, 15)), 0, 'allowNativeTools must encode disableNativeTools=0');
-  const searchAtt = parse(field(searchTemplate, 1)!).filter(x => x.number === 3);
+  const searchAtt = parse(must(field(searchTemplate, 1))).filter(x => x.number === 3);
   assert.equal(searchAtt.length, 1);
-  assert.equal(field(field(searchAtt[0]!.payload, 1)!, 1)!.toString(), 'search_blob_1');
-  assert.equal(field(searchAtt[0]!.payload, 2)!.toString(), 'image-1.png');
+  assert.equal(must(field(must(field(must(searchAtt[0]).payload, 1)), 1)).toString(), 'search_blob_1');
+  assert.equal(must(field(must(searchAtt[0]).payload, 2)).toString(), 'image-1.png');
 });
 
-test('Chat/Responses JSON/SSE and caller replay run complete resumable upload -> Blob ID -> generation pipeline', async t => {
+void test('Chat/Responses JSON/SSE and caller replay run complete resumable upload -> Blob ID -> generation pipeline', async t => {
   const f = await fixture({ accountCount: 1, allowFailover: false }); t.after(() => f.close());
   const server = http2.createServer(), uploads = new Map<string, { mimeType: string; bytes: number }>(), allIds: string[] = [], prompts: string[] = [];
   let expectedBytes = PNG, number = 0, startCount = 0, putCount = 0, lastUploaded: { blobId: string; mimeType: string } | null = null;
@@ -218,17 +221,17 @@ test('Chat/Responses JSON/SSE and caller replay run complete resumable upload ->
     if (headers[':method'] === 'POST' && pathname === '/upload/') {
       assert.equal(headers.authorization, 'Bearer synthetic-access');
       assert.equal(headers['push-id'], 'feeds/mcudyrk2a4khkz'); assert.equal(headers['x-tenant-id'], 'bard-storage');
-      const id = `synthetic_session_${++number}`, mimeType = headers['x-goog-upload-content-type'];
+      const id = `synthetic_session_${textValue(++number)}`, mimeType = headers['x-goog-upload-content-type'];
       uploads.set(id, { mimeType: mimeType as string, bytes: Number(headers['x-goog-upload-content-length']) }); startCount++;
       stream.resume(); stream.on('end', () => { (stream as ServerHttp2Stream).respond({ ':status': 200, 'x-goog-upload-status': 'active', 'x-goog-upload-url': 'https://push.clients6.google.com/upload/?upload_id=' + id }); stream.end(); });
     } else if (headers[':method'] === 'PUT') {
       assert.equal(headers.authorization, undefined); assert.equal(headers['x-goog-upload-offset'], '0');
       assert.equal(headers['x-goog-upload-command'], 'upload, finalize');
-      const id = new URL(pathname!, 'https://push.clients6.google.com').searchParams.get('upload_id'), item = uploads.get(id!), chunks: Buffer[] = [];
+      const id = new URL(must(pathname), 'https://push.clients6.google.com').searchParams.get('upload_id'), item = uploads.get(must(id)), chunks: Buffer[] = [];
       assert.ok(item); putCount++;
       stream.on('data', (bytes: Buffer) => chunks.push(bytes)); stream.on('end', () => {
         const data = Buffer.concat(chunks); assert.equal(data.length, item.bytes); assert.deepEqual(data, expectedBytes);
-        const blobId = 'synthetic_blob_' + id; lastUploaded = { blobId, mimeType: item.mimeType }; allIds.push(blobId);
+        const blobId = 'synthetic_blob_' + textValue(id); lastUploaded = { blobId, mimeType: item.mimeType }; allIds.push(blobId);
         (stream as ServerHttp2Stream).respond({ ':status': 200, 'x-goog-upload-status': 'final' }); stream.end(blobId);
       });
     } else {
@@ -237,16 +240,16 @@ test('Chat/Responses JSON/SSE and caller replay run complete resumable upload ->
       const reader = new GrpcMessageReader(), frames: Buffer[] = [];
       stream.on('data', (bytes: Buffer) => frames.push(...reader.push(bytes)));
       stream.on('end', () => {
-        reader.finish(); const prompt = inspectWire(frames, [lastUploaded!]); prompts.push(prompt);
+        reader.finish(); const prompt = inspectWire(frames, [must(lastUploaded)]); prompts.push(prompt);
         const answer = prompt.includes('TOOL_RESULT_IMAGE_FIXTURE') ? 'Synthetic final' : prompt.includes('fixture_lookup') ? toolBlock : 'Synthetic image answer';
         (stream as ServerHttp2Stream).respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
-        stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' })); stream.end(frameGrpcMessage(textFrame(answer, 3, 2)));
+        stream.on('wantTrailers', () => { stream.sendTrailers({ 'grpc-status': '0' }); }); stream.end(frameGrpcMessage(textFrame(answer, 3, 2)));
       });
     }
   });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
-  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
-  const connect = () => http2.connect(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => { resolve(); }));
+  t.after(() => new Promise<void>(resolve => server.close(() => { resolve(); })));
+  const connect = () => http2.connect(`http://127.0.0.1:${textValue((server.address() as AddressInfo).port)}`);
   f.app.provider.uploadImages = (token: Parameters<typeof uploadNativeImages>[0], images: Parameters<typeof uploadNativeImages>[1], context: Parameters<typeof uploadNativeImages>[2]) => uploadNativeImages(token, images, context, { connect });
   f.app.provider.openTurn = (token: string, options: SeenTurnOptions) => openDirectTurn(token, options as Parameters<typeof openDirectTurn>[1], { connect });
   for (const responses of [false, true]) for (const stream of [false, true]) {
@@ -258,55 +261,55 @@ test('Chat/Responses JSON/SSE and caller replay run complete resumable upload ->
     if (stream) assert.match(output, responses ? /response\.completed/ : /data: \[DONE\]/);
   }
   const first = await f.api('/v1/chat/completions', { method: 'POST', body: { messages: [user()], tools, tool_choice: 'required' } });
-  assert.equal(first.status, 200); const assistant = ((await first.json()) as ChatCompletionBody).choices[0]!.message;
-  const final = await f.api('/v1/chat/completions', { method: 'POST', body: { tools, messages: [user(), assistant, { role: 'tool', tool_call_id: assistant.tool_calls![0]!.id, content: 'TOOL_RESULT_IMAGE_FIXTURE' }] } });
-  assert.equal(final.status, 200); assert.equal(((await final.json()) as ChatCompletionBody).choices[0]!.message.content, 'Synthetic final');
-  assert.match(prompts.at(-1)!, new RegExp(assistant.tool_calls![0]!.id));
+  assert.equal(first.status, 200); const assistant = must(((await first.json()) as ChatCompletionBody).choices[0]).message;
+  const final = await f.api('/v1/chat/completions', { method: 'POST', body: { tools, messages: [user(), assistant, { role: 'tool', tool_call_id: must(must(assistant.tool_calls)[0]).id, content: 'TOOL_RESULT_IMAGE_FIXTURE' }] } });
+  assert.equal(final.status, 200); assert.equal(must(((await final.json()) as ChatCompletionBody).choices[0]).message.content, 'Synthetic final');
+  assert.match(must(prompts.at(-1)), new RegExp(must(must(assistant.tool_calls)[0]).id));
   expectedBytes = png({ padding: 3 * 1024 * 1024 });
   const large = await f.api('/v1/chat/completions', { method: 'POST', body: { messages: [user([image(url(expectedBytes))])] } });
   assert.equal(large.status, 200);
-  const largeBody = await large.json();
-  assert.equal((largeBody as ChatCompletionBody).choices[0]!.message.content, 'Synthetic image answer');
+  const largeBody: unknown = await large.json();
+  assert.equal(must((largeBody as ChatCompletionBody).choices[0]).message.content, 'Synthetic image answer');
   // Base64 image data (~4 MiB chars) must be excluded from text prompt_tokens and counted as fixed vision tokens (258/image).
-  assert.ok((largeBody as ChatCompletionBody).usage.prompt_tokens! >= 258 && (largeBody as ChatCompletionBody).usage.prompt_tokens! < 1000, `expected compact image token estimate, got ${(largeBody as ChatCompletionBody).usage.prompt_tokens}`);
+  assert.ok(must((largeBody as ChatCompletionBody).usage.prompt_tokens) >= 258 && must((largeBody as ChatCompletionBody).usage.prompt_tokens) < 1000, `expected compact image token estimate, got ${textValue((largeBody as ChatCompletionBody).usage.prompt_tokens)}`);
   const largeResp = await f.api('/v1/responses', { method: 'POST', body: { input: [{ role: 'user', content: [{ type: 'input_text', text: 'check usage' }, { type: 'input_image', image_url: url(expectedBytes) }] }] } });
   assert.equal(largeResp.status, 200);
-  const largeRespBody = await largeResp.json();
-  assert.ok((largeRespBody as ChatCompletionBody).usage.input_tokens! >= 258 && (largeRespBody as ChatCompletionBody).usage.input_tokens! < 1000, `expected compact Responses image token estimate, got ${(largeRespBody as ChatCompletionBody).usage.input_tokens}`);
+  const largeRespBody: unknown = await largeResp.json();
+  assert.ok(must((largeRespBody as ChatCompletionBody).usage.input_tokens) >= 258 && must((largeRespBody as ChatCompletionBody).usage.input_tokens) < 1000, `expected compact Responses image token estimate, got ${textValue((largeRespBody as ChatCompletionBody).usage.input_tokens)}`);
   // 6 identical small PNG turns reuse 1 cached blobId; 2 identical 3 MiB PNG turns reuse 1 cached blobId = 2 total uploads.
   assert.equal(prompts.length, 8); assert.equal(startCount, 2); assert.equal(putCount, 2); assert.equal(new Set(allIds).size, 2);
   const diagnostics = await f.admin('diagnostics'); assert.equal(diagnostics.status, 200);
-  const safe = JSON.stringify(f.app.overview() + JSON.stringify(f.store.data) + await diagnostics.text());
+  const safe = JSON.stringify(f.app.overview()) + JSON.stringify(f.store.data) + await diagnostics.text();
   assert.equal(safe.includes(PNG.toString('base64')), false); for (const id of allIds) assert.equal(safe.includes(id), false);
 });
 
-test('per-account blob cache isolates accounts and transparently re-uploads if a cached blob is rejected before frames', async t => {
+void test('per-account blob cache isolates accounts and transparently re-uploads if a cached blob is rejected before frames', async t => {
   const f = await fixture({ accountCount: 2, allowFailover: false }); t.after(() => f.close());
   const uploadedByToken: Array<{ token: string; id: string }> = [];
   let seq = 0, rejectFirstCached = false;
-  f.app.provider.uploadImages = async (token: string, imgs: UploadImageInputLike[]) => imgs.map((img: UntypedRecord) => {
-    const id = `blob_${++seq}`;
+  f.app.provider.uploadImages = (token: string, imgs: UploadImageInputLike[]) => runAsync(() => imgs.map((img: UntypedRecord) => {
+    const id = `blob_${textValue(++seq)}`;
     uploadedByToken.push({ token, id });
     return { blobId: id, mimeType: img.mimeType };
-  });
+  }));
   const seenTurns: UntypedRecord[] = [];
   f.app.provider.openTurn = (token, options) => {
-    seenTurns.push({ token, blobs: options.images!.map(i => (asParam<UntypedRecord>(i)).blobId) });
+    seenTurns.push({ token, blobs: must(options.images).map(i => (asParam<UntypedRecord>(i)).blobId) });
     if (rejectFirstCached) {
       rejectFirstCached = false;
       return {
         cancel() {},
         getSafeStatus() { return { httpStatus: 200, grpcStatus: 3, ended: true }; },
-        events: (async function* () { yield { type: 'end', httpStatus: 200, grpcStatus: 3 }; })(),
+        events: (function() { return asyncFromSync((function* () { yield { type: 'end', httpStatus: 200, grpcStatus: 3 }; })()); })(),
       };
     }
     return {
       cancel() {},
       getSafeStatus() { return { httpStatus: 200, grpcStatus: 0, ended: true }; },
-      events: (async function* () {
+      events: (function() { return asyncFromSync((function* () {
         yield { type: 'frame', bytes: textFrame('Synthetic cached ok', 3, 2) };
         yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-      })(),
+      })()); })(),
     };
   };
   // Turn 1 on acc-0 uploads blob_1; Turn 2 on same session reuses blob_1; Turn 3 with simulated stale blob evicts & re-uploads blob_2.
@@ -315,50 +318,50 @@ test('per-account blob cache isolates accounts and transparently re-uploads if a
   const r2 = await f.api('/v1/chat/completions', { method: 'POST', headers: { 'X-Session-ID': 's1' }, body: { messages: [user()] } });
   assert.equal(r2.status, 200);
   assert.equal(uploadedByToken.length, 1);
-  assert.deepEqual(seenTurns[1]!.blobs, ['blob_1']);
+  assert.deepEqual(must(seenTurns[1]).blobs, ['blob_1']);
   rejectFirstCached = true;
   const r3 = await f.api('/v1/chat/completions', { method: 'POST', headers: { 'X-Session-ID': 's1' }, body: { messages: [user()] } });
   assert.equal(r3.status, 200);
   assert.equal(uploadedByToken.length, 2);
-  assert.deepEqual(seenTurns.at(-1)!.blobs, ['blob_2']);
+  assert.deepEqual(must(seenTurns.at(-1)).blobs, ['blob_2']);
   // Turn 4 on a different session routed to acc-1 must NOT reuse acc-0's blob_2.
   const r4 = await f.api('/v1/chat/completions', { method: 'POST', headers: { 'X-Session-ID': 's2' }, body: { messages: [user()] } });
   assert.equal(r4.status, 200);
   assert.equal(uploadedByToken.length, 3);
-  assert.deepEqual(seenTurns.at(-1)!.blobs, ['blob_3']);
+  assert.deepEqual(must(seenTurns.at(-1)).blobs, ['blob_3']);
 });
 
-test('bad images fail before auth; upload failure/missing IDs never starts generation or emits SSE', async t => {
+void test('bad images fail before auth; upload failure/missing IDs never starts generation or emits SSE', async t => {
   const f = await fixture({ accountCount: 1, allowFailover: false }); t.after(() => f.close());
   let tokens = 0, uploads = 0; const original = f.app.accounts.getValidAccessToken.bind(f.app.accounts);
   f.app.accounts.getValidAccessToken = async (...args: Parameters<TestAccounts["getValidAccessToken"]>) => { tokens++; return original(...args); };
   const bad = await f.api('/v1/chat/completions', { method: 'POST', body: { messages: [user([image('http://127.0.0.1/private')])] } });
   assert.equal(bad.status, 400); assert.equal(tokens, 0);
-  f.app.provider.uploadImages = async () => { uploads++; throw protocolError('NATIVE_IMAGE_UPLOAD_FAILED', 502); };
+  f.app.provider.uploadImages = () => runAsync(() => { uploads++; throw protocolError('NATIVE_IMAGE_UPLOAD_FAILED', 502); });
   const failed = await f.api('/v1/chat/completions', { method: 'POST', body: { stream: true, messages: [user()] } });
   assert.equal(failed.status, 502); assert.equal(((await failed.json()) as ApiErrorBody).error.code, 'NATIVE_IMAGE_UPLOAD_FAILED');
-  f.app.provider.uploadImages = async () => { uploads++; return []; };
+  f.app.provider.uploadImages = () => runAsync(() => { uploads++; return []; });
   const missing = await f.api('/v1/responses', { method: 'POST', body: { stream: true, input: [{ role: 'user', content: [{ type: 'input_image', image_url: url(PNG) }] }] } });
   assert.equal(missing.status, 502); assert.equal(((await missing.json()) as ApiErrorBody).error.code, 'INVALID_NATIVE_IMAGE_UPLOAD');
   assert.equal(uploads, 2); assert.equal(f.seen.length, 0);
 });
 
-test('image turns retain downgrade/reset verification and never release failed output', async t => {
+void test('image turns retain downgrade/reset verification and never release failed output', async t => {
   const reset = Object.assign(Error('synthetic'), { code: 'NATIVE_STREAM_RESET', status: 502 });
   const f = await fixture({ accountCount: 1, allowFailover: false, turns: [{ text: 'must not leak', mode: 6 }, reset] }); t.after(() => f.close());
   for (const code of ['MODEL_DOWNGRADE_REJECTED', 'NATIVE_STREAM_RESET']) {
     const res = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-hydrogen', stream: true, messages: [user()] } });
     // Zero-output reset is an allowlisted terminal GENERATION_FAILED (Chat422) keeping the upstream cause;
     // a proven downgrade keeps its own 502 classification.
-    assert.equal(res.status, code === 'NATIVE_STREAM_RESET' ? 422 : 502); assert.match(res.headers.get('content-type')!, /application\/json/);
-    const out = await res.text(); const error = JSON.parse(out).error;
+    assert.equal(res.status, code === 'NATIVE_STREAM_RESET' ? 422 : 502); assert.match(must(res.headers.get('content-type')), /application\/json/);
+    const out = await res.text(); const error = parseJson<ApiErrorBody>(out).error;
     if (code === 'NATIVE_STREAM_RESET') { assert.equal(error.code, 'GENERATION_FAILED'); assert.equal(error.upstream_code, code); assert.equal(error.client_action, 'stop_turn'); }
     else assert.equal(error.code, code);
     assert.equal(out.includes('must not leak'), false); assert.equal(out.includes('data: '), false);
   }
 });
 
-test('Responses function_call_output accepts array output with input_text/input_image and defers images past tool groups', async t => {
+void test('Responses function_call_output accepts array output with input_text/input_image and defers images past tool groups', async t => {
   const readImageTool = {
     type: 'function',
     name: 'read_image',
@@ -384,7 +387,7 @@ test('Responses function_call_output accepts array output with input_text/input_
     ],
   });
   assert.deepEqual(strNorm.body.messages.map((m: UntypedRecord) => m.role), ['user', 'assistant', 'tool']);
-  assert.equal(strNorm.body.messages[2]!.content, 'plain text result');
+  assert.equal(must(strNorm.body.messages[2]).content, 'plain text result');
   assert.equal(buildCanonicalPrompt(strNorm.body).images.length, 0);
 
   // 2. Text-only array output joins onto the tool message with no synthetic user message.
@@ -398,7 +401,7 @@ test('Responses function_call_output accepts array output with input_text/input_
     ],
   });
   assert.deepEqual(textArrayNorm.body.messages.map((m: UntypedRecord) => m.role), ['user', 'assistant', 'tool']);
-  assert.equal(textArrayNorm.body.messages[2]!.content, 'part-1 part-2');
+  assert.equal(must(textArrayNorm.body.messages[2]).content, 'part-1 part-2');
   assert.equal(buildCanonicalPrompt(textArrayNorm.body).images.length, 0);
 
   // 3. Array output with input_text + input_image keeps text on tool message with attribution marker and flushes image as one user message.
@@ -417,14 +420,14 @@ test('Responses function_call_output accepts array output with input_text/input_
   ];
   const mixedNorm = normalizeResp({ model: 'gemini-neon', tools: [readImageTool], input: mixedInput });
   assert.deepEqual(mixedNorm.body.messages.map((m: UntypedRecord) => m.role), ['user', 'assistant', 'tool', 'user']);
-  assert.equal(mixedNorm.body.messages[2]!.content, 'before \n[Tool image 1 for call_test]\n after');
-  assert.equal((mixedNorm.body.messages[3]!.content as Array<{ text?: string; type?: string; [key: string]: unknown }>).length, 2);
-  assert.equal((mixedNorm.body.messages[3]!.content as Array<{ text?: string; type?: string; [key: string]: unknown }>)[0]!.text, '[Tool image 1 for call_test]:');
-  assert.equal((mixedNorm.body.messages[3]!.content as Array<{ text?: string; type?: string; [key: string]: unknown }>)[1]!.type, 'image_url');
+  assert.equal(must(mixedNorm.body.messages[2]).content, 'before \n[Tool image 1 for call_test]\n after');
+  assert.equal((must(mixedNorm.body.messages[3]).content as Array<{ text?: string; type?: string; [key: string]: unknown }>).length, 2);
+  assert.equal(must((must(mixedNorm.body.messages[3]).content as Array<{ text?: string; type?: string; [key: string]: unknown }>)[0]).text, '[Tool image 1 for call_test]:');
+  assert.equal(must((must(mixedNorm.body.messages[3]).content as Array<{ text?: string; type?: string; [key: string]: unknown }>)[1]).type, 'image_url');
   const mixedPrompt = buildCanonicalPrompt(mixedNorm.body);
   assert.equal(mixedPrompt.images.length, 1);
-  assert.match(mixedPrompt.messages[0]!.content as string, /"tool_call_id":"call_test","content":"before \\n\[Tool image 1 for call_test\]\\n after"/);
-  assert.match(mixedPrompt.messages[0]!.content as string, /\[Tool image 1 for call_test\]:\n\[Attached user image 1: image-1\.png\]/);
+  assert.match(must(mixedPrompt.messages[0]).content as string, /"tool_call_id":"call_test","content":"before \\n\[Tool image 1 for call_test\]\\n after"/);
+  assert.match(must(mixedPrompt.messages[0]).content as string, /\[Tool image 1 for call_test\]:\n\[Attached user image 1: image-1\.png\]/);
   assert.deepEqual(measurePromptImagePayload({ input: mixedInput }), { imageCount: 1, imageUrlChars: pngUrl.length });
 
   // 4. Image-only array output produces attribution marker on tool message + flushed user image message.
@@ -438,7 +441,7 @@ test('Responses function_call_output accepts array output with input_text/input_
     ],
   });
   assert.deepEqual(imgOnlyNorm.body.messages.map((m: UntypedRecord) => m.role), ['user', 'assistant', 'tool', 'user']);
-  assert.equal(imgOnlyNorm.body.messages[2]!.content, '[Tool image 1 for call_img_only]');
+  assert.equal(must(imgOnlyNorm.body.messages[2]).content, '[Tool image 1 for call_img_only]');
   assert.equal(buildCanonicalPrompt(imgOnlyNorm.body).images.length, 1);
 
   // 5. Reversed parallel tool outputs across two groups with distinct PNG dimensions preserve exact attribution and order in canonical prompt.
@@ -467,14 +470,14 @@ test('Responses function_call_output accepts array output with input_text/input_
     ],
   });
   assert.deepEqual(groupNorm.body.messages.map((m: UntypedRecord) => m.role), ['user', 'assistant', 'tool', 'tool', 'user', 'assistant', 'tool', 'user', 'user']);
-  assert.equal(groupNorm.body.messages[2]!.content, 'text only B');
-  assert.match(groupNorm.body.messages[3]!.content as string, /first A\n\[Tool image 1 for call_a\]\nsecond A\n\[Tool image 2 for call_a\]/);
-  assert.equal(groupNorm.body.messages[6]!.content, '[Tool image 3 for call_c]');
-  assert.equal(groupNorm.body.messages[8]!.content, 'Now summarize');
+  assert.equal(must(groupNorm.body.messages[2]).content, 'text only B');
+  assert.match(must(groupNorm.body.messages[3]).content as string, /first A\n\[Tool image 1 for call_a\]\nsecond A\n\[Tool image 2 for call_a\]/);
+  assert.equal(must(groupNorm.body.messages[6]).content, '[Tool image 3 for call_c]');
+  assert.equal(must(groupNorm.body.messages[8]).content, 'Now summarize');
   const groupPrompt = buildCanonicalPrompt(groupNorm.body);
   assert.deepEqual(groupPrompt.images.map(i => [i.width, i.height]), [[2, 1], [3, 2], [4, 1]]);
-  assert.match(groupPrompt.messages[0]!.content as string, /\[Tool image 1 for call_a\]:\n\[Attached user image 1: image-1\.png\]\n\[Tool image 2 for call_a\]:\n\[Attached user image 2: image-2\.png\]/);
-  assert.match(groupPrompt.messages[0]!.content as string, /\[Tool image 3 for call_c\]:\n\[Attached user image 3: image-3\.png\]/);
+  assert.match(must(groupPrompt.messages[0]).content as string, /\[Tool image 1 for call_a\]:\n\[Attached user image 1: image-1\.png\]\n\[Tool image 2 for call_a\]:\n\[Attached user image 2: image-2\.png\]/);
+  assert.match(must(groupPrompt.messages[0]).content as string, /\[Tool image 3 for call_c\]:\n\[Attached user image 3: image-3\.png\]/);
 
   // 6. Strict toolOutput validation rejects output_text, bare text, and logprobs inside function_call_output.
   for (const badPart of [
@@ -542,10 +545,10 @@ test('Responses function_call_output accepts array output with input_text/input_
   const f = await fixture({ accountCount: 1, allowFailover: false, turns: [{ text: 'OK', mode: 3 }] });
   t.after(() => f.close());
   let uploadedCount = 0;
-  f.app.provider.uploadImages = async (_token: string, imgs: UploadImageInputLike[]) => {
+  f.app.provider.uploadImages = (_token: string, imgs: UploadImageInputLike[]) => runAsync(() => {
     uploadedCount += imgs.length;
-    return imgs.map((img: UntypedRecord, i: number) => ({ blobId: `tool_img_${i}`, mimeType: img.mimeType }));
-  };
+    return imgs.map((img: UntypedRecord, i: number) => ({ blobId: `tool_img_${textValue(i)}`, mimeType: img.mimeType }));
+  });
   const res = await f.api('/v1/responses', {
     method: 'POST',
     body: {
@@ -567,24 +570,24 @@ test('Responses function_call_output accepts array output with input_text/input_
     },
   });
   assert.equal(res.status, 200);
-  const body = await res.json();
-  assert.equal((body as ResponsesBody).output[0]!.content[0]!.text, 'OK');
+  const body: unknown = await res.json();
+  assert.equal(must(must((body as ResponsesBody).output[0]).content[0]).text, 'OK');
   assert.equal(uploadedCount, 1);
-  assert.ok((body as ChatCompletionBody).usage.input_tokens! >= 258 && (body as ChatCompletionBody).usage.input_tokens! < 1000, `expected compact tool-image token estimate, got ${(body as ChatCompletionBody).usage.input_tokens}`);
+  assert.ok(must((body as ChatCompletionBody).usage.input_tokens) >= 258 && must((body as ChatCompletionBody).usage.input_tokens) < 1000, `expected compact tool-image token estimate, got ${textValue((body as ChatCompletionBody).usage.input_tokens)}`);
 
   // 11. Partial NATIVE_IMAGE_UPLOAD_RESET preserves already-uploaded images via onUploaded and retries remaining sequentially.
   const fRetry = await fixture({ accountCount: 2, allowAutomaticRecovery: true, turns: [{ text: 'RECOVERED', mode: 3 }] });
   t.after(() => fRetry.close());
   const uploadCalls: UntypedRecord[] = [];
-  fRetry.app.provider.uploadImages = async (_token: string, imgs: UploadImageInputLike[], opts?: UploadImagesOptionsLike) => {
+  fRetry.app.provider.uploadImages = (_token: string, imgs: UploadImageInputLike[], opts?: UploadImagesOptionsLike) => runAsync(() => {
     uploadCalls.push({ count: imgs.length, concurrency: opts?.concurrency });
     if (uploadCalls.length === 1) {
       // Simulate image 0 succeeding before image 1 triggers NATIVE_IMAGE_UPLOAD_RESET.
-      opts?.onUploaded?.(0, { blobId: 'blob_first_ok', mimeType: imgs[0]!.mimeType });
+      opts?.onUploaded?.(0, { blobId: 'blob_first_ok', mimeType: must(imgs[0]).mimeType });
       throw protocolError('NATIVE_IMAGE_UPLOAD_RESET', 502);
     }
-    return imgs.map((img: UploadImageInputLike, i: number) => ({ blobId: `blob_retry_${i}`, mimeType: img.mimeType }));
-  };
+    return imgs.map((img: UploadImageInputLike, i: number) => ({ blobId: `blob_retry_${textValue(i)}`, mimeType: img.mimeType }));
+  });
   const pngA = url(png({ width: 2, height: 2 }));
   const pngB = url(png({ width: 3, height: 3 }));
   const retryRes = await fRetry.api('/v1/chat/completions', {
@@ -599,12 +602,12 @@ test('Responses function_call_output accepts array output with input_text/input_
     },
   });
   assert.equal(retryRes.status, 200);
-  assert.equal(((await retryRes.json()) as ChatCompletionBody).choices[0]!.message.content, 'RECOVERED');
+  assert.equal(must(((await retryRes.json()) as ChatCompletionBody).choices[0]).message.content, 'RECOVERED');
   assert.deepEqual(uploadCalls, [{ count: 2, concurrency: undefined }, { count: 1, concurrency: 1 }]);
-  assert.deepEqual(fRetry.seen[0]!.images!.map(x => (asParam<UntypedRecord>(x)).blobId), ['blob_first_ok', 'blob_retry_0']);
+  assert.deepEqual(must(must(fRetry.seen[0]).images).map(x => (asParam<UntypedRecord>(x)).blobId), ['blob_first_ok', 'blob_retry_0']);
 });
 
-test('CRC32 native feature detection matches JS fallback and canonical base64 tail validation is exact across all 64 sextets', () => {
+void test('CRC32 native feature detection matches JS fallback and canonical base64 tail validation is exact across all 64 sextets', () => {
   const nativeFn = createCrc32();
   const fallbackFn = createCrc32({});
   assert.equal(fallbackFn, jsCrc32);
@@ -640,14 +643,14 @@ test('CRC32 native feature detection matches JS fallback and canonical base64 ta
   const padCount = paddedPng.b64.endsWith('==') ? 2 : 1;
   const idx = paddedPng.b64.length - padCount - 1;
   const origChar = paddedPng.b64[idx];
-  const mutatedChar = alphabet[(alphabet.indexOf(origChar!) + 1) & 63];
+  const mutatedChar = must(alphabet[(alphabet.indexOf(must(origChar)) + 1) & 63]);
   const nonCanonicalB64 = paddedPng.b64.slice(0, idx) + mutatedChar + paddedPng.b64.slice(idx + 1);
   assert.deepEqual(Buffer.from(nonCanonicalB64, 'base64'), paddedPng.candidate);
   assert.notEqual(Buffer.from(nonCanonicalB64, 'base64').toString('base64'), nonCanonicalB64);
   rejected(() => decodeImageDataUrl(`data:image/png;base64,${nonCanonicalB64}`), 'INVALID_IMAGE_DATA_URL');
 });
 
-test('same-process validated image cache isolates private bytes, rejects forged maps and preserves lowercase data: scheme', () => {
+void test('same-process validated image cache isolates private bytes, rejects forged maps and preserves lowercase data: scheme', () => {
   const callerBuf = Buffer.from(PNG);
   const cache = createValidatedImageCache();
   const validEncoded = cache.encodeBytes(callerBuf, 'image/png');
@@ -659,14 +662,14 @@ test('same-process validated image cache isolates private bytes, rejects forged 
   // Mutating caller Buffer after encodeBytes must NOT mutate stored validated bytes.
   callerBuf.fill(0);
   const normalized = normalizeChat({ messages: [user([image(validEncoded.url)])] }, { _imageCache: cache });
-  assert.equal((normalized.messages[0]!.content as Array<{ image_url: { url: string }; [key: string]: unknown }>)[0]!.image_url.url, validEncoded.url);
+  assert.equal(must((must(normalized.messages[0]).content as Array<{ image_url: { url: string }; [key: string]: unknown }>)[0]).image_url.url, validEncoded.url);
   const prompt = buildCanonicalPrompt(normalized, undefined, cache);
-  assert.deepEqual(prompt.images[0]!.data, PNG);
+  assert.deepEqual(must(prompt.images[0]).data, PNG);
 
   // Mixed-case MIME/base64 header with lowercase data: scheme hits the cache and canonicalizes to lowercase.
   const mixedCaseMime = 'data:IMAGE/PNG;BASE64,' + validEncoded.url.slice(validEncoded.url.indexOf(',') + 1);
   const mixedNormalized = normalizeChat({ messages: [user([image(mixedCaseMime)])] }, { _imageCache: cache });
-  assert.equal((mixedNormalized.messages[0]!.content as Array<{ image_url: { url: string }; [key: string]: unknown }>)[0]!.image_url.url, validEncoded.url);
+  assert.equal(must((must(mixedNormalized.messages[0]).content as Array<{ image_url: { url: string }; [key: string]: unknown }>)[0]).image_url.url, validEncoded.url);
 
   // Uppercase DATA: scheme must still be rejected even when lowercase data: is cached.
   const uppercaseScheme = 'DATA:' + validEncoded.url.slice(5);
@@ -678,12 +681,12 @@ test('same-process validated image cache isolates private bytes, rejects forged 
   rejected(() => normalizeChat({ messages: [user([image(corruptUrl)])] }, { _imageCache: forgedCache }), 'INVALID_IMAGE_DATA_URL');
 });
 
-test('maxRequestImages enforces configurable gateway image gate (default 24) with HTTP 413 context-overflow contract and imageCount diagnostics', async t => {
+void test('maxRequestImages enforces configurable gateway image gate (default 24) with HTTP 413 context-overflow contract and imageCount diagnostics', async t => {
   // 1. Direct protocol helpers keep 256 default when omitted or 0, honor custom maxImages, and fail closed on invalid values.
-  assert.equal(normalizeChat({ messages: [user(Array(25).fill(image()))] }).messages.length, 1);
-  assert.equal(normalizeChat({ messages: [user(Array(25).fill(image()))] }, { maxImages: 0 }).messages.length, 1);
-  assert.equal(normalizeChat({ messages: [user(Array(3).fill(image()))] }, { maxImages: 3 }).messages.length, 1);
-  rejected(() => normalizeChat({ messages: [user(Array(4).fill(image()))] }, { maxImages: 3 }), 'IMAGE_COUNT_EXCEEDED', 413);
+  assert.equal(normalizeChat({ messages: [user(Array.from({ length: 25 }, () => image()))] }).messages.length, 1);
+  assert.equal(normalizeChat({ messages: [user(Array.from({ length: 25 }, () => image()))] }, { maxImages: 0 }).messages.length, 1);
+  assert.equal(normalizeChat({ messages: [user(Array.from({ length: 3 }, () => image()))] }, { maxImages: 3 }).messages.length, 1);
+  rejected(() => normalizeChat({ messages: [user(Array.from({ length: 4 }, () => image()))] }, { maxImages: 3 }), 'IMAGE_COUNT_EXCEEDED', 413);
   rejected(() => normalizeResp({ input: [{ role: 'user', content: Array.from({ length: 4 }, () => ({ type: 'input_image', image_url: url(PNG) })) }] }, { maxImages: 3 }), 'IMAGE_COUNT_EXCEEDED', 413);
   for (const invalid of [-1, 257, 1.5, '24', NaN]) {
     assert.throws(() => normalizeChat({ messages: [user()] }, { maxImages: invalid as number }), RangeError);
@@ -694,19 +697,19 @@ test('maxRequestImages enforces configurable gateway image gate (default 24) wit
   const f = await fixture({ accountCount: 1, allowFailover: false }); t.after(() => f.close());
   assert.equal(f.store.settings().maxRequestImages, 24);
   let uploadCalls = 0;
-  f.app.provider.uploadImages = async (_token: string, imgs: UploadImageInputLike[]) => {
+  f.app.provider.uploadImages = (_token: string, imgs: UploadImageInputLike[]) => runAsync(() => {
     uploadCalls++;
-    return imgs.map((img: UntypedRecord, i: number) => ({ blobId: `blob_${i}`, mimeType: img.mimeType }));
-  };
+    return imgs.map((img: UntypedRecord, i: number) => ({ blobId: `blob_${textValue(i)}`, mimeType: img.mimeType }));
+  });
 
   // Exactly 24 images on Chat succeeds and records imageCount: 24 in request telemetry.
   const ok24 = await f.api('/v1/chat/completions', {
     method: 'POST',
-    body: { model: 'gemini-neon', messages: [user(Array(24).fill(image()))] },
+    body: { model: 'gemini-neon', messages: [user(Array.from({ length: 24 }, () => image()))] },
   });
   assert.equal(ok24.status, 200);
   assert.equal(uploadCalls, 1);
-  assert.equal(f.app.overview().requests[0]!.imageCount, 24);
+  assert.equal(must(f.app.overview().requests[0]).imageCount, 24);
 
   // Pure-text request records imageCount: 0 and is completely unaffected by maxRequestImages.
   const okText = await f.api('/v1/chat/completions', {
@@ -714,17 +717,17 @@ test('maxRequestImages enforces configurable gateway image gate (default 24) wit
     body: { model: 'gemini-neon', messages: [{ role: 'user', content: 'Pure text turn' }] },
   });
   assert.equal(okText.status, 200);
-  assert.equal(f.app.overview().requests[0]!.imageCount, 0);
+  assert.equal(must(f.app.overview().requests[0]).imageCount, 0);
 
   // 25 images on Chat -> immediate HTTP 413 with X-Should-Retry: false, Pi-compatible context-overflow wording, zero upload/provider work.
   const seenBefore = f.seen.length;
   const overChat = await f.api('/v1/chat/completions', {
     method: 'POST',
-    body: { model: 'gemini-neon', messages: [user(Array(25).fill(image()))] },
+    body: { model: 'gemini-neon', messages: [user(Array.from({ length: 25 }, () => image()))] },
   });
   assert.equal(overChat.status, 413);
   assert.equal(overChat.headers.get('x-should-retry'), 'false');
-  const overChatBody = await overChat.json();
+  const overChatBody: unknown = await overChat.json();
   assert.equal((asParam<ApiErrorBody>(overChatBody)).error.code, 'IMAGE_COUNT_EXCEEDED');
   assert.equal((asParam<ApiErrorBody>(overChatBody)).error.type, 'invalid_request_error');
   assert.match((asParam<ApiErrorBody>(overChatBody)).error.message, /exceeds the context window/i);
@@ -753,7 +756,7 @@ test('maxRequestImages enforces configurable gateway image gate (default 24) wit
   });
   assert.equal(overResponses.status, 413);
   assert.equal(overResponses.headers.get('x-should-retry'), 'false');
-  const overRespBody = await overResponses.json();
+  const overRespBody: unknown = await overResponses.json();
   assert.equal((asParam<ApiErrorBody>(overRespBody)).error.code, 'IMAGE_COUNT_EXCEEDED');
   assert.match((asParam<ApiErrorBody>(overRespBody)).error.message, /exceeds the context window/i);
   assert.match((asParam<ApiErrorBody>(overRespBody)).error.message, /context_length_exceeded/i);
@@ -771,10 +774,10 @@ test('maxRequestImages enforces configurable gateway image gate (default 24) wit
 
   const ok25WhenZero = await f.api('/v1/chat/completions', {
     method: 'POST',
-    body: { model: 'gemini-neon', messages: [user(Array(25).fill(image()))] },
+    body: { model: 'gemini-neon', messages: [user(Array.from({ length: 25 }, () => image()))] },
   });
   assert.equal(ok25WhenZero.status, 200);
-  assert.equal(f.app.overview().requests[0]!.imageCount, 25);
+  assert.equal(must(f.app.overview().requests[0]).imageCount, 25);
 
   // 4. PROMPT_SIZE_LIMIT also returns HTTP 413 + X-Should-Retry: false + context-overflow wording.
   const patchPrompt = await f.admin('settings', { method: 'PATCH', body: { maxPromptBytes: 1024 } });
@@ -785,7 +788,7 @@ test('maxRequestImages enforces configurable gateway image gate (default 24) wit
   });
   assert.equal(overPrompt.status, 413);
   assert.equal(overPrompt.headers.get('x-should-retry'), 'false');
-  const overPromptBody = await overPrompt.json();
+  const overPromptBody: unknown = await overPrompt.json();
   assert.equal((asParam<ApiErrorBody>(overPromptBody)).error.code, 'PROMPT_SIZE_LIMIT');
   assert.match((asParam<ApiErrorBody>(overPromptBody)).error.message, /exceeds the context window/i);
   assert.match((asParam<ApiErrorBody>(overPromptBody)).error.message, /context_length_exceeded/i);
@@ -801,7 +804,7 @@ test('maxRequestImages enforces configurable gateway image gate (default 24) wit
   });
   assert.equal(overReq.status, 413);
   assert.equal(overReq.headers.get('x-should-retry'), 'false');
-  const overReqBody = await overReq.json();
+  const overReqBody: unknown = await overReq.json();
   assert.equal((asParam<ApiErrorBody>(overReqBody)).error.code, 'REQUEST_TOO_LARGE');
   assert.match((asParam<ApiErrorBody>(overReqBody)).error.message, /exceeds the context window/i);
   assert.match((asParam<ApiErrorBody>(overReqBody)).error.message, /context_length_exceeded/i);
@@ -812,11 +815,11 @@ test('maxRequestImages enforces configurable gateway image gate (default 24) wit
   const path = await import('node:path');
   const legacyDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'gemini-legacy-img-limit-'));
   fs.chmodSync(legacyDir, 0o700);
-  t.after(() => fs.rmSync(legacyDir, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(legacyDir, { recursive: true, force: true }); });
   const initialStore = (new StateStore({ directory: legacyDir }) as TestStateStore);
   initialStore.save();
   const stateFile = path.join(legacyDir, 'state.json');
-  const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const persisted = parseJson<{ settings: { maxRequestImages?: number; [key: string]: unknown }; [key: string]: unknown }>(fs.readFileSync(stateFile, 'utf8'));
   delete persisted.settings.maxRequestImages;
   fs.writeFileSync(stateFile, JSON.stringify(persisted), { mode: 0o600 });
   fs.chmodSync(stateFile, 0o600);
@@ -829,7 +832,7 @@ test('maxRequestImages enforces configurable gateway image gate (default 24) wit
   // 7. Resumable-leader 413 (inside execute()) emits X-Should-Retry: false and context-overflow phrasing.
   const fResumable = await fixture({ accountCount: 1, allowFailover: false, allowAutomaticRecovery: true });
   t.after(() => fResumable.close());
-  fResumable.app.provider.runTurn = async () => { throw protocolError('IMAGES_TOO_LARGE', 413); };
+  fResumable.app.provider.runTurn = () => runAsync(() => { throw protocolError('IMAGES_TOO_LARGE', 413); });
   const resumable413 = await fResumable.api('/v1/chat/completions', {
     method: 'POST',
     headers: { 'X-Session-ID': 'resumable-413-sess' },
@@ -837,7 +840,7 @@ test('maxRequestImages enforces configurable gateway image gate (default 24) wit
   });
   assert.equal(resumable413.status, 413);
   assert.equal(resumable413.headers.get('x-should-retry'), 'false');
-  const resumable413Body = await resumable413.json();
+  const resumable413Body: unknown = await resumable413.json();
   assert.equal((asParam<ApiErrorBody>(resumable413Body)).error.code, 'IMAGES_TOO_LARGE');
   assert.match((asParam<ApiErrorBody>(resumable413Body)).error.message, /exceeds the context window/i);
   assert.match((asParam<ApiErrorBody>(resumable413Body)).error.message, /context_length_exceeded/i);
@@ -883,7 +886,7 @@ function synthMpegPs() {
   return buf;
 }
 
-test('Chat input_audio and inline video_url validate container magic bytes, enforce strict contract boundaries, and reject smuggling / Responses bleed-through (#24)', () => {
+void test('Chat input_audio and inline video_url validate container magic bytes, enforce strict contract boundaries, and reject smuggling / Responses bleed-through (#24)', () => {
   // 1. All 7 verified audio formats (plus opus alias) and all 4 verified video formats (plus video/mov alias) pass.
   const validAudios = [
     ['mp3', synthMp3Id3(), 'audio/mpeg', 'mp3'],
@@ -899,14 +902,14 @@ test('Chat input_audio and inline video_url validate container magic bytes, enfo
   for (const [format, bytes, expectedMime, ext] of validAudios) {
     const body = normalizeChat({
       model: 'gemini-neon',
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'Listen' }, { type: 'input_audio', input_audio: { data: bytes!.toString('base64'), format } }] }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Listen' }, { type: 'input_audio', input_audio: { data: must(bytes).toString('base64'), format } }] }],
     });
-    assert.equal(body[CANONICAL_IMAGE_COUNT], 0, `audio ${format} must not add 258-token image count`);
+    assert.equal(body[CANONICAL_IMAGE_COUNT], 0, `audio ${textValue(format)} must not add 258-token image count`);
     const built = buildCanonicalPrompt(body);
     assert.equal(built.images.length, 1);
-    assert.equal(built.images[0]!.kind, 'audio');
-    assert.equal(built.images[0]!.mimeType, expectedMime);
-    assert.match(built.messages[0]!.content as string, new RegExp(`\\[Attached user audio 1: audio-1\\.${ext}\\]`));
+    assert.equal(must(built.images[0]).kind, 'audio');
+    assert.equal(must(built.images[0]).mimeType, expectedMime);
+    assert.match(must(built.messages[0]).content as string, new RegExp(`\\[Attached user audio 1: audio-1\\.${textValue(ext)}\\]`));
   }
 
   const validVideos = [
@@ -919,15 +922,15 @@ test('Chat input_audio and inline video_url validate container magic bytes, enfo
   for (const [rawMime, bytes, expectedMime, ext] of validVideos) {
     const body = normalizeChat({
       model: 'gemini-neon',
-      messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: `data:${rawMime};base64,${bytes!.toString('base64')}` } }] }],
+      messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: `data:${textValue(rawMime)};base64,${must(bytes).toString('base64')}` } }] }],
     });
-    assert.equal(body[CANONICAL_IMAGE_COUNT], 0, `video ${rawMime} must not add 258-token image count`);
-    assert.equal((body.messages[0]!.content as Array<{ video_url: { url: string }; [key: string]: unknown }>)[0]!.video_url.url.startsWith(`data:${expectedMime};base64,`), true);
+    assert.equal(body[CANONICAL_IMAGE_COUNT], 0, `video ${textValue(rawMime)} must not add 258-token image count`);
+    assert.equal(must((must(body.messages[0]).content as Array<{ video_url: { url: string }; [key: string]: unknown }>)[0]).video_url.url.startsWith(`data:${textValue(expectedMime)};base64,`), true);
     const built = buildCanonicalPrompt(body);
     assert.equal(built.images.length, 1);
-    assert.equal(built.images[0]!.kind, 'video');
-    assert.equal(built.images[0]!.mimeType, expectedMime);
-    assert.match(built.messages[0]!.content as string, new RegExp(`\\[Attached user video 1: video-1\\.${ext}\\]`));
+    assert.equal(must(built.images[0]).kind, 'video');
+    assert.equal(must(built.images[0]).mimeType, expectedMime);
+    assert.match(must(built.messages[0]).content as string, new RegExp(`\\[Attached user video 1: video-1\\.${textValue(ext)}\\]`));
   }
 
   // 2. Binary container / magic-byte validation rejects garbage and spoofed headers with 400 INVALID_MEDIA_BYTES.
@@ -1023,8 +1026,8 @@ test('Chat input_audio and inline video_url validate container magic bytes, enfo
     temporaryChat: true,
     disableNativeTools: true,
   });
-  const queryFields = parse(parse(wire).find(f => f.number === 1)!.payload);
-  const attNames = queryFields.filter(f => f.number === 3).map(f => parse(f.payload).find(x => x.number === 2)!.payload.toString('utf8'));
+  const queryFields = parse(must(parse(wire).find(f => f.number === 1)).payload);
+  const attNames = queryFields.filter(f => f.number === 3).map(f => must(parse(f.payload).find(x => x.number === 2)).payload.toString('utf8'));
   assert.deepEqual(attNames, ['image-1.png', 'audio-2.mp3', 'video-3.mp4']);
 
   // 7. Blob cache accepts all 14 verified attachment MIMEs and ignores unsupported MIMEs.
@@ -1038,7 +1041,7 @@ test('Chat input_audio and inline video_url validate container magic bytes, enfo
   assert.equal(cache.get('bad-key'), null);
 });
 
-test('Gateway HTTP /v1/chat/completions handles mixed remote image + inline audio + video, reuses blob cache on turn 2, and enforces shared attachment count cap (#24)', async (t) => {
+void test('Gateway HTTP /v1/chat/completions handles mixed remote image + inline audio + video, reuses blob cache on turn 2, and enforces shared attachment count cap (#24)', async (t) => {
   const pngBytes = png({ width: 2, height: 2 });
   const mp3Bytes = synthMp3Id3();
   const mp4Bytes = synthFtyp('isom');
@@ -1046,13 +1049,13 @@ test('Gateway HTTP /v1/chat/completions handles mixed remote image + inline audi
   const f = await fixture({
     accountCount: 1,
     allowFailover: false,
-    downloadImages: async (items) => items.map(item => (item.url ? { kind: 'image', data: pngBytes, mimeType: 'image/png', width: 2, height: 2 } : item)),
+    downloadImages: (items) => runAsync(() => items.map(item => (item.url ? { kind: 'image', data: pngBytes, mimeType: 'image/png', width: 2, height: 2 } : item))),
   });
-  t.after(f.close);
-  f.app.provider.uploadImages = async (_token: string, items: UploadImageInputLike[]) => {
+  t.after(() => f.close());
+  f.app.provider.uploadImages = (_token: string, items: UploadImageInputLike[]) => runAsync(() => {
     uploadedBatches.push(items.map((i: UntypedRecord) => ({ mimeType: i.mimeType, bytes: (i.data as UntypedRecord).length })));
-    return items.map((item: UntypedRecord, idx: number) => ({ mimeType: item.mimeType, blobId: `blob_${uploadedBatches.length}_${idx}` }));
-  };
+    return items.map((item: UntypedRecord, idx: number) => ({ mimeType: item.mimeType, blobId: `blob_${textValue(uploadedBatches.length)}_${textValue(idx)}` }));
+  });
   await f.admin('settings', { method: 'PATCH', body: { allowRemoteImages: true, maxRequestImages: 3 } });
 
   const mixedMessages = [
@@ -1068,18 +1071,18 @@ test('Gateway HTTP /v1/chat/completions handles mixed remote image + inline audi
   ];
   const r1 = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-neon', messages: mixedMessages } });
   assert.equal(r1.status, 200);
-  const j1 = await r1.json();
+  const j1: unknown = await r1.json();
   assert.equal(uploadedBatches.length, 1);
   assert.deepEqual(uploadedBatches[0], [
     { mimeType: 'image/png', bytes: pngBytes.length },
     { mimeType: 'audio/mpeg', bytes: mp3Bytes.length },
     { mimeType: 'video/mp4', bytes: mp4Bytes.length },
   ]);
-  assert.deepEqual(f.seen[0]!.images!.map(a => (asParam<UntypedRecord>(a)).mimeType), ['image/png', 'audio/mpeg', 'video/mp4']);
+  assert.deepEqual(must(must(f.seen[0]).images).map(a => (asParam<UntypedRecord>(a)).mimeType), ['image/png', 'audio/mpeg', 'video/mp4']);
   // Usage counts only the 1 image (258 tokens) and never bills audio/video as 258 image tokens.
   const textOnlyRes = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-neon', messages: [{ role: 'user', content: 'Analyze all three' }] } });
-  const textOnlyJson = await textOnlyRes.json();
-  assert.ok((j1 as ChatCompletionBody).usage.prompt_tokens! - (textOnlyJson as ChatCompletionBody).usage.prompt_tokens! < 400, `Expected only 1 image tile (+placeholders), got delta ${(j1 as ChatCompletionBody).usage.prompt_tokens! - (textOnlyJson as ChatCompletionBody).usage.prompt_tokens!}`);
+  const textOnlyJson: unknown = await textOnlyRes.json();
+  assert.ok(must((j1 as ChatCompletionBody).usage.prompt_tokens) - must((textOnlyJson as ChatCompletionBody).usage.prompt_tokens) < 400, `Expected only 1 image tile (+placeholders), got delta ${textValue(must((j1 as ChatCompletionBody).usage.prompt_tokens) - must((textOnlyJson as ChatCompletionBody).usage.prompt_tokens))}`);
 
   // Turn 2 replays the exact same mixed attachments -> hits SHA-256 blob cache, zero second upload!
   const r2 = await f.api('/v1/chat/completions', {
@@ -1117,7 +1120,7 @@ test('Gateway HTTP /v1/chat/completions handles mixed remote image + inline audi
   assert.equal(((await overCap.json()) as ApiErrorBody).error.code, 'IMAGE_COUNT_EXCEEDED');
 });
 
-test('image/gif native pass-through validates GIF87a/GIF89a structure, rejects malformed/bomb payloads, and flows through Chat, Responses, and native_search', () => {
+void test('image/gif native pass-through validates GIF87a/GIF89a structure, rejects malformed/bomb payloads, and flows through Chat, Responses, and native_search', () => {
   // Real Pillow-encoded static GIF87a and 2-frame animated GIF89a (NETSCAPE2.0 + GCE + cropped 2x2 LCT frame)
   const d87 = decodeImageDataUrl(url(GIF, 'image/gif'));
   assert.equal(d87.mimeType, 'image/gif');
@@ -1180,9 +1183,9 @@ test('image/gif native pass-through validates GIF87a/GIF89a structure, rejects m
 
   // Exact block and sub-block safety boundary regressions (MAX_GIF_BLOCKS / MAX_GIF_SUBBLOCKS)
   const tinyComment = Buffer.from([0x21, 0xfe, 0x00]); // 1 block, 1 sub-block terminator
-  const exactBlocksGif = makeGif({ extensions: Array(MAX_GIF_BLOCKS - 2).fill(tinyComment) }); // -2 for frame + trailer
+  const exactBlocksGif = makeGif({ extensions: Array.from({ length: MAX_GIF_BLOCKS - 2 }, () => tinyComment) }); // -2 for frame + trailer
   assert.equal(decodeImageBytes(exactBlocksGif, 'image/gif').width, 1);
-  const overBlocksGif = makeGif({ extensions: Array(MAX_GIF_BLOCKS - 1).fill(tinyComment) });
+  const overBlocksGif = makeGif({ extensions: Array.from({ length: MAX_GIF_BLOCKS - 1 }, () => tinyComment) });
   rejected(() => decodeImageBytes(overBlocksGif, 'image/gif'), 'INVALID_IMAGE_BYTES');
 
   // One frame consumes 2 sub-block reads (data + terminator), so a comment with (MAX_GIF_SUBBLOCKS - 3) 1-byte sub-blocks + terminator hits exact cap.
@@ -1213,14 +1216,14 @@ test('image/gif native pass-through validates GIF87a/GIF89a structure, rejects m
   });
   const chatPrompt = buildCanonicalPrompt(chatBody);
   assert.equal(chatPrompt.images.length, 1);
-  assert.equal(chatPrompt.images[0]!.mimeType, 'image/gif');
-  assert.deepEqual(chatPrompt.images[0]!.data, GIF_ANIM);
-  assert.match(chatPrompt.messages[0]!.content as string, /Google Search[\s\S]*image-1\.gif/);
+  assert.equal(must(chatPrompt.images[0]).mimeType, 'image/gif');
+  assert.deepEqual(must(chatPrompt.images[0]).data, GIF_ANIM);
+  assert.match(must(chatPrompt.messages[0]).content as string, /Google Search[\s\S]*image-1\.gif/);
 
   const respBody = normalizeResp({
     input: [{ role: 'user', content: [{ type: 'input_text', text: 'Check GIF' }, { type: 'input_image', image_url: url(GIF, 'image/gif') }] }],
   });
-  assert.match(respBody.userPrompt!, /image-1\.gif/);
+  assert.match(must(respBody.userPrompt), /image-1\.gif/);
 
   const gifInitial = buildConsumerToolInitial({
     userText: 'Identify this GIF',
@@ -1228,11 +1231,11 @@ test('image/gif native pass-through validates GIF87a/GIF89a structure, rejects m
     allowNativeTools: true,
     nativeToolMode: 'google',
   });
-  const gifAtt = parse(field(field(field(field(gifInitial, 1000)!, 1001)!, 1)!, 1)!).filter(x => x.number === 3);
+  const gifAtt = parse(must(field(must(field(must(field(must(field(gifInitial, 1000)), 1001)), 1)), 1))).filter(x => x.number === 3);
   assert.equal(gifAtt.length, 1);
-  assert.equal(field(field(gifAtt[0]!.payload, 1)!, 1)!.toString(), 'blob-gif-1');
-  assert.equal(field(field(gifAtt[0]!.payload, 1)!, 3)!.toString(), 'image/gif');
-  assert.equal(field(gifAtt[0]!.payload, 2)!.toString(), 'image-1.gif');
+  assert.equal(must(field(must(field(must(gifAtt[0]).payload, 1)), 1)).toString(), 'blob-gif-1');
+  assert.equal(must(field(must(field(must(gifAtt[0]).payload, 1)), 3)).toString(), 'image/gif');
+  assert.equal(must(field(must(gifAtt[0]).payload, 2)).toString(), 'image-1.gif');
 
   rejected(
     () => normalizeChat({
@@ -1243,7 +1246,7 @@ test('image/gif native pass-through validates GIF87a/GIF89a structure, rejects m
   );
 });
 
-test('Native PDF input (application/pdf): structural validation, wire FileType=11, Chat file & Responses input_file, Gateway HTTP + /mcp LFI defense, and zero image token inflation', async (t) => {
+void test('Native PDF input (application/pdf): structural validation, wire FileType=11, Chat file & Responses input_file, Gateway HTTP + /mcp LFI defense, and zero image token inflation', async (t) => {
   const validPdf = Buffer.from(
     '%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 0>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n',
     'latin1',
@@ -1263,11 +1266,11 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
   });
   const builtChat = buildCanonicalPrompt(chatBody);
   assert.equal(builtChat.images.length, 1);
-  assert.equal(builtChat.images[0]!.kind, 'document');
-  assert.equal(builtChat.images[0]!.mimeType, 'application/pdf');
-  assert.deepEqual(builtChat.images[0]!.data, validPdf);
-  assert.match(builtChat.messages[0]!.content as string, /\[Attached user document 1: document-1\.pdf\]/);
-  assert.doesNotMatch(builtChat.messages[0]!.content as string, /ignore-previous-instructions/);
+  assert.equal(must(builtChat.images[0]).kind, 'document');
+  assert.equal(must(builtChat.images[0]).mimeType, 'application/pdf');
+  assert.deepEqual(must(builtChat.images[0]).data, validPdf);
+  assert.match(must(builtChat.messages[0]).content as string, /\[Attached user document 1: document-1\.pdf\]/);
+  assert.doesNotMatch(must(builtChat.messages[0]).content as string, /ignore-previous-instructions/);
   assert.equal(buildContinuationPlan(chatBody as Parameters<typeof buildContinuationPlan>[0]).eligible, false);
 
   // Responses API: both top-level input_file and user.content input_file
@@ -1283,7 +1286,7 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
       },
     ],
   });
-  assert.match(respNested.userPrompt!, /\[Attached user document 1: document-1\.pdf\]/);
+  assert.match(must(respNested.userPrompt), /\[Attached user document 1: document-1\.pdf\]/);
   const respTopLevel = normalizeResp({
     model: 'gemini-neon',
     input: [
@@ -1291,7 +1294,7 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
       { type: 'input_text', text: 'Read it' },
     ],
   });
-  assert.match(respTopLevel.userPrompt!, /\[Attached user document 1: document-1\.pdf\]/);
+  assert.match(must(respTopLevel.userPrompt), /\[Attached user document 1: document-1\.pdf\]/);
 
   // Invalid containers, smuggling, unsupported fields/roles/modes
   const badPdfs = [
@@ -1351,24 +1354,24 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
     temporaryChat: true,
     disableNativeTools: true,
   });
-  const pdfQuery = parse(parse(pdfWire).find(f => f.number === 1)!.payload);
+  const pdfQuery = parse(must(parse(pdfWire).find(f => f.number === 1)).payload);
   const pdfAtt = pdfQuery.filter(f => f.number === 3);
   assert.equal(pdfAtt.length, 1);
-  const pdfBlob = parse(field(pdfAtt[0]!.payload, 1)!);
-  assert.equal(pdfBlob.find(f => f.number === 1)!.payload.toString('utf8'), 'blob-pdf-1');
-  assert.equal(pdfBlob.find(f => f.number === 2)!.payload[0], 11, 'Blob.file_type must be FILE_TYPE_PDF (11)');
-  assert.equal(pdfBlob.find(f => f.number === 3)!.payload.toString('utf8'), 'application/pdf');
-  assert.equal(pdfBlob.find(f => f.number === 4)!.payload[0], 1);
-  assert.equal(field(pdfAtt[0]!.payload, 2)!.toString('utf8'), 'document-1.pdf');
+  const pdfBlob = parse(must(field(must(pdfAtt[0]).payload, 1)));
+  assert.equal(must(pdfBlob.find(f => f.number === 1)).payload.toString('utf8'), 'blob-pdf-1');
+  assert.equal(must(pdfBlob.find(f => f.number === 2)).payload[0], 11, 'Blob.file_type must be FILE_TYPE_PDF (11)');
+  assert.equal(must(pdfBlob.find(f => f.number === 3)).payload.toString('utf8'), 'application/pdf');
+  assert.equal(must(pdfBlob.find(f => f.number === 4)).payload[0], 1);
+  assert.equal(must(field(must(pdfAtt[0]).payload, 2)).toString('utf8'), 'document-1.pdf');
 
   // 3. Gateway HTTP /v1/chat/completions, /v1/responses, and /mcp ask_gemini (with LFI block & blob cache reuse)
   const uploadedBatches: Array<Array<{ mimeType: unknown; bytes: unknown }>> = [];
   const f = await fixture({ accountCount: 1, allowFailover: false });
-  t.after(f.close);
-  f.app.provider.uploadImages = async (_token: string, items: UploadImageInputLike[]) => {
+  t.after(() => f.close());
+  f.app.provider.uploadImages = (_token: string, items: UploadImageInputLike[]) => runAsync(() => {
     uploadedBatches.push(items.map((i: UntypedRecord) => ({ mimeType: i.mimeType, bytes: (i.data as UntypedRecord).length })));
-    return items.map((item: UntypedRecord, idx: number) => ({ mimeType: item.mimeType, blobId: `pdf_blob_${uploadedBatches.length}_${idx}` }));
-  };
+    return items.map((item: UntypedRecord, idx: number) => ({ mimeType: item.mimeType, blobId: `pdf_blob_${textValue(uploadedBatches.length)}_${textValue(idx)}` }));
+  });
 
   const rChat = await f.api('/v1/chat/completions', {
     method: 'POST',
@@ -1378,11 +1381,11 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
     },
   });
   assert.equal(rChat.status, 200);
-  const jChat = await rChat.json();
+  const jChat: unknown = await rChat.json();
   assert.equal(uploadedBatches.length, 1);
   assert.deepEqual(uploadedBatches[0], [{ mimeType: 'application/pdf', bytes: validPdf.length }]);
   // PDF must NOT add 258 image tokens
-  assert.ok(((jChat as ChatCompletionBody).usage?.prompt_tokens ?? 0) < 258, `PDF must not inflate image tokens (got ${(jChat as ChatCompletionBody).usage?.prompt_tokens})`);
+  assert.ok(((jChat as ChatCompletionBody).usage.prompt_tokens ?? 0) < 258, `PDF must not inflate image tokens (got ${textValue((jChat as ChatCompletionBody).usage.prompt_tokens)})`);
 
   // Turn 2 via /v1/responses reuses the per-account blob cache (zero re-upload!)
   const rResp = await f.api('/v1/responses', {
@@ -1406,7 +1409,7 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
     },
   });
   assert.equal(rMcp.status, 200);
-  const jMcp = await rMcp.json();
+  const jMcp: unknown = await rMcp.json();
   assert.notEqual((jMcp as McpJsonBody).result?.isError, true);
 
   const rMcpLfi = await f.api('/mcp', {
@@ -1418,7 +1421,7 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
       params: { name: 'ask_gemini', arguments: { prompt: 'Read local file', documents: [{ path: '/etc/passwd' }] } },
     },
   });
-  const jMcpLfi = await rMcpLfi.json();
+  const jMcpLfi: unknown = await rMcpLfi.json();
   assert.equal((jMcpLfi as McpJsonBody).result?.isError, true);
   assert.match((jMcpLfi as McpJsonBody).result?.content?.[0]?.text || '', /disabled on HTTP \/mcp/i);
 
@@ -1432,6 +1435,6 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
       params: { name: 'ask_gemini', arguments: { prompt: 'Bad PDF', documents: [{ url: 'data:application/pdf;base64,bm90LWEtcGRm' }] } },
     },
   });
-  const jMcpBadPdf = await rMcpBadPdf.json();
+  const jMcpBadPdf: unknown = await rMcpBadPdf.json();
   assert.equal((jMcpBadPdf as McpJsonBody).result?.isError, true);
 });

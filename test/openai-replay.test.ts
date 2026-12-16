@@ -1,20 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import OpenAI from 'openai';
-import { NativeDirectProvider, writeChatResponse, writeResponsesResponse } from '../src/native-provider.ts';
-import { errorPayload } from '../src/gateway/app.ts';
-import { PROMPT_MAX_BYTES, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.ts';
-import { estimateUsage } from '../src/openai-usage.ts';
-import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
-import { tool, flatTool, user, call, history, invalid, response, events, verified, sdkFixture, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt } from './openai-contract-fixture.ts';
 
-test('replay url_citation annotations are accepted on assistant messages/parts and rejected when non-assistant or invalid', () => {
+
+import { errorPayload } from '../src/gateway/app.ts';
+import { CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.ts';
+import { estimateUsage } from '../src/openai-usage.ts';
+
+import { tool, flatTool, user, history, invalid, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt } from './openai-contract-fixture.ts';
+import { must, textValue } from './strict-helpers.ts';
+
+void test('replay url_citation annotations are accepted on assistant messages/parts and rejected when non-assistant or invalid', () => {
   const validFlat = { type: 'url_citation', url: 'https://example.org/docs', title: 'Example Docs', start_index: 0, end_index: 7 };
   const validChat = { type: 'url_citation', url_citation: { url: 'https://example.org/docs', title: 'Example Docs', start_index: 0, end_index: 7 } };
 
   const chatNorm = normalizeChatRequest({ messages: [user, { role: 'assistant', content: 'Example answer', annotations: [validChat] }, user] });
-  assert.equal(chatNorm.messages[1]!.content, 'Example answer');
-  assert.deepEqual(normalizeChatRequest({ messages: [user, { role: 'assistant', content: 'Empty ok', annotations: [] }, user] }).messages[1]!.content, 'Empty ok');
+  assert.equal(must(chatNorm.messages[1]).content, 'Example answer');
+  assert.deepEqual(must(normalizeChatRequest({ messages: [user, { role: 'assistant', content: 'Empty ok', annotations: [] }, user] }).messages[1]).content, 'Empty ok');
 
   const respOutputText = normalizeResponsesRequest({
     input: [
@@ -23,7 +24,7 @@ test('replay url_citation annotations are accepted on assistant messages/parts a
       user,
     ],
   });
-  assert.equal(respOutputText.body.messages[1]!.content, 'Example answer');
+  assert.equal(must(respOutputText.body.messages[1]).content, 'Example answer');
   const respTextPart = normalizeResponsesRequest({
     input: [
       user,
@@ -31,7 +32,7 @@ test('replay url_citation annotations are accepted on assistant messages/parts a
       user,
     ],
   });
-  assert.equal(respTextPart.body.messages[1]!.content, 'Example answer');
+  assert.equal(must(respTextPart.body.messages[1]).content, 'Example answer');
 
   // 64 valid annotations accepted; 65 rejected
   const sixtyFourFlat = Array.from({ length: 64 }, (_, i) => ({ ...validFlat, start_index: i, end_index: i + 1 }));
@@ -77,7 +78,7 @@ test('replay url_citation annotations are accepted on assistant messages/parts a
 });
 
 
-test('inert OpenAI compatibility fields enforce exact boundary limits, preserve prompt equality and propagate long error.param', () => {
+void test('inert OpenAI compatibility fields enforce exact boundary limits, preserve prompt equality and propagate long error.param', () => {
   // 1. user boundary (256 UTF-8 bytes vs 257 / surrogate)
   normalizeChatRequest({ messages: [user], user: 'u'.repeat(256) });
   normalizeChatRequest({ messages: [user], user: '界'.repeat(85) + 'a' });
@@ -103,7 +104,7 @@ test('inert OpenAI compatibility fields enforce exact boundary limits, preserve 
 
   // 3. stop boundaries (16 strings, <= 256 UTF-8 bytes each)
   normalizeChatRequest({ messages: [user], stop: Array.from({ length: 16 }, () => 's'.repeat(256)) });
-  invalid(() => normalizeChatRequest({ messages: [user], stop: Array.from({ length: 17 }, (_, i) => `s${i}`) }), 'INVALID_STOP', 'stop');
+  invalid(() => normalizeChatRequest({ messages: [user], stop: Array.from({ length: 17 }, (_, i) => `s${textValue(i)}`) }), 'INVALID_STOP', 'stop');
   invalid(() => normalizeChatRequest({ messages: [user], stop: 's'.repeat(257) }), 'INVALID_STOP', 'stop');
 
   // 4. logit_bias boundaries (256 entries, 1..32 char keys, finite -100..100)
@@ -145,8 +146,8 @@ test('inert OpenAI compatibility fields enforce exact boundary limits, preserve 
     captured = err as { param?: string };
   }
   assert.ok(captured);
-  assert.equal(captured!.param, 'messages.tool_calls.function.' + longKey);
-  const payload = errorPayload(captured as never);
+  assert.equal(must(captured).param, 'messages.tool_calls.function.' + longKey);
+  const payload = errorPayload(captured);
   assert.equal(payload.error.param, 'messages.tool_calls.function.' + longKey);
   assert.equal(JSON.stringify(payload).includes('SENSITIVE'), false);
   invalid(() => normalizeResponsesRequest({ input: 'hi', reasoning: { extra_secret: '1' } }), 'UNSUPPORTED_PARAMETER', 'reasoning.extra_secret');
@@ -186,14 +187,14 @@ test('inert OpenAI compatibility fields enforce exact boundary limits, preserve 
   assert.deepEqual(buildCanonicalPrompt(richResp), buildCanonicalPrompt(bareResp));
 });
 
-test('canonical prompt places gateway tool protocol after caller system prompt and appends recency reminder only when tools are enabled', () => {
+void test('canonical prompt places gateway tool protocol after caller system prompt and appends recency reminder only when tools are enabled', () => {
   const callerSystem = { role: 'system', content: 'caller system prompt' };
-  const enabledPrompt = buildCanonicalPrompt(normalizeChatRequest({
+  const enabledPrompt = must(buildCanonicalPrompt(normalizeChatRequest({
     model: 'gemini-argon',
     messages: [callerSystem, user],
     tools: [tool],
     tool_choice: 'auto',
-  })).messages[0]!.content;
+  })).messages[0]).content;
   assert.ok(enabledPrompt.includes('caller system prompt'));
   assert.ok(enabledPrompt.includes('# Available Local Tools'));
   assert.ok(enabledPrompt.indexOf('caller system prompt') < enabledPrompt.indexOf('# Available Local Tools'));
@@ -206,12 +207,12 @@ test('canonical prompt places gateway tool protocol after caller system prompt a
     normalizeChatRequest({ model: 'gemini-argon', messages: [callerSystem, user] }),
     normalizeChatRequest({ model: 'gemini-argon', messages: [callerSystem, user], tools: [tool], tool_choice: 'none' }),
   ]) {
-    const disabledPrompt = buildCanonicalPrompt(disabledBody).messages[0]!.content;
+    const disabledPrompt = must(buildCanonicalPrompt(disabledBody).messages[0]).content;
     assert.equal(disabledPrompt.includes('[Tool Protocol Reminder]'), false);
   }
 });
 
-test('assistant replay reasoning_content and reasoning metadata are accepted and stripped cleanly while non-assistant roles stay rejected', () => {
+void test('assistant replay reasoning_content and reasoning metadata are accepted and stripped cleanly while non-assistant roles stay rejected', () => {
   const replayed = normalizeChatRequest({
     model: 'gemini-hydrogen',
     messages: [
@@ -223,9 +224,9 @@ test('assistant replay reasoning_content and reasoning metadata are accepted and
     ],
   });
   assert.equal(replayed.messages.length, 5);
-  assert.equal(Object.hasOwn(replayed.messages[1]!, 'reasoning_content'), false);
-  assert.equal(Object.hasOwn(replayed.messages[1]!, 'reasoning'), false);
-  const rendered = buildCanonicalPrompt(replayed).messages[0]!.content;
+  assert.equal(Object.hasOwn(must(replayed.messages[1]), 'reasoning_content'), false);
+  assert.equal(Object.hasOwn(must(replayed.messages[1]), 'reasoning'), false);
+  const rendered = must(buildCanonicalPrompt(replayed).messages[0]).content;
   assert.equal(rendered.includes('Internal reasoning text that must be stripped'), false);
   assert.equal(rendered.includes('Secondary reasoning trace'), false);
 
@@ -237,7 +238,7 @@ test('assistant replay reasoning_content and reasoning metadata are accepted and
   invalid(() => normalizeChatRequest({ messages: [user, { role: 'assistant', content: 'x', reasoning: { text: 'bad' } }] }), 'UNSUPPORTED_PARAMETER', 'messages.reasoning');
 });
 
-test('Responses replay accepts unified SDK metadata, assistant message.phase, strips bounded reasoning items with canonical prompt usage, and fails closed on compaction/unknown input types', () => {
+void test('Responses replay accepts unified SDK metadata, assistant message.phase, strips bounded reasoning items with canonical prompt usage, and fails closed on compaction/unknown input types', () => {
   // 1. Assistant message.phase ("commentary", "final_answer", null) and unified replay id/status metadata on all message roles
   const phased = normalizeResponsesRequest({
     model: 'gemini-neon',
@@ -251,8 +252,8 @@ test('Responses replay accepts unified SDK metadata, assistant message.phase, st
     ],
   });
   assert.equal(phased.body.messages.length, 6);
-  assert.equal(phased.body.messages[2]!.content, 'Checking the file.');
-  assert.equal(phased.body.messages[3]!.content, 'All good.');
+  assert.equal(must(phased.body.messages[2]).content, 'Checking the file.');
+  assert.equal(must(phased.body.messages[3]).content, 'All good.');
   invalid(() => normalizeResponsesRequest({ input: [{ type: 'message', role: 'user', phase: 'final_answer', content: 'Hi' }] }), 'UNSUPPORTED_PARAMETER', 'input.phase');
   invalid(() => normalizeResponsesRequest({ input: [{ type: 'message', role: 'assistant', phase: 'thinking', content: 'Hi' }] }), 'UNSUPPORTED_PARAMETER', 'input.phase');
   invalid(() => normalizeResponsesRequest({ input: [{ type: 'message', id: 'bad\nid', role: 'user', content: 'Hi' }] }), 'INVALID_INPUT_ITEM', 'input.id');
@@ -293,7 +294,7 @@ test('Responses replay accepts unified SDK metadata, assistant message.phase, st
     estimateUsage({ promptChars: withReasoning.body[CANONICAL_PROMPT_CHARS] }),
     estimateUsage({ promptChars: bare.body[CANONICAL_PROMPT_CHARS] }),
   );
-  const promptText = buildCanonicalPrompt(withReasoning.body).messages[0]!.content;
+  const promptText = must(buildCanonicalPrompt(withReasoning.body).messages[0]).content;
   assert.equal(promptText.includes('PRIVATE_SUMMARY_TRACE'), false);
   assert.equal(promptText.includes('PRIVATE_REASONING_TRACE'), false);
   assert.equal(promptText.includes('gAAAAAB_'), false);
@@ -301,7 +302,7 @@ test('Responses replay accepts unified SDK metadata, assistant message.phase, st
   // Stripped reasoning encrypted_content uses its own 16 MiB budget separate from 4 MiB plaintext budget
   const multiTurnEncrypted = Array.from({ length: 5 }, (_, i) => ({
     type: 'reasoning',
-    id: `rs_${i}`,
+    id: `rs_${textValue(i)}`,
     summary: [],
     encrypted_content: 'E'.repeat(1024 * 1024),
   }));
@@ -310,7 +311,7 @@ test('Responses replay accepts unified SDK metadata, assistant message.phase, st
   assert.ok(multiTurnNorm.body[CANONICAL_PROMPT_CHARS] < 2000);
   const overStrippedLimit = Array.from({ length: 17 }, (_, i) => ({
     type: 'reasoning',
-    id: `rs_over_${i}`,
+    id: `rs_over_${textValue(i)}`,
     summary: [],
     encrypted_content: 'E'.repeat(1024 * 1024),
   }));
@@ -338,7 +339,7 @@ test('Responses replay accepts unified SDK metadata, assistant message.phase, st
   }
 });
 
-test('Chat Completions validates and strips replayed assistant tool_calls[].extra_content.google.thought_signature (Issue #16)', () => {
+void test('Chat Completions validates and strips replayed assistant tool_calls[].extra_content.google.thought_signature (Issue #16)', () => {
   const readTool = [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }];
   const makeReq = (extraContent: unknown) => ({
     model: 'gemini-neon',
@@ -373,13 +374,13 @@ test('Chat Completions validates and strips replayed assistant tool_calls[].extr
     { google: { thought_signature: 'CgQIBhAB' + 'A'.repeat(2048) } },
   ]) {
     const norm = normalizeChatRequest(makeReq(validExtra));
-    assert.equal(Object.hasOwn(norm.messages[1]!.tool_calls![0]!, 'extra_content'), false);
+    assert.equal(Object.hasOwn(must(must(must(norm.messages[1]).tool_calls)[0]), 'extra_content'), false);
     assert.equal(norm[CANONICAL_PROMPT_CHARS], bare[CANONICAL_PROMPT_CHARS]);
     assert.deepEqual(
       estimateUsage({ promptChars: norm[CANONICAL_PROMPT_CHARS] }),
       estimateUsage({ promptChars: bare[CANONICAL_PROMPT_CHARS] }),
     );
-    const rendered = buildCanonicalPrompt(norm).messages[0]!.content;
+    const rendered = must(buildCanonicalPrompt(norm).messages[0]).content;
     assert.equal(rendered.includes('skip_thought_signature_validator'), false);
     assert.equal(rendered.includes('CgQIBhAB'), false);
   }
@@ -395,13 +396,13 @@ test('Chat Completions validates and strips replayed assistant tool_calls[].extr
           role: 'assistant',
           content: null,
           tool_calls: [{
-            id: `call_sig_${i}`,
+            id: `call_sig_${textValue(i)}`,
             type: 'function',
             function: { name: 'Read', arguments: '{"path":"README.md"}' },
             extra_content: { google: { thought_signature: 'S'.repeat(sigBytes) } },
           }],
         },
-        { role: 'tool', tool_call_id: `call_sig_${i}`, content: 'ok' },
+        { role: 'tool', tool_call_id: `call_sig_${textValue(i)}`, content: 'ok' },
       ]).flat(),
       { role: 'user', content: 'Done' },
     ],
@@ -446,7 +447,7 @@ test('Chat Completions validates and strips replayed assistant tool_calls[].extr
   );
 });
 
-test('normalizeResponsesRequest includePrompts=false matches full body parity and normalizeChatRequest isolates cloned tools', () => {
+void test('normalizeResponsesRequest includePrompts=false matches full body parity and normalizeChatRequest isolates cloned tools', () => {
   const callerTools = [{
     type: 'function',
     function: {
@@ -463,7 +464,7 @@ test('normalizeResponsesRequest includePrompts=false matches full body parity an
       { role: 'assistant', content: [{ type: 'output_text', text: 'Acknowledged.' }] },
       { role: 'user', content: 'Second turn' },
     ],
-    tools: [{ type: 'function', name: 'lookup', description: 'Find record', parameters: callerTools[0]!.function.parameters }],
+    tools: [{ type: 'function', name: 'lookup', description: 'Find record', parameters: must(callerTools[0]).function.parameters }],
   };
   const full = normalizeResponsesRequest(responsesPayload);
   const bodyOnly = normalizeResponsesRequest(responsesPayload, { includePrompts: false });
@@ -477,8 +478,8 @@ test('normalizeResponsesRequest includePrompts=false matches full body parity an
 
   // Defensive clone isolation on normalizeChatRequest tools
   const chatBody = normalizeChatRequest({ model: 'gemini-neon', messages: [user], tools: callerTools });
-  callerTools[0]!.function.parameters.properties.q.type = 'number';
-  assert.equal((chatBody.tools[0]!.function.parameters as { properties: { q: { type: string } } }).properties.q.type, 'string');
+  must(callerTools[0]).function.parameters.properties.q.type = 'number';
+  assert.equal((must(chatBody.tools[0]).function.parameters as { properties: { q: { type: string } } }).properties.q.type, 'string');
   const noToolsBody = normalizeChatRequest({ model: 'gemini-neon', messages: [user] });
   assert.deepEqual(noToolsBody.tools, []);
 });
