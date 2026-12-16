@@ -1,7 +1,7 @@
 // HTTP boundary helpers: Host/probe parsing, JSON body reading, and response writing
 // (input: raw headers/body bytes; output: parsed hosts or bounded JSON values).
 import net from "node:net";
-import http from "node:http";
+import type http from "node:http";
 import { MAX_IMAGE_GEN_REFERENCE_IMAGES } from './native-image-generation.ts';
 import { MAX_VIDEO_GEN_REFERENCE_IMAGES } from './native-video-generation.ts';
 import { fault, type GatewaySettings } from './state.ts';
@@ -184,7 +184,8 @@ export function json(res: GatewayResponseLike, value: unknown, status = 200, ext
 }
 export function effectiveMaxImages(settings: GatewaySettings | null | undefined): number | undefined {
   const limit = settings?.maxRequestImages;
-  return Number.isSafeInteger(limit) && (limit as number) > 0 ? (limit as number) : undefined;
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit <= 0) return undefined;
+  return limit;
 }
 export function effectiveImageGenMaxRefs(settings: GatewaySettings | null | undefined): number {
   const opMax = effectiveMaxImages(settings);
@@ -205,7 +206,8 @@ export async function readJson(req: http.IncomingMessage, limit: number, { disti
     throw fault("JSON_CONTENT_TYPE_REQUIRED", 415);
   const chunks: Buffer[] = [];
   let length = 0;
-  for await (const chunk of req) {
+  const stream = req as AsyncIterable<Buffer>;
+  for await (const chunk of stream) {
     length += chunk.length;
     if (length > limit) {
       req.resume();
@@ -218,22 +220,23 @@ export async function readJson(req: http.IncomingMessage, limit: number, { disti
     chunks.push(chunk);
   }
   let text: string;
-  let value: Record<string, unknown>;
+  let parsed: unknown;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(
       Buffer.concat(chunks),
     );
-    value = JSON.parse(text) as Record<string, unknown>;
+    parsed = JSON.parse(text);
   } catch {
     throw fault("INVALID_JSON");
   }
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw fault(distinguishNonObject ? "INVALID_REQUEST" : "INVALID_JSON");
   }
+  const value = parsed as Record<string, unknown>;
   // An operator-facing byte limit must compare UTF-8 bytes, otherwise non-ASCII input
   // is undercounted by up to 3x. `length` is the raw received body byte count.
   Object.defineProperty(value, "__promptBytes", { value: length, enumerable: false });
-  return value as RequestBodyView;
+  return value;
 }
 export function only(obj: Record<string, unknown>, keys: string[]): void {
   const unexpected = Object.keys(obj).find((k) => !keys.includes(k));

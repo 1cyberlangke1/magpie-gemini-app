@@ -10,10 +10,9 @@ import {
 } from "../../native-wire/oauth-loopback.ts";
 import { fault } from "./state.ts";
 import { ensureConnectAttemptTimeout } from "./native-transport.ts";
-import { identifyGoogleAccount, validateIdentity } from "./oauth-identity.ts";
+import { identifyGoogleAccount } from "./oauth-identity.ts";
 import { safeAccountError } from "./native-evidence.ts";
 import {
-  ACCOUNT_MODELS,
   rejectedState,
   verifiedState,
 } from "./provider-state.ts";
@@ -21,6 +20,7 @@ import type { StateStore, StoredAccountRecord } from "./state.ts";
 import { toAccountListView } from './account-list-view.ts';
 import { checkedIdentity as checkedIdentityView } from './account-identity.ts';
 import { trackBackgroundTask, raceWithShutdown, awaitSingleFlight as awaitSingleFlightShared } from './account-concurrency.ts';
+import { bestEffort } from '../best-effort.ts';
 import type {
   AccountsOptions,
   AccessTokenEntry,
@@ -28,7 +28,6 @@ import type {
   IdentityView,
   LoginFlow,
   LoginHandleView,
-  LoginTokensView,
   OAuthConfigView,
   ProviderSuccessResultView,
   QuotaFetchFn,
@@ -38,7 +37,6 @@ import type {
   SubscriptionFetchFn,
   SubscriptionView,
   TermsAcceptFn,
-  TermsAcceptResultView,
   TermsView,
   LoginFn,
   IdentifyFn,
@@ -113,7 +111,7 @@ export class Accounts {
       onChange = () => {},
       quotaFetch = fetchGoogleUsageInfo,
       subscriptionFetch = fetchGoogleSubscription,
-      termsAccept = acceptGoogleMainTerms as TermsAcceptFn,
+      termsAccept = acceptGoogleMainTerms,
       termsTimeoutMs = 35000,
       refreshRetryDelayMs = 150,
       now = () => Date.now(),
@@ -217,7 +215,7 @@ export class Accounts {
     if (!state) return false;
     const account = this.record(id), previous = { providerStates: account.providerStates, quota: account.quota };
     account.providerStates = { ...account.providerStates, [model]: state };
-    const observation = result?.quotaObservation;
+    const observation = result.quotaObservation;
     if (observation && observation.source === "official" && observation.status === "ok") {
       const clean = safeQuota({ ...observation, observedModel: model });
       if (clean.budgets.length || clean.refills.length || clean.usageRows.length) account.quota = mergeQuotaObservation(account.quota, clean);
@@ -226,9 +224,14 @@ export class Accounts {
     catch (error) { account.providerStates = previous.providerStates; account.quota = previous.quota; throw error; }
     return true;
   }
-  async beginLogin(label: unknown, { acceptTerms = false, accountId = undefined }: { acceptTerms?: boolean | undefined; accountId?: string | undefined } = {}): Promise<{ flowId: string; authorizationUrl: string; expiresAt: number; acceptTerms: boolean }> {
+  private isClosed(): boolean { return this.closed; }
+  private isTermsClosed(): boolean { return this.termsClosed; }
+  private isQuotaClosed(): boolean { return this.quotaClosed; }
+  private isSubscriptionClosed(): boolean { return this.subscriptionClosed; }
+
+  async beginLogin(label: unknown, { acceptTerms = false, accountId }: { acceptTerms?: boolean | undefined; accountId?: string | undefined } = {}): Promise<{ flowId: string; authorizationUrl: string; expiresAt: number; acceptTerms: boolean }> {
     if (typeof acceptTerms !== 'boolean') throw fault('INVALID_TOS_CONSENT');
-    if (this.closed) throw fault("OAUTH_LISTENER_UNAVAILABLE", 503);
+    if (this.isClosed()) throw fault("OAUTH_LISTENER_UNAVAILABLE", 503);
     if (
       label !== undefined &&
       (typeof label !== "string" || !label.trim() || label.length > 80)
@@ -257,8 +260,9 @@ export class Accounts {
     } finally {
       this.loginStarting = false;
     }
-    if (this.closed) {
-      try { login?.close?.(); } catch {}
+    if (this.isClosed()) {
+      const loginHandle = login;
+      bestEffort(() => { loginHandle.close(); });
       throw fault("OAUTH_LISTENER_UNAVAILABLE", 503);
     }
     const id = crypto.randomUUID(),
@@ -275,6 +279,7 @@ export class Accounts {
         callbackSubmitted: false,
         termsController: new AbortController(),
       };
+    const isPending = (): boolean => controller.status === "pending";
     for (const [key, v] of this.flows)
       if (v.status !== "pending") this.flows.delete(key);
     this.flows.set(id, controller);
@@ -284,19 +289,19 @@ export class Accounts {
       controller.termsController.signal,
     )
       .then(async (tokens) => {
-        if (this.closed || controller.status !== "pending") return;
-        if (!tokens?.refreshToken) throw fault("REFRESH_TOKEN_REQUIRED", 502);
+        if (this.isClosed() || !isPending()) return;
+        if (!tokens.refreshToken) throw fault("REFRESH_TOKEN_REQUIRED", 502);
         const identity = this.checkedIdentity(
           await this.#raceShutdown(
             this.identify(tokens, { signal: this.shutdownController.signal }),
             () => fault("OAUTH_LOGIN_FAILED", 502),
           ),
         );
-        if (this.closed || controller.status !== "pending") return;
+        if (this.isClosed() || !isPending()) return;
         const bySubject = this.store.data.accounts.find(
           (a) => a.googleSubject === identity.subject,
         );
-        let existing = null;
+        let existing: StoredAccountRecord | null;
         if (targetAccountId !== null) {
           const target = this.store.data.accounts.find((a) => a.id === targetAccountId);
           if (!target) throw fault("ACCOUNT_NOT_FOUND", 404);
@@ -339,7 +344,7 @@ export class Accounts {
           this.store.save();
         } catch {
           if (existing) {
-            for (const key of Object.keys(account)) delete account[key];
+            for (const key of Object.keys(account)) Reflect.deleteProperty(account, key);
             Object.assign(account, previous);
           } else
             this.store.data.accounts = this.store.data.accounts.filter(
@@ -372,12 +377,12 @@ export class Accounts {
             throw error;
           }
         }
-        if (this.closed || controller.status !== "pending") return;
+        if (this.isClosed() || !isPending()) return;
         controller.termsStatus = safeTerms(account.terms).status;
         controller.status = "completed";
         this.onChange("account.login", account.id);
       })
-      .catch((error) => {
+      .catch((error: unknown) => {
         if (controller.status !== "pending") return;
         controller.status = "failed";
         const codeValue = errorFieldOf(error, 'code');
@@ -393,15 +398,15 @@ export class Accounts {
           "ACCOUNT_BUSY",
           "STATE_SAVE_FAILED",
         ].includes(errorCode ?? '')
-          ? (errorCode as string)
+          ? errorCode
           : "OAUTH_LOGIN_FAILED";
       });
-    this.#trackBackground(flowTask);
+    void this.#trackBackground(flowTask);
     return { flowId: id, authorizationUrl: login.authorizationUrl, expiresAt, acceptTerms };
   }
   async acceptTerms(id: string, { confirmed = false, signal, accessToken, beforeAccept = () => {} }: { confirmed?: boolean | undefined; signal?: AbortSignal | null | undefined; accessToken?: string | undefined; beforeAccept?: (() => void) | undefined } = {}): Promise<TermsView> {
-    if (confirmed !== true) throw fault('CONFIRMATION_REQUIRED');
-    if (this.closed || this.termsClosed || signal?.aborted) throw fault('TOS_CANCELLED', 499);
+    if (!confirmed) throw fault('CONFIRMATION_REQUIRED');
+    if (this.isClosed() || this.isTermsClosed() || signal?.aborted) throw fault('TOS_CANCELLED', 499);
     const account = this.record(id), subject = account.googleSubject;
     const existingEntry = this.#termsEntries.get(id);
     if (existingEntry) return this.#awaitSingleFlight(existingEntry, signal, 'TOS_CANCELLED');
@@ -409,15 +414,16 @@ export class Accounts {
     if (pendingTask) return pendingTask;
     if (!account.refreshToken || account.status === 'auth_error') throw fault('ACCOUNT_LOGIN_REQUIRED', 401);
     const controller = new AbortController(); let timedOut = false, attempted = false;
+    const isTimedOut = (): boolean => timedOut;
     let rejectAbort: (reason?: unknown) => void = () => {};
     const stopped = new Promise<never>((_, reject) => { rejectAbort = reject; });
-    const abortError = () => fault(timedOut ? 'TOS_TIMEOUT' : 'TOS_CANCELLED', timedOut ? 504 : 499);
-    const onAbort = () => rejectAbort(abortError());
+    const abortError = () => fault(isTimedOut() ? 'TOS_TIMEOUT' : 'TOS_CANCELLED', isTimedOut() ? 504 : 499);
+    const onAbort = (): void => { rejectAbort(abortError()); };
     controller.signal.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, this.termsTimeoutMs); timer.unref();
     this.termsControllers.set(id, controller);
     const live = () => {
-      if (controller.signal.aborted || this.termsClosed || this.closed || !this.store.data.accounts.includes(account) || account.googleSubject !== subject) throw abortError();
+      if (controller.signal.aborted || this.isTermsClosed() || this.isClosed() || !this.store.data.accounts.includes(account) || account.googleSubject !== subject) throw abortError();
     };
     const authorize = () => { live(); beforeAccept(); };
     const bounded = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, stopped]);
@@ -437,9 +443,9 @@ export class Accounts {
       } catch (error) {
         const local = ['STATE_SAVE_FAILED', 'ACCOUNT_LOGIN_REQUIRED', 'NATIVE_PERMISSION_OR_AUTH', 'OAUTH_PROFILE_REQUIRED', 'OAUTH_REFRESH_FAILED'];
         const rawCode = errorFieldOf(error, 'code');
-        const code = controller.signal.aborted ? (timedOut ? 'TOS_TIMEOUT' : 'TOS_CANCELLED') : local.includes(rawCode as string) ? rawCode as string : termsFailureCode(error);
+        const code = controller.signal.aborted ? (isTimedOut() ? 'TOS_TIMEOUT' : 'TOS_CANCELLED') : local.includes(rawCode as string) ? rawCode as string : termsFailureCode(error);
         const evidence = safeTermsEvidence(errorFieldOf(error, 'termsEvidence'));
-        if (attempted && code !== 'STATE_SAVE_FAILED' && !this.termsClosed && !this.closed && (!controller.signal.aborted || timedOut) && this.store.data.accounts.includes(account) && account.googleSubject === subject) {
+        if (attempted && code !== 'STATE_SAVE_FAILED' && !this.termsClosed && !this.closed && (!controller.signal.aborted || isTimedOut()) && this.store.data.accounts.includes(account) && account.googleSubject === subject) {
           const previous = account.terms;
           account.terms = { ...safeTerms(previous), status: 'error', errorCode: code, evidence };
           try { this.store.save(); } catch { account.terms = previous; throw fault('STATE_SAVE_FAILED', 500); }
@@ -458,7 +464,7 @@ export class Accounts {
     const entry = { controller, waiters: 0, task };
     this.#termsEntries.set(id, entry);
     this.termsPending.set(id, task);
-    this.#trackBackground(task);
+    void this.#trackBackground(task);
     return this.#awaitSingleFlight(entry, signal, 'TOS_CANCELLED');
   }
   checkedIdentity(identity: unknown): IdentityView {
@@ -484,7 +490,7 @@ export class Accounts {
         () => fault("REQUEST_CANCELLED", 499),
         signal,
       );
-      if (this.closed || signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
+      if (this.isClosed() || signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
       const identity = this.checkedIdentity(rawIdentity);
       if (this.record(id) !== account) throw fault("ACCOUNT_NOT_FOUND", 404);
       if (
@@ -519,7 +525,7 @@ export class Accounts {
       phase: f.phase || "oauth",
       expiresAt: f.expiresAt,
       errorCode: f.errorCode ?? null,
-      acceptTerms: f.acceptTerms === true,
+      acceptTerms: f.acceptTerms,
       termsStatus: f.termsStatus || 'unknown',
       termsEvidence: safeTermsEvidence(f.termsEvidence),
     };
@@ -532,8 +538,8 @@ export class Accounts {
     if (f.expiresAt <= Date.now()) {
       f.status = "failed";
       f.errorCode = "OAUTH_EXPIRED";
-      f.termsController?.abort();
-      try { f.close(); } catch {}
+      f.termsController.abort();
+      bestEffort(() => { f.close(); });
       throw fault("OAUTH_FLOW_EXPIRED", 409);
     }
     if (typeof f.completeCallbackUrl !== "function") throw fault("OAUTH_LISTENER_UNAVAILABLE", 503);
@@ -545,11 +551,11 @@ export class Accounts {
     f.callbackSubmitted = true;
     try {
       await this.#raceShutdown(
-        completeCallbackUrl(callbackUrl as string),
+        completeCallbackUrl(callbackUrl),
         () => fault(this.closed ? "OAUTH_LISTENER_UNAVAILABLE" : "OAUTH_FLOW_NOT_PENDING", this.closed ? 503 : 409),
-        f.termsController?.signal,
+        f.termsController.signal,
       );
-      return { ok: true, status: f.status, phase: f.phase || "oauth" };
+      return { ok: true, status: f.status, phase: f.phase };
     } catch (error) {
       const code = errorFieldOf(error, 'code');
       if (code === "INVALID_CALLBACK_URL" || code === "INVALID_LOGIN_STATE") {
@@ -560,7 +566,7 @@ export class Accounts {
       if (code === "LOGIN_ALREADY_USED") throw fault("LOGIN_ALREADY_USED", 409);
       if (code === "OAUTH_FLOW_NOT_PENDING" || code === "OAUTH_FLOW_EXPIRED") throw fault(code, 409);
       if (code === "OAUTH_LISTENER_UNAVAILABLE") throw fault(code, 503);
-      if (this.closed) throw fault("OAUTH_LISTENER_UNAVAILABLE", 503);
+      if (this.isClosed()) throw fault("OAUTH_LISTENER_UNAVAILABLE", 503);
       if ((f.status as string) === "cancelled") throw fault("OAUTH_FLOW_NOT_PENDING", 409);
       if (f.expiresAt <= Date.now()) throw fault("OAUTH_FLOW_EXPIRED", 409);
       throw fault("OAUTH_LOGIN_FAILED", 502);
@@ -571,7 +577,7 @@ export class Accounts {
     if (!f) throw fault("LOGIN_NOT_FOUND", 404);
     if (f.status === "pending") {
       f.status = "cancelled";
-      f.termsController?.abort();
+      f.termsController.abort();
       f.close();
     }
   }
@@ -594,7 +600,7 @@ export class Accounts {
         fields.label.length > 80)
     )
       throw fault("INVALID_ACCOUNT_LABEL");
-    if (fields.enabled !== undefined) a.enabled = fields.enabled as boolean;
+    if (fields.enabled !== undefined) a.enabled = fields.enabled;
     if (typeof fields.label === 'string') a.label = fields.label.trim();
     this.store.save();
   }
@@ -622,10 +628,12 @@ export class Accounts {
     this.quotaAttempts.set(id, now);
     const attemptedAt = new Date(now).toISOString();
     const controller = new AbortController(); let timedOut = false;
+    const isAborted = (): boolean => controller.signal.aborted;
+    const isTimedOut = (): boolean => timedOut;
     let rejectAbort: (reason?: unknown) => void = () => {};
     const cancelled = new Promise<never>((_, reject) => { rejectAbort = reject; });
-    const abortError = () => fault(timedOut ? 'QUOTA_TIMEOUT' : 'QUOTA_CANCELLED', timedOut ? 504 : 499);
-    const onAbort = () => rejectAbort(abortError());
+    const abortError = () => fault(isTimedOut() ? 'QUOTA_TIMEOUT' : 'QUOTA_CANCELLED', isTimedOut() ? 504 : 499);
+    const onAbort = (): void => { rejectAbort(abortError()); };
     controller.signal.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 15000); timer.unref();
     this.quotaControllers.set(id, controller);
@@ -633,9 +641,9 @@ export class Accounts {
     const task = (async () => {
       try {
         const token = await bounded(this.getValidAccessToken(id));
-        if (controller.signal.aborted || this.quotaClosed || this.closed || !this.store.data.accounts.includes(account)) throw abortError();
+        if (isAborted() || this.isQuotaClosed() || this.isClosed() || !this.store.data.accounts.includes(account)) throw abortError();
         const response = await bounded(this.quotaFetch(token, { signal: controller.signal }));
-        if (controller.signal.aborted || this.quotaClosed || this.closed || !this.store.data.accounts.includes(account)) throw abortError();
+        if (isAborted() || this.isQuotaClosed() || this.isClosed() || !this.store.data.accounts.includes(account)) throw abortError();
         const decoded = decodeUsageInfo(response.payload), observedAt = typeof response.observedAt === 'string' ? response.observedAt : new Date(this.now()).toISOString();
         const observedMs = Date.parse(observedAt);
         if (!Number.isFinite(observedMs) || new Date(observedMs).toISOString() !== observedAt) throw fault('QUOTA_INVALID_RESPONSE', 502);
@@ -650,7 +658,7 @@ export class Accounts {
         try { this.store.save(); } catch (error) { account.quota = prior; throw error; }
         return { ...safeQuota(next), ...(keptNewer ? { refreshSkippedReason: 'QUOTA_SNAPSHOT_NEWER' } : {}) };
       } catch (error) {
-        const code = controller.signal.aborted ? (timedOut ? 'QUOTA_TIMEOUT' : 'QUOTA_CANCELLED') : quotaFailureCode(error);
+        const code = isAborted() ? (isTimedOut() ? 'QUOTA_TIMEOUT' : 'QUOTA_CANCELLED') : quotaFailureCode(error);
         if (!this.quotaClosed && !this.closed && code !== 'QUOTA_CANCELLED' && this.store.data.accounts.includes(account)) {
           const prior = safeQuota(account.quota);
           account.quota = safeQuota({ ...prior, status: 'error', lastAttemptAt: attemptedAt, errorCode: code });
@@ -669,7 +677,7 @@ export class Accounts {
     const entry = { controller, waiters: 0, task };
     this.#quotaEntries.set(id, entry);
     this.quotaPending.set(id, task);
-    this.#trackBackground(task);
+    void this.#trackBackground(task);
     return this.#awaitSingleFlight(entry, signal, 'QUOTA_CANCELLED');
   }
   async refreshSubscription(id: string, { signal }: { signal?: AbortSignal | null | undefined } = {}): Promise<SubscriptionView> {
@@ -686,10 +694,12 @@ export class Accounts {
     this.subscriptionAttempts.set(id, now);
     const prior = account.subscription, snapshot = safeSubscription(prior), attemptedAt = new Date(now).toISOString();
     const controller = new AbortController(); let timedOut = false;
+    const isAborted = (): boolean => controller.signal.aborted;
+    const isTimedOut = (): boolean => timedOut;
     let rejectAbort: (reason?: unknown) => void = () => {};
     const cancelled = new Promise<never>((_, reject) => { rejectAbort = reject; });
-    const abortError = () => fault(timedOut ? "SUBSCRIPTION_TIMEOUT" : "SUBSCRIPTION_CANCELLED", timedOut ? 504 : 499);
-    const onAbort = () => rejectAbort(abortError());
+    const abortError = () => fault(isTimedOut() ? "SUBSCRIPTION_TIMEOUT" : "SUBSCRIPTION_CANCELLED", isTimedOut() ? 504 : 499);
+    const onAbort = (): void => { rejectAbort(abortError()); };
     controller.signal.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 15000); timer.unref();
     this.subscriptionControllers.set(id, controller);
@@ -697,9 +707,9 @@ export class Accounts {
     const task = (async () => {
       try {
         const token = await bounded(this.getValidAccessToken(id));
-        if (controller.signal.aborted || this.subscriptionClosed || this.closed || !this.store.data.accounts.includes(account)) throw abortError();
+        if (isAborted() || this.isSubscriptionClosed() || this.isClosed() || !this.store.data.accounts.includes(account)) throw abortError();
         const response = await bounded(this.subscriptionFetch(token, { signal: controller.signal }));
-        if (controller.signal.aborted || this.subscriptionClosed || this.closed || !this.store.data.accounts.includes(account)) throw abortError();
+        if (isAborted() || this.isSubscriptionClosed() || this.isClosed() || !this.store.data.accounts.includes(account)) throw abortError();
         const decoded = decodeSubscription(response.payload);
         const observedAt = typeof response.observedAt === "string" ? response.observedAt : new Date(this.now()).toISOString();
         const next = safeSubscription({ ...decoded, source: "official", provider: "google-robin", updatedAt: observedAt, lastAttemptAt: attemptedAt });
@@ -707,8 +717,8 @@ export class Accounts {
         try { this.store.save(); } catch (error) { account.subscription = prior; throw error; }
         return next;
       } catch (error) {
-        const code = controller.signal.aborted
-          ? (timedOut ? "SUBSCRIPTION_TIMEOUT" : "SUBSCRIPTION_CANCELLED")
+        const code = isAborted()
+          ? (isTimedOut() ? "SUBSCRIPTION_TIMEOUT" : "SUBSCRIPTION_CANCELLED")
           : subscriptionFailureCode(error);
         if (!this.subscriptionClosed && !this.closed && code !== "SUBSCRIPTION_CANCELLED" && this.store.data.accounts.includes(account)) {
           account.subscription = safeSubscription({ ...snapshot, status: "error", lastAttemptAt: attemptedAt, errorCode: code });
@@ -730,7 +740,7 @@ export class Accounts {
     const entry = { controller, waiters: 0, task };
     this.#subscriptionEntries.set(id, entry);
     this.subscriptionPending.set(id, task);
-    this.#trackBackground(task);
+    void this.#trackBackground(task);
     return this.#awaitSingleFlight(entry, signal, "SUBSCRIPTION_CANCELLED");
   }
   async getValidAccessToken(id: string, { accountTest = false, forceRefresh = false }: { accountTest?: boolean | undefined; forceRefresh?: boolean | undefined } = {}): Promise<string> {
@@ -746,8 +756,8 @@ export class Accounts {
     const config = this.config(), refreshToken = a.refreshToken;
     const ownsCurrentGrant = () => !this.closed && this.store.data.accounts.includes(a) && a.refreshToken === refreshToken;
     const AUTH_REVOKED_CODES = ["invalid_grant", "invalid_client", "unauthorized_client", "access_denied"];
-    let task!: Promise<string>;
-    task = (async (): Promise<string> => {
+    const taskRef: { task: Promise<string> | null } = { task: null };
+    const task = (async (): Promise<string> => {
       try {
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
@@ -755,7 +765,7 @@ export class Accounts {
               this.refresh(config, refreshToken, { signal: this.shutdownController.signal }),
               () => fault("OAUTH_REFRESH_FAILED", 502),
             );
-            if (typeof tokens?.accessToken !== "string" || !tokens.accessToken) throw fault("INVALID_REFRESH_RESPONSE", 502);
+            if (typeof tokens.accessToken !== "string" || !tokens.accessToken) throw fault("INVALID_REFRESH_RESPONSE", 502);
             if (ownsCurrentGrant()) {
               if (tokens.refreshToken) { a.refreshToken = tokens.refreshToken as string; this.store.save(); }
               this.access.set(id, { token: tokens.accessToken, expiresAt: Date.now() + Math.max(60, Number(tokens.expiresInSeconds) || 3600) * 1000 });
@@ -767,9 +777,10 @@ export class Accounts {
               if (ownsCurrentGrant()) { a.status = "auth_error"; this.access.delete(id); this.store.save(); }
               throw fault("NATIVE_PERMISSION_OR_AUTH", 401);
             }
+            const rawMessage = errorFieldOf(e, 'message');
             const nonRetryable = errorCode === "invalid_scope" ||
               errorCode === "INVALID_REFRESH_RESPONSE" ||
-              /\(HTTP 4(?:0[0-79]|1\d|2[0-8]|[3-9]\d)\)/.test(String(errorFieldOf(e, 'message') ?? ""));
+              /\(HTTP 4(?:0[0-79]|1\d|2[0-8]|[3-9]\d)\)/.test(typeof rawMessage === 'string' ? rawMessage : "");
             if (nonRetryable || attempt === 1 || this.closed || this.shutdownController.signal.aborted || !ownsCurrentGrant()) {
               throw fault("OAUTH_REFRESH_FAILED", 502);
             }
@@ -780,18 +791,19 @@ export class Accounts {
                   retryTimer = setTimeout(resolve, this.refreshRetryDelayMs);
                 }),
                 () => fault("OAUTH_REFRESH_FAILED", 502),
-              ).finally(() => clearTimeout(retryTimer));
+              ).finally(() => { clearTimeout(retryTimer); });
             }
             if (!ownsCurrentGrant()) throw fault("OAUTH_REFRESH_FAILED", 502);
           }
         }
         throw fault("OAUTH_REFRESH_FAILED", 502);
       } finally {
-        if (this.pending.get(id) === task) this.pending.delete(id);
+        if (this.pending.get(id) === taskRef.task) this.pending.delete(id);
       }
     })();
+    taskRef.task = task;
     this.pending.set(id, task);
-    this.#trackBackground(task);
+    void this.#trackBackground(task);
     return task;
   }
   invalidate(id: string, { authError = false }: { authError?: boolean | undefined } = {}): void {
@@ -813,7 +825,7 @@ export class Accounts {
     for (const f of this.flows.values())
       if (f.status === "pending") {
         f.status = "cancelled";
-        f.termsController?.abort();
+        f.termsController.abort();
         f.close();
       }
     this.access.clear();

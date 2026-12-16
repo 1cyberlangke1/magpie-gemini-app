@@ -28,7 +28,9 @@ export type GatewaySettings = {
 
 export function currentStoredSettings(input: unknown): Record<string, unknown> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw fault('INVALID_SETTINGS');
-  const { contextCompaction: _retiredEnabled, compactionThresholdBytes: _retiredThreshold, ...current } = input as Record<string, unknown>;
+  const current: Record<string, unknown> = { ...(input as Record<string, unknown>) };
+  delete current.contextCompaction;
+  delete current.compactionThresholdBytes;
   if (current.maxBodyBytes === LEGACY_DEFAULT_MAX_BODY_BYTES) current.maxBodyBytes = defaults.maxBodyBytes;
   return current;
 }

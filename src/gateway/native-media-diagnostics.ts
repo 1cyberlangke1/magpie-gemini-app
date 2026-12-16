@@ -152,7 +152,7 @@ export function formatMediaTimeoutMessage(mediaLabel: string | null | undefined,
       return `${labelCap} generation timed out waiting for the first upstream response frame${timingSuffix}.`;
     case 'generating': {
       const framesNote = Number.isInteger(diag.frameCount) && diag.frameCount > 0
-        ? ` (${diag.frameCount} frame${diag.frameCount === 1 ? '' : 's'} received)`
+        ? ` (${String(diag.frameCount)} frame${diag.frameCount === 1 ? '' : 's'} received)`
         : '';
       return `${labelCap} generation timed out waiting for upstream ${label} output${timingSuffix}${framesNote}.${committedNote}`;
     }

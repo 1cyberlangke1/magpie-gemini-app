@@ -78,7 +78,7 @@ const isPlanGatedModel = (account: ProviderAccountView | null | undefined, model
 export function modelRoutingAllowed(account: ProviderAccountView | null | undefined, model: string): boolean {
   if (isPlanGatedModel(account, model)) {
     const state = account?.modelStates?.[model] ?? modelState(account, model);
-    return state?.state === "verified";
+    return state.state === "verified";
   }
   return true;
 }
@@ -106,8 +106,8 @@ export function isProviderRejection(error: ProviderRejectionErrorView | null | u
   const e = error?.nativeEvidence;
   return (
     e?.upstreamHttpStatus === 200 &&
-    e?.grpcStatus === 9 &&
-    e?.wireEnded === true
+    e.grpcStatus === 9 &&
+    e.wireEnded === true
   );
 }
 export function modelState(account: ProviderAccountView | null | undefined, model: string): ProviderModelState {
@@ -117,6 +117,7 @@ export function modelState(account: ProviderAccountView | null | undefined, mode
   if (
     value?.state === "verified" &&
     time(value.checkedAt) &&
+    typeof value.mode === "number" &&
     value.mode === MODEL_MODE_BY_ID[model] &&
     (!requiresAttribution(model) || value.attributionVerified === true)
   ) {
@@ -136,8 +137,8 @@ export function modelState(account: ProviderAccountView | null | undefined, mode
     }
     return {
       state: "verified",
-      checkedAt: value.checkedAt as number,
-      mode: value.mode as number,
+      checkedAt: value.checkedAt,
+      mode: value.mode,
       errorCode: null,
     };
   }
@@ -149,7 +150,7 @@ export function modelState(account: ProviderAccountView | null | undefined, mode
   )
     return {
       state: "rejected",
-      checkedAt: value.checkedAt as number,
+      checkedAt: value.checkedAt,
       mode: null,
       errorCode: "NATIVE_PRECONDITION_REQUIRED",
     };

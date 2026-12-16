@@ -26,6 +26,7 @@ import type { DownloadedGeneratedImage } from './native-image-download.ts';
 import { ensureCommittedError, errorField, reject } from './native-image-errors.ts';
 import type { ImageGenerationError } from './native-image-errors.ts';
 import type { NormalizedImageGenerationRequest } from './native-image-request.ts';
+import { bestEffort } from '../best-effort.ts';
 type ProtoFieldList = ReturnType<typeof parse>;
 export { MAX_IMAGE_GEN_PROMPT_BYTES, MAX_IMAGE_GEN_REFERENCE_IMAGES, IMAGE_GEN_ASPECT_RATIOS, OPENAI_IMAGE_SIZE_TO_ASPECT, IMAGE_GEN_MODEL_SPECS, SUPPORTED_IMAGE_GEN_MODELS, resolveImageGenModelSpec, buildImageGenerationPrompt, normalizeImageGenerationRequest } from './native-image-request.ts';
 export type { ImageGenModelSpec, NormalizedImageGenerationRequest, NormalizeImageGenerationRequestOptions } from './native-image-request.ts';
@@ -93,7 +94,7 @@ export function classifyNativeTurnEnd(endEvent: { httpStatus?: number | null | u
     return err;
   }
   const err = fault('NATIVE_TURN_FAILED', 502) as ImageGenerationError;
-  err.publicMessage = `Upstream Gemini ${mediaLabel} generation turn failed (HTTP ${httpStatus ?? 'unknown'}, gRPC ${grpcStatus ?? 'unknown'}).`;
+  err.publicMessage = `Upstream Gemini ${mediaLabel} generation turn failed (HTTP ${String(httpStatus ?? 'unknown')}, gRPC ${String(grpcStatus ?? 'unknown')}).`;
   return err;
 }
 
@@ -192,7 +193,7 @@ export async function generateNativeImageAsset(
   let uploadedImages: ImageBlobCacheEntry[] = [];
   let usedCachedKeys: string[] = [];
   if (Array.isArray(normalizedRequest.images) && normalizedRequest.images.length > 0) {
-    diagnostics?.startUpload?.();
+    diagnostics?.startUpload();
     const uploadTimeoutMs = Math.max(1, Math.min(remainingMs(), 60_000));
     const resolved = await resolveNativeImageAttachments(accessToken, normalizedRequest.images, {
       accountId,
@@ -205,7 +206,7 @@ export async function generateNativeImageAsset(
     });
     uploadedImages = resolved.attachments;
     usedCachedKeys = resolved.usedCachedKeys;
-    diagnostics?.finishUpload?.();
+    diagnostics?.finishUpload();
   }
 
   const turnRemaining = remainingMs();
@@ -213,7 +214,7 @@ export async function generateNativeImageAsset(
     reject('NATIVE_TURN_TIMEOUT', 'Image generation deadline expired after uploading reference images.', 504);
   }
 
-  diagnostics?.setPhase?.('open');
+  diagnostics?.setPhase('open');
   const { modeCategory, thinkingLevel, smartModelSelection } = normalizedRequest.modelSpec;
   const turn = openTurn(accessToken, {
     messages: [{ role: 'user', content: normalizedRequest.effectivePrompt }],
@@ -226,7 +227,7 @@ export async function generateNativeImageAsset(
     nativeToolMode: 'image_generation',
     timeoutMs: Math.max(1, Math.min(turnRemaining, 600_000)),
     signal,
-    onHeaders: () => diagnostics?.recordHeaders?.(),
+    onHeaders: () => diagnostics?.recordHeaders(),
   });
 
   let latestImages: GeneratedImage[] = [];
@@ -236,18 +237,22 @@ export async function generateNativeImageAsset(
   let hadMalformedFrame = false;
   let observedFrames = 0;
   let committed = false;
+  const isCommitted = (): boolean => committed;
+  const hasMalformed = (): boolean => hadMalformedFrame;
+  const getDisplayName = (): string | null => modelDisplayName;
+  const getAttribution = (): string | null => attribution;
   const evictStaleCachedBlobs = (err: unknown): void => {
     const errCode = errorField(err, 'code');
     if (
       blobCache &&
       usedCachedKeys.length > 0 &&
-      !committed &&
+      !isCommitted() &&
       observedFrames === 0 &&
       typeof errCode === 'string' &&
       STALE_BLOB_REJECTION_CODES.has(errCode)
     ) {
       for (const key of usedCachedKeys) {
-        try { blobCache.delete(key); } catch {}
+        bestEffort(() => { blobCache.delete(key); });
       }
     }
   };
@@ -255,7 +260,7 @@ export async function generateNativeImageAsset(
     if (committed) return;
     committed = true;
     if (typeof onGenerationCommitted === 'function') {
-      try { onGenerationCommitted(); } catch {}
+      bestEffort(() => { onGenerationCommitted(); });
     }
   };
 
@@ -290,12 +295,12 @@ export async function generateNativeImageAsset(
         try {
           const decoded = decodeClientGenerateResponseFields(fields);
           if (decoded.attribution) attribution = decoded.attribution;
-          const text = decoded.models?.[0]?.text;
+          const text = decoded.models[0]?.text;
           if (typeof text === 'string') {
             latestText = text;
             sawTextField = true;
           }
-          if (decoded.completed === true) modelCompleted = true;
+          if (decoded.completed) modelCompleted = true;
         } catch {
           hadMalformedFrame = true;
         }
@@ -308,13 +313,13 @@ export async function generateNativeImageAsset(
         }
         const cleanedText = latestText.replace(IMAGE_PLACEHOLDER_RE, '').trim();
         const assetSignature = latestImages.length > 0
-          ? latestImages.map((img) => `${img.url}|${img.imageId || ''}|${img.width || 0}x${img.height || 0}`).join('\n')
+          ? latestImages.map((img) => `${img.url}|${img.imageId || ''}|${String(img.width || 0)}x${String(img.height || 0)}`).join('\n')
           : null;
         return {
           hasAsset: latestImages.length > 0,
           assetSignature,
           ...(sawTextField ? { hasTerminalText: cleanedText.length > 0 } : {}),
-          hasEvidence: detailed.hasGeneratedImageEvidence === true,
+          hasEvidence: detailed.hasGeneratedImageEvidence,
           modelCompleted,
           malformed: hadMalformedFrame,
         };
@@ -322,7 +327,7 @@ export async function generateNativeImageAsset(
     });
   } catch (err) {
     evictStaleCachedBlobs(err);
-    if (committed || latestImages.length > 0) {
+    if (isCommitted() || latestImages.length > 0) {
       throw ensureCommittedError(err);
     }
     throw err;
@@ -332,7 +337,7 @@ export async function generateNativeImageAsset(
     const terminalError = classifyNativeTurnEnd(turnResult.endEvent, { signal });
     if (terminalError) {
       evictStaleCachedBlobs(terminalError);
-      if (committed || latestImages.length > 0) {
+      if (isCommitted() || latestImages.length > 0) {
         throw ensureCommittedError(terminalError);
       }
       throw terminalError;
@@ -340,16 +345,16 @@ export async function generateNativeImageAsset(
   } else if (signal?.aborted) {
     const cancelErr = fault('REQUEST_CANCELLED', 499) as ImageGenerationError;
     cancelErr.publicMessage = 'Image generation request was cancelled.';
-    throw committed || latestImages.length > 0 ? ensureCommittedError(cancelErr) : cancelErr;
+    throw isCommitted() || latestImages.length > 0 ? ensureCommittedError(cancelErr) : cancelErr;
   }
 
   if (!latestImages.length) {
-    if (hadMalformedFrame) {
+    if (hasMalformed()) {
       reject(
         'NATIVE_IMAGE_RESPONSE_INVALID',
         'Upstream Gemini response contained a malformed image-generation protobuf payload.',
         502,
-        committed ? { generationCommitted: true } : null,
+        isCommitted() ? { generationCommitted: true } : null,
       );
     }
     const cleanedText = sanitizeUpstreamMessage(
@@ -362,15 +367,17 @@ export async function generateNativeImageAsset(
       'IMAGE_GENERATION_NO_IMAGE',
       reason,
       cleanedText ? 422 : 502,
-      committed ? { generationCommitted: true } : null,
+      isCommitted() ? { generationCommitted: true } : null,
     );
   }
 
+  const displayName = getDisplayName();
+  const attributionValue = getAttribution();
   return {
     created: Math.floor(now() / 1000),
     model: normalizedRequest.model,
-    attribution: attribution || (modelDisplayName ? `Used ${modelDisplayName} model` : null),
-    modelDisplayName: modelDisplayName || null,
+    attribution: attributionValue || (displayName ? `Used ${displayName} model` : null),
+    modelDisplayName: displayName || null,
     assets: latestImages,
     exitReason: turnResult.exitReason,
     wireEnded: turnResult.wireEnded,
@@ -458,7 +465,7 @@ export async function runNativeImageGeneration(
       return Math.max(1, Math.min(left, downloadTimeoutMs));
     };
 
-    diagnostics?.setPhase?.('download');
+    diagnostics?.setPhase('download');
     let downloaded!: DownloadedGeneratedImage;
     try {
       downloaded = await downloadImage(selected.url, accessToken, {
@@ -471,7 +478,7 @@ export async function runNativeImageGeneration(
         errorField(err, 'code') === 'GENERATED_IMAGE_DOWNLOAD_AUTH' ||
         (errorField(err, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && errorField(err, 'generationCommitted') === true);
       if (isDownloadAuth && typeof refreshAccessToken === 'function' && !signal?.aborted) {
-        diagnostics?.setPhase?.('download_auth_refresh');
+        diagnostics?.setPhase('download_auth_refresh');
         let freshToken: string;
         try {
           freshToken = await refreshAccessToken();
@@ -486,7 +493,7 @@ export async function runNativeImageGeneration(
             { generationCommitted: true },
           );
         }
-        diagnostics?.setPhase?.('download');
+        diagnostics?.setPhase('download');
         try {
           downloaded = await downloadImage(selected.url, freshToken, {
             signal,

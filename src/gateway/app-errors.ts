@@ -56,7 +56,7 @@ export function errorPayload(errorInput: unknown): ErrorPayloadBody {
   const terminal = code === 'GENERATION_FAILED' && error?.terminalNoOutput === true;
   const param =
     typeof error?.param === "string" &&
-    /^[A-Za-z0-9_.\[\]-]{1,160}$/.test(error.param)
+    /^[A-Za-z0-9_.[\]-]{1,160}$/.test(error.param)
       ? error.param
       : null;
   const statusValue = typeof error?.status === 'number' ? error.status : undefined;

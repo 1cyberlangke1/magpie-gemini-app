@@ -92,7 +92,7 @@ export function resolveImageGenModelSpec(rawModel: unknown = 'nano-banana', { al
   if (!Object.hasOwn(IMAGE_GEN_MODEL_SPECS, key) || (key === 'gemini-auto' && !allowAutoModel)) {
     reject('UNSUPPORTED_MODEL', `Unsupported image generation model "${rawModel}". Supported: ${supported.join(', ')}`);
   }
-  return IMAGE_GEN_MODEL_SPECS[key as keyof typeof IMAGE_GEN_MODEL_SPECS] as ImageGenModelSpec;
+  return IMAGE_GEN_MODEL_SPECS[key as keyof typeof IMAGE_GEN_MODEL_SPECS];
 }
 
 export function buildImageGenerationPrompt(prompt: string, { aspectRatio = null, hasReferenceImages = false }: { aspectRatio?: string | null | undefined; hasReferenceImages?: boolean | undefined } = {}): string {
@@ -142,7 +142,7 @@ export function normalizeImageGenerationRequest(
     reject('INVALID_PROMPT', '`prompt` must be a non-empty string.');
   }
   if (!rawPrompt.isWellFormed() || Buffer.byteLength(rawPrompt, 'utf8') > effectivePromptLimit) {
-    reject('PROMPT_TOO_LARGE', `\`prompt\` must be valid UTF-8 and at most ${effectivePromptLimit} bytes.`, 413);
+    reject('PROMPT_TOO_LARGE', `\`prompt\` must be valid UTF-8 and at most ${String(effectivePromptLimit)} bytes.`, 413);
   }
 
   const modelSpec = resolveImageGenModelSpec(body.model === undefined ? defaultModel : body.model, { allowAutoModel });
@@ -170,15 +170,18 @@ export function normalizeImageGenerationRequest(
   }
 
   let sizeAspect: string | null = null;
+  let sizeLabel = '';
   if (body.size !== undefined && body.size !== null && body.size !== '') {
     const sizeValue = body.size;
-    if (typeof sizeValue !== 'string' || !Object.hasOwn(OPENAI_IMAGE_SIZE_TO_ASPECT, sizeValue.trim().toLowerCase())) {
+    const normalizedSize = typeof sizeValue === 'string' ? sizeValue.trim().toLowerCase() : '';
+    if (!normalizedSize || !Object.hasOwn(OPENAI_IMAGE_SIZE_TO_ASPECT, normalizedSize)) {
       reject(
         'INVALID_IMAGE_SIZE',
         `Unsupported \`size\`. Supported: ${Object.keys(OPENAI_IMAGE_SIZE_TO_ASPECT).join(', ')} (or use \`aspect_ratio\`).`,
       );
     }
-    sizeAspect = OPENAI_IMAGE_SIZE_TO_ASPECT[sizeValue.trim().toLowerCase() as keyof typeof OPENAI_IMAGE_SIZE_TO_ASPECT];
+    sizeLabel = typeof sizeValue === 'string' ? sizeValue : '';
+    sizeAspect = OPENAI_IMAGE_SIZE_TO_ASPECT[normalizedSize as keyof typeof OPENAI_IMAGE_SIZE_TO_ASPECT];
   }
 
   let explicitAspect: string | null = null;
@@ -194,7 +197,7 @@ export function normalizeImageGenerationRequest(
   }
 
   if (sizeAspect && explicitAspect && sizeAspect !== explicitAspect) {
-    reject('CONFLICTING_ASPECT_RATIO', `\`size\` (${body.size}) conflicts with \`aspect_ratio\` (${explicitAspect}).`);
+    reject('CONFLICTING_ASPECT_RATIO', `\`size\` (${sizeLabel}) conflicts with \`aspect_ratio\` (${explicitAspect}).`);
   }
 
   const aspectRatio = explicitAspect || sizeAspect || null;

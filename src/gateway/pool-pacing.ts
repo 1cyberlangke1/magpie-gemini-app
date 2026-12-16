@@ -18,7 +18,7 @@ export class AccountPacer {
   }
 
   pacingKey(accountId: string, model: string): string {
-    return `${accountId}\0${canonicalModel(model) as string}`;
+    return `${accountId}\0${canonicalModel(model)}`;
   }
 
   isPaced(accountId: string, model: string, now: number = this.#now()): boolean {
@@ -41,15 +41,16 @@ export class AccountPacer {
     const existing = this.#entries.get(key);
     if (existing && existing.until >= until) return;
     if (existing) clearTimeout(existing.timer);
-    let entry: PacingEntry;
-    const timer = setTimeout(() => {
-      if (this.#entries.get(key) === entry) {
-        this.#entries.delete(key);
-        this.#onCapacityChange();
-      }
-    }, delayMs);
-    entry = { until, timer };
-    timer.unref?.();
+    const entry: PacingEntry = {
+      until,
+      timer: setTimeout(() => {
+        if (this.#entries.get(key) === entry) {
+          this.#entries.delete(key);
+          this.#onCapacityChange();
+        }
+      }, delayMs),
+    };
+    entry.timer.unref();
     this.#entries.set(key, entry);
   }
 

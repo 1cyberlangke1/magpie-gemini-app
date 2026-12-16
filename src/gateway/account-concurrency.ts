@@ -34,7 +34,10 @@ export function raceWithShutdown<T>(
     extraSignal?.addEventListener("abort", onAbort, { once: true });
     Promise.resolve(promise).then(
       (value) => { cleanup(); resolve(value); },
-      (error: unknown) => { cleanup(); reject(error); },
+      (error: unknown) => {
+        cleanup();
+        reject(error instanceof Error ? error : new Error('Promise rejected with a non-Error value'));
+      },
     );
   });
 }
@@ -76,7 +79,7 @@ export function awaitSingleFlight<T>(
         detached = true;
         signal.removeEventListener("abort", onCallerAbort);
         entry.waiters--;
-        reject(error);
+        reject(error instanceof Error ? error : new Error('Promise rejected with a non-Error value'));
       },
     );
   });

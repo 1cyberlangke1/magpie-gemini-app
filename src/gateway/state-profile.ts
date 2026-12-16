@@ -44,13 +44,13 @@ export function normalizeOAuthProfile(input: unknown): OAuthProfile {
   return {
     context: 2,
     enableFst: true,
-    clientId: p.clientId as string,
-    clientSecret: p.clientSecret as string,
+    clientId: p.clientId,
+    clientSecret: p.clientSecret,
     scopes: [...(p.scopes as string[])],
   };
 }
 export function resolveDefaultOAuthProfile(candidate: OAuthProfileLike | null | undefined = DEFAULT_OAUTH_PROFILE): OAuthProfile | null {
-  if (candidate === null || candidate === undefined) return null;
+  if (candidate === null) return null;
   if (
     typeof candidate === "object" &&
     !Array.isArray(candidate) &&

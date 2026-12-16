@@ -4,9 +4,18 @@ import { fault } from './state.ts';
 // IDs remain private configuration, not a positional A/B label or model evidence.
 export function normalizeRoutingAccountIds(value: unknown = null): readonly string[] | null {
   if (value === null) return null;
-  if (!Array.isArray(value) || value.length > 128 || [...value].some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) || new Set(value).size !== value.length)
-    throw fault('INVALID_ROUTING_ACCOUNT_IDS', 400);
-  return Object.freeze([...value]);
+  if (!Array.isArray(value) || value.length > 128) throw fault('INVALID_ROUTING_ACCOUNT_IDS', 400);
+  const ids: readonly unknown[] = value;
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id) || seen.has(id)) {
+      throw fault('INVALID_ROUTING_ACCOUNT_IDS', 400);
+    }
+    seen.add(id);
+    result.push(id);
+  }
+  return Object.freeze(result);
 }
 
 export function parseRoutingAccountIds(value: unknown): readonly string[] | null {

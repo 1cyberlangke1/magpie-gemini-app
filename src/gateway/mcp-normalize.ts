@@ -41,7 +41,7 @@ export function normalizeAskGeminiArgs(
     deferInlineDecode?: boolean | undefined;
   } = {},
 ): AskGeminiArgsResult {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+  if (typeof args !== 'object' || Array.isArray(args)) {
     throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
   }
   const prompt = typeof args.prompt === 'string' ? args.prompt : '';
@@ -69,7 +69,7 @@ export function normalizeAskGeminiArgs(
     args.images.length + args.documents.length > MAX_MCP_TOOL_IMAGES
   ) {
     throw Object.assign(
-      new Error(`Too many attachments (max ${MAX_MCP_TOOL_IMAGES} combined images and PDF documents)`),
+      new Error(`Too many attachments (max ${String(MAX_MCP_TOOL_IMAGES)} combined images and PDF documents)`),
       { code: 'IMAGE_COUNT_EXCEEDED' },
     );
   }
@@ -78,7 +78,7 @@ export function normalizeAskGeminiArgs(
   const attachments = [...imageParts, ...documentParts];
   if (attachments.length > MAX_MCP_TOOL_IMAGES) {
     throw Object.assign(
-      new Error(`Too many attachments (max ${MAX_MCP_TOOL_IMAGES} combined images and PDF documents)`),
+      new Error(`Too many attachments (max ${String(MAX_MCP_TOOL_IMAGES)} combined images and PDF documents)`),
       { code: 'IMAGE_COUNT_EXCEEDED' },
     );
   }
@@ -103,7 +103,7 @@ export type GeminiSearchArgsResult = {
 }
 
 export function normalizeGeminiSearchArgs(args: Record<string, unknown>): GeminiSearchArgsResult {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+  if (typeof args !== 'object' || Array.isArray(args)) {
     throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
   }
   const query = typeof args.query === 'string' ? args.query : '';
@@ -133,7 +133,7 @@ export type GeminiYoutubeArgsResult = {
 }
 
 export function normalizeGeminiYoutubeArgs(args: Record<string, unknown>): GeminiYoutubeArgsResult {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+  if (typeof args !== 'object' || Array.isArray(args)) {
     throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
   }
   const videoId = extractPublicYouTubeVideoId(args.url);
@@ -163,7 +163,7 @@ export function normalizeGeminiYoutubeArgs(args: Record<string, unknown>): Gemin
     : normalizeMcpThinkingLevel(args.thinking_level);
   if (!isNativeYoutubeModeAllowed(model, thinkingLevel)) {
     throw Object.assign(
-      new Error(`Unsupported model/thinking_level for gemini_youtube (${model}, level ${thinkingLevel}). Supported: gemini-hydrogen (0..2) or gemini-neon (2).`),
+      new Error(`Unsupported model/thinking_level for gemini_youtube (${model}, level ${String(thinkingLevel)}). Supported: gemini-hydrogen (0..2) or gemini-neon (2).`),
       { code: 'UNSUPPORTED_NATIVE_YOUTUBE_MODE' },
     );
   }
@@ -199,7 +199,7 @@ export function normalizeGeminiGenerateImageArgs(
     loadReferenceImages?: ((images: unknown) => string[]) | undefined;
   } = {},
 ): Record<string, unknown> & { outputPath: string | null; model: string; modelSpec: { routingModel: string }; images?: unknown[] | undefined } {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+  if (typeof args !== 'object' || Array.isArray(args)) {
     throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
   }
   const outputPath = args.output_path === undefined || args.output_path === null
@@ -226,7 +226,7 @@ export function normalizeGeminiGenerateImageArgs(
     }
     if (args.images.length > effectiveMaxRefs) {
       throw Object.assign(
-        new Error(`Too many reference images (max ${effectiveMaxRefs})`),
+        new Error(`Too many reference images (max ${String(effectiveMaxRefs)})`),
         { code: 'IMAGE_COUNT_EXCEEDED' },
       );
     }
@@ -267,7 +267,7 @@ export function normalizeGeminiGenerateMusicArgs(
     defaultModel?: string | undefined;
   } = {},
 ): Record<string, unknown> & { outputPath: string | null; coverOutputPath: string | null; model: string; modelSpec: { routingModel: string }; images?: unknown[] | undefined } {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+  if (typeof args !== 'object' || Array.isArray(args)) {
     throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
   }
   const parseOptionalPath = (raw: unknown, fieldName: string): string | null => {
@@ -326,7 +326,7 @@ export function normalizeGeminiGenerateVideoArgs(
     loadReferenceImages?: ((images: unknown) => string[]) | undefined;
   } = {},
 ): Record<string, unknown> & { outputPath: string | null; thumbnailOutputPath: string | null; model: string; modelSpec: { routingModel: string }; images?: unknown[] | undefined } {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+  if (typeof args !== 'object' || Array.isArray(args)) {
     throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
   }
   const parseOptionalPath = (raw: unknown, fieldName: string): string | null => {
@@ -358,7 +358,7 @@ export function normalizeGeminiGenerateVideoArgs(
     }
     if (nativeBody.images.length > effectiveMaxRefs) {
       throw Object.assign(
-        new Error(`Too many reference images (max ${effectiveMaxRefs})`),
+        new Error(`Too many reference images (max ${String(effectiveMaxRefs)})`),
         { code: 'IMAGE_COUNT_EXCEEDED' },
       );
     }
@@ -396,7 +396,7 @@ export function loadInlineOnlyImageParts(images: unknown, { validate = true }: {
     throw Object.assign(new Error('`images` must be an array'), { code: 'INVALID_ARGUMENTS' });
   }
   if (images.length > MAX_MCP_TOOL_IMAGES) {
-    throw Object.assign(new Error(`Too many images (max ${MAX_MCP_TOOL_IMAGES})`), { code: 'IMAGE_COUNT_EXCEEDED' });
+    throw Object.assign(new Error(`Too many images (max ${String(MAX_MCP_TOOL_IMAGES)})`), { code: 'IMAGE_COUNT_EXCEEDED' });
   }
   const parts: InlineImagePart[] = [];
   for (const item of images as Array<Record<string, unknown> | null>) {
@@ -437,7 +437,7 @@ export function loadInlineOnlyDocumentParts(documents: unknown, { validate = tru
     throw Object.assign(new Error('`documents` must be an array'), { code: 'INVALID_ARGUMENTS' });
   }
   if (documents.length > MAX_MCP_TOOL_IMAGES) {
-    throw Object.assign(new Error(`Too many documents (max ${MAX_MCP_TOOL_IMAGES})`), { code: 'IMAGE_COUNT_EXCEEDED' });
+    throw Object.assign(new Error(`Too many documents (max ${String(MAX_MCP_TOOL_IMAGES)})`), { code: 'IMAGE_COUNT_EXCEEDED' });
   }
   const parts: InlineDocumentPart[] = [];
   for (const item of documents as Array<Record<string, unknown> | null>) {

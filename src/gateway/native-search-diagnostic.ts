@@ -24,6 +24,7 @@ import {
 } from "./native-search-citations.ts";
 import { deleteNativeConversation, isValidConversationId } from "./native-conversation-cleanup.ts";
 import type { NativeSearchAnnotation } from "./native-search-citations.ts";
+import { hasNonWhitespaceControlChars } from '../text-guards.ts';
 
 const MAX_FRAMES = 4096;
 const MAX_WIRE_BYTES = 8 * 1024 * 1024;
@@ -148,7 +149,7 @@ function isThoughtSummaryStatus(statusFields: ProtoFieldList): boolean {
     if (
       !text.trim() ||
       !Buffer.from(text, "utf8").equals(label.payload) ||
-      /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/u.test(text) ||
+      hasNonWhitespaceControlChars(text) ||
       !/[^\s\p{Cf}]/u.test(text)
     ) {
       return false;
@@ -184,7 +185,7 @@ export interface RunNativeSearchDiagnosticOptions {
   model?: string | undefined;
   thinkingLevel?: number | undefined;
   toolMode?: string | undefined;
-  deleteConversation?: ((...args: never[]) => Promise<unknown> | unknown) | undefined;
+  deleteConversation?: ((...args: never[]) => unknown) | undefined;
   signal?: AbortSignal | null | undefined;
   timeoutMs?: number | undefined;
   allowNativeTools?: boolean | undefined;
@@ -249,6 +250,11 @@ export async function runNativeSearchDiagnostic({
   let observedQuery = query;
   let observedConversationId: string | null = null;
   let conversationIdAmbiguous = false;
+  const getCapturedToken = (): string | null => capturedToken;
+  const getObservedConversationId = (): string | null => observedConversationId;
+  const isConversationIdAmbiguous = (): boolean => conversationIdAmbiguous;
+  const getLastRawTextPayload = (): Buffer | null => lastRawTextPayload;
+  const getWrapperFailure = (): string | null => wrapperFailure;
   // getAccessToken may synchronously return a string in injected diagnostics; AuthManagerLike expects a promise-returning getter. The assertion only widens the compile-time view — the runtime function is passed through unchanged and callers await it.
   const authManager: AuthManagerLike = { getValidAccessToken: (() => getAccessToken()) as AuthManagerLike['getValidAccessToken'] };
   interface DiagnosticTransportOptions {
@@ -271,7 +277,7 @@ export async function runNativeSearchDiagnostic({
     wrapperFailure = null;
     observedConversationId = null;
     conversationIdAmbiguous = false;
-    const wireImages: unknown = options?.images ?? [];
+    const wireImages: unknown = options.images ?? [];
     if (!Array.isArray(wireImages)) {
       throw protocolError("NATIVE_SEARCH_MEDIA_UNSUPPORTED", 400);
     }
@@ -282,7 +288,7 @@ export async function runNativeSearchDiagnostic({
       }
     }
     if (typeof executeTurn === "function") {
-      const wireText = options?.messages?.[0]?.content;
+      const wireText = options.messages?.[0]?.content;
       if (typeof wireText !== "string" || !wireText.trim() || !validUtf8Query(wireText)) {
         throw protocolError("INVALID_DIAGNOSTIC_INPUT", 400);
       }
@@ -300,7 +306,7 @@ export async function runNativeSearchDiagnostic({
     });
     const events = (async function* () {
       for await (const event of turn.events) {
-        if (event?.type === "frame") {
+        if (event.type === "frame") {
           frameCount++;
           const bytes = event.bytes as Buffer;
           if (
@@ -452,8 +458,8 @@ export async function runNativeSearchDiagnostic({
           } catch (error) {
             const errorCodeValue = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
             wrapperFailure =
-              errorCodeValue && /^[A-Z0-9_]{1,80}$/.test(String(errorCodeValue))
-                ? String(errorCodeValue)
+              typeof errorCodeValue === 'string' && /^[A-Z0-9_]{1,80}$/.test(errorCodeValue)
+                ? errorCodeValue
                 : "INVALID_NATIVE_RESPONSE";
             throw protocolError(wrapperFailure, 502);
           }
@@ -542,10 +548,11 @@ export async function runNativeSearchDiagnostic({
         ),
         quotaObservation: result.quotaObservation,
       };
-      if (lastRawTextPayload) {
+      const rawTextPayload = getLastRawTextPayload();
+      if (rawTextPayload) {
         let rawAnswer = null;
         try {
-          rawAnswer = rawAnswerDecoder.decode(lastRawTextPayload);
+          rawAnswer = rawAnswerDecoder.decode(rawTextPayload);
         } catch {
           rawAnswer = null;
         }
@@ -562,13 +569,13 @@ export async function runNativeSearchDiagnostic({
     const errorRecord = typeof error === 'object' && error !== null ? error as { code?: unknown; status?: unknown; nativeEvidence?: unknown } : {};
     const code = foreignToolSticky
       ? "UNSUPPORTED_NATIVE_TOOL_REPORT"
-      : (wrapperFailure ??
+      : (getWrapperFailure() ??
         (typeof errorRecord.code === "string" && /^[A-Z0-9_]{1,80}$/.test(errorRecord.code)
           ? errorRecord.code
           : "NATIVE_TURN_FAILED"));
     const errorStatus =
       !foreignToolSticky &&
-      !wrapperFailure &&
+      !getWrapperFailure() &&
       typeof errorRecord.status === 'number' &&
       Number.isInteger(errorRecord.status) &&
       errorRecord.status >= 400 &&
@@ -583,35 +590,36 @@ export async function runNativeSearchDiagnostic({
   } finally {
     if (isYoutubeMode) {
       let conversationCleanedUp: boolean | null = null;
-      if (capturedToken && observedConversationId && !conversationIdAmbiguous) {
-        let cleanupTimer: NodeJS.Timeout | null = null;
+      const captured = getCapturedToken();
+      const conversationId = getObservedConversationId();
+      if (captured && conversationId && !isConversationIdAmbiguous()) {
+        const cleanup = { timer: null as NodeJS.Timeout | null };
         try {
-          const cleanup: unknown = await Promise.race([
+          const cleanupResult: unknown = await Promise.race([
             Promise.resolve()
               .then(() =>
-                (deleteConversation as (accessToken: string, conversationId: string, options?: { timeoutMs?: number | undefined }) => Promise<unknown> | unknown)(capturedToken as string, observedConversationId as string, {
+                (deleteConversation as (accessToken: string, conversationId: string, options?: { timeoutMs?: number | undefined }) => unknown)(captured, conversationId, {
                   timeoutMs: 5000,
                 }),
               )
               .catch(() => ({ ok: false, code: "CLEANUP_FAILED" })),
             new Promise<{ ok: false; code: string }>((resolve) => {
-              cleanupTimer = setTimeout(
-                () => resolve({ ok: false, code: "CLEANUP_TIMEOUT" }),
+              const timer = setTimeout(
+                () => { resolve({ ok: false, code: "CLEANUP_TIMEOUT" }); },
                 5000,
               );
-              cleanupTimer.unref?.();
+              cleanup.timer = timer;
+              timer.unref();
             }),
           ]);
-          conversationCleanedUp = typeof cleanup === 'object' && cleanup !== null && (cleanup as { ok?: unknown }).ok === true;
+          conversationCleanedUp = typeof cleanupResult === 'object' && cleanupResult !== null && (cleanupResult as { ok?: unknown }).ok === true;
         } catch {
           conversationCleanedUp = false;
         } finally {
-          if (cleanupTimer !== null) clearTimeout(cleanupTimer);
+          if (cleanup.timer !== null) clearTimeout(cleanup.timer);
         }
       }
-      if (report && typeof report === "object") {
-        report.conversationCleanedUp = conversationCleanedUp;
-      }
+      report.conversationCleanedUp = conversationCleanedUp;
     }
   }
   return report;
@@ -622,7 +630,7 @@ export interface RunNativeToolTurnRequest {
   provider: NativeDirectProvider;
   accountId: string;
   body: CanonicalBody;
-  onDelta: (event: Record<string, unknown>) => Promise<unknown> | unknown;
+  onDelta: (event: Record<string, unknown>) => unknown;
   context: NativeTurnContext;
 }
 export async function runNativeToolTurn({ provider, accountId, body, onDelta, context }: RunNativeToolTurnRequest) {
@@ -633,7 +641,7 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
   const { messages, images } = built;
   const firstBuiltMessage = messages[0] as { content: unknown };
   if (isYoutube && images.length) throw protocolError("NATIVE_YOUTUBE_IMAGES_UNSUPPORTED", 400);
-  if (!isYoutube && images.some((item) => item?.kind !== "image")) {
+  if (!isYoutube && images.some((item) => item.kind !== "image")) {
     throw protocolError("NATIVE_SEARCH_MEDIA_UNSUPPORTED", 400);
   }
   const effectiveTimeoutMs = Math.min(timeoutMs, 180000);

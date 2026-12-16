@@ -10,6 +10,8 @@ import type { DecodedImageBytes } from '../image-input.ts';
 import { fetchWithProxy } from './outbound-proxy.ts';
 import type { ProxyFetchImpl } from './outbound-proxy.ts';
 import { errorField, reject } from './native-image-errors.ts';
+import { bestEffort } from '../best-effort.ts';
+import { hasControlChars } from '../text-guards.ts';
 
 export const MAX_GENERATED_IMAGE_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000;
@@ -20,7 +22,7 @@ const ALLOWED_GENERATED_MIMES = new Set(SUPPORTED_IMAGE_MIMES);
 
 /** 输入：上游图片 URL；输出：规范化下载 URL；行为：严格 Google 域名/路径校验。 */
 export function validateGeneratedImageUrl(rawUrl: unknown, { allowGgPath = false }: { allowGgPath?: boolean | undefined } = {}): string {
-  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 2048 || /[\s\x00-\x1f\x7f]/.test(rawUrl)) {
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 2048 || hasControlChars(rawUrl) || /\s/.test(rawUrl)) {
     reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream returned an invalid generated image URL.', 502);
   }
   let parsed!: URL;
@@ -81,14 +83,15 @@ export async function downloadGeneratedImage(
   const boundedTimeoutMs = Math.max(1, Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS);
 
   const controller = new AbortController();
-  const onAbort = (): void => controller.abort(signal?.reason || new Error('Aborted'));
+  const onAbort = (): void => { controller.abort(signal?.reason || new Error('Aborted')); };
   signal?.addEventListener('abort', onAbort, { once: true });
   let timedOut = false;
+  const isTimedOut = (): boolean => timedOut;
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort(new Error('Generated image download timed out'));
   }, boundedTimeoutMs);
-  timer.unref?.();
+  timer.unref();
 
   let response: Response | null = null;
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -119,13 +122,13 @@ export async function downloadGeneratedImage(
     if (response.status !== 200) {
       reject(
         'GENERATED_IMAGE_DOWNLOAD_FAILED',
-        `Failed to download generated image (upstream HTTP ${response.status}).`,
+        `Failed to download generated image (upstream HTTP ${String(response.status)}).`,
         502,
         { generationCommitted: true },
       );
     }
 
-    const rawCt = (String(response.headers.get('content-type') || '').split(';')[0] ?? '').trim().toLowerCase();
+    const rawCt = ((response.headers.get('content-type') || '').split(';')[0] ?? '').trim().toLowerCase();
     if (rawCt && !ALLOWED_GENERATED_MIMES.has(rawCt)) {
       reject('UNSUPPORTED_IMAGE_FORMAT', `Upstream returned unsupported image MIME type (${rawCt}).`, 502, {
         generationCommitted: true,
@@ -134,7 +137,7 @@ export async function downloadGeneratedImage(
 
     const declaredLen = response.headers.get('content-length');
     if (declaredLen !== null && (!/^\d+$/.test(declaredLen) || Number(declaredLen) > maxBytes)) {
-      reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${maxBytes}-byte safety limit.`, 502, {
+      reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(maxBytes)}-byte safety limit.`, 502, {
         generationCommitted: true,
       });
     }
@@ -147,14 +150,14 @@ export async function downloadGeneratedImage(
       });
     }
     reader = response.body.getReader();
-    while (true) {
+    for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!value || !value.byteLength) continue;
+      if (!value.byteLength) continue;
       total += value.byteLength;
       if (total > maxBytes) {
-        try { await reader.cancel(); } catch {}
-        reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${maxBytes}-byte safety limit.`, 502, {
+        await reader.cancel().catch(() => undefined);
+        reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(maxBytes)}-byte safety limit.`, 502, {
           generationCommitted: true,
         });
       }
@@ -185,7 +188,7 @@ export async function downloadGeneratedImage(
   } catch (err) {
     if (errorField(err, 'code') && errorField(err, 'status')) throw err;
     if (signal?.aborted) reject('REQUEST_CANCELLED', 'Image download was cancelled.', 499, { generationCommitted: true });
-    if (timedOut) {
+    if (isTimedOut()) {
       reject('GENERATED_IMAGE_DOWNLOAD_TIMEOUT', 'Timed out downloading generated image from Google.', 504, {
         generationCommitted: true,
       });
@@ -197,17 +200,17 @@ export async function downloadGeneratedImage(
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
     if (!completed) {
-      try {
+      bestEffort(() => {
         if (reader) {
-          reader.cancel().catch(() => {});
+          void reader.cancel().catch(() => undefined);
         } else if (response?.body && !response.bodyUsed && typeof response.body.cancel === 'function') {
-          response.body.cancel().catch(() => {});
+          void response.body.cancel().catch(() => undefined);
         }
-      } catch {}
+      });
       if (!controller.signal.aborted) {
-        try { controller.abort(); } catch {}
+        bestEffort(() => { controller.abort(); });
       }
     }
-    try { reader?.releaseLock?.(); } catch {}
+    bestEffort(() => { reader?.releaseLock(); });
   }
 }

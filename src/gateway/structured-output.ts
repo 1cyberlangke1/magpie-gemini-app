@@ -27,11 +27,8 @@ function assertOnlyKeys(obj: Record<string, unknown>, allowed: readonly string[]
 }
 
 function validUtf8String(value: unknown): value is string {
-  // Node 24 provides String.prototype.isWellFormed (ES2024); the global
-  // String augmentation (prompt-tool-schema.ts) types it. Optional call keeps
-  // older runtimes returning false instead of throwing.
   if (typeof value !== 'string') return false;
-  return value.isWellFormed?.() ?? false;
+  return value.isWellFormed();
 }
 
 function errorField(error: unknown, key: string): unknown {
@@ -68,7 +65,7 @@ function parseJsonSchemaSpec(spec: Record<string, unknown>): Extract<NormalizedR
 export function normalizeChatResponseFormat(responseFormat: unknown): NormalizedResponseFormat | undefined {
   if (responseFormat === undefined) return undefined;
   if (!plainObject(responseFormat)) failFormat();
-  const format = responseFormat as Record<string, unknown>;
+  const format = responseFormat;
   if (format.type === 'text') {
     assertOnlyKeys(format, ['type']);
     return undefined;
@@ -80,8 +77,8 @@ export function normalizeChatResponseFormat(responseFormat: unknown): Normalized
   if (format.type === 'json_schema') {
     assertOnlyKeys(format, ['type', 'json_schema']);
     if (!plainObject(format.json_schema)) failFormat();
-    assertOnlyKeys(format.json_schema as Record<string, unknown>, ['name', 'description', 'schema', 'strict']);
-    return parseJsonSchemaSpec(format.json_schema as Record<string, unknown>);
+    assertOnlyKeys(format.json_schema, ['name', 'description', 'schema', 'strict']);
+    return parseJsonSchemaSpec(format.json_schema);
   }
   failFormat();
 }
@@ -90,7 +87,7 @@ export function normalizeChatResponseFormat(responseFormat: unknown): Normalized
 export function normalizeResponsesText(text: unknown): NormalizedResponseFormat | undefined {
   if (text === undefined) return undefined;
   if (!plainObject(text)) failFormat();
-  const textObject = text as Record<string, unknown>;
+  const textObject = text;
   assertOnlyKeys(textObject, ['format', 'verbosity'], 'UNSUPPORTED_PARAMETER');
   if (textObject.verbosity !== undefined && (typeof textObject.verbosity !== 'string' || !VERBOSITY_VALUES.has(textObject.verbosity))) {
     failFormat();
@@ -98,7 +95,7 @@ export function normalizeResponsesText(text: unknown): NormalizedResponseFormat 
   const format = textObject.format;
   if (format === undefined) return undefined;
   if (!plainObject(format)) failFormat();
-  const formatObject = format as Record<string, unknown>;
+  const formatObject = format;
   if (formatObject.type === 'text') {
     assertOnlyKeys(formatObject, ['type']);
     return undefined;
@@ -124,19 +121,16 @@ export function buildStructuredOutputInstruction(responseFormat: NormalizedRespo
       'Do not include surrounding prose, explanations, or markdown code fences.',
     ].join('\n');
   }
-  if (responseFormat.type === 'json_schema') {
-    const spec = responseFormat.json_schema;
-    return [
-      '# Output Format Constraint (response_format: json_schema)',
-      `Schema name: ${spec.name}`,
-      ...(spec.description ? [`Description: ${spec.description}`] : []),
-      ...(spec.strict !== undefined ? [`Strict: ${String(spec.strict)}`] : []),
-      'When providing your final assistant answer (not emitting a tool_call fence), output ONLY a single valid UTF-8 JSON value strictly conforming to this JSON Schema.',
-      'Do not include surrounding prose, explanations, or markdown code fences:',
-      JSON.stringify(spec.schema),
-    ].join('\n');
-  }
-  return '';
+  const spec = responseFormat.json_schema;
+  return [
+    '# Output Format Constraint (response_format: json_schema)',
+    `Schema name: ${spec.name}`,
+    ...(spec.description ? [`Description: ${spec.description}`] : []),
+    ...(spec.strict !== undefined ? [`Strict: ${String(spec.strict)}`] : []),
+    'When providing your final assistant answer (not emitting a tool_call fence), output ONLY a single valid UTF-8 JSON value strictly conforming to this JSON Schema.',
+    'Do not include surrounding prose, explanations, or markdown code fences:',
+    JSON.stringify(spec.schema),
+  ].join('\n');
 }
 
 function stripSoleTopLevelJsonFence(text: string): string {
@@ -167,13 +161,10 @@ export function validateStructuredOutputText(content: unknown, responseFormat: N
     if (!plainObject(parsed)) throw protocolError('STRUCTURED_OUTPUT_SCHEMA_MISMATCH', 502);
     return candidate;
   }
-  if (responseFormat.type === 'json_schema') {
-    try {
-      validateOutputValue(parsed, responseFormat.json_schema.schema);
-    } catch (error) {
-      throw protocolError((errorField(error, 'code') as string | undefined) || 'STRUCTURED_OUTPUT_SCHEMA_MISMATCH', 502);
-    }
-    return candidate;
+  try {
+    validateOutputValue(parsed, responseFormat.json_schema.schema);
+  } catch (error) {
+    throw protocolError((errorField(error, 'code') as string | undefined) || 'STRUCTURED_OUTPUT_SCHEMA_MISMATCH', 502);
   }
   return candidate;
 }

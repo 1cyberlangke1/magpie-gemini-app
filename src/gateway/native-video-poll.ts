@@ -15,6 +15,7 @@ import {
 } from '../../native-wire/robin-video.ts';
 import type { DecodedConversationTurnVideos } from '../../native-wire/robin-video.ts';
 import { fault } from './oauth-client-defaults.ts';
+import { bestEffort } from '../best-effort.ts';
 import { connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
 import { decodeGrpcMessage } from './native-evidence.ts';
 import { reject } from './native-video-errors.ts';
@@ -100,7 +101,6 @@ export async function pollNativeVideoTurn(
   const result: PollNativeVideoTurnRawResult = await new Promise<PollNativeVideoTurnRawResult>((resolve, rejectPromise) => {
     let client: http2.ClientHttp2Session | undefined;
     let req: http2.ClientHttp2Stream | undefined;
-    let timer: NodeJS.Timeout | undefined;
     let settled = false;
     let httpStatus: number | null = null;
     let grpcStatus: number | null = null;
@@ -117,8 +117,8 @@ export async function pollNativeVideoTurn(
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-      try { req?.close(); } catch {}
-      try { client?.destroy(); } catch {}
+      bestEffort(() => { req?.close(); });
+      bestEffort(() => { client?.destroy(); });
       if (err) rejectPromise(err);
       else resolve(value as PollNativeVideoTurnRawResult);
     };
@@ -152,10 +152,10 @@ export async function pollNativeVideoTurn(
       }
     };
 
-    timer = setTimeout(() => {
+    const timer = setTimeout(() => {
       finish(makePollError('NATIVE_TURN_TIMEOUT', 'Timed out while polling video generation status.', 504));
     }, boundedTimeoutMs);
-    timer.unref?.();
+    timer.unref();
     signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
@@ -175,7 +175,7 @@ export async function pollNativeVideoTurn(
         authorization: `Bearer ${accessToken}`,
         'content-type': 'application/grpc',
         te: 'trailers',
-        'grpc-timeout': `${boundedTimeoutMs}m`,
+        'grpc-timeout': `${String(boundedTimeoutMs)}m`,
         'user-agent': resolveOutboundUserAgent(),
       });
 
@@ -183,7 +183,7 @@ export async function pollNativeVideoTurn(
       req.on('trailers', onHeaders);
       req.on('data', (chunk) => {
         if (settled) return;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         receivedBytes += buf.length;
         if (receivedBytes > boundedMaxBytes) {
           finish(makePollError('NATIVE_VIDEO_POLL_TOO_LARGE', 'GetConversationTurn response exceeded safety byte budget.', 502));

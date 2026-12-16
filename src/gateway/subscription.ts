@@ -6,7 +6,7 @@ import { buildRequestMetadata } from '../../native-wire/robin-current.ts';
 import { fault } from './oauth-client-defaults.ts';
 export const SUBSCRIPTION_FIELDS = Object.freeze({ nativeTier: 21, isForced: 29 });
 export const SUBSCRIPTION_CAPABILITY_USER_TIER = 529;
-const TIERS = Object.freeze({ 1: 'free', 2: 'pro', 3: 'ultra', 4: 'plus', 5: 'ultra_neon' });
+const TIERS: Readonly<Record<number, string>> = Object.freeze({ 1: 'free', 2: 'pro', 3: 'ultra', 4: 'plus', 5: 'ultra_neon' });
 // Confirmed Free and Plus accounts are excluded from Neon and Carbon by default;
 // Pro and Ultra accounts are eligible (actual entitlement is still verified upstream per account).
 export const NEON_EXCLUDED_TIERS = Object.freeze(['free', 'plus']);
@@ -19,7 +19,7 @@ export const isCarbonExcludedTier = (tier: unknown): boolean => typeof tier === 
 export const isModelExcludedForTier = (model: unknown, tier: unknown): boolean =>
   (model === 'gemini-neon' && isNeonExcludedTier(tier)) ||
   (model === 'gemini-carbon' && isCarbonExcludedTier(tier));
-const NAMES = Object.freeze({ 0: 'TIER_UNSPECIFIED', 1: 'BASIC_USER', 2: 'TIER1', 3: 'TIER2', 4: 'LITE_USER', 5: 'TIER_NEON' });
+const NAMES: Readonly<Record<number, string>> = Object.freeze({ 0: 'TIER_UNSPECIFIED', 1: 'BASIC_USER', 2: 'TIER1', 3: 'TIER2', 4: 'LITE_USER', 5: 'TIER_NEON' });
 const CODES = new Set(['SUBSCRIPTION_CREDENTIAL_REQUIRED', 'INVALID_SUBSCRIPTION_TIMEOUT', 'INVALID_SUBSCRIPTION_METADATA',
   'SUBSCRIPTION_CANCELLED', 'SUBSCRIPTION_TIMEOUT', 'SUBSCRIPTION_STREAM_RESET', 'SUBSCRIPTION_RATE_LIMITED',
   'SUBSCRIPTION_AUTH_REJECTED', 'SUBSCRIPTION_HTTP_REJECTED', 'SUBSCRIPTION_INVALID_STATUS', 'SUBSCRIPTION_PRECONDITION_REQUIRED',
@@ -70,11 +70,11 @@ export function safeSubscription(input: unknown): SafeSubscription {
   const value: Record<string, unknown> = input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : {};
   const official = value.source === 'official' && value.provider === 'google-robin' && value.rpc === 'GetUserStatus';
   const nativeTier = official ? integer(value.nativeTier) : null;
-  const tier = (nativeTier !== null ? TIERS[nativeTier as keyof typeof TIERS] : undefined) ?? 'unknown';
+  const tier = (nativeTier !== null ? TIERS[nativeTier] : undefined) ?? 'unknown';
   const isForced = official && typeof value.isForced === 'boolean' ? value.isForced : null;
   let status = typeof value.status === 'string' && ['unqueried', 'ok', 'missing', 'error'].includes(value.status) ? value.status : 'unqueried';
   if (status === 'ok' && (!official || tier === 'unknown')) status = 'missing';
-  const nativeTierName = nativeTier === null ? null : (NAMES[nativeTier as keyof typeof NAMES] ?? 'UNRECOGNIZED');
+  const nativeTierName = nativeTier === null ? null : (NAMES[nativeTier] ?? 'UNRECOGNIZED');
   return { source: official ? 'official' : 'unknown', provider: official ? 'google-robin' : null, rpc: official ? 'GetUserStatus' : null, status,
     tier, nativeTier, nativeTierName,
     // GetUserStatus does not establish billing/cancellation ownership details.
@@ -103,6 +103,6 @@ export function decodeSubscription(payload: unknown): SafeSubscription {
     if (forced.length > 1 || (forcedField && forcedField.wire !== 0)) throw Error();
     const nativeTier = foundField ? decodeBoundedVarint(foundField.payload) : null;
     const isForced = forcedField ? decodeBoundedVarint(forcedField.payload, 1n) === 1 : null;
-    return safeSubscription({ source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: nativeTier !== null && TIERS[nativeTier as keyof typeof TIERS] ? 'ok' : 'missing', nativeTier, isForced });
+    return safeSubscription({ source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: nativeTier !== null && TIERS[nativeTier] ? 'ok' : 'missing', nativeTier, isForced });
   } catch { throw fault('INVALID_SUBSCRIPTION_METADATA', 502); }
 }

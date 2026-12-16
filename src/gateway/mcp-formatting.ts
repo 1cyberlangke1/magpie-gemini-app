@@ -1,15 +1,32 @@
 // Human-readable MCP formatting helpers (input: citations / pool snapshots; output: Markdown/text).
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' ? value as Record<string, unknown> : null;
+}
+
+function trimmedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function formatScalar(value: unknown): string {
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  return 'unknown';
+}
+
 export function formatMcpCitationsMarkdown(annotations: unknown): string {
   if (!Array.isArray(annotations) || !annotations.length) return '';
+  const items: unknown[] = annotations;
   const seen = new Set<string>();
   const lines: string[] = [];
-  for (const item of annotations) {
-    const citation = item?.url_citation ?? item;
-    const url = typeof citation?.url === 'string' ? citation.url.trim() : '';
+  for (const item of items) {
+    const itemRecord = asRecord(item);
+    if (!itemRecord) continue;
+    const rawCitation = itemRecord.url_citation;
+    const citation = asRecord(rawCitation !== undefined && rawCitation !== null ? rawCitation : itemRecord);
+    const url = trimmedString(citation?.url);
     if (!url || seen.has(url)) continue;
     seen.add(url);
-    const title = typeof citation?.title === 'string' && citation.title.trim() ? citation.title.trim() : url;
+    const title = trimmedString(citation?.title) || url;
     lines.push(`- [${title}](${url})`);
   }
   return lines.length ? `\n\n### Sources\n${lines.join('\n')}` : '';
@@ -36,10 +53,10 @@ export function formatGatewayPoolQuotaSummary({ overviewData, accountsList = [] 
   let snapshotCount = 0;
   let usageRowsAccountCount = 0;
   for (const acc of accountsList) {
-    const rawTier = acc?.subscription?.tier;
+    const rawTier = acc.subscription?.tier;
     const tier = typeof rawTier === 'string' && rawTier ? rawTier : 'unknown';
     tierCounts.set(tier, (tierCounts.get(tier) || 0) + 1);
-    const q = acc?.quota;
+    const q = acc.quota;
     const pct = q?.remainingPercent;
     const hasRows = Array.isArray(q?.usageRows) && q.usageRows.length > 0;
     const hasBudgets = Array.isArray(q?.budgets) && q.budgets.length > 0;
@@ -51,23 +68,26 @@ export function formatGatewayPoolQuotaSummary({ overviewData, accountsList = [] 
       remainingSum += pct;
     }
   }
+  const version = overviewData?.version ? formatScalar(overviewData.version) : 'unknown';
+  const eligible = formatScalar(avail.eligibleAccounts ?? 0);
+  const verified = formatScalar(avail.verifiedAccounts ?? 0);
   const lines = [
-    `Gemini App2API Pool Status (v${overviewData?.version || 'unknown'})`,
+    `Gemini App2API Pool Status (v${version})`,
     `- Ready: ${overviewData?.ready ? 'yes' : 'no'}`,
-    `- Eligible accounts: ${avail.eligibleAccounts ?? 0} / ${accountsList.length} total (${avail.verifiedAccounts ?? 0} verified)`,
+    `- Eligible accounts: ${eligible} / ${String(accountsList.length)} total (${verified} verified)`,
   ];
   if (tierCounts.size) {
     const tiers = [...tierCounts.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, n]) => `${k}: ${n}`)
+      .map(([k, n]) => `${k}: ${String(n)}`)
       .join(', ');
     lines.push(`- Subscription tiers: ${tiers}`);
   }
   if (remainingKnown > 0) {
-    lines.push(`- Saved remaining quota (avg across ${remainingKnown} account(s)): ${Math.round(remainingSum / remainingKnown)}%`);
+    lines.push(`- Saved remaining quota (avg across ${String(remainingKnown)} account(s)): ${String(Math.round(remainingSum / remainingKnown))}%`);
   } else if (snapshotCount > 0) {
     lines.push(
-      `- Saved quota snapshots: ${snapshotCount} account(s) recorded${usageRowsAccountCount ? ` (${usageRowsAccountCount} with detailed usage windows/budgets, not reducible to a single percentage; inspect in /admin Accounts)` : ''}`,
+      `- Saved quota snapshots: ${String(snapshotCount)} account(s) recorded${usageRowsAccountCount ? ` (${String(usageRowsAccountCount)} with detailed usage windows/budgets, not reducible to a single percentage; inspect in /admin Accounts)` : ''}`,
     );
   } else {
     lines.push('- Saved quota snapshots: none recorded yet (refresh in /admin Accounts to fetch live Google usage)');

@@ -6,6 +6,7 @@ import { protocolError as fault } from '../tool-protocol.ts';
 import { responsesCallFields, RESPONSE_TOOL_IDENTITIES } from '../responses-tool-namespaces.ts';
 import { toResponsesUsage, estimateUsage as estimateTokenUsage } from '../openai-usage.ts';
 import { canCompleteInterruptedOutput, type NativeEvidenceView } from './output-recovery.ts';
+import { bestEffort } from '../best-effort.ts';
 
 export interface DeliveryResponseLike {
   destroyed: boolean;
@@ -208,7 +209,7 @@ export function classifyInterruptEnding({ route, wirePhase, publishedBytes, call
       : keepaliveUncommitted && retryableAfterKeepalive
         ? { retryable: true }
         : {}),
-    ...(isTerminalNoOutput && error?.upstreamCode ? { upstream_code: error.upstreamCode, upstream_status: error.upstreamStatus } : {}),
+    ...(isTerminalNoOutput && error.upstreamCode ? { upstream_code: error.upstreamCode, upstream_status: error.upstreamStatus } : {}),
   };
   const usable = canCompleteInterruptedOutput({
     error,
@@ -233,12 +234,13 @@ function abortReasonFault(signal: AbortSignal | null | undefined): Error {
     : fault('REQUEST_CANCELLED', 499);
 }
 async function write(res: DeliveryResponseLike, chunk: string, signal: AbortSignal | null = null, writeTimeoutMs = 30000, onWrite: (() => void) | null = null): Promise<void> {
-  if (res.destroyed || res.writableEnded) throw fault('REQUEST_CANCELLED', 499);
+  const isClosed = (): boolean => res.destroyed || res.writableEnded;
+  if (isClosed()) throw fault('REQUEST_CANCELLED', 499);
   const flushed = res.write(chunk);
-  if (typeof onWrite === 'function') try { onWrite(); } catch {}
-  if (flushed !== false) return;
+  if (typeof onWrite === 'function') bestEffort(() => { onWrite(); });
+  if (flushed) return;
   if (signal?.aborted) {
-    if (!res.destroyed && !res.writableEnded) res.destroy?.();
+    if (!isClosed()) res.destroy?.();
     throw abortReasonFault(signal);
   }
   await new Promise<void>((resolve, reject) => {
@@ -254,12 +256,12 @@ async function write(res: DeliveryResponseLike, chunk: string, signal: AbortSign
     const close = () => { cleanup(); reject(fault('REQUEST_CANCELLED', 499)); };
     const onAbort = () => {
       cleanup();
-      if (!res.destroyed && !res.writableEnded) res.destroy?.();
+      if (!isClosed()) res.destroy?.();
       reject(abortReasonFault(signal));
     };
     const onTimeout = () => {
       cleanup();
-      if (!res.destroyed && !res.writableEnded) res.destroy?.();
+      if (!isClosed()) res.destroy?.();
       reject(fault('NATIVE_TURN_TIMEOUT', 504));
     };
     res.once('drain', drain);
@@ -269,11 +271,11 @@ async function write(res: DeliveryResponseLike, chunk: string, signal: AbortSign
     if (Number.isFinite(writeTimeoutMs) && writeTimeoutMs > 0) {
       timer = setTimeout(onTimeout, writeTimeoutMs);
     }
-    if (res.destroyed || res.writableEnded) close();
+    if (isClosed()) close();
     else if (signal?.aborted) onAbort();
   });
 }
-export function createResponseDelivery(res: DeliveryResponseLike, { route = 'chat', stream = false, includeUsage = false, model, thinkingLevel, reasoningEffort, ignoredTokenParameters = [], parallelToolCalls = true, responseToolIdentities = undefined, promptChars, imageCount = 0, deferEmptyStart = false, signal = null, writeTimeoutMs = 30000, keepaliveMs = 15000, keepaliveHeadersDelayMs = 45000, onFirstPublishedText = null }: ResponseDeliveryOptions = {}): ResponseDelivery {
+export function createResponseDelivery(res: DeliveryResponseLike, { route = 'chat', stream = false, includeUsage = false, model, thinkingLevel, reasoningEffort, ignoredTokenParameters = [], parallelToolCalls = true, responseToolIdentities, promptChars, imageCount = 0, deferEmptyStart = false, signal = null, writeTimeoutMs = 30000, keepaliveMs = 15000, keepaliveHeadersDelayMs = 45000, onFirstPublishedText = null }: ResponseDeliveryOptions = {}): ResponseDelivery {
   let meta: DeliveryMeta = { id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now() / 1000), model,
     ...(responseToolIdentities ? { [RESPONSE_TOOL_IDENTITIES]: responseToolIdentities } : {}),
     requestedThinkingLevel: thinkingLevel,
@@ -288,7 +290,7 @@ export function createResponseDelivery(res: DeliveryResponseLike, { route = 'cha
   const noteFirstPublishedText = () => {
     if (firstTextPublished) return;
     firstTextPublished = true;
-    if (typeof onFirstPublishedText === 'function') try { onFirstPublishedText(); } catch {}
+    if (typeof onFirstPublishedText === 'function') bestEffort(() => { onFirstPublishedText(); });
   };
   let keepaliveTimer: ReturnType<typeof setTimeout> | null = null;
   let deferredHeaderTimer: ReturnType<typeof setTimeout> | null = null;
@@ -306,9 +308,9 @@ export function createResponseDelivery(res: DeliveryResponseLike, { route = 'cha
       clearTimeout(keepaliveTimer);
       keepaliveTimer = null;
     }
-    res.off?.('close', stopKeepalive);
-    res.off?.('error', stopKeepalive);
-    signal?.removeEventListener?.('abort', stopKeepalive);
+    res.off('close', stopKeepalive);
+    res.off('error', stopKeepalive);
+    signal?.removeEventListener('abort', stopKeepalive);
   };
   const armKeepalive = () => {
     if (!stream || isSettled() || !hasWireHeaders() || !Number.isFinite(keepaliveMs) || keepaliveMs <= 0) return;
@@ -324,7 +326,7 @@ export function createResponseDelivery(res: DeliveryResponseLike, { route = 'cha
       }
       armKeepalive();
     }, keepaliveMs);
-    keepaliveTimer.unref?.();
+    keepaliveTimer.unref();
   };
   const writeSseHeaders = (extraHeaders = {}) => {
     if (!res.headersSent) {
@@ -368,11 +370,11 @@ export function createResponseDelivery(res: DeliveryResponseLike, { route = 'cha
     }
   };
   if (stream && deferEmptyStart && Number.isFinite(keepaliveHeadersDelayMs) && keepaliveHeadersDelayMs > 0) {
-    res.once?.('close', stopKeepalive);
-    res.once?.('error', stopKeepalive);
-    signal?.addEventListener?.('abort', stopKeepalive, { once: true });
+    res.once('close', stopKeepalive);
+    res.once('error', stopKeepalive);
+    signal?.addEventListener('abort', stopKeepalive, { once: true });
     deferredHeaderTimer = setTimeout(flushKeepaliveHeaders, keepaliveHeadersDelayMs);
-    deferredHeaderTimer.unref?.();
+    deferredHeaderTimer.unref();
   }
   // Ordinary upstream responses carry no token accounting. Usage is therefore a
   // labelled estimate over the caller request and the delivered output, never a
@@ -458,10 +460,10 @@ export function createResponseDelivery(res: DeliveryResponseLike, { route = 'cha
       ...(meta.requestedReasoningEffort === undefined ? {} : { 'X-Reasoning-Effort': meta.requestedReasoningEffort }),
       ...(meta.ignoredTokenParameters?.length ? { 'X-Gemini-Token-Limit': 'not-enforced', 'X-Gemini-Ignored-Parameters': meta.ignoredTokenParameters.join(', ') } : {}),
     });
-    res.off?.('close', stopKeepalive);
-    res.off?.('error', stopKeepalive);
-    res.once?.('close', stopKeepalive);
-    res.once?.('error', stopKeepalive);
+    res.off('close', stopKeepalive);
+    res.off('error', stopKeepalive);
+    res.once('close', stopKeepalive);
+    res.once('error', stopKeepalive);
     armKeepalive();
     if (route === 'chat') await sendChat({ role: 'assistant' });
     else { const initial = response('in_progress'); await sendResponse('response.created', { response: initial }); await sendResponse('response.in_progress', { response: initial }); }
@@ -520,7 +522,7 @@ export function createResponseDelivery(res: DeliveryResponseLike, { route = 'cha
     stopDeferredHeaderTimer();
     if (!stream) {
       const resultCalls = Array.isArray(result.calls) ? result.calls : [];
-      const outputBytes = Buffer.byteLength(result.content ?? '') +
+      const outputBytes = Buffer.byteLength(result.content) +
         resultCalls.reduce((total, call) => total + Buffer.byteLength(JSON.stringify(call)), 0);
       if (resultCalls.length > 32 || outputBytes > MAX) throw fault('RESPONSE_TOO_LARGE', 502);
       wirePhase = 'settled';
@@ -570,7 +572,7 @@ export function createResponseDelivery(res: DeliveryResponseLike, { route = 'cha
     }
     const partial: DeliveryResultView = error?.partialResult ?? { ...meta, content, calls };
     const partialCalls = Array.isArray(partial.calls) ? partial.calls : [];
-    const partialBytes = Buffer.byteLength(partial.content ?? '') +
+    const partialBytes = Buffer.byteLength(partial.content) +
       partialCalls.reduce((total, call) => total + Buffer.byteLength(JSON.stringify(call)), 0);
     if (partialCalls.length > 32 || partialBytes > MAX) {
       if (wirePhase !== 'events_started') discard();
@@ -578,7 +580,7 @@ export function createResponseDelivery(res: DeliveryResponseLike, { route = 'cha
       throw fault('RESPONSE_TOO_LARGE', 502);
     }
     if (wirePhase === 'pending' && error?.code === 'RESPONSE_TOO_LARGE') { discard(); stopKeepalive(); return false; }
-    if (wirePhase === 'pending' && !partial.content?.length && !partialCalls.length) { stopKeepalive(); return false; }
+    if (wirePhase === 'pending' && !partial.content.length && !partialCalls.length) { stopKeepalive(); return false; }
     const { detail, keepaliveZeroOutput, usable, needsStart } = classifyInterruptEnding({
       route,
       wirePhase,
@@ -657,12 +659,12 @@ export function createResponseDelivery(res: DeliveryResponseLike, { route = 'cha
   }
   function attemptDisposition(error: DeliveryErrorView | null | undefined): { replayBlocked: boolean; shortOutput: boolean } {
     const replayBlocked =
-      (res.headersSent === true && wirePhase !== 'comments_only') ||
+      (res.headersSent && wirePhase !== 'comments_only') ||
       wirePhase === 'events_started' ||
       wirePhase === 'settled' ||
       publishedBytes > 0 ||
       calls.length > 0 ||
-      res.destroyed === true;
+      res.destroyed;
     const shortOutput =
       !replayBlocked &&
       !error?.unverifiedOutput &&

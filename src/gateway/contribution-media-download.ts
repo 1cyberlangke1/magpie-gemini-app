@@ -9,6 +9,8 @@ import { validateMediaContainer } from '../image-input.ts';
 import { fault } from './oauth-client-defaults.ts';
 import { fetchWithProxy } from './outbound-proxy.ts';
 import type { ProxyFetchImpl } from './outbound-proxy.ts';
+import { bestEffort } from '../best-effort.ts';
+import { hasControlChars } from '../text-guards.ts';
 
 /** 输入：错误码/消息/状态/附加字段；输出：永不返回；行为：附加安全公开字段后抛错。 */
 export interface ContributionDownloadError extends ReturnType<typeof fault> {
@@ -37,7 +39,7 @@ export function validateContributionDownloadUrl(
     mediaLabel = 'media',
   }: ValidateContributionDownloadUrlOptions = {},
 ): string {
-  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 4096 || /[\s\x00-\x1f\x7f]/.test(rawUrl)) {
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 4096 || hasControlChars(rawUrl) || /\s/.test(rawUrl)) {
     rejectDownload(errorCode, `Upstream returned an invalid generated ${mediaLabel} URL.`, 502);
   }
   let parsed: URL;
@@ -128,14 +130,15 @@ export async function downloadContributionMedia(
   const boundedTimeoutMs = Math.max(1, typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : 60_000);
 
   const controller = new AbortController();
-  const onAbort = () => controller.abort(signal?.reason || new Error('Aborted'));
+  const onAbort = (): void => { controller.abort(signal?.reason || new Error('Aborted')); };
   signal?.addEventListener('abort', onAbort, { once: true });
   let timedOut = false;
+  const isTimedOut = (): boolean => timedOut;
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort(new Error(`Generated ${mediaLabel} download timed out`));
   }, boundedTimeoutMs);
-  timer.unref?.();
+  timer.unref();
 
   let response: Response | null = null;
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -167,11 +170,11 @@ export async function downloadContributionMedia(
     if (response.status !== 200) {
       rejectDownload(
         c.failed,
-        `Failed to download generated ${itemLabel} (upstream HTTP ${response.status}).`,
+        `Failed to download generated ${itemLabel} (upstream HTTP ${String(response.status)}).`,
         502,
       );
     }
-    if (response.headers?.get?.('content-range')) {
+    if (response.headers.get('content-range')) {
       rejectDownload(
         c.failed,
         `Upstream returned an unexpected Content-Range header for generated ${itemLabel}.`,
@@ -179,7 +182,7 @@ export async function downloadContributionMedia(
       );
     }
 
-    const rawCt = (String(response.headers?.get?.('content-type') || '').split(';')[0] ?? '').trim().toLowerCase();
+    const rawCt = ((response.headers.get('content-type') || '').split(';')[0] ?? '').trim().toLowerCase();
     if (rawCt && rawCt !== expectedMime && rawCt !== 'application/octet-stream') {
       rejectDownload(
         c.badMime,
@@ -188,14 +191,14 @@ export async function downloadContributionMedia(
       );
     }
 
-    const declaredLen = response.headers?.get?.('content-length');
-    if (declaredLen !== null && declaredLen !== undefined) {
-      const trimmedLen = String(declaredLen).trim();
+    const declaredLen = response.headers.get('content-length');
+    if (declaredLen !== null) {
+      const trimmedLen = declaredLen.trim();
       if (!/^\d+$/.test(trimmedLen)) {
         rejectDownload(c.failed, `Upstream returned an invalid Content-Length header for generated ${itemLabel}.`, 502);
       }
       if (Number(trimmedLen) > maxBytesLimit) {
-        rejectDownload(c.tooLarge, `Generated ${itemLabel} exceeds the ${maxBytesLimit}-byte safety limit.`, 502);
+        rejectDownload(c.tooLarge, `Generated ${itemLabel} exceeds the ${String(maxBytesLimit)}-byte safety limit.`, 502);
       }
     }
 
@@ -205,13 +208,13 @@ export async function downloadContributionMedia(
     const chunks: Buffer[] = [];
     let total = 0;
     reader = response.body.getReader();
-    while (true) {
+    for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
       total += chunk.length;
       if (total > maxBytesLimit) {
-        rejectDownload(c.tooLarge, `Generated ${itemLabel} exceeds the ${maxBytesLimit}-byte safety limit.`, 502);
+        rejectDownload(c.tooLarge, `Generated ${itemLabel} exceeds the ${String(maxBytesLimit)}-byte safety limit.`, 502);
       }
       chunks.push(chunk);
     }
@@ -236,7 +239,7 @@ export async function downloadContributionMedia(
     };
   } catch (err) {
     if (typeof err === 'object' && err !== null && (err as { generationCommitted?: unknown }).generationCommitted === true) throw err;
-    if (timedOut) {
+    if (isTimedOut()) {
       rejectDownload(c.timeout, `Timed out while downloading generated ${itemLabel}.`, 504);
     }
     if (signal?.aborted) {
@@ -247,17 +250,17 @@ export async function downloadContributionMedia(
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
     if (!completed) {
-      try {
+      bestEffort(() => {
         if (reader) {
-          void reader.cancel().catch(() => {});
+          void reader.cancel().catch(() => undefined);
         } else if (response?.body && !response.body.locked) {
-          void response.body.cancel().catch(() => {});
+          void response.body.cancel().catch(() => undefined);
         }
-      } catch {}
+      });
       if (!controller.signal.aborted) {
-        try { controller.abort(); } catch {}
+        bestEffort(() => { controller.abort(); });
       }
     }
-    try { reader?.releaseLock?.(); } catch {}
+    bestEffort(() => { reader?.releaseLock(); });
   }
 }

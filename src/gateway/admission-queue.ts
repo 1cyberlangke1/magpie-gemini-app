@@ -87,7 +87,7 @@ interface QueueWaiter {
   settled: boolean;
   timer: ReturnType<typeof setTimeout> | null;
   cleanup: () => void;
-  settleReject: (err: unknown, countCancel?: boolean | undefined, countTimeout?: boolean | undefined) => void;
+  settleReject: (err: Error, countCancel?: boolean, countTimeout?: boolean) => void;
   resolve: (grant: QueueGrant) => void;
   reject: (reason?: unknown) => void;
 }
@@ -322,7 +322,7 @@ export class AdmissionQueue {
           this.#queuedBytes = Math.max(0, this.#queuedBytes - waiter.rawBytes);
         }
       };
-      const settleReject = (err: unknown, countCancel = false, countTimeout = false): void => {
+      const settleReject = (err: Error, countCancel = false, countTimeout = false): void => {
         if (waiter.settled) return;
         waiter.settled = true;
         detach();
@@ -340,7 +340,7 @@ export class AdmissionQueue {
         settleReject(fault("GATEWAY_BUSY", 429), false, true);
       }, effectiveWaitMs);
       waiter.timer = timer;
-      timer.unref?.();
+      timer.unref();
 
       if (req) req.once("aborted", onCancel);
       if (res) res.once("close", onCancel);
@@ -354,7 +354,6 @@ export class AdmissionQueue {
     // First pass: release any waiter that can now attach as a RequestResumption
     // follower to an active leader (consumes zero global/account slots).
     for (const waiter of [...this.#waiters]) {
-      if (this.#closed) break;
       if (waiter.settled) continue;
       if (waiter.req?.aborted || waiter.res?.destroyed || waiter.signal?.aborted) {
         waiter.settleReject(fault("REQUEST_CANCELLED", 499), true, false);
@@ -369,7 +368,6 @@ export class AdmissionQueue {
     }
     // Second pass: dispatch oldest currently satisfiable waiters atomically.
     for (const waiter of [...this.#waiters]) {
-      if (this.#closed) break;
       if (waiter.settled) continue;
       if (waiter.req?.aborted || waiter.res?.destroyed || waiter.signal?.aborted) {
         waiter.settleReject(fault("REQUEST_CANCELLED", 499), true, false);

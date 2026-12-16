@@ -15,7 +15,7 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
     value &&
     typeof value === 'object' &&
     !Array.isArray(value) &&
-    [Object.prototype, null].includes(Object.getPrototypeOf(value)),
+    [Object.prototype, null].includes(Reflect.getPrototypeOf(value)),
   );
 }
 export interface NormalizedReferenceImage {
@@ -32,7 +32,7 @@ export function normalizeReferenceImages(rawImages: unknown, maxReferenceImages:
     reject('INVALID_IMAGE_INPUT', '`images` must be an array of reference images.');
   }
   if (rawImages.length > maxReferenceImages) {
-    reject('IMAGE_COUNT_EXCEEDED', `At most ${maxReferenceImages} reference images are supported for ${mediaLabel}.`, 413);
+    reject('IMAGE_COUNT_EXCEEDED', `At most ${String(maxReferenceImages)} reference images are supported for ${mediaLabel}.`, 413);
   }
   let totalBytes = 0;
   const decoded: NormalizedReferenceImage[] = [];
@@ -41,9 +41,9 @@ export function normalizeReferenceImages(rawImages: unknown, maxReferenceImages:
     if (typeof item === 'string') {
       img = decodeImageDataUrl(item.trim());
     } else if (isPlainObject(item) && Buffer.isBuffer(item.data) && typeof item.mimeType === 'string') {
-      img = decodeImageBytes(item.data as Buffer, item.mimeType as string);
+      img = decodeImageBytes(item.data, item.mimeType);
     } else if (isPlainObject(item) && typeof item.url === 'string') {
-      img = decodeImageDataUrl((item.url as string).trim());
+      img = decodeImageDataUrl(item.url.trim());
     } else {
       reject('INVALID_IMAGE_INPUT', 'Each reference image must be a data:image/... URL or decoded image buffer.');
     }

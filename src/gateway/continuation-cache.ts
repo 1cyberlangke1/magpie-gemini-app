@@ -65,7 +65,7 @@ function canonicalJsonValue(value: unknown): string {
     const keys = Object.keys(record).sort();
     return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJsonValue(record[k])).join(",") + "}";
   }
-  return JSON.stringify(value) as string;
+  return JSON.stringify(value);
 }
 
 const GATEWAY_STRICT_TOOL_CALL_ID_RE = /^call([0-9a-f]{24})$/;
@@ -110,6 +110,12 @@ function hashContinuationPrefix(policyHash: string, normalizedMessages: Normaliz
  * Shared single-source-of-truth planner for opt-in stateless-client Robin
  * continuation prefix caching (`temporaryChat: true`, Gateway Only).
  */
+function isMediaContentPart(part: unknown): boolean {
+  if (part === null || typeof part !== "object" || !("type" in part)) return false;
+  const type = (part as { type?: unknown }).type;
+  return type === "image_url" || type === "input_image" || type === "input_audio" || type === "video_url" || type === "file" || type === "input_file";
+}
+
 export function buildContinuationPlan(
   body: ContinuationBodyView | null | undefined,
   { compiledPolicy }: { compiledPolicy?: unknown } = {},
@@ -117,17 +123,15 @@ export function buildContinuationPlan(
   const ineligible: ContinuationPlan = { eligible: false, canHit: false, canSeed: false, lastAssistantIdx: -1, prefixHash: null, deltaMessages: null, deltaPrompt: null, fullPromptChars: 0, deltaPromptChars: 0, computeNextPrefixHash: () => null };
   if (!body || typeof body !== "object") return ineligible;
   if (body.store === false || body.native_search || body.native_youtube || body.response_format) return ineligible;
-  const resolvedModel = canonicalModel(body.model) as string;
+  const resolvedModel = canonicalModel(body.model);
   if (resolvedModel === "gemini-auto" || !NATIVE_MODEL_IDS.includes(resolvedModel)) return ineligible;
   if (!Array.isArray(body.messages) || body.messages.length === 0) return ineligible;
   const seenNormalizedCallIds = new Map<string, string>();
   for (const msg of body.messages) {
-    if (Array.isArray(msg?.content)) {
-      if (msg.content.some((part) => part?.type === "image_url" || part?.type === "input_image" || part?.type === "input_audio" || part?.type === "video_url" || part?.type === "file" || part?.type === "input_file")) return ineligible;
-    }
-    if (msg?.role === "assistant" && Array.isArray(msg.tool_calls)) {
+    if (Array.isArray(msg.content) && msg.content.some(isMediaContentPart)) return ineligible;
+    if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
       for (const call of msg.tool_calls) {
-        const rawId = call?.id;
+        const rawId = call.id;
         if (typeof rawId !== "string") continue;
         const normId = normalizeToolCallIdForPrefixKey(rawId);
         const prior = seenNormalizedCallIds.get(normId);
@@ -177,7 +181,8 @@ export function buildContinuationPlan(
       const prevAssistant = body.messages[lastAssistantIdx];
       const callIndexById = new Map<string, { index: number; name: string }>();
       (prevAssistant?.tool_calls ?? []).forEach((call, index) => {
-        if (typeof call?.id === 'string' && call.id) callIndexById.set(call.id, { index, name: (call.function?.name as string | undefined) ?? "" });
+        const callName = typeof call.function?.name === 'string' ? call.function.name : '';
+        if (typeof call.id === 'string' && call.id) callIndexById.set(call.id, { index, name: callName });
       });
       const renderedParts = [];
       let hasToolResults = false;
@@ -368,14 +373,14 @@ export class ContinuationCache {
     return true;
   }
 
-  #hmac(owner: unknown, partition: unknown, prefixHash: unknown): string {
+  #hmac(owner: string, partition: string | null | undefined, prefixHash: string): string {
     return crypto
       .createHmac("sha256", this.#secret)
-      .update(String(owner))
+      .update(owner)
       .update("\0")
-      .update(String(partition ?? ""))
+      .update(partition ?? "")
       .update("\0")
-      .update(String(prefixHash))
+      .update(prefixHash)
       .digest("hex");
   }
 
@@ -640,7 +645,7 @@ export class ContinuationCache {
       if (entry.leased) leased++;
     }
     return {
-      enabled: Boolean(enabled),
+      enabled,
       entries: this.#byKey.size,
       maxEntries: this.maxEntries,
       leased,

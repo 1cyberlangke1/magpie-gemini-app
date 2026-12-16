@@ -4,7 +4,7 @@ import type { FaultError } from './oauth-client-defaults.ts';
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
+  const proto = Reflect.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
 
@@ -30,7 +30,9 @@ export function ensureCommittedError(err: unknown): VideoGenerationError {
     return errorObject;
   }
   const wrapped = fault('VIDEO_GENERATION_FAILED', 502) as VideoGenerationError;
-  wrapped.publicMessage = String(err || 'Video generation failed after commit.');
+  const detail = err && (typeof err === 'string' || typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint' || typeof err === 'symbol')
+    ? String(err) : 'Video generation failed after commit.';
+  wrapped.publicMessage = detail;
   wrapped.generationCommitted = true;
   return wrapped;
 }

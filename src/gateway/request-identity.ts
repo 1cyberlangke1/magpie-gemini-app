@@ -76,7 +76,7 @@ export interface RequestDescription {
 }
 
 export function describeRequest(canonical: CanonicalRequestView): RequestDescription {
-  const built = canonical?.[CANONICAL_BUILT] ?? buildCanonicalPrompt(canonical);
+  const built = canonical[CANONICAL_BUILT] ?? buildCanonicalPrompt(canonical);
   return {
     promptBytes: Buffer.byteLength(built.messages.map(message => message.content).join('\n'), 'utf8'),
     messageCount: Array.isArray(canonical.messages) ? canonical.messages.length : 0,

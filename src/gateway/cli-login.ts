@@ -6,6 +6,7 @@ import readline from "node:readline";
 import { Writable } from "node:stream";
 import { StateStore, fault, type StateStoreOptions } from "./state.ts";
 import { Accounts, type AccountsOptions } from "./accounts.ts";
+import { bestEffort, bestEffortValue } from '../best-effort.ts';
 
 export interface TtyInputView {
   isTTY?: boolean | undefined;
@@ -55,11 +56,11 @@ function safeErrorCode(raw: unknown, fallback = "REQUEST_FAILED"): string {
 
 function resolveStoreOptions(env: NodeJS.ProcessEnv = process.env, storeOptions: StateStoreOptions = {}): StateStoreOptions {
   const dirFromEnv =
-    typeof env?.GATEWAY_DATA_DIR === "string" && env.GATEWAY_DATA_DIR.trim()
+    typeof env.GATEWAY_DATA_DIR === "string" && env.GATEWAY_DATA_DIR.trim()
       ? env.GATEWAY_DATA_DIR.trim()
       : undefined;
   return {
-    ...(dirFromEnv && !storeOptions?.directory ? { directory: dirFromEnv } : {}),
+    ...(dirFromEnv && !storeOptions.directory ? { directory: dirFromEnv } : {}),
     ...storeOptions,
     createIfMissing: false,
   };
@@ -83,18 +84,17 @@ function resolvePersistedOrigin(env: NodeJS.ProcessEnv = process.env, storeOptio
   if (pub) return parseGatewayOrigin(pub);
   let host = "127.0.0.1";
   let port = 18989;
-  try {
-    const ro = new StateStore(resolveStoreOptions(env, storeOptions));
-    const s = ro.settings();
-    if (typeof s.host === "string" && s.host.trim()) host = s.host.trim();
-    if (Number.isSafeInteger(s.port) && s.port >= 1 && s.port <= 65535) {
-      port = s.port;
+  const stored = bestEffortValue(() => new StateStore(resolveStoreOptions(env, storeOptions)).settings());
+  if (stored) {
+    if (typeof stored.host === "string" && stored.host.trim()) host = stored.host.trim();
+    if (Number.isSafeInteger(stored.port) && stored.port >= 1 && stored.port <= 65535) {
+      port = stored.port;
     }
-  } catch {}
-  if (env.GATEWAY_HOST !== undefined && String(env.GATEWAY_HOST).trim()) {
-    host = String(env.GATEWAY_HOST).trim();
   }
-  if (env.PORT !== undefined && String(env.PORT).trim()) {
+  if (env.GATEWAY_HOST !== undefined && env.GATEWAY_HOST.trim()) {
+    host = env.GATEWAY_HOST.trim();
+  }
+  if (env.PORT !== undefined && env.PORT.trim()) {
     port = Number(env.PORT);
   }
   const connectHost =
@@ -103,7 +103,7 @@ function resolvePersistedOrigin(env: NodeJS.ProcessEnv = process.env, storeOptio
       : host === "::" || host === "::1"
         ? "[::1]"
         : host;
-  return parseGatewayOrigin(`http://${connectHost}:${port}`);
+  return parseGatewayOrigin(`http://${connectHost}:${String(port)}`);
 }
 
 export function parseGatewayOrigin(raw: unknown): string {
@@ -209,14 +209,14 @@ function assertGoogleAuthUrl(rawUrl: unknown): string {
   return parsed.href;
 }
 
-export function promptHiddenPassword(input: TtyInputView, output: CliOutputView, signal?: AbortSignal | null | undefined): Promise<string> {
-  if (!input?.isTTY) {
+export function promptHiddenPassword(input: TtyInputView, output: CliOutputView, signal?: AbortSignal | null): Promise<string> {
+  if (!input.isTTY) {
     throw fault("ADMIN_PASSWORD_REQUIRED", 401);
   }
   if (typeof input.setRawMode !== "function") {
     throw fault("TTY_RAW_MODE_UNAVAILABLE", 400);
   }
-  const setRawMode = input.setRawMode;
+  const setRawMode = (mode: boolean): unknown => input.setRawMode?.(mode);
   return new Promise<string>((resolve, reject) => {
     const prevRaw = Boolean(input.isRaw);
     try {
@@ -232,10 +232,8 @@ export function promptHiddenPassword(input: TtyInputView, output: CliOutputView,
     const cleanup = () => {
       input.off?.("data", onData);
       input.off?.("end", onEnd);
-      signal?.removeEventListener?.("abort", onAbort);
-      try {
-        setRawMode(prevRaw);
-      } catch {}
+      signal?.removeEventListener("abort", onAbort);
+      bestEffort(() => { setRawMode(prevRaw); });
       input.pause?.();
     };
     const finish = (err: unknown, result?: string): void => {
@@ -243,11 +241,11 @@ export function promptHiddenPassword(input: TtyInputView, output: CliOutputView,
       settled = true;
       cleanup();
       output.write("\n");
-      if (err) reject(err);
+      if (err) reject(err instanceof Error ? err : fault("OAUTH_LOGIN_FAILED", 502));
       else resolve(result as string);
     };
-    const onAbort = () => finish(fault("OAUTH_CANCELLED", 499));
-    const onEnd = () => finish(fault("ADMIN_PASSWORD_REQUIRED", 401));
+    const onAbort = (): void => { finish(fault("OAUTH_CANCELLED", 499)); };
+    const onEnd = (): void => { finish(fault("ADMIN_PASSWORD_REQUIRED", 401)); };
     const onData = (chunk: unknown): void => {
       const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
       for (const ch of text) {
@@ -287,7 +285,7 @@ export function promptHiddenPassword(input: TtyInputView, output: CliOutputView,
       finish(fault("OAUTH_CANCELLED", 499));
       return;
     }
-    signal?.addEventListener?.("abort", onAbort, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
     input.resume?.();
     input.on("data", onData);
     input.once("end", onEnd);
@@ -351,6 +349,7 @@ async function waitForOAuthFlow({
   output.write(`\nOpen this URL in your browser:\n  ${safeAuthUrl}\n\n`);
 
   let settled = false;
+  const isSettled = (): boolean => settled;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let polling = false;
   let submitting = false;
@@ -368,13 +367,11 @@ async function waitForOAuthFlow({
       clearTimeout(pollTimer);
       pollTimer = null;
     }
-    signal?.removeEventListener?.("abort", onAbort);
+    signal?.removeEventListener("abort", onAbort);
     if (rl) {
       const current = rl;
       rl = null;
-      try {
-        current.close();
-      } catch {}
+      bestEffort(() => { current.close(); });
     }
   };
 
@@ -389,8 +386,8 @@ async function waitForOAuthFlow({
     if (settled) return;
     settled = true;
     cleanup();
-    Promise.resolve(cancelRemote ? cancelFlow(flowId).catch(() => {}) : null).finally(
-      () => rejectFinal(err),
+    void Promise.resolve(cancelRemote ? cancelFlow(flowId).catch(() => undefined) : null).finally(
+      () => { rejectFinal(err); },
     );
   };
 
@@ -403,7 +400,7 @@ async function waitForOAuthFlow({
     finishError(fault("OAUTH_CANCELLED", 499), { cancelRemote: true });
     return resultPromise;
   }
-  signal?.addEventListener?.("abort", onAbort, { once: true });
+  signal?.addEventListener("abort", onAbort, { once: true });
 
   const schedulePoll = (delayMs: number): void => {
     if (settled) return;
@@ -423,7 +420,7 @@ async function waitForOAuthFlow({
     polling = true;
     try {
       const state = await pollFlow(flowId);
-      if (settled) return;
+      if (isSettled()) return;
       if (state.status === "completed") {
         output.write("Google sign-in completed.\n");
         finishSuccess({
@@ -451,7 +448,7 @@ async function waitForOAuthFlow({
       }
       schedulePoll(pollIntervalMs);
     } catch (err) {
-      if (!settled) {
+      if (!isSettled()) {
         finishError(err, { cancelRemote: true });
       }
     } finally {
@@ -466,7 +463,7 @@ async function waitForOAuthFlow({
 
   if (input) {
     // Allow visible paste in a real interactive TTY, but suppress echo when output is redirected (e.g. log file).
-    const interactiveEcho = Boolean(input.isTTY && output?.isTTY);
+    const interactiveEcho = Boolean(input.isTTY && output.isTTY);
     const rlOutput = interactiveEcho
       ? output
       : new Writable({
@@ -479,10 +476,10 @@ async function waitForOAuthFlow({
       output: rlOutput as NodeJS.WriteStream,
       terminal: Boolean(input.isTTY),
     });
-    rl.on("SIGINT", () => onAbort());
-    rl.on("line", async (line) => {
+    rl.on("SIGINT", () => { onAbort(); });
+    const handleLine = async (line: string): Promise<void> => {
       if (input.isTTY && !interactiveEcho) output.write("\n");
-      if (settled || callbackAccepted || submitting) return;
+      if (isSettled() || callbackAccepted || submitting) return;
       const trimmed = line.trim();
       if (!trimmed) {
         promptLine();
@@ -496,12 +493,12 @@ async function waitForOAuthFlow({
       submitting = true;
       try {
         await submitCallback(flowId, trimmed);
-        if (settled) return;
+        if (isSettled()) return;
         callbackAccepted = true;
         output.write("Callback submitted. Verifying Google account...\n");
         schedulePoll(0);
       } catch (err) {
-        if (settled) return;
+        if (isSettled()) return;
         const rawCode = errorFieldOf(err, 'code');
         const code = typeof rawCode === "string" ? rawCode : "REQUEST_FAILED";
         if (RECOVERABLE_CALLBACK_CODES.has(code) || code === "GATEWAY_UNREACHABLE") {
@@ -519,7 +516,8 @@ async function waitForOAuthFlow({
       } finally {
         submitting = false;
       }
-    });
+    };
+    rl.on("line", (line) => { void handleLine(line); });
     promptLine();
   }
 
@@ -577,7 +575,11 @@ async function readBoundedResponseText(res: FetchResponseLike, maxBytes = MAX_AD
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
     total += buf.length;
     if (total > maxBytes) {
-      try { await (res.body as { cancel?: (() => Promise<unknown>) | undefined }).cancel?.(); } catch {}
+      const cancel = (res.body as { cancel?: (() => Promise<unknown>) | undefined }).cancel;
+      if (cancel) {
+        const outcome = bestEffortValue(() => cancel.call(res.body));
+        await (outcome ?? Promise.resolve()).catch(() => undefined);
+      }
       throw fault("INVALID_RESPONSE", 502);
     }
     chunks.push(buf);
@@ -587,8 +589,8 @@ async function readBoundedResponseText(res: FetchResponseLike, maxBytes = MAX_AD
 
 async function fetchJson(fetchImpl: FetchImpl, url: string, options: FetchJsonOptions = {}): Promise<{ res: FetchResponseLike; data: AdminResponseData | null }> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 15_000);
-  timeout.unref?.();
+  const timeout = setTimeout(() => { controller.abort(); }, options.timeoutMs ?? 15_000);
+  timeout.unref();
   const signal = options.signal
     ? AbortSignal.any([options.signal, controller.signal])
     : controller.signal;
@@ -661,7 +663,7 @@ export async function runLiveLogin({
     );
   } catch (err) {
     const faultErr = err as GatewayFault;
-    if (faultErr?.isConnectionError) faultErr.isInitialProbeFailure = true;
+    if (faultErr.isConnectionError) faultErr.isInitialProbeFailure = true;
     throw err;
   }
 
@@ -817,18 +819,16 @@ export async function runLiveLogin({
     return { ...outcome, mode: "live" };
   } finally {
     if (flowId && !flowCompleted) {
-      try {
-        await cancelRemoteFlow(flowId);
-      } catch {}
+      const cancelOutcome = bestEffortValue(() => cancelRemoteFlow(flowId));
+      await (cancelOutcome ?? Promise.resolve()).catch(() => undefined);
     }
-    try {
-      await fetchJson(fetchImpl, `${origin}/admin/api/logout`, {
-        method: "POST",
-        headers: authHeaders(true),
-        body: "{}",
-        timeoutMs: 5000,
-      });
-    } catch {}
+    const logoutOutcome = bestEffortValue(() => fetchJson(fetchImpl, `${origin}/admin/api/logout`, {
+      method: "POST",
+      headers: authHeaders(true),
+      body: "{}",
+      timeoutMs: 5000,
+    }));
+    await (logoutOutcome ?? Promise.resolve()).catch(() => undefined);
   }
 }
 
@@ -875,13 +875,12 @@ export async function runOfflineLogin({
       output,
       signal,
       pollIntervalMs,
-      pollFlow: async (id) => activeAccounts.flow(id),
+      pollFlow: (id) => Promise.resolve(activeAccounts.flow(id)),
       submitCallback: async (id, callbackUrl) =>
         activeAccounts.completeLogin(id, callbackUrl),
-      cancelFlow: async (id) => {
-        try {
-          activeAccounts.cancelFlow(id);
-        } catch {}
+      cancelFlow: (id) => {
+        bestEffort(() => { activeAccounts.cancelFlow(id); });
+        return Promise.resolve();
       },
     });
     return { ...outcome, mode: "offline" };

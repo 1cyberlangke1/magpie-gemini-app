@@ -7,7 +7,7 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
     value &&
     typeof value === 'object' &&
     !Array.isArray(value) &&
-    [Object.prototype, null].includes(Object.getPrototypeOf(value)),
+    [Object.prototype, null].includes(Reflect.getPrototypeOf(value)),
   );
 }
 

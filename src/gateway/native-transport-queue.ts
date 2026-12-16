@@ -35,7 +35,7 @@ export class NativeTurnEventQueue implements AsyncIterator<NativeTransportEvent>
     this.queuedBytesLimit = queuedBytesLimit;
     this.onReturn = options.onReturn;
   }
-  [Symbol.asyncIterator](): NativeTurnEventQueue {
+  [Symbol.asyncIterator](): this {
     return this;
   }
   next(): Promise<IteratorResult<NativeTransportEvent>> {

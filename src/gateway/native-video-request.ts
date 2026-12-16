@@ -60,7 +60,7 @@ export function resolveVideoGenModelSpec(rawModel: unknown = 'veo'): VideoGenMod
   if (!Object.hasOwn(VIDEO_GEN_MODEL_SPECS, key)) {
     reject('UNSUPPORTED_MODEL', `Unsupported video generation model "${rawModel.trim()}". Supported: ${SUPPORTED_VIDEO_GEN_MODELS.join(', ')}`);
   }
-  return VIDEO_GEN_MODEL_SPECS[key as keyof typeof VIDEO_GEN_MODEL_SPECS] as VideoGenModelSpec;
+  return VIDEO_GEN_MODEL_SPECS[key as keyof typeof VIDEO_GEN_MODEL_SPECS];
 }
 
 /** 输入：原始画幅比；输出：规范化画幅；行为：landscape/portrait 别名映射。 */
@@ -150,7 +150,7 @@ export function normalizeVideoGenerationRequest(
   if (promptBytes > effectiveMaxPromptBytes) {
     reject(
       'PROMPT_TOO_LARGE',
-      `Video generation prompt (${promptBytes} bytes) exceeds maximum (${effectiveMaxPromptBytes} bytes).`,
+      `Video generation prompt (${String(promptBytes)} bytes) exceeds maximum (${String(effectiveMaxPromptBytes)} bytes).`,
       413,
     );
   }

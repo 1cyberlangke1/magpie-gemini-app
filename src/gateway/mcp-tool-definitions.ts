@@ -208,8 +208,8 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
             type: 'array',
             maxItems: MAX_IMAGE_GEN_REFERENCE_IMAGES,
             description: allowLocalImagePaths
-              ? `Optional reference images for editing (max ${MAX_IMAGE_GEN_REFERENCE_IMAGES}).`
-              : `Optional inline reference data:image/... URLs (max ${MAX_IMAGE_GEN_REFERENCE_IMAGES}).`,
+              ? `Optional reference images for editing (max ${String(MAX_IMAGE_GEN_REFERENCE_IMAGES)}).`
+              : `Optional inline reference data:image/... URLs (max ${String(MAX_IMAGE_GEN_REFERENCE_IMAGES)}).`,
             items: {
               type: 'object',
               additionalProperties: false,
@@ -291,8 +291,8 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
             type: 'array',
             maxItems: MAX_VIDEO_GEN_REFERENCE_IMAGES,
             description: allowLocalImagePaths
-              ? `Optional reference images for image-to-video (max ${MAX_VIDEO_GEN_REFERENCE_IMAGES}).`
-              : `Optional inline reference data:image/... URLs for image-to-video (max ${MAX_VIDEO_GEN_REFERENCE_IMAGES}).`,
+              ? `Optional reference images for image-to-video (max ${String(MAX_VIDEO_GEN_REFERENCE_IMAGES)}).`
+              : `Optional inline reference data:image/... URLs for image-to-video (max ${String(MAX_VIDEO_GEN_REFERENCE_IMAGES)}).`,
             items: {
               type: 'object',
               additionalProperties: false,

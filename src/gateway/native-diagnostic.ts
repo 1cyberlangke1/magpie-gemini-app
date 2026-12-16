@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { bestEffort } from '../best-effort.ts';
 
 export const NATIVE_DIAGNOSTIC_FILES = Object.freeze({
   arm: 'native-diagnostic.arm.private.json',
@@ -96,7 +97,7 @@ export function nativeFrameMetadata(bytes: unknown): NativeFrameMetadataResult {
       if (layer === 2 && number === 7) result.nativeToolsPresent = true;
       if (layer === 2 && [13, 17].includes(number)) result.refusalPresent = true;
       if ((layer === 2 && [9, 11, 31, 41, 42].includes(number)) || (layer === 3 && number === 19)) {
-        if (wire === 0 && scalar <= 0x7fffffffn && result.scalars) result.scalars[`${layer}:${number}`] = Number(scalar);
+        if (wire === 0 && scalar <= 0x7fffffffn && result.scalars) result.scalars[`${String(layer)}:${String(number)}`] = Number(scalar);
       }
       if (wire === 2 && number === descendNumber && layer < 3 && !descended.has(layer)) {
         descended.add(layer);
@@ -194,7 +195,7 @@ export class NativeDiagnostic {
       fs.unlinkSync(files.arm);
       return this.trace(requestId, files.result);
     } catch { return null; }
-    finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+    finally { if (fd !== undefined) { const openFd = fd; bestEffort(() => { fs.closeSync(openFd); }); } }
   }
   trace(requestId: string, destination: string): NativeDiagnosticTrace {
     const started = this.monotonic(), elapsed = (): number => Math.max(0, Math.round(this.monotonic() - started));
@@ -235,21 +236,24 @@ export class NativeDiagnostic {
         report.providerAttempts = typeof providerAttempts === 'number' && uint(providerAttempts) ? providerAttempts : null;
         // Observe async stream close after existing cleanup without delaying a response.
         setTimeout(() => {
-          let temporary: string | undefined;
-          try {
-            report.cleanupWindowMs = elapsed() - durationMs;
-            let json = JSON.stringify(report);
-            if (Buffer.byteLength(json) > L.reportBytes) {
-              report.truncated = true;
-              for (const attempt of report.attempts) { attempt.firstFrames = []; attempt.lastFrames = []; }
-              json = JSON.stringify(report);
+          bestEffort(() => {
+            let temporary: string | undefined;
+            try {
+              report.cleanupWindowMs = elapsed() - durationMs;
+              let json = JSON.stringify(report);
+              if (Buffer.byteLength(json) > L.reportBytes) {
+                report.truncated = true;
+                for (const attempt of report.attempts) { attempt.firstFrames = []; attempt.lastFrames = []; }
+                json = JSON.stringify(report);
+              }
+              if (Buffer.byteLength(json) > L.reportBytes) return;
+              temporary = destination + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
+              fs.writeFileSync(temporary, json, { flag: 'wx', mode: 0o600 });
+              fs.linkSync(temporary, destination); // Never overwrite a prior result.
+            } finally {
+              if (temporary) { const tempPath = temporary; bestEffort(() => { fs.unlinkSync(tempPath); }); }
             }
-            if (Buffer.byteLength(json) > L.reportBytes) return;
-            temporary = destination + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
-            fs.writeFileSync(temporary, json, { flag: 'wx', mode: 0o600 });
-            fs.linkSync(temporary, destination); // Never overwrite a prior result.
-          } catch { /* A failed trace must not change request completion. */ }
-          finally { if (temporary) try { fs.unlinkSync(temporary); } catch {} }
+          });
         }, 300);
         // Keep this single bounded timer referenced so graceful exit writes the result.
       },

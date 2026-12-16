@@ -129,7 +129,7 @@ export function planRetry(
   policy: RetryPolicyView,
   availability: { hasAlternative: boolean },
 ): RetryDecision {
-  const { error, kind, rawAutomaticKind, verifiedEmpty, explicitQuota, transientQuotaDowngrade = isTransientQuotaDowngrade(error) as boolean } = failure;
+  const { error, kind, rawAutomaticKind, verifiedEmpty, explicitQuota, transientQuotaDowngrade = isTransientQuotaDowngrade(error) } = failure;
   if (error?.responseStarted === true || error?.generationCommitted === true) return { action: 'stop' };
   const isToolError = typeof error?.code === 'string' && TOOL_ERRORS.has(error.code);
   const toolProtocolCapped = isToolError && ledger.toolProtocolRecoveries >= 2;
@@ -154,8 +154,8 @@ export function planRetry(
   const shortOutputRetry =
     !toolProtocolCapped &&
     error?.shortOutput === true &&
-    error?.code !== 'NATIVE_RESPONSE_REFUSED' &&
-    error?.code !== 'MODEL_DOWNGRADE_REJECTED' &&
+    error.code !== 'NATIVE_RESPONSE_REFUSED' &&
+    error.code !== 'MODEL_DOWNGRADE_REJECTED' &&
     kind !== 'auth' &&
     kind !== 'precondition' &&
     (kind !== 'quota' || quotaAllowed) &&

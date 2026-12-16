@@ -1,5 +1,6 @@
 import { fault } from "./oauth-client-defaults.ts";
 import { fetchWithProxy } from "./outbound-proxy.ts";
+import { hasControlChars } from "../text-guards.ts";
 
 /** 输入：Google userinfo JSON；输出：邮箱与主题；行为：校验失败抛 FaultError。 */
 export interface GoogleIdentityData {
@@ -22,15 +23,17 @@ export interface IdentifyGoogleAccountOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
 }
-export function validateIdentity(data: GoogleIdentityData): GoogleIdentity {
+function isIdentityData(value: unknown): value is GoogleIdentityData {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+export function validateIdentity(data: unknown): GoogleIdentity {
   if (
-    !data ||
+    !isIdentityData(data) ||
     data.email_verified !== true ||
     typeof data.email !== "string" ||
     data.email.length > 254 ||
-    !/^[^\s@\x00-\x1f\x7f]+@[^\s@\x00-\x1f\x7f]+\.[^\s@\x00-\x1f\x7f]+$/.test(
-      data.email,
-    ) ||
+    hasControlChars(data.email) ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email) ||
     typeof data.sub !== "string" ||
     !/^[A-Za-z0-9_-]{1,255}$/.test(data.sub)
   )
@@ -71,7 +74,7 @@ export async function identifyGoogleAccount(
     const chunks: Buffer[] = [];
     let length = 0;
     try {
-      while (true) {
+      for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
         length += value.byteLength;

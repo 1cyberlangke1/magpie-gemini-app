@@ -92,7 +92,7 @@ export async function downloadGeneratedGif(
       });
     }
     if (errorField(err, 'code') === 'GENERATED_IMAGE_TOO_LARGE') {
-      reject('GENERATED_VIDEO_TOO_LARGE', errorPublicMessage(err, `Generated GIF exceeds the ${boundedMaxBytes}-byte safety limit.`), 502, {
+      reject('GENERATED_VIDEO_TOO_LARGE', errorPublicMessage(err, `Generated GIF exceeds the ${String(boundedMaxBytes)}-byte safety limit.`), 502, {
         generationCommitted: true,
       });
     }

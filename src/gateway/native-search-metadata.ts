@@ -94,7 +94,7 @@ const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
  * Validates length (<= 10 bytes), uint64 overflow, and trailing bytes.
  */
 function decodeVarint(bytes: Buffer): bigint {
-  if (!bytes || !bytes.length) {
+  if (!bytes.length) {
     fail(
       METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
       "Empty varint payload",
@@ -284,14 +284,14 @@ function validateFields(fields: ProtoFieldList, schema: FieldSchema, containerNa
       if (f.wire !== rule.expectedWire) {
         fail(
           METADATA_ERROR_CODES.INVALID_WIRE_TYPE,
-          `Field ${rule.name} (number ${f.number}) in ${containerName} has invalid wire type ${f.wire}, expected ${rule.expectedWire}`,
+          `Field ${rule.name} (number ${String(f.number)}) in ${containerName} has invalid wire type ${String(f.wire)}, expected ${String(rule.expectedWire)}`,
         );
       }
       const count = (counts.get(f.number) || 0) + 1;
       if (count > rule.maxCount) {
         fail(
           METADATA_ERROR_CODES.DUPLICATE_FIELD,
-          `Duplicate field ${rule.name} (number ${f.number}) in ${containerName}`,
+          `Duplicate field ${rule.name} (number ${String(f.number)}) in ${containerName}`,
         );
       }
       counts.set(f.number, count);
@@ -632,7 +632,7 @@ function boundedOptions(optionsInput: unknown): BoundedNativeSearchMetadataOptio
         "Invalid metadata limits",
       );
     }
-    result[key] = value as number;
+    result[key] = value;
   }
   return {
     maxInputBytes: result.maxInputBytes as number,
@@ -655,7 +655,7 @@ export function decodeNativeSearchMetadata(modelResponseBytes: unknown, optionsI
       );
     }
   } else {
-    bytes = modelResponseBytes as Buffer;
+    bytes = modelResponseBytes;
   }
 
   const maxInputBytes = options.maxInputBytes;
@@ -688,7 +688,7 @@ export function decodeNativeSearchMetadata(modelResponseBytes: unknown, optionsI
       if (f.wire !== 2) {
         fail(
           METADATA_ERROR_CODES.INVALID_WIRE_TYPE,
-          `ModelResponse citation field 6 has invalid wire type ${f.wire}, expected 2`,
+          `ModelResponse citation field 6 has invalid wire type ${String(f.wire)}, expected 2`,
         );
       }
       if (++rawCitationCount > maxCitations) {
@@ -701,7 +701,7 @@ export function decodeNativeSearchMetadata(modelResponseBytes: unknown, optionsI
       if (f.wire !== 2) {
         fail(
           METADATA_ERROR_CODES.INVALID_WIRE_TYPE,
-          `ModelResponse renderable source field 14 has invalid wire type ${f.wire}, expected 2`,
+          `ModelResponse renderable source field 14 has invalid wire type ${String(f.wire)}, expected 2`,
         );
       }
       if (++rawSourceCount > maxSources) {

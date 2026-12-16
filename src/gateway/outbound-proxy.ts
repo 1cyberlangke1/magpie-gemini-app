@@ -6,6 +6,7 @@ import https from 'node:https';
 import http2 from 'node:http2';
 import net from 'node:net';
 import tls from 'node:tls';
+import { bestEffort } from '../best-effort.ts';
 
 export const DEFAULT_OUTBOUND_USER_AGENT = 'node';
 const VALID_USER_AGENT_RE = /^[\x21-\x7e](?:[\x20-\x7e]{0,254}[\x21-\x7e])?$/;
@@ -26,7 +27,7 @@ export function resolveOutboundUserAgent(env: OutboundEnv | null | undefined = p
   if (trimmed.length > 256 || !VALID_USER_AGENT_RE.test(trimmed)) {
     if (warn && !warnedInvalidUserAgent) {
       warnedInvalidUserAgent = true;
-      try { process.stderr.write('[gemini-app2api] Invalid GEMINI_USER_AGENT; using default User-Agent.\n'); } catch {}
+      bestEffort(() => { process.stderr.write('[gemini-app2api] Invalid GEMINI_USER_AGENT; using default User-Agent.\n'); });
     }
     return DEFAULT_OUTBOUND_USER_AGENT;
   }
@@ -94,7 +95,7 @@ export function resolveOutboundProxy(targetUrl: string | URL, env: OutboundEnv |
 
 function formatAuthority(host: string, port: number): string {
   const bare = stripBrackets(host);
-  return bare.includes(':') ? `[${bare}]:${port}` : `${bare}:${port}`;
+  return bare.includes(':') ? `[${bare}]:${String(port)}` : `${bare}:${String(port)}`;
 }
 
 /** 输入：代理/目标/超时与信号；输出：CONNECT 隧道 Duplex；行为：连接前写入排队，失败统一销毁。 */
@@ -133,12 +134,12 @@ export function createConnectTunnel(
     while (pendingWrites.length) {
       const item = pendingWrites.shift();
       if (!item) break;
-      try { item.callback(err); } catch {}
+      bestEffort(() => { item.callback(err); });
     }
     if (finalCallback) {
       const cb = finalCallback;
       finalCallback = null;
-      try { cb(err); } catch {}
+      bestEffort(() => { cb(err); });
     }
   };
 
@@ -146,13 +147,19 @@ export function createConnectTunnel(
     read() {
       rawSocket?.resume();
     },
-    write(chunk, encoding, callback) {
+    write(chunk: unknown, encoding: BufferEncoding, callback: TunnelWriteCallback) {
+      let data: string | Buffer;
+      if (typeof chunk === 'string') data = chunk;
+      else if (Buffer.isBuffer(chunk)) data = chunk;
+      else if (chunk instanceof Uint8Array) data = Buffer.from(chunk);
+      else { callback(new Error('PROXY_TUNNEL_INVALID_CHUNK')); return; }
       if (connected && rawSocket) {
         if (rawSocket.destroyed) { callback(new Error('PROXY_TUNNEL_CLOSED')); return; }
-        rawSocket.write(chunk, encoding, callback);
+        if (typeof data === 'string') rawSocket.write(data, encoding, callback);
+        else rawSocket.write(data, callback);
         return;
       }
-      pendingWrites.push({ chunk, encoding, callback });
+      pendingWrites.push({ chunk: data, encoding, callback });
     },
     final(callback) {
       finished = true;
@@ -164,8 +171,8 @@ export function createConnectTunnel(
     },
     destroy(err, callback) {
       signal?.removeEventListener('abort', onAbort);
-      try { req.destroy(); } catch {}
-      try { rawSocket?.destroy(); } catch {}
+      bestEffort(() => { req.destroy(); });
+      bestEffort(() => { rawSocket?.destroy(); });
       failPending(err || new Error('PROXY_TUNNEL_DESTROYED'));
       callback(err);
     },
@@ -199,18 +206,18 @@ export function createConnectTunnel(
   req.on('connect', (res, socket, head) => {
     signal?.removeEventListener('abort', onAbort);
     if (tunnel.destroyed) {
-      try { socket.destroy(); } catch {}
+      bestEffort(() => { socket.destroy(); });
       return;
     }
     if (res.statusCode !== 200) {
-      try { socket.destroy(); } catch {}
-      tunnel.destroy(new Error(`PROXY_CONNECT_REJECTED_${res.statusCode || 0}`));
+      bestEffort(() => { socket.destroy(); });
+      tunnel.destroy(new Error(`PROXY_CONNECT_REJECTED_${String(res.statusCode || 0)}`));
       return;
     }
     rawSocket = socket;
     connected = true;
-    try { socket.setKeepAlive?.(true, 15_000); } catch {}
-    try { socket.setNoDelay?.(true); } catch {}
+    bestEffort(() => { socket.setKeepAlive(true, 15_000); });
+    bestEffort(() => { socket.setNoDelay(true); });
     socket.on('data', (chunk) => {
       if (!tunnel.destroyed && !tunnel.push(chunk)) socket.pause();
     });
@@ -223,11 +230,12 @@ export function createConnectTunnel(
     socket.on('close', () => {
       if (!tunnel.destroyed) tunnel.destroy();
     });
-    if (head && head.length > 0 && !tunnel.push(head)) socket.pause();
+    if (head.length > 0 && !tunnel.push(head)) socket.pause();
     while (pendingWrites.length) {
       const item = pendingWrites.shift();
       if (!item) break;
-      socket.write(item.chunk as Buffer, item.encoding, item.callback);
+      if (typeof item.chunk === 'string') socket.write(item.chunk, item.encoding, item.callback);
+      else socket.write(item.chunk, item.callback);
     }
     if (finished) {
       const cb = finalCallback;
@@ -238,7 +246,7 @@ export function createConnectTunnel(
 
   req.on('response', (res) => {
     res.resume();
-    if (!tunnel.destroyed) tunnel.destroy(new Error(`PROXY_CONNECT_REJECTED_${res.statusCode || 0}`));
+    if (!tunnel.destroyed) tunnel.destroy(new Error(`PROXY_CONNECT_REJECTED_${String(res.statusCode || 0)}`));
   });
   req.on('timeout', () => {
     req.destroy();
@@ -268,15 +276,15 @@ export function connectHttp2(origin: string | URL, options: Http2ConnectOptions 
     ...options,
     createConnection: () => {
       const tunnel = createConnectTunnel(proxyUrl, targetHost, targetPort, {
-        rejectUnauthorized: options?.proxyRejectUnauthorized ?? true,
-        ...(options?.proxyCa ? { ca: options.proxyCa } : {}),
+        rejectUnauthorized: options.proxyRejectUnauthorized ?? true,
+        ...(options.proxyCa ? { ca: options.proxyCa } : {}),
       });
       return tls.connect({
         socket: tunnel,
         servername: net.isIP(targetHost) ? undefined : targetHost,
         ALPNProtocols: ['h2'],
-        rejectUnauthorized: options?.rejectUnauthorized ?? true,
-        ...(options?.ca ? { ca: options.ca } : {}),
+        rejectUnauthorized: options.rejectUnauthorized ?? true,
+        ...(options.ca ? { ca: options.ca } : {}),
       });
     },
   });
@@ -288,7 +296,13 @@ function normalizeRequestBody(body: unknown): Buffer | null {
   if (Buffer.isBuffer(body)) return body;
   if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
   if (body instanceof URLSearchParams) return Buffer.from(body.toString(), 'utf8');
-  return Buffer.from(String(body), 'utf8');
+  if (typeof body === 'string') return Buffer.from(body, 'utf8');
+  if (typeof body === 'number' || typeof body === 'boolean' || typeof body === 'bigint' || typeof body === 'symbol') {
+    return Buffer.from(String(body), 'utf8');
+  }
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  return Buffer.from(JSON.stringify(body), 'utf8');
 }
 
 /** 输入：HeadersInit/普通对象；输出：普通头映射；行为：保留原 forEach 分支语义。 */
@@ -349,15 +363,15 @@ export async function fetchWithProxy(url: string | URL, init: RequestInit = {}, 
       if (transportClosed) return;
       transportClosed = true;
       init.signal?.removeEventListener('abort', onAbort);
-      try { socket.destroy(); } catch {}
-      try { tunnel.destroy(); } catch {}
+      bestEffort(() => { socket.destroy(); });
+      bestEffort(() => { tunnel.destroy(); });
     };
     const done = (err: unknown, value?: Response): void => {
       if (settled) return;
       settled = true;
       if (err) {
         closeTransport();
-        reject(err);
+        reject(err instanceof Error ? err : new Error('Proxy fetch failed'));
       } else {
         resolve(value as Response);
       }
@@ -374,8 +388,8 @@ export async function fetchWithProxy(url: string | URL, init: RequestInit = {}, 
       rejectUnauthorized: tlsOptions.rejectUnauthorized ?? true,
       ...(tlsOptions.ca ? { ca: tlsOptions.ca } : {}),
     });
-    tunnel.on('error', (err) => done(err));
-    socket.on('error', (err) => done(err));
+    tunnel.on('error', (err) => { done(err); });
+    socket.on('error', (err) => { done(err); });
     socket.on('close', () => {
       if (!settled) done(new Error('PROXY_SOCKET_CLOSED'));
     });
@@ -399,12 +413,12 @@ export async function fetchWithProxy(url: string | URL, init: RequestInit = {}, 
       for (const [k, v] of Object.entries(res.headers)) {
         if (v === undefined) continue;
         if (Array.isArray(v)) for (const item of v) responseHeaders.append(k, item);
-        else responseHeaders.set(k, String(v));
+        else responseHeaders.set(k, v);
       }
       try {
         if (status === 204 || status === 205 || status === 304 || init.method === 'HEAD') {
           const response = new Response(null, { status, headers: responseHeaders });
-          try { res.destroy(); } catch {}
+          bestEffort(() => { res.destroy(); });
           closeTransport();
           done(null, response);
           return;
@@ -412,7 +426,7 @@ export async function fetchWithProxy(url: string | URL, init: RequestInit = {}, 
         res.once('close', closeTransport);
         res.once('end', closeTransport);
         res.once('error', closeTransport);
-        const nodeBody = Readable.toWeb(res);
+        const nodeBody = Readable.toWeb(res) as ReadableStream<Uint8Array>;
         const reader = nodeBody.getReader();
         // 输入：Node 网络响应流；输出：标准 Web ReadableStream；预期：与 Response 的 BodyInit 类型兼容且保持流式转发。
         const webBody = new ReadableStream<Uint8Array>({
@@ -427,14 +441,15 @@ export async function fetchWithProxy(url: string | URL, init: RequestInit = {}, 
         });
         done(null, new Response(webBody, { status, headers: responseHeaders }));
       } catch (err) {
-        try { res.destroy(); } catch {}
+        bestEffort(() => { res.destroy(); });
         done(err);
       }
     });
     const onAbort = () => {
-      const reason = init.signal?.reason || new DOMException('Aborted', 'AbortError');
-      try { responseStream?.destroy(reason); } catch {}
-      try { req.destroy(reason); } catch {}
+      const rawReason: unknown = init.signal?.reason;
+      const reason = rawReason instanceof Error ? rawReason : new DOMException('Aborted', 'AbortError');
+      bestEffort(() => { responseStream?.destroy(reason); });
+      bestEffort(() => { req.destroy(reason); });
       closeTransport();
       done(reason);
     };

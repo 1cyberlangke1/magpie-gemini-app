@@ -5,6 +5,7 @@ import { isIP } from 'node:net';
 import { parseRemoteImageUrl, isPublicImageAddress } from '../image-url.ts';
 import { decodeImageBytes, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES, SUPPORTED_IMAGE_MIMES } from '../image-input.ts';
 import { protocolError, ProtocolError } from '../tool-protocol.ts';
+import { hasControlChars } from '../text-guards.ts';
 const REMOTE_FETCH_USER_AGENT = 'node';
 
 /** 输入：错误码与状态；输出：永不返回；行为：抛 ProtocolError。 */
@@ -43,7 +44,7 @@ export interface DownloadRemoteImagesDeps {
 type DownloadAttemptResult = { next: URL } | { data: Buffer; mimeType: string };
 /** No proxy, cookies, caller/Google headers, cache, retries or URL-bearing errors. */
 export async function downloadRemoteImages(images: RemoteImageInput[], { signal, timeoutMs = 30000, concurrency = DEFAULT_DOWNLOAD_CONCURRENCY }: DownloadRemoteImagesOptions = {}, {
-  lookup = dnsLookup as ImageDnsLookup, request = ((url: URL, options: http.RequestOptions, callback: (res: http.IncomingMessage) => void) => (url.protocol === 'https:' ? https : http).request(url, options, callback)) as ImageDownloadRequest,
+  lookup = dnsLookup, request = (url: URL, options: http.RequestOptions, callback: (res: http.IncomingMessage) => void) => (url.protocol === 'https:' ? https : http).request(url, options, callback),
 }: DownloadRemoteImagesDeps = {}): Promise<RemoteImageResult[]> {
   if (!Array.isArray(images) || images.length > MAX_IMAGES) fail('IMAGE_COUNT_EXCEEDED', 413);
   if (!images.some(image => image.url)) return images;
@@ -52,20 +53,21 @@ export async function downloadRemoteImages(images: RemoteImageInput[], { signal,
   if (signal?.aborted) fail('IMAGE_DOWNLOAD_ABORTED', 499);
   const controller = new AbortController();
   let rejectStop: (reason?: unknown) => void = () => undefined;
-  let stopError: unknown = null;
+  let stopError: Error | null = null;
+  const getStopError = (): Error | null => stopError;
   const stopped = new Promise<never>((_, reject) => { rejectStop = reject; });
-  stopped.catch(() => {});
+  stopped.catch(() => undefined);
   // The shared deadline includes DNS, every redirect and every image in this batch.
   const stop = (error: unknown): void => {
     if (!stopError) {
-      stopError = error;
-      rejectStop(error);
+      stopError = error instanceof Error ? error : protocolError('IMAGE_DOWNLOAD_FAILED', 502);
+      rejectStop(stopError);
     }
     controller.abort();
   };
-  const abort = () => stop(protocolError('IMAGE_DOWNLOAD_ABORTED', 499));
+  const abort = (): void => { stop(protocolError('IMAGE_DOWNLOAD_ABORTED', 499)); };
   signal?.addEventListener('abort', abort, { once: true });
-  const timer = setTimeout(() => stop(protocolError('IMAGE_DOWNLOAD_TIMEOUT', 504)), timeoutMs);
+  const timer = setTimeout(() => { stop(protocolError('IMAGE_DOWNLOAD_TIMEOUT', 504)); }, timeoutMs);
   const bounded = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, stopped]);
   let sharedRemaining = MAX_TOTAL_IMAGE_BYTES - images.reduce((sum, image) => sum + (image.data?.length ?? 0), 0);
   try {
@@ -96,40 +98,40 @@ export async function downloadRemoteImages(images: RemoteImageInput[], { signal,
             if (settled) return;
             settled = true;
             controller.signal.removeEventListener('abort', cancel);
-            if (error) { res?.destroy(); req?.destroy(); reject(error); } else resolve(value as DownloadAttemptResult);
+            if (error) { res?.destroy(); req?.destroy(); reject(error instanceof Error ? error : protocolError('IMAGE_DOWNLOAD_FAILED', 502)); } else resolve(value as DownloadAttemptResult);
           };
-          const cancel = () => finish(stopError ?? protocolError('IMAGE_DOWNLOAD_ABORTED', 499));
+          const cancel = (): void => { finish(stopError ?? protocolError('IMAGE_DOWNLOAD_ABORTED', 499)); };
           try {
             if (sharedRemaining <= 0) fail('IMAGES_TOO_LARGE', 413);
             req = request(url, {
               method: 'GET', agent: false, maxHeaderSize: 16384,
               headers: { accept: ACCEPT_HEADER, 'accept-encoding': 'identity', 'user-agent': REMOTE_FETCH_USER_AGENT },
               // Pin after validation; preserve original Host, SNI and certificate verification.
-              lookup: (((_host: string, options: { all?: boolean } | undefined, callback: (...args: unknown[]) => void) => callback(null, ...(options?.all ? [[pinned]] : [pinned.address, pinned.family]))) as http.RequestOptions['lookup']),
+              lookup: (((_host: string, options: { all?: boolean } | undefined, callback: (...args: unknown[]) => void) => { callback(null, ...(options?.all ? [[pinned]] : [pinned.address, pinned.family])); }) as http.RequestOptions['lookup']),
             }, incoming => {
               res = incoming;
-              res.on('error', () => finish(protocolError('IMAGE_DOWNLOAD_FAILED', 502)));
-              res.on('aborted', () => finish(protocolError('IMAGE_DOWNLOAD_FAILED', 502)));
+              res.on('error', () => { finish(protocolError('IMAGE_DOWNLOAD_FAILED', 502)); });
+              res.on('aborted', () => { finish(protocolError('IMAGE_DOWNLOAD_FAILED', 502)); });
               if (res.statusCode !== undefined && REDIRECTS.has(res.statusCode)) {
                 const location = res.headers.location;
-                if (redirects >= 3 || typeof location !== 'string' || Buffer.byteLength(location) > 8192 || /[\s\\\x00-\x1f\x7f]/.test(location)) { finish(protocolError('INVALID_IMAGE_REDIRECT')); return; }
+                if (redirects >= 3 || typeof location !== 'string' || Buffer.byteLength(location) > 8192 || hasControlChars(location) || /\s/.test(location) || location.includes('\\')) { finish(protocolError('INVALID_IMAGE_REDIRECT')); return; }
                 let next;
                 try { next = parseRemoteImageUrl(new URL(location, url).href); }
                 catch { finish(protocolError('UNSAFE_IMAGE_URL')); return; }
                 if (url.protocol === 'https:' && next.protocol !== 'https:') { finish(protocolError('UNSAFE_IMAGE_URL')); return; }
                 finish(null, { next }); res.destroy(); return;
               }
-              const mimeType = String(res.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+              const mimeType = (res.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
               const encoding = res.headers['content-encoding'];
               const length = res.headers['content-length'];
               if (res.statusCode !== 200) { finish(protocolError('IMAGE_DOWNLOAD_HTTP_ERROR', 502)); return; }
               if (!MIME.has(mimeType) || encoding !== undefined && encoding !== 'identity') { finish(protocolError('UNSUPPORTED_IMAGE_FORMAT')); return; }
-              if (length !== undefined && (!/^\d+$/.test(length as string) || Number(length as string) > Math.min(MAX_IMAGE_BYTES, sharedRemaining))) {
+              if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > Math.min(MAX_IMAGE_BYTES, sharedRemaining))) {
                 finish(protocolError('IMAGES_TOO_LARGE', 413));
                 return;
               }
               const chunks: Buffer[] = [];
-              res.on('data', chunk => {
+              res.on('data', (chunk: Buffer) => {
                 if (settled) return;
                 size += chunk.length;
                 sharedRemaining -= chunk.length;
@@ -146,13 +148,13 @@ export async function downloadRemoteImages(images: RemoteImageInput[], { signal,
                 finish(null, { data: Buffer.concat(chunks, size), mimeType });
               });
             });
-            req.on('error', () => finish(protocolError('IMAGE_DOWNLOAD_FAILED', 502)));
+            req.on('error', () => { finish(protocolError('IMAGE_DOWNLOAD_FAILED', 502)); });
             controller.signal.addEventListener('abort', cancel, { once: true });
             if (controller.signal.aborted) cancel(); else req.end();
           } catch (error) { finish(error); }
         }));
         if ('next' in response) { url = response.next; continue; }
-        result[index] = decodeImageBytes(response.data, response.mimeType) as DownloadedRemoteImage;
+        result[index] = decodeImageBytes(response.data, response.mimeType);
         return;
       }
     };
@@ -173,10 +175,11 @@ export async function downloadRemoteImages(images: RemoteImageInput[], { signal,
       }
     });
     await Promise.all(workers);
-    if (stopError) throw stopError;
+    const finalStopError = getStopError();
+    if (finalStopError) throw finalStopError;
     return result;
   } catch (error) {
-    const reported = stopError ?? error;
+    const reported = getStopError() ?? error;
     if (reported instanceof ProtocolError) throw reported;
     return fail('IMAGE_DOWNLOAD_FAILED', 502);
   } finally {

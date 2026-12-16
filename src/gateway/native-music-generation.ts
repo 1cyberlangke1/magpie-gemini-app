@@ -33,6 +33,7 @@ import { ensureCommittedError, errorField, reject } from './native-music-errors.
 import type { MusicGenerationError } from './native-music-errors.ts';
 import { DEFAULT_MUSIC_GEN_TIMEOUT_MS, sanitizeMusicFilename } from './native-music-request.ts';
 import type { NormalizedMusicGenerationRequest } from './native-music-request.ts';
+import { bestEffort } from '../best-effort.ts';
 type ProtoFieldList = ReturnType<typeof parse>;
 export { MAX_MUSIC_GEN_PROMPT_BYTES, MAX_HTTP_MCP_INLINE_MUSIC_BYTES, MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES, DEFAULT_MUSIC_GEN_TIMEOUT_MS, MUSIC_GEN_FORMATS, MUSIC_GEN_FORMAT_TO_MIME, MUSIC_GEN_MODEL_SPECS, SUPPORTED_MUSIC_GEN_MODELS, resolveMusicGenModelSpec, normalizeMusicGenFormat, sanitizeMusicFilename, normalizeMusicGenerationRequest } from './native-music-request.ts';
 export type { MusicGenModelSpec, NormalizedMusicGenerationRequest, NormalizeMusicGenerationRequestOptions } from './native-music-request.ts';
@@ -92,7 +93,7 @@ export async function generateNativeMusicAsset(
     reject('NATIVE_TURN_TIMEOUT', 'Music generation deadline expired before starting.', 504);
   }
 
-  diagnostics?.setPhase?.('open');
+  diagnostics?.setPhase('open');
   const { modeCategory, thinkingLevel, smartModelSelection } = normalizedRequest.modelSpec;
   const turn = openTurn(accessToken, {
     messages: [{ role: 'user', content: normalizedRequest.prompt }],
@@ -104,7 +105,7 @@ export async function generateNativeMusicAsset(
     nativeToolMode: 'music_generation',
     timeoutMs: Math.max(1, Math.min(remainingMs(), 600_000)),
     signal,
-    onHeaders: () => diagnostics?.recordHeaders?.(),
+    onHeaders: () => diagnostics?.recordHeaders(),
   });
 
   let latestTracks: GeneratedMusicTrack[] = [];
@@ -113,11 +114,15 @@ export async function generateNativeMusicAsset(
   let modelDisplayName: string | null = null;
   let hadMalformedFrame = false;
   let committed = false;
+  const isCommitted = (): boolean => committed;
+  const hasMalformed = (): boolean => hadMalformedFrame;
+  const getDisplayName = (): string | null => modelDisplayName;
+  const getAttribution = (): string | null => attribution;
   const markCommitted = (): void => {
     if (committed) return;
     committed = true;
     if (typeof onGenerationCommitted === 'function') {
-      try { onGenerationCommitted(); } catch {}
+      bestEffort(() => { onGenerationCommitted(); });
     }
   };
 
@@ -151,12 +156,12 @@ export async function generateNativeMusicAsset(
         try {
           const decoded = decodeClientGenerateResponseFields(fields);
           if (decoded.attribution) attribution = decoded.attribution;
-          const text = decoded.models?.[0]?.text;
+          const text = decoded.models[0]?.text;
           if (typeof text === 'string') {
             latestText = text;
             sawTextField = true;
           }
-          if (decoded.completed === true) modelCompleted = true;
+          if (decoded.completed) modelCompleted = true;
         } catch {
           hadMalformedFrame = true;
         }
@@ -179,14 +184,14 @@ export async function generateNativeMusicAsset(
           hasAsset: hasRequestedTrack,
           assetSignature,
           ...(sawTextField ? { hasTerminalText: cleanedText.length > 0 } : {}),
-          hasEvidence: detailed.hasGeneratedTrackEvidence === true || detailed.tracks.length > 0,
+          hasEvidence: detailed.hasGeneratedTrackEvidence || detailed.tracks.length > 0,
           modelCompleted,
           malformed: hadMalformedFrame,
         };
       },
     });
   } catch (err) {
-    if (committed) {
+    if (isCommitted()) {
       throw ensureCommittedError(err);
     }
     throw err;
@@ -195,7 +200,7 @@ export async function generateNativeMusicAsset(
   if (turnResult.exitReason === 'wire_end') {
     const terminalError = classifyNativeTurnEnd(turnResult.endEvent, { signal, mediaLabel: 'music' });
     if (terminalError) {
-      if (committed) {
+      if (isCommitted()) {
         terminalError.generationCommitted = true;
       }
       throw terminalError;
@@ -203,16 +208,16 @@ export async function generateNativeMusicAsset(
   } else if (signal?.aborted) {
     const cancelErr = fault('REQUEST_CANCELLED', 499) as MusicGenerationError;
     cancelErr.publicMessage = 'Music generation request was cancelled.';
-    throw committed ? ensureCommittedError(cancelErr) : cancelErr;
+    throw isCommitted() ? ensureCommittedError(cancelErr) : cancelErr;
   }
 
   if (!latestTracks.length) {
-    if (hadMalformedFrame) {
+    if (hasMalformed()) {
       reject(
         'NATIVE_MUSIC_RESPONSE_INVALID',
         'Upstream Gemini response contained a malformed music-generation protobuf payload.',
         502,
-        committed ? { generationCommitted: true } : null,
+        isCommitted() ? { generationCommitted: true } : null,
       );
     }
     const cleanedText = sanitizeUpstreamMessage(
@@ -225,15 +230,17 @@ export async function generateNativeMusicAsset(
       'MUSIC_GENERATION_NO_TRACK',
       reason,
       cleanedText ? 422 : 502,
-      committed ? { generationCommitted: true } : null,
+      isCommitted() ? { generationCommitted: true } : null,
     );
   }
 
+  const displayName = getDisplayName();
+  const attributionValue = getAttribution();
   return {
     created: Math.floor(now() / 1000),
     model: normalizedRequest.model,
-    attribution: attribution || (modelDisplayName ? `Used ${modelDisplayName} model` : null),
-    modelDisplayName: modelDisplayName || null,
+    attribution: attributionValue || (displayName ? `Used ${displayName} model` : null),
+    modelDisplayName: displayName || null,
     tracks: latestTracks,
     exitReason: turnResult.exitReason,
     wireEnded: turnResult.wireEnded,
@@ -342,7 +349,7 @@ export async function runNativeMusicGeneration(
         return null;
       }
       refreshedOnce = true;
-      diagnostics?.setPhase?.('download_auth_refresh');
+      diagnostics?.setPhase('download_auth_refresh');
       try {
         const fresh = await refreshAccessToken();
         if (typeof fresh === 'string' && fresh && !/\s/.test(fresh)) {
@@ -358,7 +365,7 @@ export async function runNativeMusicGeneration(
       }
     };
 
-    diagnostics?.setPhase?.('download');
+    diagnostics?.setPhase('download');
     let downloaded!: DownloadedGeneratedMusic;
     try {
       downloaded = await downloadMusic(mediaUrl, activeToken, {
@@ -381,7 +388,7 @@ export async function runNativeMusicGeneration(
             { generationCommitted: true },
           );
         }
-        diagnostics?.setPhase?.('download');
+        diagnostics?.setPhase('download');
         try {
           downloaded = await downloadMusic(mediaUrl, freshToken, {
             format,
@@ -413,14 +420,14 @@ export async function runNativeMusicGeneration(
       const supplementalBudget = Math.max(500, Math.min(coverTimeoutMs, Math.floor(coverRemaining / 2)));
       const attemptCover = async (token: unknown): Promise<Awaited<ReturnType<typeof downloadGeneratedImage>>> => {
         const coverAbort = new AbortController();
-        const coverTimer = setTimeout(() => coverAbort.abort(), supplementalBudget);
-        const onParentAbort = () => coverAbort.abort();
+        const coverTimer = setTimeout(() => { coverAbort.abort(); }, supplementalBudget);
+        const onParentAbort = (): void => { coverAbort.abort(); };
         if (signal) {
           if (signal.aborted) coverAbort.abort();
           else signal.addEventListener('abort', onParentAbort, { once: true });
         }
         try {
-          return await downloadCover(selected.coverUrl as string, token, {
+          return await downloadCover(selected.coverUrl, token, {
             signal: coverAbort.signal,
             timeoutMs: supplementalBudget,
           });

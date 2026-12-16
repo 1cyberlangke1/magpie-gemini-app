@@ -75,11 +75,11 @@ export class PrefixCacheAttempt {
     };
   }
 
-  shouldCaptureSeed(recoveryCode?: string | null | undefined): boolean {
+  shouldCaptureSeed(recoveryCode?: string | null): boolean {
     return Boolean(this.#active && this.#plan?.canSeed && !recoveryCode);
   }
 
-  onAttempt(accountId: string, recoveryCode?: string | null | undefined, recoveryReason?: string | null | undefined): boolean {
+  onAttempt(accountId: string, recoveryCode?: string | null, recoveryReason?: string | null): boolean {
     const canUseDelta = Boolean(
       this.lease &&
       !this.leaseSettled &&

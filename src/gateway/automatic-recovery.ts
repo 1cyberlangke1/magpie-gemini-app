@@ -58,17 +58,17 @@ export function automaticRecoveryKind(
   model: unknown,
   { allowAutoModel = false }: { allowAutoModel?: boolean | undefined } = {},
 ): AutomaticRecoveryKind | null {
-  const resolvedModel = canonicalModel(model) as string;
+  const resolvedModel = canonicalModel(model);
   if (isExplicitQuotaFailure(error)) return 'quota';
   if (isVerifiedEmptyResponse(error, resolvedModel, { allowAutoModel })) return 'empty_response';
-  const isAuto = allowAutoModel === true && resolvedModel === 'gemini-auto';
+  const isAuto = allowAutoModel && resolvedModel === 'gemini-auto';
   const expected = MODEL_MODE_BY_ID[resolvedModel];
   if (!isAuto && expected === undefined) return null;
   const modeOk = (mode: unknown): boolean => isAuto
     ? (mode === null || mode === undefined || (Number.isSafeInteger(mode) && (mode as number) >= 0 && (mode as number) <= 64))
     : mode === expected;
   const e = error?.nativeEvidence;
-  if (error?.code === 'OAUTH_REFRESH_FAILED' && error?.status === 502) {
+  if (error?.code === 'OAUTH_REFRESH_FAILED' && error.status === 502) {
     if (!e) return 'transport';
     if (e.phase === 'auth' && e.upstreamHttpStatus === null && e.grpcStatus === null &&
         e.nativeRefusalPresent !== true && (e.fallback === undefined || e.fallback === 0) &&
@@ -77,19 +77,19 @@ export function automaticRecoveryKind(
     }
     return null;
   }
-  if (!e || (error?.status !== 502 && error?.status !== 503) || e.nativeRefusalPresent === true ||
+  if (!e || (error.status !== 502 && error.status !== 503) || e.nativeRefusalPresent === true ||
       (!isAuto && ((e.fallback !== undefined && e.fallback !== 0) || (e.downgradeReason !== undefined && e.downgradeReason !== 0)))) return null;
   if (!isAuto && e.observedMode !== null && e.observedMode !== undefined && e.observedMode !== 0 && e.observedMode !== expected) return null;
-  if (error?.code === 'NATIVE_UPSTREAM_UNAVAILABLE' && error?.status === 503 &&
+  if (error.code === 'NATIVE_UPSTREAM_UNAVAILABLE' && error.status === 503 &&
       isOneOf(e.phase, ['open', 'read', 'decode', 'end']) &&
       ((e.upstreamHttpStatus === 503 && (e.grpcStatus === null || e.grpcStatus === 0 || e.grpcStatus === 14)) ||
        ((e.upstreamHttpStatus === null || e.upstreamHttpStatus === 200) && e.grpcStatus === 14))) {
     return 'transport';
   }
-  if (error?.status !== 502) return null;
-  if (codeIn(TRANSPORT_ERRORS, error?.code) && isOneOf(e.phase, ['open', 'read', 'decode', 'end']) &&
+  if (error.status !== 502) return null;
+  if (codeIn(TRANSPORT_ERRORS, error.code) && isOneOf(e.phase, ['open', 'read', 'decode', 'end']) &&
       (e.upstreamHttpStatus === null || e.upstreamHttpStatus === 200) && (e.grpcStatus === null || e.grpcStatus === 0)) return 'transport';
-  if (error?.code === 'NATIVE_IMAGE_UPLOAD_RESET' && e.phase === 'upload' &&
+  if (error.code === 'NATIVE_IMAGE_UPLOAD_RESET' && e.phase === 'upload' &&
       e.upstreamHttpStatus === null && e.grpcStatus === null) return 'transport';
   const completed = e.phase === 'validate' && e.upstreamHttpStatus === 200 && e.grpcStatus === 0 && e.wireEnded === true &&
     e.modelCompleted === true && modeOk(e.observedMode) && e.nativeRefusalPresent === false && e.http2ResetCode === undefined;
@@ -97,12 +97,12 @@ export function automaticRecoveryKind(
     (e.upstreamHttpStatus === null || e.upstreamHttpStatus === 200) &&
     (e.grpcStatus === null || e.grpcStatus === 0) &&
     modeOk(e.observedMode) && e.nativeRefusalPresent === false && e.http2ResetCode === undefined;
-  if (completed && error?.code === 'NATIVE_SOFT_ERROR_RESPONSE' && e.outputFailureReason === 'generic_error_offer' &&
+  if (completed && error.code === 'NATIVE_SOFT_ERROR_RESPONSE' && e.outputFailureReason === 'generic_error_offer' &&
       e.outputFailureSource === 'exact_text_signature' && e.outputToolCalls === 0 && e.nativeStructuredOutputPresent === false) return 'provider_soft_error';
-  if ((completed || earlyStoppedToolError) && codeIn(TOOL_ERRORS, error?.code)) return 'tool_protocol';
-  if (completed && codeIn(STRUCTURED_OUTPUT_ERRORS, error?.code)) return 'structured_output';
+  if ((completed || earlyStoppedToolError) && codeIn(TOOL_ERRORS, error.code)) return 'tool_protocol';
+  if (completed && codeIn(STRUCTURED_OUTPUT_ERRORS, error.code)) return 'structured_output';
   // A clean but incomplete turn may be regenerated; never treat it as success.
-  if (error?.code === 'INCOMPLETE_NATIVE_RESPONSE' && e.phase === 'validate' && e.upstreamHttpStatus === 200 && e.grpcStatus === 0 &&
+  if (error.code === 'INCOMPLETE_NATIVE_RESPONSE' && e.phase === 'validate' && e.upstreamHttpStatus === 200 && e.grpcStatus === 0 &&
       e.wireEnded === true && modeOk(e.observedMode) && e.nativeRefusalPresent === false &&
       e.nativeStructuredOutputPresent === false && e.nativeShareableTextBytes === 0 && e.http2ResetCode === undefined) return 'incomplete_response';
   return null;

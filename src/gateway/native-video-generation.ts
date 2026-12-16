@@ -36,11 +36,12 @@ import {
 } from './native-image-generation.ts';
 import { ensureCommittedError, errorField, reject } from './native-video-errors.ts';
 import type { VideoGenerationError } from './native-video-errors.ts';
-import { DEFAULT_VIDEO_GEN_TIMEOUT_MS, sanitizeVideoFilename } from './native-video-request.ts';
+import { DEFAULT_VIDEO_GEN_TIMEOUT_MS } from './native-video-request.ts';
 import type { NormalizedVideoGenerationRequest } from './native-video-request.ts';
 import { downloadGeneratedVideo, downloadGeneratedGif, validateGeneratedGifUrl, validateGeneratedVideoUrl, DEFAULT_GENERATED_VIDEO_DOWNLOAD_TIMEOUT_MS, MAX_SUPPLEMENTAL_THUMBNAIL_TIMEOUT_MS } from './native-video-download.ts';
 import type { DownloadedGeneratedGif } from './native-video-download.ts';
-import { pollNativeVideoTurn, MAX_VIDEO_POLL_RESPONSE_BYTES, DEFAULT_VIDEO_POLL_INTERVAL_MS } from './native-video-poll.ts';
+import { pollNativeVideoTurn, DEFAULT_VIDEO_POLL_INTERVAL_MS } from './native-video-poll.ts';
+import { bestEffort, bestEffortValue } from '../best-effort.ts';
 export { MAX_VIDEO_GEN_PROMPT_BYTES, MAX_VIDEO_GEN_REFERENCE_IMAGES, MAX_HTTP_JSON_VIDEO_BYTES, MAX_HTTP_MCP_INLINE_VIDEO_BYTES, MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES, DEFAULT_VIDEO_GEN_TIMEOUT_MS, VIDEO_GEN_ASPECT_RATIOS, VIDEO_GEN_FORMATS, VIDEO_GEN_MODEL_SPECS, SUPPORTED_VIDEO_GEN_MODELS, resolveVideoGenModelSpec, normalizeVideoAspectRatio, normalizeVideoFormat, sanitizeVideoFilename, normalizeVideoGenerationRequest } from './native-video-request.ts';
 export type { VideoGenModelSpec, NormalizedVideoGenerationRequest, NormalizeVideoGenerationRequestOptions } from './native-video-request.ts';
 export { MAX_GENERATED_VIDEO_BYTES, DEFAULT_GENERATED_VIDEO_DOWNLOAD_TIMEOUT_MS, MAX_SUPPLEMENTAL_THUMBNAIL_TIMEOUT_MS, validateGeneratedVideoUrl, validateGeneratedGifUrl, downloadGeneratedGif, downloadGeneratedVideo } from './native-video-download.ts';
@@ -196,29 +197,29 @@ export interface VideoBlockState {
   error: VideoGenerationErrorInfo | null;
 }
 function applyVideoBlockState(currentState: VideoBlockState, detailed: DecodedGeneratedVideos, format: string = 'mp4'): VideoBlockState {
-  if (!detailed) return currentState;
   const firstError = detailed.errors[0];
-  if (detailed.errors?.length > 0 && firstError) {
+  if (detailed.errors.length > 0 && firstError) {
     return { kind: 'error', videos: [], pending: [], error: firstError };
   }
   const available = format === 'gif' ? detailed.gifs : detailed.videos;
-  if (available?.length > 0) {
+  if (available.length > 0) {
     return { kind: 'available', videos: available, pending: [], error: null };
   }
-  if (detailed.pending?.length > 0) {
+  if (detailed.pending.length > 0) {
     return { kind: 'pending', videos: [], pending: detailed.pending, error: null };
   }
   return currentState;
 }
 
-function sleepAbortable(ms: number, signal?: AbortSignal | null | undefined): Promise<void> {
+function sleepAbortable(ms: number, signal?: AbortSignal | null): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise<void>((resolve, rejectPromise) => {
     if (signal?.aborted) {
       const err = fault('REQUEST_CANCELLED', 499) as VideoGenerationError;
       err.publicMessage = 'Video generation was cancelled while waiting for completion.';
       err.generationCommitted = true;
-      return rejectPromise(err);
+      rejectPromise(err);
+      return;
     }
     const onAbort = (): void => {
       clearTimeout(timer);
@@ -361,12 +362,13 @@ export async function startNativeVideoGeneration(
   let endEvent: NativeTransportEvent | null = null;
   let hadMalformedFrame = false;
   let committed = false;
+  const isCommitted = (): boolean => committed;
 
   const markCommitted = (): void => {
-    if (committed) return;
+    if (isCommitted()) return;
     committed = true;
     if (typeof onGenerationCommitted === 'function') {
-      try { onGenerationCommitted(); } catch {}
+      bestEffort(() => { onGenerationCommitted(); });
     }
   };
   const safeCleanupId = (): string | null => (!conversationIdAmbiguous && conversationId ? conversationId : null);
@@ -454,10 +456,10 @@ export async function startNativeVideoGeneration(
   } catch (err) {
     const cid = safeCleanupId();
     if (err && typeof err === 'object' && cid) (err as VideoGenerationError).conversationId = cid;
-    if (committed) throw ensureCommittedError(err);
+    if (isCommitted()) throw ensureCommittedError(err);
     throw err;
   } finally {
-    try { turn.cancel?.(); } catch {}
+    bestEffort(() => { turn.cancel(); });
   }
 
   const cid = safeCleanupId();
@@ -465,7 +467,7 @@ export async function startNativeVideoGeneration(
   if (terminalError) {
     const terminalErrorWithId = terminalError as VideoGenerationError;
     if (cid) terminalErrorWithId.conversationId = cid;
-    if (committed) terminalErrorWithId.generationCommitted = true;
+    if (isCommitted()) terminalErrorWithId.generationCommitted = true;
     throw terminalErrorWithId;
   }
 
@@ -475,7 +477,7 @@ export async function startNativeVideoGeneration(
       'Upstream reported an unexpected non-video native tool invocation; response withheld for safety.',
       502,
       {
-        ...(committed ? { generationCommitted: true } : {}),
+        ...(isCommitted() ? { generationCommitted: true } : {}),
         ...(cid ? { conversationId: cid } : {}),
       },
     );
@@ -486,7 +488,7 @@ export async function startNativeVideoGeneration(
       'NATIVE_VIDEO_RESPONSE_INVALID',
       'Upstream returned conflicting or invalid conversation identifiers during video generation.',
       502,
-      { ...(committed ? { generationCommitted: true } : {}) },
+      { ...(isCommitted() ? { generationCommitted: true } : {}) },
     );
   }
 
@@ -501,7 +503,7 @@ export async function startNativeVideoGeneration(
 
   if (blockState.kind !== 'available' && blockState.kind !== 'pending') {
     const errExtra = {
-      ...(committed ? { generationCommitted: true } : {}),
+      ...(isCommitted() ? { generationCommitted: true } : {}),
       ...(cid ? { conversationId: cid } : {}),
     };
     if (hadMalformedFrame) {
@@ -619,16 +621,16 @@ export async function runNativeVideoGeneration(
     createdConversationId = started.conversationId || null;
   } catch (err) {
     if (errorField(err, 'conversationId') && typeof deleteConversation === 'function') {
-      try {
-        await deleteConversation(activeToken, errorField(err, 'conversationId') as string, { timeoutMs: 10_000 });
-      } catch {}
+      const cleanupOutcome = bestEffortValue(() => deleteConversation(activeToken, errorField(err, 'conversationId'), { timeoutMs: 10_000 }));
+      await (cleanupOutcome ?? Promise.resolve()).catch(() => undefined);
     }
     throw err;
   }
 
   let refreshedOnce = false;
+  const isRefreshed = (): boolean => refreshedOnce;
   const refreshSameAccountTokenOnce = async (): Promise<string | null> => {
-    if (refreshedOnce || typeof refreshAccessToken !== 'function' || signal?.aborted || remainingMs() <= 0) {
+    if (isRefreshed() || typeof refreshAccessToken !== 'function' || signal?.aborted || remainingMs() <= 0) {
       return null;
     }
     refreshedOnce = true;
@@ -644,14 +646,14 @@ export async function runNativeVideoGeneration(
     }
   };
 
-  let conversationCleanedUp: boolean | null = null;
+  let conversationCleanedUp: boolean | null;
   const runCleanupOnce = async (): Promise<boolean | null> => {
     if (!createdConversationId || typeof deleteConversation !== 'function') return null;
     const targetId = createdConversationId;
     createdConversationId = null;
     try {
       const res = await deleteConversation(activeToken, targetId, { timeoutMs: 10_000 });
-      return res?.ok === true;
+      return res.ok;
     } catch {
       return false;
     }
@@ -711,8 +713,8 @@ export async function runNativeVideoGeneration(
           polled = await pollTurn(
             activeToken,
             {
-              conversationId: started.conversationId as string,
-              requestId: started.requestId as string,
+              conversationId: started.conversationId,
+              requestId: started.requestId,
               responseId: started.responseId,
               clientInstanceId,
             },
@@ -728,7 +730,7 @@ export async function runNativeVideoGeneration(
           }
           // Auth expiry during a long Veo render: refresh once and re-enter the main bounded
           // poll loop so deadline & transient retry rules apply uniformly.
-          if (errorField(pollErr, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && !refreshedOnce) {
+          if (errorField(pollErr, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && !isRefreshed()) {
             const freshToken = await refreshSameAccountTokenOnce();
             if (freshToken) {
               if (remainingMs() <= 0) {
@@ -765,7 +767,7 @@ export async function runNativeVideoGeneration(
         if (blockState.kind === 'available') {
           break;
         }
-        if (polled.pending?.length > 0) {
+        if (polled.pending.length > 0) {
           continue;
         }
         if (polled.malformed) {
@@ -863,14 +865,14 @@ export async function runNativeVideoGeneration(
         if (rem <= 500) return null;
         const supplementalBudget = Math.max(500, Math.min(thumbnailTimeoutMs, Math.floor(rem / 2)));
         const thumbAbort = new AbortController();
-        const thumbTimer = setTimeout(() => thumbAbort.abort(), supplementalBudget);
-        const onParentAbort = () => thumbAbort.abort();
+        const thumbTimer = setTimeout(() => { thumbAbort.abort(); }, supplementalBudget);
+        const onParentAbort = (): void => { thumbAbort.abort(); };
         if (signal) {
           if (signal.aborted) thumbAbort.abort();
           else signal.addEventListener('abort', onParentAbort, { once: true });
         }
         try {
-          return await downloadThumbnail(selected.thumbnailUrl as string, token, {
+          return await downloadThumbnail(selected.thumbnailUrl, token, {
             signal: thumbAbort.signal,
             timeoutMs: supplementalBudget,
             allowGgPath: true,

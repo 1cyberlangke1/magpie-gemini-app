@@ -116,7 +116,7 @@ class SharedResponse extends EventEmitter {
       // The same explicit response-size bound applies to a slow follower's
       // socket queue. It cannot grow without bound or stall every other caller.
       if (sink.res.writableLength > 8 * 1024 * 1024) { this.subscribers.delete(sink); sink.res.destroy(); }
-    } catch { this.subscribers.delete(sink); sink.res.destroy?.(); }
+    } catch { this.subscribers.delete(sink); sink.res.destroy(); }
   }
   attach(res: StreamingResponseLike, resumed: boolean): () => boolean {
     const sink = { res, resumed, started: false }; this.subscribers.add(sink);
@@ -251,19 +251,19 @@ export class RequestResumption {
         }
         if (this.#bytes + createdEntry.bytes > this.maxBytes) { createdEntry.bytes = 0; throw fault('RESUMABLE_CACHE_LIMIT', 503); }
         this.#bytes += createdEntry.bytes; return result;
-      }).catch(error => {
+      }).catch((error: unknown) => {
         this.#drop(key, createdEntry); throw error;
       }).finally(() => {
         createdEntry.settled = true;
         if (createdEntry.delivered && createdEntry.attachments.size === 0) this.#drop(key, createdEntry);
         if (this.#entries.get(key) === createdEntry) {
-          const timer = setTimeout(() => this.#drop(key, createdEntry), this.ttlMs); timer.unref();
+          const timer = setTimeout(() => { this.#drop(key, createdEntry); }, this.ttlMs); timer.unref();
           createdEntry.timer = timer;
         }
       });
       createdEntry.promise.catch(() => {});
     } else this.#resumed++;
-    const entry: ResumptionEntry = existingEntry as ResumptionEntry;
+    const entry: ResumptionEntry = existingEntry;
     const attachment = Symbol(); entry.attachments.add(attachment);
     let detached: ((value: null) => void) = () => {};
     let detachOutput: () => void = () => {};
@@ -279,10 +279,11 @@ export class RequestResumption {
       if (entry.settled && entry.attachments.size === 0) this.#drop(key, entry);
     };
     req.once('aborted', disconnect); res.once('close', disconnect); res.once('finish', finish);
+    const isResDestroyed = (): boolean => res.destroyed;
     try {
       if (streaming) detachOutput = entry.response.attach(res, resumed);
       const result = await Promise.race([entry.promise as Promise<SharedResponseSnapshot>, lost]);
-      if (!result || res.destroyed || streaming) return;
+      if (!result || isResDestroyed() || streaming) return;
       res.setHeader('X-Gemini-Request-Resumed', String(resumed));
       res.writeHead(result.status, result.headers); res.end(result.body);
     } finally {

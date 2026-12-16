@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { fault } from './state.ts';
 import { quotaFailureCode, safeQuota } from './quota.ts';
 import type { SafeQuota } from './quota.ts';
+import { bestEffort } from '../best-effort.ts';
 
 /** 输入：账户列表与刷新回调；输出：作业快照；行为：只读刷新不改账户。 */
 export interface QuotaRefreshAccountLike {
@@ -71,7 +72,7 @@ export class QuotaRefreshJobs {
   closed: boolean;
   constructor(accounts: QuotaRefreshAccountStore, { onComplete = () => {}, now = Date.now,
     concurrency = 2, timeoutMs = 120000, retentionMs = 600000, maxJobs = 16 }: QuotaRefreshJobsOptions = {}) {
-    if (!accounts || typeof accounts.list !== 'function') throw new TypeError('accounts required');
+    if (typeof accounts.list !== 'function') throw new TypeError('accounts required');
     if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 2) throw new TypeError('invalid quota concurrency');
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) throw new TypeError('invalid quota deadline');
     this.accounts = accounts; this.onComplete = onComplete; this.now = now;
@@ -115,16 +116,19 @@ export class QuotaRefreshJobs {
   }
   summary(): { running: boolean; jobId: string | null } { return { running: this.active?.status === 'running', jobId: this.active?.status === 'running' ? this.active.id : null }; }
   async run(job: QuotaRefreshJobRecord): Promise<void> {
+    const refreshQuota = this.accounts.refreshQuota;
+    if (typeof refreshQuota !== 'function') throw fault('QUOTA_REFRESH_UNAVAILABLE', 503);
     let next = 0;
     const abortReason = (): string => job.reason || 'QUOTA_CANCELLED';
+    const jobAborted = (): boolean => job.controller.signal.aborted;
     let rejectAbort: (reason?: unknown) => void = () => undefined;
     const aborted = new Promise<never>((_, reject) => { rejectAbort = reject; }); aborted.catch(() => {});
-    const onAbort = () => rejectAbort(fault(abortReason(), job.reason === 'QUOTA_TIMEOUT' ? 504 : 499));
+    const onAbort = (): void => { rejectAbort(fault(abortReason(), job.reason === 'QUOTA_TIMEOUT' ? 504 : 499)); };
     job.controller.signal.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => { job.reason = 'QUOTA_TIMEOUT'; job.controller.abort(); }, this.timeoutMs); timer.unref();
-    if (job.controller.signal.aborted) onAbort();
+    if (jobAborted()) onAbort();
     const worker = async (): Promise<void> => {
-      while (next < job.results.length && !job.controller.signal.aborted) {
+      while (next < job.results.length && !jobAborted()) {
         const result = job.results[next++];
         if (!result) continue;
         const account = this.accounts.list().find(account => account.id === result.accountId);
@@ -133,14 +137,14 @@ export class QuotaRefreshJobs {
         if (reason) { result.status = 'skipped'; result.reason = reason; continue; }
         result.status = 'running';
         try {
-          const quota = await Promise.race([this.accounts.refreshQuota!(result.accountId, { signal: job.controller.signal }), aborted]);
-          if (job.controller.signal.aborted) throw fault(abortReason(), 499);
+          const quota = await Promise.race([refreshQuota(result.accountId, { signal: job.controller.signal }), aborted]);
+          if (jobAborted()) throw fault(abortReason(), 499);
           result.quota = safeQuota(quota);
           result.status = quota.refreshSkippedReason === 'QUOTA_SNAPSHOT_NEWER' ? 'skipped'
             : quota.status === 'ok' && result.quota.usageRows.some(row => Number.isFinite(row.providerPercent)) ? 'updated' : 'missing';
           result.reason = quota.refreshSkippedReason === 'QUOTA_SNAPSHOT_NEWER' ? 'QUOTA_SNAPSHOT_NEWER' : null;
         } catch (error) {
-          reason = job.controller.signal.aborted ? abortReason() : quotaFailureCode(error);
+          reason = jobAborted() ? abortReason() : quotaFailureCode(error);
           result.status = reason === 'QUOTA_REFRESH_THROTTLED' ? 'skipped' : 'failed'; result.reason = reason;
         }
       }
@@ -153,7 +157,7 @@ export class QuotaRefreshJobs {
       job.status = job.controller.signal.aborted ? 'cancelled' : 'completed';
       const finishedMs = this.now(); job.finishedMs = finishedMs; job.finishedAt = new Date(finishedMs).toISOString();
       if (this.active === job) this.active = null;
-      try { this.onComplete(this.snapshot(job)); } catch { /* Diagnostic callbacks must not replace a completed lookup. */ }
+      bestEffort(() => { this.onComplete(this.snapshot(job)); });
     }
   }
   async close(): Promise<void> {

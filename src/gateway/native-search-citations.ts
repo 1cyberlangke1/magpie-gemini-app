@@ -1,5 +1,6 @@
 import { canonicalWebUrlKey, isSafeWebUrl } from './native-search-metadata.ts';
 import { stripGroundingSpanMarkers } from '../tool-protocol.ts';
+import { replaceControlCharsWithSpace } from '../text-guards.ts';
 
 export const INTERNAL_RAW_ANSWER = Symbol('nativeSearchInternalRawAnswer');
 
@@ -20,7 +21,7 @@ function sliceCodeUnitsSafe(text: string, maxChars: number = CITATION_LIMITS.MAX
 function cleanPlainTitle(value: unknown, { stripHtml = false }: { stripHtml?: boolean | undefined } = {}): string {
   if (typeof value !== 'string' || !value.isWellFormed()) return '';
   let text = stripHtml ? value.replace(/<[^>]*>/g, '') : value;
-  text = text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  text = replaceControlCharsWithSpace(text).replace(/\s+/g, ' ').trim();
   return sliceCodeUnitsSafe(text, CITATION_LIMITS.MAX_TITLE_CHARS);
 }
 
@@ -77,10 +78,9 @@ function filterReportMetadata(report: unknown): FilteredReportMetadata {
   const addExcludedUrl = (url: unknown): void => {
     if (typeof url !== 'string' || !url) return;
     excludedUrls.add(canonicalWebUrlKey(url));
-    try {
-      const parsed = new URL(url.trim());
-      if (!parsed.hash) excludedBaseUrls.add(canonicalWebUrlKey(url, { stripHash: true }));
-    } catch {}
+    let parsed: URL;
+    try { parsed = new URL(url.trim()); } catch { return; }
+    if (!parsed.hash) excludedBaseUrls.add(canonicalWebUrlKey(url, { stripHash: true }));
   };
   for (const srcRaw of rawSources) {
     const src: Record<string, unknown> = isRecord(srcRaw) ? srcRaw : {};
@@ -230,7 +230,7 @@ export function mapNativeSearchAnnotations(answerText: unknown, report: unknown)
   const pushAnnotation = (url: string, title: string, [start_index, end_index]: [number, number]): void => {
     if (out.length >= CITATION_LIMITS.MAX_ANNOTATIONS) return;
     const canonicalUrl = canonicalWebUrlKey(url);
-    const key = `${canonicalUrl}\0${start_index}\0${end_index}`;
+    const key = `${canonicalUrl}\0${String(start_index)}\0${String(end_index)}`;
     if (seen.has(key)) return;
     seen.add(key);
     citedUrls.add(canonicalUrl);

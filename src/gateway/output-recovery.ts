@@ -84,9 +84,9 @@ export function inspectNativeOutput(fields: ProtoField[], preParsedModelFields: 
     ...(completenessState !== null && Number.isSafeInteger(completenessState) && completenessState >= 0 && completenessState <= 0x7fffffff ? { nativeCompletenessState: completenessState } : {}) };
 }
 export function isVerifiedEmptyResponse(error: CodedErrorView | null | undefined, model: unknown, { allowAutoModel = false }: { allowAutoModel?: boolean | undefined } = {}): boolean {
-  const resolvedModel = canonicalModel(model) as string;
+  const resolvedModel = canonicalModel(model);
   const e = error?.nativeEvidence;
-  const isAuto = allowAutoModel === true && resolvedModel === 'gemini-auto';
+  const isAuto = allowAutoModel && resolvedModel === 'gemini-auto';
   const modeOk = isAuto
     ? (e?.observedMode === null || e?.observedMode === undefined || (Number.isSafeInteger(e.observedMode) && (e.observedMode as number) >= 0 && (e.observedMode as number) <= 64))
     : (MODEL_MODE_BY_ID[resolvedModel] !== undefined && e?.observedMode === MODEL_MODE_BY_ID[resolvedModel]);
@@ -96,7 +96,7 @@ export function isVerifiedEmptyResponse(error: CodedErrorView | null | undefined
     EMPTY_REASON_VALUES.includes(e.emptyResponseReason) &&
     Number.isSafeInteger(e.nativeTextBytes) && (e.nativeTextBytes as number) >= 0 && (e.nativeTextBytes as number) <= 8 * 1024 * 1024 &&
     (e.emptyResponseReason === 'whitespace_only' ? (e.nativeTextBytes as number) > 0 : e.nativeTextBytes === 0) &&
-    typeof e.nativeThoughtsPresent === 'boolean' && (e.emptyResponseReason !== 'thoughts_only' || e.nativeThoughtsPresent === true) &&
+    typeof e.nativeThoughtsPresent === 'boolean' && (e.emptyResponseReason !== 'thoughts_only' || e.nativeThoughtsPresent) &&
     e.nativeShareableTextBytes === 0 && e.nativeStructuredOutputPresent === false && e.nativeRefusalPresent === false &&
     e.http2ResetCode === undefined &&
     (isAuto || ((e.fallback === undefined || e.fallback === 0) && (e.downgradeReason === undefined || e.downgradeReason === 0)));
@@ -140,7 +140,7 @@ export function canCompleteInterruptedOutput({
   }
   const usableTimeout =
     error?.code === 'NATIVE_TURN_TIMEOUT' &&
-    (callCount > 0 || (error?.postOutputIdleStall === true && hasVisibleText));
+    (callCount > 0 || (error.postOutputIdleStall === true && hasVisibleText));
   const salvageValidatedCalls = Boolean(
     salvageToolErrors && callCount > 0 && typeof error?.code === 'string' && toolErrors?.has(error.code),
   );

@@ -65,7 +65,7 @@ export function resolveMusicGenModelSpec(rawModel: unknown = 'lyria', { allowAut
   if (!Object.hasOwn(MUSIC_GEN_MODEL_SPECS, key) || (!allowAutoModel && key === 'gemini-auto')) {
     reject('UNSUPPORTED_MODEL', `Unsupported music generation model "${rawModel.trim()}". Supported: ${supported.join(', ')}`);
   }
-  return MUSIC_GEN_MODEL_SPECS[key as keyof typeof MUSIC_GEN_MODEL_SPECS] as MusicGenModelSpec;
+  return MUSIC_GEN_MODEL_SPECS[key as keyof typeof MUSIC_GEN_MODEL_SPECS];
 }
 
 /** 输入：原始格式；输出：规范化格式；行为：空值默认 mp3。 */
@@ -135,7 +135,7 @@ export function normalizeMusicGenerationRequest(
   if (promptBytes > effectiveMaxPromptBytes) {
     reject(
       'PROMPT_TOO_LARGE',
-      `Music generation prompt (${promptBytes} bytes) exceeds maximum (${effectiveMaxPromptBytes} bytes).`,
+      `Music generation prompt (${String(promptBytes)} bytes) exceeds maximum (${String(effectiveMaxPromptBytes)} bytes).`,
       413,
     );
   }

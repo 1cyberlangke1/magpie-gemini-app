@@ -317,7 +317,7 @@ export class ModelTelemetry {
     const entries = this.#pairs(accountId, model);
     if (!entries) return;
     const category = classifyTelemetryError(error);
-    const partialBytes = measureOutputBytes(error?.partialResult);
+    const partialBytes = measureOutputBytes(error.partialResult);
     const at = this.#now();
     for (const entry of entries) {
       if (entry.inFlight > 0) entry.inFlight--;

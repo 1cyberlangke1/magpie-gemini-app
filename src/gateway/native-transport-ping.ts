@@ -36,7 +36,7 @@ export class NativePingWatchdog {
       const pingStartedAt = Date.now();
       this.inFlight = true;
       let pingQueued = true;
-      let sent = false;
+      let sent: boolean;
       try {
         sent = this.client.ping((err) => {
           if (!pingQueued || seq !== this.activePingSeq) return;
@@ -59,13 +59,13 @@ export class NativePingWatchdog {
         this.inFlight = false;
         return;
       }
-      if (sent === false) {
+      if (!sent) {
         pingQueued = false;
         if (this.activePingSeq === seq) this.activePingSeq = 0;
         this.inFlight = false;
         return;
       }
-      if (Number.isInteger(this.options.timeoutMs) && this.options.timeoutMs > 0 && !this.options.isStopped() && this.inFlight && this.activePingSeq === seq) {
+      if (Number.isInteger(this.options.timeoutMs) && this.options.timeoutMs > 0 && !this.options.isStopped() && this.isInFlight() && this.activePingSeq === seq) {
         this.armAckWatchdog(seq, pingStartedAt, this.options.timeoutMs);
       }
     }, intervalMs);
@@ -84,6 +84,9 @@ export class NativePingWatchdog {
       this.ackTimer = null;
     }
     this.inFlight = false;
+  }
+  private isInFlight(): boolean {
+    return this.inFlight;
   }
   private armAckWatchdog(seq: number, pingStartedAt: number, delayMs: number): void {
     this.ackTimer = setTimeout(() => {

@@ -59,7 +59,7 @@ export class Security {
     this.sessions = new Map();
     this.attempts = new Map();
   }
-  issueSession(address: string): { token: string; csrf: string } {
+  issueSession(): { token: string; csrf: string } {
     const now = this.now();
     const token = crypto.randomBytes(32).toString("base64url"),
       csrf = crypto.randomBytes(24).toString("base64url");
@@ -86,7 +86,7 @@ export class Security {
       throw fault("INVALID_ADMIN_LOGIN", 401);
     }
     this.attempts.delete(address);
-    return this.issueSession(address);
+    return this.issueSession();
   }
   sweep(): void {
     for (const [key, v] of this.sessions)
@@ -129,7 +129,7 @@ export class Security {
       throw fault("ORIGIN_REJECTED", 403);
   }
   cookie(token: string, { clear = false }: { clear?: boolean | undefined } = {}): string {
-    return `gateway_admin=${clear ? "" : token}; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=${clear ? 0 : 8 * 3600}${this.secureCookies ? "; Secure" : ""}`;
+    return `gateway_admin=${clear ? "" : token}; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=${clear ? '0' : String(8 * 3600)}${this.secureCookies ? "; Secure" : ""}`;
   }
   logout(session: { token: string }): void {
     this.sessions.delete(session.token);

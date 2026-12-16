@@ -12,23 +12,26 @@ import { errorPayload, errorStatusOf, type GatewayErrorView } from './app-errors
 import { createMediaDiagnostics, formatMediaTimeoutMessage } from './native-media-turn.ts';
 import {
   MAX_IMAGE_GEN_PROMPT_BYTES,
-  downloadGeneratedImage,
   normalizeImageGenerationRequest,
   runNativeImageGeneration,
 } from './native-image-generation.ts';
+import type { downloadGeneratedImage } from './native-image-generation.ts';
 import {
   MAX_MUSIC_GEN_PROMPT_BYTES,
-  downloadGeneratedMusic,
   normalizeMusicGenerationRequest,
   runNativeMusicGeneration,
 } from './native-music-generation.ts';
+import type { downloadGeneratedMusic } from './native-music-generation.ts';
 import {
   MAX_VIDEO_GEN_PROMPT_BYTES,
-  downloadGeneratedVideo,
   normalizeVideoGenerationRequest,
-  pollNativeVideoTurn,
   runNativeVideoGeneration,
 } from './native-video-generation.ts';
+import type { downloadGeneratedVideo, pollNativeVideoTurn } from './native-video-generation.ts';
+import type { MediaDiagnosticsSnapshot } from './native-media-turn.ts';
+import type { NormalizedImageGenerationRequest } from './native-image-generation.ts';
+import type { NormalizedMusicGenerationRequest } from './native-music-generation.ts';
+import type { NormalizedVideoGenerationRequest } from './native-video-generation.ts';
 import type {
   GatewayRequestRecord,
   GatewayResponseLike,
@@ -68,16 +71,17 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
 
   function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal | null | undefined): Promise<T> {
     if (!signal) return promise;
+    const abortReason = (): Error => signal.reason instanceof Error ? signal.reason : fault("REQUEST_CANCELLED", 499);
     if (signal.aborted) {
-      promise.catch(() => {});
-      return Promise.reject(signal.reason || fault("REQUEST_CANCELLED", 499));
+      promise.catch(() => undefined);
+      return Promise.reject(abortReason());
     }
     return new Promise<T>((resolve, reject) => {
       let settled = false;
       const onAbort = () => {
         if (settled) return;
         settled = true;
-        reject(signal.reason || fault("REQUEST_CANCELLED", 499));
+        reject(abortReason());
       };
       signal.addEventListener("abort", onAbort, { once: true });
       promise.then(
@@ -87,11 +91,11 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
           signal.removeEventListener("abort", onAbort);
           resolve(value);
         },
-        (err) => {
+        (err: unknown) => {
           if (settled) return;
           settled = true;
           signal.removeEventListener("abort", onAbort);
-          reject(err);
+          reject(err instanceof Error ? err : fault("REQUEST_CANCELLED", 499));
         },
       );
     });
@@ -145,10 +149,10 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
     controllers.add(controller);
     const deadlineAt = Date.now() + settings.timeoutMs;
     const timer = setTimeout(
-      () => controller.abort(fault("NATIVE_TURN_TIMEOUT", 504)),
+      () => { controller.abort(fault("NATIVE_TURN_TIMEOUT", 504)); },
       settings.timeoutMs,
     );
-    const onOuterAbort = () => controller.abort((outerSignal as AbortSignal).reason || fault("REQUEST_CANCELLED", 499));
+    const onOuterAbort = (): void => { controller.abort((outerSignal as AbortSignal).reason || fault("REQUEST_CANCELLED", 499)); };
     if (outerSignal) {
       if (outerSignal.aborted) onOuterAbort();
       else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
@@ -158,7 +162,7 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
     };
     req.once("aborted", disconnect);
     res.once("close", disconnect);
-    if (req.aborted || res.destroyed) disconnect();
+    if (req.destroyed || res.destroyed) disconnect();
 
     const id = "req_" + crypto.randomUUID().replace(/-/g, "");
     const at = Date.now();
@@ -167,7 +171,9 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
     let errorCode: string | null = null;
     let providerAttempts = 0;
     let generationCommitted = false;
+    const isGenerationCommitted = (): boolean => generationCommitted;
     let lastDiagnostics: ReturnType<typeof createMediaDiagnostics> | null = null;
+    const getLastDiagnostics = (): ReturnType<typeof createMediaDiagnostics> | null => lastDiagnostics;
     const onGenerationCommitted = () => {
       generationCommitted = true;
     };
@@ -204,7 +210,7 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
               diagnostics: attemptDiagnostics,
             });
           } catch (attemptErr) {
-            if (generationCommitted && attemptErr && typeof attemptErr === "object") {
+            if (isGenerationCommitted() && attemptErr && typeof attemptErr === "object") {
               (attemptErr as Record<string, unknown>).generationCommitted = true;
             }
             if (attemptErr && typeof attemptErr === "object" && !(attemptErr as Record<string, unknown>).mediaDiagnostics) {
@@ -225,38 +231,39 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
           outerSignal?.aborted
         ) {
           const cancelErr = fault((reasonCode as string | undefined) || "REQUEST_CANCELLED", reasonCode === "SERVER_SHUTDOWN" ? 503 : 499) as Error & { generationCommitted?: boolean | undefined };
-          if (generationCommitted) cancelErr.generationCommitted = true;
+          if (isGenerationCommitted()) cancelErr.generationCommitted = true;
           throw cancelErr;
         }
       }
       return output.result;
-    } catch (error) {
+    } catch (caughtError) {
+      let error: unknown = caughtError;
       const errorView = error as GatewayErrorView & { generationCommitted?: unknown; mediaDiagnostics?: unknown };
-      if (errorView?.generationCommitted === true) {
+      if (errorView.generationCommitted === true) {
         generationCommitted = true;
       }
-      const diagSnapshot = (errorView?.mediaDiagnostics as Record<string, unknown> | undefined) || ((lastDiagnostics as ReturnType<typeof createMediaDiagnostics> | null)?.snapshot?.() as Record<string, unknown> | undefined) || null;
-      if (diagSnapshot && generationCommitted) {
+      const diagSnapshot = (errorView.mediaDiagnostics as MediaDiagnosticsSnapshot | null | undefined) ?? getLastDiagnostics()?.snapshot() ?? null;
+      if (diagSnapshot && isGenerationCommitted()) {
         diagSnapshot.generationCommitted = true;
       }
       const signalReasonCode = (controller.signal.reason as { code?: unknown } | undefined)?.code;
       if (signalReasonCode === "NATIVE_TURN_TIMEOUT") {
         const genericCancelOrTimeout =
-          !errorView?.code ||
+          !errorView.code ||
           errorView.code === "REQUEST_CANCELLED" ||
           errorView.code === "NATIVE_IMAGE_UPLOAD_CANCELLED" ||
           errorView.code === "NATIVE_TRANSPORT_TIMEOUT" ||
           errorView.code === "NATIVE_TURN_TIMEOUT";
         if (genericCancelOrTimeout) {
           const timeoutErr = fault("NATIVE_TURN_TIMEOUT", 504) as Error & { publicMessage?: string | undefined; mediaDiagnostics?: unknown };
-          timeoutErr.publicMessage = (errorView?.publicMessage as string | undefined) || formatMediaTimeoutMessage(mediaLabel, diagSnapshot as Parameters<typeof formatMediaTimeoutMessage>[1]);
+          timeoutErr.publicMessage = (errorView.publicMessage as string | undefined) || formatMediaTimeoutMessage(mediaLabel, diagSnapshot);
           if (diagSnapshot) timeoutErr.mediaDiagnostics = diagSnapshot;
           error = timeoutErr;
         }
       } else if (signalReasonCode === "SERVER_SHUTDOWN") {
         error = fault("SERVER_SHUTDOWN", 503);
       }
-      if (generationCommitted && error && typeof error === "object") {
+      if (isGenerationCommitted() && error && typeof error === "object") {
         (error as Record<string, unknown>).generationCommitted = true;
       }
       status = errorStatusOf(error);
@@ -269,14 +276,14 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
         runtime.settingsInvalidationPending = false;
         (gatewayProvider as { sessions?: { clear(): void } | undefined }).sessions?.clear();
       }
-      admission?.pump();
+      admission.pump();
       controllers.delete(controller);
       clearTimeout(timer);
       if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
       req.off("aborted", disconnect);
       res.off("close", disconnect);
-      const finalDiag = ((lastDiagnostics as ReturnType<typeof createMediaDiagnostics> | null)?.snapshot?.() as Record<string, unknown> | undefined) || null;
-      if (finalDiag && generationCommitted) finalDiag.generationCommitted = true;
+      const finalDiag = getLastDiagnostics()?.snapshot() ?? null;
+      if (finalDiag && isGenerationCommitted()) finalDiag.generationCommitted = true;
       requests.unshift({
         id,
         at,
@@ -317,10 +324,10 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
     const maxPromptBytes = settings.maxPromptBytes > 0
       ? Math.min(settings.maxPromptBytes, MAX_IMAGE_GEN_PROMPT_BYTES)
       : MAX_IMAGE_GEN_PROMPT_BYTES;
-    const normalized: NormalizedMediaRequest = preNormalized ?? normalizeImageGenerationRequest(body, {
+    const normalized = (preNormalized ?? normalizeImageGenerationRequest(body, {
       maxPromptBytes,
       maxReferenceImages: effectiveImageGenMaxRefs(settings),
-    }) as NormalizedMediaRequest;
+    })) as NormalizedImageGenerationRequest;
     return await executeCommittedNativeMedia(req, res, {
       owner,
       mcp,
@@ -329,9 +336,9 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
       mediaLabel: "image",
       model: normalized.model,
       routingModel: normalized.modelSpec.routingModel,
-      imageCount: normalized.images?.length ?? 0,
+      imageCount: normalized.images.length,
       runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) =>
-        runNativeImageGeneration(accessToken, normalized as Parameters<typeof runNativeImageGeneration>[1], {
+        runNativeImageGeneration(accessToken, normalized, {
           signal,
           deadlineAt,
           timeoutMs: Math.max(1000, deadlineAt - Date.now()),
@@ -359,7 +366,7 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
     const maxPromptBytes = settings.maxPromptBytes > 0
       ? Math.min(settings.maxPromptBytes, MAX_MUSIC_GEN_PROMPT_BYTES)
       : MAX_MUSIC_GEN_PROMPT_BYTES;
-    const normalized: NormalizedMediaRequest = preNormalized ?? normalizeMusicGenerationRequest(body, { maxPromptBytes }) as NormalizedMediaRequest;
+    const normalized = (preNormalized ?? normalizeMusicGenerationRequest(body, { maxPromptBytes })) as NormalizedMusicGenerationRequest;
     return await executeCommittedNativeMedia(req, res, {
       owner,
       mcp,
@@ -370,7 +377,7 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
       routingModel: normalized.modelSpec.routingModel,
       imageCount: 0,
       runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) =>
-        runNativeMusicGeneration(accessToken, normalized as Parameters<typeof runNativeMusicGeneration>[1], {
+        runNativeMusicGeneration(accessToken, normalized, {
           signal,
           deadlineAt,
           timeoutMs: Math.max(1000, deadlineAt - Date.now()),
@@ -382,7 +389,7 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
           downloadCover: downloadGeneratedImage,
           onGenerationCommitted,
           diagnostics,
-        } as Parameters<typeof runNativeMusicGeneration>[2]),
+        }),
     });
   }
   async function executeVideoGeneration(
@@ -397,10 +404,10 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
     const maxPromptBytes = settings.maxPromptBytes > 0
       ? Math.min(settings.maxPromptBytes, MAX_VIDEO_GEN_PROMPT_BYTES)
       : MAX_VIDEO_GEN_PROMPT_BYTES;
-    const normalized: NormalizedMediaRequest = preNormalized ?? normalizeVideoGenerationRequest(body, {
+    const normalized = (preNormalized ?? normalizeVideoGenerationRequest(body, {
       maxPromptBytes,
       maxReferenceImages: effectiveVideoGenMaxRefs(settings),
-    }) as NormalizedMediaRequest;
+    })) as NormalizedVideoGenerationRequest;
     return await executeCommittedNativeMedia(req, res, {
       owner,
       mcp,
@@ -410,10 +417,10 @@ export function createMediaExecutors(ctx: MediaExecutorContext) {
       model: normalized.model,
       routingModel: normalized.modelSpec.routingModel,
       excludeConfirmedFree: true,
-      imageCount: normalized.images?.length ?? 0,
+      imageCount: normalized.images.length,
       runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) => {
-        diagnostics?.setPhase?.("generating");
-        return runNativeVideoGeneration(accessToken, normalized as Parameters<typeof runNativeVideoGeneration>[1], {
+        diagnostics.setPhase("generating");
+        return runNativeVideoGeneration(accessToken, normalized, {
           signal,
           deadlineAt,
           timeoutMs: Math.max(1000, deadlineAt - Date.now()),

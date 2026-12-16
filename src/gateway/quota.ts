@@ -151,7 +151,7 @@ export function decodeUsageInfo(payload: unknown): { usageRows: QuotaUsageRow[] 
         });
         const entry: QuotaUsageRow = { label: labelText(label, 512), providerPercent: percent && value !== undefined ? value * 100 : null,
           percentMeaning: "used", providerTimestamp: time ? timestamp(time.payload) : null, timestampMeaning: "window_refresh",
-          groupType, sourcePath: `getUsageInfo.3[${groupIndex}].2[${rowIndex}]`,
+          groupType, sourcePath: `getUsageInfo.3[${String(groupIndex)}].2[${String(rowIndex)}]`,
           helpTitle: labelText(one(hf, 1, 2), 512), helpItems };
         if (entry.label || entry.providerPercent !== null) usageRows.push(entry);
       });
@@ -173,7 +173,7 @@ export function decodePassiveQuota(clientBytes: unknown, observedModel: unknown,
     for (const f of fs.filter((x) => x.number === 20)) {
       if (f.wire !== 2) fail();
       const root = fields(f.payload, 64 * 1024), rows = boundedArray(root.filter((x) => x.number === 1), 32);
-      rows.forEach((r, i) => { if (r.wire !== 2) fail(); budgets.push(budget(r.payload, `clientGenerateResponse.20.1[${i}]`)); });
+      rows.forEach((r, i) => { if (r.wire !== 2) fail(); budgets.push(budget(r.payload, `clientGenerateResponse.20.1[${String(i)}]`)); });
     }
     for (const f of fs.filter((x) => x.number === 29)) {
       if (f.wire !== 2) fail();
@@ -181,7 +181,7 @@ export function decodePassiveQuota(clientBytes: unknown, observedModel: unknown,
       rows.forEach((r, i) => {
         if (r.wire !== 2) fail();
         const rf = fields(r.payload, 2048), time = one(rf, 1, 2), action = integer(one(rf, 2, 0), 0x7fffffff);
-        if (time) { const entry = refill(r.payload, `clientGenerateResponse.29.2[${i}]`, action === null ? {} : { action }); if (entry) refills.push(entry); }
+        if (time) { const entry = refill(r.payload, `clientGenerateResponse.29.2[${String(i)}]`, action === null ? {} : { action }); if (entry) refills.push(entry); }
       });
     }
     for (const f of fs.filter((x) => x.number === 33)) {

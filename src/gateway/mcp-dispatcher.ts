@@ -1,6 +1,7 @@
 // JSON-RPC / MCP message dispatcher (input: JSON-RPC messages; output: result/error messages).
 import { DEFAULT_MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS } from './mcp-tool-definitions.ts';
 import type { McpToolDefinition } from './mcp-tool-definitions.ts';
+import { bestEffort } from '../best-effort.ts';
 
 export type McpRequestId = string | number | null;
 
@@ -61,11 +62,12 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
     throw new TypeError('toolHandlers with tools[] (or getTools()) and callTool() is required');
   }
 
+  const handlers: McpToolHandlers = toolHandlers;
   const resolveTools = (): McpToolDefinition[] => {
-    const raw = hasDynamicTools ? toolHandlers.getTools?.() : toolHandlers.tools;
+    const raw = hasDynamicTools ? handlers.getTools?.() : handlers.tools;
     return Array.isArray(raw) ? raw as McpToolDefinition[] : [];
   };
-  const supportsToolsListChanged = typeof toolHandlers?.onToolsChanged === 'function';
+  const supportsToolsListChanged = typeof handlers.onToolsChanged === 'function';
 
   const inflight = new Map<McpRequestId, AbortController>();
   let clientSupportsMcpApps = false;
@@ -115,18 +117,19 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
     if (method === 'notifications/cancelled') {
       const targetId = params?.requestId;
       if ((typeof targetId === 'string' || typeof targetId === 'number') && inflight.has(targetId)) {
-        try {
+        bestEffort(() => {
           inflight.get(targetId)?.abort(new Error((params?.reason as string | undefined) || 'Cancelled by client'));
-        } catch {}
+        });
       }
       return null;
     }
     if (!hasId) return null;
 
+    const readResource = handlers.readResource;
     const hasResources =
-      Array.isArray(toolHandlers?.resources) &&
-      toolHandlers.resources.length > 0 &&
-      typeof toolHandlers?.readResource === 'function';
+      Array.isArray(handlers.resources) &&
+      handlers.resources.length > 0 &&
+      typeof readResource === 'function';
 
     if (method === 'initialize') {
       const requested = typeof params?.protocolVersion === 'string' ? params.protocolVersion.trim() : '';
@@ -151,14 +154,14 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
     }
 
     if (hasResources && method === 'resources/list') {
-      return jsonRpcResult(id, { resources: toolHandlers.resources });
+      return jsonRpcResult(id, { resources: handlers.resources });
     }
 
-    if (hasResources && method === 'resources/read') {
+    if (hasResources && method === 'resources/read' && typeof readResource === 'function') {
       const uri = typeof params?.uri === 'string' ? params.uri : '';
       if (!uri) return jsonRpcError(id, -32602, 'Invalid params: resource `uri` is required');
       try {
-        const result = await toolHandlers.readResource!(uri);
+        const result = await readResource(uri);
         if (!result) return jsonRpcError(id, -32002, `Resource not found: ${uri}`);
         return jsonRpcResult(id, result);
       } catch (err) {
@@ -182,7 +185,7 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
       }
       const toolArgs = toolArgsRaw as Record<string, unknown>;
       const controller = new AbortController();
-      const onOuterAbort = () => controller.abort(outerSignal?.reason);
+      const onOuterAbort = (): void => { controller.abort(outerSignal?.reason); };
       if (outerSignal) {
         if (outerSignal.aborted) controller.abort(outerSignal.reason);
         else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
@@ -212,9 +215,7 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
 
   function cancelAll() {
     for (const controller of inflight.values()) {
-      try {
-        controller.abort(new Error('Server shutting down'));
-      } catch {}
+      bestEffort(() => { controller.abort(new Error('Server shutting down')); });
     }
     inflight.clear();
   }

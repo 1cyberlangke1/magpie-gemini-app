@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fault } from './oauth-client-defaults.ts';
+import { bestEffort } from '../best-effort.ts';
 
 
 export function errorCodeOf(error: unknown): unknown {
@@ -134,7 +135,7 @@ export function tryAcquireWin32KernelLock(directory: string, { fsImpl = fs }: { 
     // Fail-closed self-probe: verify OS kernel exclusivity (CreateFileW dwShareMode = 0)
     // is genuinely enforced by confirming a second open fails specifically with EBUSY
     // (ERROR_SHARING_VIOLATION). Never certify on EACCES/EPERM/EAGAIN.
-    let probeFd;
+    let probeFd: number | undefined;
     let probeBlocked = false;
     try {
       probeFd = fsImpl.openSync(lockFile, fsImpl.constants?.O_RDONLY ?? fs.constants.O_RDONLY);
@@ -144,16 +145,17 @@ export function tryAcquireWin32KernelLock(directory: string, { fsImpl = fs }: { 
       }
     } finally {
       if (probeFd !== undefined) {
-        try { fsImpl.closeSync(probeFd); } catch {}
+        const openProbeFd = probeFd;
+        bestEffort(() => { fsImpl.closeSync(openProbeFd); });
       }
     }
     if (!probeBlocked) {
-      try { fsImpl.closeSync(fd); } catch {}
+      bestEffort(() => { fsImpl.closeSync(fd); });
       return { status: "unsupported" };
     }
     return { status: "acquired", fd };
   } catch (error) {
-    try { fsImpl.closeSync(fd); } catch {}
+    bestEffort(() => { fsImpl.closeSync(fd); });
     throw error;
   }
 }
@@ -190,7 +192,7 @@ export type DirFlockStatus = 'acquired' | 'contended' | 'unsupported' | 'failed'
 export function tryAcquireDirFlock(dirFd: number, customHelper: FlockHelper | null = null): DirFlockStatus {
   let result;
   if (customHelper !== null) {
-    if (!customHelper || typeof customHelper.command !== "string") {
+    if (typeof customHelper.command !== "string") {
       return "unsupported";
     }
     result = spawnSync(customHelper.command, customHelper.args ?? [], {
@@ -234,14 +236,14 @@ function isLiveLegacyPidOwner(pid: number, stat: { dev: number; ino: number }, f
   }
   if (process.platform === "linux") {
     try {
-      const pstat = fs.statSync(`/proc/${pid}`);
+      const pstat = fs.statSync(`/proc/${String(pid)}`);
       if (
         typeof process.getuid === "function" &&
         pstat.uid !== process.getuid()
       ) {
         return false;
       }
-      const statText = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const statText = fs.readFileSync(`/proc/${String(pid)}/stat`, "utf8");
       const rparen = statText.lastIndexOf(")");
       const stateChar =
         rparen >= 0 ? statText.slice(rparen + 2, rparen + 3) : "";
@@ -251,19 +253,19 @@ function isLiveLegacyPidOwner(pid: number, stat: { dev: number; ino: number }, f
       return true;
     }
     try {
-      const fds = fs.readdirSync(`/proc/${pid}/fd`);
+      const fds = fs.readdirSync(`/proc/${String(pid)}/fd`);
       for (const entry of fds) {
         try {
-          const fdStat = fs.statSync(`/proc/${pid}/fd/${entry}`);
+          const fdStat = fs.statSync(`/proc/${String(pid)}/fd/${entry}`);
           if (fdStat.dev === stat.dev && fdStat.ino === stat.ino) return true;
-        } catch {}
+        } catch { continue; }
       }
     } catch (error) {
       if (errorCodeOf(error) === "ENOENT" || errorCodeOf(error) === "ESRCH") return false;
       return true;
     }
     try {
-      const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      const cmdline = fs.readFileSync(`/proc/${String(pid)}/cmdline`, "utf8");
       if (!cmdline) return false;
       return cmdline
         .split("\0")
@@ -289,7 +291,7 @@ function isLiveLegacyPidOwner(pid: number, stat: { dev: number; ino: number }, f
       { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] },
     );
     if (ps.error || ps.signal) return true;
-    const trimmed = (ps.stdout ?? "").trim();
+    const trimmed = ps.stdout.trim();
     if (!trimmed) return false;
     const match = trimmed.match(/^(\d+)\s+(\S+)\s*(.*)$/);
     if (!match) return true;
@@ -316,9 +318,9 @@ function isLiveLegacyPidOwner(pid: number, stat: { dev: number; ino: number }, f
 export function verifyAndClearStalePidFile(file: string): void {
   const readFlags =
     fs.constants.O_RDONLY |
-    (fs.constants.O_NOFOLLOW ?? 0) |
-    (fs.constants.O_NONBLOCK ?? 0);
-  let staleFd = -1;
+    fs.constants.O_NOFOLLOW |
+    fs.constants.O_NONBLOCK;
+  let staleFd: number;
   try {
     staleFd = fs.openSync(file, readFlags);
   } catch (error) {

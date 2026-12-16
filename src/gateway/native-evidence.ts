@@ -1,6 +1,8 @@
 // Bounded admin diagnostics. Upstream error headers are text, never executable HTML.
 import { NATIVE_RESPONSE_LIMITS } from './native-response-limits.ts';
 import { NATIVE_MODELS } from '../openai-contract.ts';
+import { bestEffortValue } from '../best-effort.ts';
+import { stripControlChars } from '../text-guards.ts';
 /** 输入：任意值与数值区间；输出：区间内整数或 null；行为：不做类型强制转换。 */
 const bounded = (value: unknown, min: number, max: number): number | null =>
   Number.isSafeInteger(value) && typeof value === 'number' && value >= min && value <= max ? value : null;
@@ -88,7 +90,7 @@ export interface UpstreamMessageSource {
 }
 export function sanitizeUpstreamMessage(value: unknown): string | null {
   if (typeof value !== "string" || !value) return null;
-  const text = value
+  const text = stripControlChars(value
     .slice(0, 16384)
     .replace(/https?:\/\/[^\s<>"']+/gi, "[URL redacted]")
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[email redacted]")
@@ -99,8 +101,7 @@ export function sanitizeUpstreamMessage(value: unknown): string | null {
     .replace(
       /\b(?:sk-|gsk_|gw_|gk_|gapi_)[A-Za-z0-9_-]{16,}|\b[0-9]{7,}\b|\b[A-Za-z0-9_-]{64,}\b/g,
       "[identifier redacted]",
-    )
-    .replace(/[\x00-\x08\x0b-\x0d\x0e-\x1f\x7f-\x9f]/g, "");
+    ));
   return text.length > 2048 ? text.slice(0, 2036) + "\n[truncated]" : text;
 }
 /** 输入：错误对象与单行选项；输出：安全上游消息或 null；行为：优先 nativeEvidence 文本。 */
@@ -123,11 +124,8 @@ export function extractSafeUpstreamMessage(error: unknown, { singleLine = false 
 /** 输入：gRPC 消息文本；输出：脱敏文本或 null；行为：先尝试 URI 解码。 */
 export function decodeGrpcMessage(value: unknown): string | null {
   if (typeof value !== "string" || value.length > 32768) return null;
-  let text = value;
-  try {
-    text = decodeURIComponent(value);
-  } catch {}
-  return sanitizeUpstreamMessage(text);
+  const decoded = bestEffortValue(() => decodeURIComponent(value));
+  return sanitizeUpstreamMessage(decoded ?? value);
 }
 /** 输入：任意账户错误；输出：安全错误摘要或 null；行为：证据不完整直接丢弃。 */
 export function safeAccountError(value: unknown): SafeAccountError | null {

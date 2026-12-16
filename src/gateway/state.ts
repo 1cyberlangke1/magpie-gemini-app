@@ -21,6 +21,7 @@ import type { GatewaySettings } from './state-settings.ts';
 import type { PasswordRecord } from './state-credentials.ts';
 import type { OAuthProfile, OAuthProfileLike } from './state-profile.ts';
 import type { FlockHelper } from './state-locking.ts';
+import { bestEffort } from '../best-effort.ts';
 
 export { DEFAULT_OAUTH_PROFILE, fault };
 export {
@@ -122,11 +123,11 @@ export class StateStore {
       path.join(os.homedir(), ".gemini-app2api"),
     adminPassword = process.env.GATEWAY_ADMIN_PASSWORD,
     defaultProfile = DEFAULT_OAUTH_PROFILE,
-    nativeYoutubeDefault = undefined,
-    prefixCacheDefault = undefined,
-    queueWaitMsDefault = undefined,
-    queueMaxPendingDefault = undefined,
-    downgradeBackoffRetriesDefault = undefined,
+    nativeYoutubeDefault,
+    prefixCacheDefault,
+    queueWaitMsDefault,
+    queueMaxPendingDefault,
+    downgradeBackoffRetriesDefault,
     createIfMissing = true,
     flockHelper = null,
   }: StateStoreOptions = {}) {
@@ -204,14 +205,12 @@ export class StateStore {
   _initialData(): StateData {
     // Leave env-defaulted settings unset in fresh state so startup env vars
     // act as live defaults until explicitly saved via Admin UI or CLI.
-    const {
-      nativeYoutubeEnabled: _defaultNativeYoutube,
-      prefixCacheEnabled: _defaultPrefixCache,
-      queueWaitMs: _defaultQueueWaitMs,
-      queueMaxPending: _defaultQueueMaxPending,
-      downgradeBackoffRetries: _defaultDowngradeBackoffRetries,
-      ...initialSettings
-    } = defaults;
+    const initialSettings: Record<string, unknown> = { ...defaults };
+    delete initialSettings.nativeYoutubeEnabled;
+    delete initialSettings.prefixCacheEnabled;
+    delete initialSettings.queueWaitMs;
+    delete initialSettings.queueMaxPending;
+    delete initialSettings.downgradeBackoffRetries;
     return {
       version: 1,
       admin: this.runtimeAdmin,
@@ -225,22 +224,24 @@ export class StateStore {
     checkFile(this.file);
     const size = fs.statSync(this.file).size;
     if (size > 4 * 1024 * 1024) throw fault("INVALID_STATE", 503);
-    let loaded: StateData;
+    let parsed: unknown;
     try {
-      loaded = JSON.parse(fs.readFileSync(this.file, "utf8"));
+      parsed = JSON.parse(fs.readFileSync(this.file, "utf8"));
     } catch {
       throw fault("INVALID_STATE", 503);
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw fault("INVALID_STATE", 503);
+    const loaded = parsed as StateData;
     if (
       loaded.version !== 1 ||
       !Array.isArray(loaded.accounts) ||
       !Array.isArray(loaded.keys) ||
-      (loaded.admin !== null && (!loaded.admin?.hash || !loaded.admin?.salt))
+      (loaded.admin !== null && (!loaded.admin.hash || !loaded.admin.salt))
     )
       throw fault("INVALID_STATE", 503);
     validateSettings(currentStoredSettings(loaded.settings));
     if (
-      (loaded.profile === null || loaded.profile === undefined) &&
+      loaded.profile === null &&
       loaded.accounts.length === 0 &&
       this._fallbackProfile
     ) {
@@ -293,8 +294,8 @@ export class StateStore {
           if (errorCodeOf(error) === "STATE_IN_USE") throw error;
           if (errorCodeOf(error) !== "ENOENT") throw fault("STATE_IN_USE", 503);
         }
-        let pidFd;
-        let identity;
+        let pidFd: number | undefined;
+        let identity: { dev: number; ino: number } | undefined;
         let createdPidFile = false;
         try {
           pidFd = fs.openSync(
@@ -309,12 +310,13 @@ export class StateStore {
           identity = { dev: pidStat.dev, ino: pidStat.ino };
         } catch {
           if (createdPidFile) {
-            try { fs.unlinkSync(pidFile); } catch {}
+            bestEffort(() => { fs.unlinkSync(pidFile); });
           }
           throw fault("STATE_IN_USE", 503);
         } finally {
           if (pidFd !== undefined) {
-            try { fs.closeSync(pidFd); } catch {}
+            const openPidFd = pidFd;
+            bestEffort(() => { fs.closeSync(openPidFd); });
           }
         }
         this.lockFd = lockFd;
@@ -324,18 +326,19 @@ export class StateStore {
         this.closed = false;
       } finally {
         if (lockFd !== undefined) {
-          try { fs.closeSync(lockFd); } catch {}
+          const openLockFd = lockFd;
+          bestEffort(() => { fs.closeSync(openLockFd); });
         }
       }
       return;
     }
-    let dirFd;
+    let openedDirFd: number;
     try {
-      dirFd = fs.openSync(
+      openedDirFd = fs.openSync(
         this.directory,
         fs.constants.O_RDONLY |
-          (fs.constants.O_DIRECTORY ?? 0) |
-          (fs.constants.O_NOFOLLOW ?? 0),
+          fs.constants.O_DIRECTORY |
+          fs.constants.O_NOFOLLOW,
       );
     } catch (error) {
       if (
@@ -347,8 +350,9 @@ export class StateStore {
       }
       throw fault("STATE_IN_USE", 503);
     }
+    let dirFd: number | undefined = openedDirFd;
     try {
-      const dirStat = fs.fstatSync(dirFd);
+      const dirStat = fs.fstatSync(openedDirFd);
       if (
         !dirStat.isDirectory() ||
         (typeof process.getuid === "function" &&
@@ -357,7 +361,7 @@ export class StateStore {
       ) {
         throw fault("UNSAFE_STATE_PERMISSIONS", 503);
       }
-      const flockStatus = tryAcquireDirFlock(dirFd, this.flockHelper);
+      const flockStatus = tryAcquireDirFlock(openedDirFd, this.flockHelper);
       if (flockStatus === "contended") {
         throw fault("STATE_IN_USE", 503);
       }
@@ -370,9 +374,9 @@ export class StateStore {
         fs.constants.O_WRONLY |
         fs.constants.O_CREAT |
         fs.constants.O_EXCL |
-        (fs.constants.O_NOFOLLOW ?? 0);
-      let pidFd;
-      let identity;
+        fs.constants.O_NOFOLLOW;
+      let pidFd: number | undefined;
+      let identity: { dev: number; ino: number } | undefined;
       let createdPidFile = false;
       try {
         pidFd = fs.openSync(file, createFlags, 0o600);
@@ -384,25 +388,25 @@ export class StateStore {
         identity = { dev: pidStat.dev, ino: pidStat.ino };
       } catch {
         if (createdPidFile) {
-          try { fs.unlinkSync(file); } catch {}
+          bestEffort(() => { fs.unlinkSync(file); });
         }
         throw fault("STATE_IN_USE", 503);
       } finally {
         if (pidFd !== undefined) {
-          try { fs.closeSync(pidFd); } catch {}
+          const openPidFd = pidFd;
+          bestEffort(() => { fs.closeSync(openPidFd); });
         }
       }
-      try {
-        fs.fsyncSync(dirFd);
-      } catch {}
-      this.lockFd = dirFd;
+      bestEffort(() => { fs.fsyncSync(openedDirFd); });
+      this.lockFd = openedDirFd;
       dirFd = undefined;
       this.pidLockIdentity = identity;
       this.locked = true;
       this.closed = false;
     } finally {
       if (dirFd !== undefined) {
-        try { fs.closeSync(dirFd); } catch {}
+        const openDirFd = dirFd;
+        bestEffort(() => { fs.closeSync(openDirFd); });
       }
     }
   }
@@ -450,7 +454,7 @@ export class StateStore {
       this.directory,
       `.state-${crypto.randomBytes(12).toString("hex")}.tmp`,
     );
-    let fd;
+    let fd: number | undefined;
     let committed = false;
     try {
       fd = fs.openSync(temp, "wx", 0o600);
@@ -478,11 +482,12 @@ export class StateStore {
       throw err;
     } finally {
       if (fd !== undefined) {
-        try { fs.closeSync(fd); } catch {}
+        const openFd = fd;
+        bestEffort(() => { fs.closeSync(openFd); });
       }
-      try {
+      bestEffort(() => {
         if (fs.existsSync(temp)) fs.unlinkSync(temp);
-      } catch {}
+      });
     }
   }
   verifyRuntimePassword(value: unknown): boolean {
@@ -514,15 +519,15 @@ export class StateStore {
       ...(this.queueMaxPendingDefault !== undefined ? { queueMaxPending: this.queueMaxPendingDefault } : {}),
       ...(this.downgradeBackoffRetriesDefault !== undefined ? { downgradeBackoffRetries: this.downgradeBackoffRetriesDefault } : {}),
     };
-    return { ...mergedDefaults, ...currentStoredSettings(this.data.settings) } as GatewaySettings;
+    return { ...mergedDefaults, ...currentStoredSettings(this.data.settings) };
   }
   nativeYoutubeSource(): 'state' | 'env' | 'default' {
-    if (Object.hasOwn(this.data.settings || {}, "nativeYoutubeEnabled")) return "state";
+    if (Object.hasOwn(this.data.settings, "nativeYoutubeEnabled")) return "state";
     if (this.nativeYoutubeDefault !== undefined) return "env";
     return "default";
   }
   clearNativeYoutubeOverride(): GatewaySettings {
-    if (this.data.settings && Object.hasOwn(this.data.settings, "nativeYoutubeEnabled")) {
+    if (Object.hasOwn(this.data.settings, "nativeYoutubeEnabled")) {
       const prev = { ...this.data.settings };
       delete this.data.settings.nativeYoutubeEnabled;
       try {
@@ -573,11 +578,21 @@ export class StateStore {
   listKeys(): Array<Omit<ApiKeyRecord, 'hash' | 'key'> & { copyable: boolean; preview: string | null }> {
     return this.data.keys
       .filter((entry) => !entry.revokedAt)
-      .map(({ hash: _hash, key: secret, ...rest }) => ({
-        ...rest,
-        copyable: typeof secret === "string" && secret.length > 0,
-        preview: maskKey(secret),
-      }));
+      .map((entry) => {
+        const secret = entry.key;
+        const rest: Omit<ApiKeyRecord, 'hash' | 'key'> = {
+          id: entry.id,
+          label: entry.label,
+          createdAt: entry.createdAt,
+          lastUsedAt: entry.lastUsedAt,
+          revokedAt: entry.revokedAt,
+        };
+        return {
+          ...rest,
+          copyable: typeof secret === "string" && secret.length > 0,
+          preview: maskKey(secret),
+        };
+      });
   }
   revealKey(id: string): { id: string; label: string; key: string } {
     const r = this.data.keys.find((k) => k.id === id && !k.revokedAt);

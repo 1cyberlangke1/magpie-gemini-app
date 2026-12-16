@@ -48,7 +48,7 @@ function sleepWithAbort(ms: number, signal: AbortSignal | null | undefined): Pro
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    timer.unref?.();
+    timer.unref();
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
@@ -153,7 +153,7 @@ export interface PoolExecuteContext {
   accountTest?: boolean | undefined;
 }
 
-export type PoolExecuteFn = (accountId: string, context: PoolExecuteContext) => Promise<unknown> | unknown;
+export type PoolExecuteFn = (accountId: string, context: PoolExecuteContext) => unknown;
 
 export interface PoolRunResult {
   result: unknown;
@@ -212,9 +212,9 @@ export class AccountPool {
     this.settings = settings;
     this.now = now;
     this.allowFailover = allowFailover;
-    this.allowQuotaFailover = allowQuotaFailover === true;
-    this.allowEmptyResponseFailover = allowEmptyResponseFailover === true;
-    this.allowAutomaticRecovery = allowAutomaticRecovery === true;
+    this.allowQuotaFailover = allowQuotaFailover;
+    this.allowEmptyResponseFailover = allowEmptyResponseFailover;
+    this.allowAutomaticRecovery = allowAutomaticRecovery;
     this.sameAccountRetryDelayMs = Number.isInteger(sameAccountRetryDelayMs) && sameAccountRetryDelayMs >= 0 ? sameAccountRetryDelayMs : 250;
     this.#staticDowngradeBackoffRetries = Number.isInteger(downgradeBackoffRetries) && downgradeBackoffRetries >= 0
       ? Math.min(MAX_DOWNGRADE_BACKOFF_RETRIES, downgradeBackoffRetries)
@@ -222,7 +222,7 @@ export class AccountPool {
     this.#getDowngradeBackoffRetries = typeof getDowngradeBackoffRetries === "function"
       ? getDowngradeBackoffRetries
       : null;
-    this.downgradeBackoffScheduleMs = Array.isArray(downgradeBackoffScheduleMs) && downgradeBackoffScheduleMs.length > 0
+    this.downgradeBackoffScheduleMs = downgradeBackoffScheduleMs.length > 0
       ? [...downgradeBackoffScheduleMs]
       : [...DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS];
     this.downgradeBackoffJitter = Number.isFinite(downgradeBackoffJitter) && downgradeBackoffJitter >= 0
@@ -234,7 +234,7 @@ export class AccountPool {
     const ids = normalizeRoutingAccountIds(routingAccountIds);
     this.#routingAccountIds = ids === null ? null : new Set(ids);
     this.#telemetry = new ModelTelemetry({ now: this.now });
-    this.#pacer = new AccountPacer(this.now, () => this.onCapacityChange());
+    this.#pacer = new AccountPacer(this.now, () => { this.onCapacityChange(); });
     this.sessions = new Map();
     this.runtime = new Map();
     this.failovers = [];
@@ -273,13 +273,13 @@ export class AccountPool {
       (!excludeConfirmedFree || !isConfirmedFreeSubscription(account)),
     );
   }
-  hasEligibleAccount(model = "gemini-neon", eligibility: EligibilityOptions | undefined = undefined): boolean {
-    model = canonicalModel(model) as string;
+  hasEligibleAccount(model = "gemini-neon", eligibility?: EligibilityOptions): boolean {
+    model = canonicalModel(model);
     if (!ACCOUNT_MODEL_IDS.includes(model)) return false;
     return this.accounts.list().some(a => this.#isStructurallyEligible(a, model, eligibility));
   }
-  available(model = "gemini-neon", eligibility: EligibilityOptions | undefined = undefined): PoolAccountView[] {
-    model = canonicalModel(model) as string;
+  available(model = "gemini-neon", eligibility?: EligibilityOptions): PoolAccountView[] {
+    model = canonicalModel(model);
     if (!ACCOUNT_MODEL_IDS.includes(model)) return [];
     const now = this.now();
     return this.accounts.list().filter(a => this.#isStructurallyEligible(a, model, eligibility) && this.stats(a.id).inFlight < 2 && !this.#pacer.isPaced(a.id, model, now));
@@ -299,13 +299,13 @@ export class AccountPool {
     const session = this.sessions.get(keyOf(owner, sessionId));
     if (!session) return null;
     if (!session.inFlight && this.now() - session.lastUsedAt > this.settings().sessionTtlMs) return null;
-    const targetModel = canonicalModel(model) as string;
+    const targetModel = canonicalModel(model);
     const failure = session.lastFailure;
     const avoidAccountId = failure && failure.model === targetModel ? failure.accountId : null;
     return { preferredAccountId: session.accountId ?? null, avoidAccountId };
   }
-  reserveSlot(model = "gemini-neon", selectionHint: string | SelectionHintView | null = null, eligibility: EligibilityOptions | undefined = undefined): SlotReservation | null {
-    model = canonicalModel(model) as string;
+  reserveSlot(model = "gemini-neon", selectionHint: string | SelectionHintView | null = null, eligibility?: EligibilityOptions): SlotReservation | null {
+    model = canonicalModel(model);
     const choices = this.available(model, eligibility);
     const hint = typeof selectionHint === "string"
       ? { preferredAccountId: selectionHint, avoidAccountId: null }
@@ -389,7 +389,7 @@ export class AccountPool {
     this.onCapacityChange();
   }
   async runTest(accountId: string, { model, signal }: { model: string; signal?: AbortSignal | null | undefined }, execute: PoolExecuteFn): Promise<PoolRunResult> {
-    model = canonicalModel(model) as string;
+    model = canonicalModel(model);
     if (!ACCOUNT_MODEL_IDS.includes(model)) throw fault("UNSUPPORTED_MODEL");
     const account = this.accounts.list().find(a => a.id === accountId);
     if (!account) throw fault("ACCOUNT_NOT_FOUND", 404);
@@ -415,7 +415,7 @@ export class AccountPool {
   }
   async run({ owner, sessionId, signal, model = "gemini-neon", reservation = null, deadlineAt = null, preferredAccountId = null, excludeConfirmedFree = false }: PoolRunParams, execute: PoolExecuteFn): Promise<PoolRunResult> {
     const eligibility = excludeConfirmedFree ? { excludeConfirmedFree: true } : undefined;
-    model = canonicalModel(model) as string;
+    model = canonicalModel(model);
     if (!ACCOUNT_MODEL_IDS.includes(model)) {
       reservation?.release();
       throw fault("UNSUPPORTED_MODEL");
@@ -451,7 +451,7 @@ export class AccountPool {
     const tried = new Set();
     let previous: { id: string; reason: string } | null = null, emptyRecoveries = 0, shortOutputRecoveries = 0, toolProtocolRecoveries = 0, sameAccountRetries = 0, downgradeBackoffRetries = 0, sameAccountRetryId: string | null = null, retryDelayMs = 0, formatRecoveryCode: string | null = null, formatRecoveryReason: string | null = null, quotaFailures = 0, outcome: { accountId: string; model: string; lastFailure: { accountId: string; model: string; kind: string } | null } | null = null;
     let heldSlot: { accountId: string; stat: AccountRuntimeStat } | null = null;
-    let pendingDowngradeError: PoolErrorView | null = null;
+    let pendingDowngradeError: (Error & PoolErrorView) | null = null;
     const maxAttempts = this.allowAutomaticRecovery || this.allowQuotaFailover || this.allowEmptyResponseFailover ? 4 : 3;
     try {
       if (signal?.aborted) {
@@ -483,7 +483,7 @@ export class AccountPool {
             heldSlot = null;
             this.#releaseAccount(slot.accountId, slot.stat);
           }
-          if ((signal?.reason as { code?: unknown } | undefined)?.code === 'REQUEST_DEADLINE' && pendingDowngradeError) {
+          if ((signal.reason as { code?: unknown } | undefined)?.code === 'REQUEST_DEADLINE' && pendingDowngradeError) {
             throw pendingDowngradeError;
           }
           throw fault("REQUEST_CANCELLED", 499);
@@ -573,13 +573,15 @@ export class AccountPool {
           session.turns++;
           return { result, accountId: account.id, sessionId: id };
         } catch (rawError) {
-          const error = rawError as PoolErrorView;
-          const benignPostIdle = error?.postToolIdleStall === true || error?.postOutputIdleStall === true;
+          const error: Error & PoolErrorView = rawError instanceof Error
+            ? rawError as Error & PoolErrorView
+            : Object.assign(new Error('Account execution failed'), rawError !== null && typeof rawError === 'object' ? rawError as Record<string, unknown> : {});
+          const benignPostIdle = error.postToolIdleStall === true || error.postOutputIdleStall === true;
           if (!benignPostIdle) {
             stat.failures++;
             this.#telemetry.fail(account.id, model, error);
           } else {
-            this.#telemetry.succeed(account.id, model, error?.partialResult ?? {});
+            this.#telemetry.succeed(account.id, model, error.partialResult ?? {});
             session.turns++;
           }
           const kind = classifyFailure(error);
@@ -638,7 +640,7 @@ export class AccountPool {
           emptyRecoveries += decision.budgetDelta.emptyRecoveries;
           shortOutputRecoveries += decision.budgetDelta.shortOutputRecoveries;
           toolProtocolRecoveries += decision.budgetDelta.toolProtocolRecoveries;
-          downgradeBackoffRetries += decision.budgetDelta.downgradeBackoffRetries ?? 0;
+          downgradeBackoffRetries += decision.budgetDelta.downgradeBackoffRetries;
           if (decision.nextRecoveryCode !== undefined) {
             formatRecoveryCode = decision.nextRecoveryCode;
             formatRecoveryReason = decision.nextRecoveryReason ?? null;
@@ -661,7 +663,6 @@ export class AccountPool {
       if (reservation) reservation.release();
       if (heldSlot) {
         const slot = heldSlot;
-        heldSlot = null;
         this.#releaseAccount(slot.accountId, slot.stat);
       }
       // Newer requests' outcomes win; an older completion cannot restore an old

@@ -66,17 +66,17 @@ export function createCaptureResponse(): CaptureResponse {
   res.writableEnded = false;
   res.destroyed = false;
   res.writableNeedDrain = false;
-  res.setHeader = (k, v) => { headers.set(String(k).toLowerCase(), v); };
-  res.getHeader = (k) => headers.get(String(k).toLowerCase());
+  res.setHeader = (k, v) => { headers.set(k.toLowerCase(), v); };
+  res.getHeader = (k) => headers.get(k.toLowerCase());
   res.writeHead = (code, hdrs = {}) => {
     res.statusCode = code;
     res.headersSent = true;
-    for (const [k, v] of Object.entries(hdrs)) headers.set(String(k).toLowerCase(), v);
+    for (const [k, v] of Object.entries(hdrs)) headers.set(k.toLowerCase(), v);
     return res;
   };
   res.write = (chunk) => {
     if (res.destroyed || res.writableEnded) return false;
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'));
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8'));
     return true;
   };
   res.end = (chunk) => {

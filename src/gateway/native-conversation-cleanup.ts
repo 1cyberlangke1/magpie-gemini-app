@@ -4,6 +4,8 @@ import { lengthDelimited as m } from "../../native-wire/protobuf.ts";
 import { frameGrpcMessage, GrpcMessageReader } from "../../native-wire/robin-current.ts";
 import { connectHttp2, resolveOutboundUserAgent } from "./outbound-proxy.ts";
 import type http2 from "node:http2";
+import { bestEffort } from '../best-effort.ts';
+import { hasControlChars } from '../text-guards.ts';
 
 export const DELETE_CONVERSATION_RPC =
   "/assistant.mobile.robin.RobinService/DeleteConversation";
@@ -15,7 +17,8 @@ export function isValidConversationId(value: unknown): value is string {
     typeof value === "string" &&
     value.length >= 1 &&
     value.length <= 256 &&
-    !/[\x00-\x1f\x7f\s]/.test(value)
+    !hasControlChars(value) &&
+    !/\s/.test(value)
   );
 }
 
@@ -46,7 +49,7 @@ export async function deleteNativeConversation(
   }
 
   return new Promise<DeleteNativeConversationResult>((resolve) => {
-    let client: http2.ClientHttp2Session | undefined, request: http2.ClientHttp2Stream | undefined, timer: NodeJS.Timeout | undefined;
+    let client: http2.ClientHttp2Session | undefined, request: http2.ClientHttp2Stream | undefined;
     let settled = false;
     let httpStatus: number | null = null;
     let grpcStatus: number | null = null;
@@ -59,8 +62,8 @@ export async function deleteNativeConversation(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { request?.close(); } catch {}
-      try { client?.destroy(); } catch {}
+      bestEffort(() => { request?.close(); });
+      bestEffort(() => { client?.destroy(); });
       resolve(result);
     };
     const onHeaders = (headers: Record<string, string | string[] | undefined>): void => {
@@ -75,11 +78,11 @@ export async function deleteNativeConversation(
         else invalidStatus = true;
       }
     };
-    timer = setTimeout(() => finish({ ok: false, code: "CLEANUP_TIMEOUT" }), timeoutMs);
-    timer.unref?.();
+    const timer = setTimeout(() => { finish({ ok: false, code: "CLEANUP_TIMEOUT" }); }, timeoutMs);
+    timer.unref();
     try {
       client = connect(ORIGIN);
-      client.on("error", () => finish({ ok: false, code: "CLEANUP_CONNECTION_FAILED" }));
+      client.on("error", () => { finish({ ok: false, code: "CLEANUP_CONNECTION_FAILED" }); });
       client.on("close", () => {
         if (!settled) finish({ ok: false, code: "CLEANUP_CLOSED_EARLY" });
       });
@@ -89,7 +92,7 @@ export async function deleteNativeConversation(
         authorization: "Bearer " + accessToken,
         "content-type": "application/grpc",
         te: "trailers",
-        "grpc-timeout": `${timeoutMs}m`,
+        "grpc-timeout": `${String(timeoutMs)}m`,
         "user-agent": resolveOutboundUserAgent(),
       });
       request.on("response", onHeaders);
@@ -102,7 +105,7 @@ export async function deleteNativeConversation(
           return;
         }
         try {
-          const frames = reader.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string));
+          const frames = reader.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
           frameCount += frames.length;
           if (frameCount > 1) {
             finish({ ok: false, code: "CLEANUP_MALFORMED_RESPONSE" });
@@ -112,7 +115,7 @@ export async function deleteNativeConversation(
           finish({ ok: false, code: "CLEANUP_MALFORMED_RESPONSE" });
         }
       });
-      request.on("error", () => finish({ ok: false, code: "CLEANUP_STREAM_FAILED" }));
+      request.on("error", () => { finish({ ok: false, code: "CLEANUP_STREAM_FAILED" }); });
       request.on("close", () => {
         if (!settled) finish({ ok: false, code: "CLEANUP_CLOSED_EARLY" });
       });

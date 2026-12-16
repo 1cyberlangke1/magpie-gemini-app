@@ -14,6 +14,7 @@
  */
 import { fault } from './oauth-client-defaults.ts';
 import type { FaultError } from './oauth-client-defaults.ts';
+import { bestEffort } from '../best-effort.ts';
 
 import { DEFAULT_MEDIA_POST_ASSET_IDLE_MS, DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS, formatMediaTimeoutMessage, selectMediaIdleDeadline } from './native-media-diagnostics.ts';
 import type { MediaDiagnostics, MediaDiagnosticsSnapshot } from './native-media-diagnostics.ts';
@@ -93,7 +94,7 @@ export async function consumeNativeMediaTurn(
     diagnostics,
   }: ConsumeNativeMediaTurnOptions = {},
 ): Promise<ConsumeNativeMediaTurnResult> {
-  if (!turn || !turn.events || typeof turn.events[Symbol.asyncIterator] !== 'function') {
+  if (typeof turn.events[Symbol.asyncIterator] !== 'function') {
     throw new TypeError('turn.events async iterator is required');
   }
   if (typeof onFrame !== 'function') {
@@ -113,13 +114,14 @@ export async function consumeNativeMediaTurn(
   let endEvent: NativeMediaTurnEvent | null = null;
   let wireEnded = false;
   let exitReason = 'wire_end';
+  const isCommitted = (): boolean => committed;
 
   const triggerCommit = (): void => {
     if (committed) return;
     committed = true;
-    diagnostics?.markCommitted?.();
+    diagnostics?.markCommitted();
     if (typeof onCommit === 'function') {
-      try { onCommit(); } catch {}
+      bestEffort(() => { onCommit(); });
     }
   };
 
@@ -161,8 +163,7 @@ export async function consumeNativeMediaTurn(
     // Suppress unhandled rejection if a timer or abort wins before turn.cancel() settles nextPromise.
     nextPromise.catch(() => {});
 
-    let timer: NodeJS.Timeout | null = null;
-    let onAbort: (() => void) | null = null;
+    const timeout: { timer: NodeJS.Timeout | null; abort: (() => void) | null } = { timer: null, abort: null };
     try {
       return await Promise.race<IteratorResult<NativeMediaTurnEvent> | IdleTimeoutItem>([
         nextPromise,
@@ -172,51 +173,51 @@ export async function consumeNativeMediaTurn(
               reject(fault('REQUEST_CANCELLED', 499));
               return;
             }
-            onAbort = () => reject(fault('REQUEST_CANCELLED', 499));
-            signal.addEventListener('abort', onAbort, { once: true });
+            timeout.abort = () => { reject(fault('REQUEST_CANCELLED', 499)); };
+            signal.addEventListener('abort', timeout.abort, { once: true });
           }
           if (waitKind !== null && waitMs !== null) {
-            timer = setTimeout(() => {
+            timeout.timer = setTimeout(() => {
               resolve({ [IDLE_TIMEOUT_SENTINEL]: waitKind });
             }, waitMs);
           }
         }),
       ]);
     } finally {
-      if (timer !== null) clearTimeout(timer);
-      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      if (timeout.timer !== null) clearTimeout(timeout.timer);
+      if (signal && timeout.abort) signal.removeEventListener('abort', timeout.abort);
     }
   };
 
   try {
     for (;;) {
       const item = await raceNext();
-      if (item && IDLE_TIMEOUT_SENTINEL in item) {
+      if (IDLE_TIMEOUT_SENTINEL in item) {
         const kind = item[IDLE_TIMEOUT_SENTINEL];
         if (kind === 'hard_deadline') {
-          const diagSnap = diagnostics?.snapshot?.() ?? null;
-          if (diagSnap && committed) diagSnap.generationCommitted = true;
+          const diagSnap = diagnostics?.snapshot() ?? null;
+          if (diagSnap && isCommitted()) diagSnap.generationCommitted = true;
           const err = fault('NATIVE_TURN_TIMEOUT', 504) as MediaTurnTimeoutError;
           err.publicMessage = formatMediaTimeoutMessage(mediaLabel, diagSnap);
           if (diagSnap) err.mediaDiagnostics = diagSnap;
-          if (committed) err.generationCommitted = true;
+          if (isCommitted()) err.generationCommitted = true;
           throw err;
         }
         exitReason = kind;
         wireEnded = false;
-        diagnostics?.recordExitReason?.(exitReason);
-        try { turn.cancel?.(); } catch {}
+        diagnostics?.recordExitReason(exitReason);
+        bestEffort(() => { turn.cancel?.(); });
         break;
       }
       if (item.done) break;
       const ev = item.value;
       if (ev.type === 'headers') {
-        diagnostics?.recordHeaders?.();
+        diagnostics?.recordHeaders();
         continue;
       }
       if (ev.type === 'frame') {
-        diagnostics?.recordFrame?.();
-        const state = onFrame(ev.bytes as Buffer) || {};
+        diagnostics?.recordFrame();
+        const state = onFrame(ev.bytes as Buffer);
         if (state.hasEvidence || state.hasAsset) {
           triggerCommit();
         }
@@ -232,7 +233,7 @@ export async function consumeNativeMediaTurn(
             if (modelCompleted && becameReady) {
               modelCompletedAt = lastAssetProgressAt;
             }
-            diagnostics?.recordAsset?.();
+            diagnostics?.recordAsset();
           }
         }
         if (typeof state.hasTerminalText === 'boolean') {
@@ -245,20 +246,20 @@ export async function consumeNativeMediaTurn(
         if (state.modelCompleted && !modelCompleted) {
           modelCompleted = true;
           modelCompletedAt = now();
-          diagnostics?.recordModelCompleted?.();
+          diagnostics?.recordModelCompleted();
         }
       } else if (ev.type === 'end') {
         endEvent = ev;
         wireEnded = true;
-        diagnostics?.recordWireEnd?.();
+        diagnostics?.recordWireEnd();
       }
     }
   } finally {
-    try { turn.cancel?.(); } catch {}
+    bestEffort(() => { turn.cancel?.(); });
   }
 
   if (exitReason === 'wire_end') {
-    diagnostics?.recordExitReason?.('wire_end');
+    diagnostics?.recordExitReason('wire_end');
   }
 
   return {
