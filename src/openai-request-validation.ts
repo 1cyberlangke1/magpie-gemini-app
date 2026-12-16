@@ -4,6 +4,7 @@ import type { ValidatedImageCache } from './image-input.ts';
 import { NATIVE_MODELS, canonicalModel, REASONING_EFFORT_LEVELS } from './openai-models.ts';
 import type { CanonicalContentPart, RequestRecord } from './openai-canonical-types.ts';
 import { isSafeWebUrl } from './image-url.ts';
+import { hasControlChars } from './text-guards.ts';
 
 export const MAX_ANNOTATIONS = 64;
 export const MAX_REASONING_PARTS = 256;
@@ -28,7 +29,7 @@ function thinkingSettings(body: RequestRecord): number {
   const controls: number[] = [];
   for (const effort of [body.reasoning_effort, (body.reasoning as Record<string, unknown> | undefined)?.effort]) {
     if (effort === undefined) continue;
-    if (typeof effort !== 'string' || !Object.hasOwn(REASONING_EFFORT_LEVELS, effort as string)) fail('INVALID_REASONING_EFFORT');
+    if (typeof effort !== 'string' || !Object.hasOwn(REASONING_EFFORT_LEVELS, effort)) fail('INVALID_REASONING_EFFORT');
     controls.push(REASONING_EFFORT_LEVELS[effort as string] as number);
   }
   if (body.thinking_level !== undefined) {
@@ -80,8 +81,8 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
   };
   const rootRecord = root as Record<string, unknown>;
   for (const message of Array.isArray(rootRecord.messages) ? (rootRecord.messages as Record<string, unknown>[]).slice(0, MAX_MESSAGES) : []) {
-    if (message?.role === 'user' && Array.isArray(message.content) && message.content.length <= 1024) for (const part of message.content) mark(part);
-    if (message?.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length <= 32) {
+    if (message.role === 'user' && Array.isArray(message.content) && message.content.length <= 1024) for (const part of message.content) mark(part);
+    if (message.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length <= 32) {
       for (const call of message.tool_calls) {
         if (plainObject(call) && plainObject(call.extra_content) && plainObject(call.extra_content.google)) {
           strippedSlots.set(call.extra_content.google, 'thought_signature');
@@ -90,9 +91,9 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
     }
   }
   for (const item of Array.isArray(rootRecord.input) ? (rootRecord.input as Record<string, unknown>[]).slice(0, MAX_MESSAGES) : []) {
-    if (item?.type === 'input_image' || item?.type === 'input_file') mark(item, true);
-    if (item?.role === 'user' && Array.isArray(item.content) && item.content.length <= 1024) for (const part of item.content) mark(part, true);
-    if ((item?.type === 'function_call_output' || item?.type === 'custom_tool_call_output') && Array.isArray(item.output) && item.output.length <= 1024) for (const part of item.output) mark(part, true);
+    if (item.type === 'input_image' || item.type === 'input_file') mark(item, true);
+    if (item.role === 'user' && Array.isArray(item.content) && item.content.length <= 1024) for (const part of item.content) mark(part, true);
+    if ((item.type === 'function_call_output' || item.type === 'custom_tool_call_output') && Array.isArray(item.output) && item.output.length <= 1024) for (const part of item.output) mark(part, true);
     if (plainObject(item) && item.type === 'reasoning') strippedSlots.set(item, 'encrypted_content');
   }
   const ancestors = new Set<unknown>();
@@ -124,8 +125,8 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
         if (entries.length > 4096) fail('REQUEST_TOO_LARGE', 413);
         for (const [key, child] of entries) {
           bytes += Buffer.byteLength(key);
-          const attachmentSlot = imageSlots.get(value as object);
-          const childSlot = attachmentSlot?.key === key ? attachmentSlot.kind : strippedSlots.get(value as object) === key ? 'stripped' : null;
+          const attachmentSlot = imageSlots.get(value);
+          const childSlot = attachmentSlot?.key === key ? attachmentSlot.kind : strippedSlots.get(value) === key ? 'stripped' : null;
           visit(child, depth + 1, childSlot);
         }
       }
@@ -140,7 +141,7 @@ export function text(value: unknown, options: { nullable: true }): string | null
 // 输入：unknown 值与可空标记；输出：校验后的字符串（可空时可为 null）；预期：非法文本抛 INVALID_TEXT。
 export function text(value: unknown, { nullable = false }: { nullable?: boolean | undefined } = {}): string | null {
   if (nullable && value === null) return null;
-  if (typeof value !== 'string' || !(value as string).isWellFormed()) fail('INVALID_TEXT');
+  if (typeof value !== 'string' || !value.isWellFormed()) fail('INVALID_TEXT');
   const textValue = value as string;
   if (textValue.length > MAX_CHARS || Buffer.byteLength(textValue) > PROMPT_MAX_BYTES) fail('PROMPT_TOO_LARGE', 413);
   return textValue;
@@ -182,7 +183,8 @@ export function validateReplayAnnotations(annotations: unknown, { chat = false }
       validateUrlCitation(item.url_citation);
     } else {
       if (Object.keys(item).some((k: string) => !['type', 'url', 'title', 'start_index', 'end_index'].includes(k))) fail('UNSUPPORTED_ANNOTATIONS');
-      const { type: _type, ...citation } = item;
+      const citation: Record<string, unknown> = { ...item };
+      delete citation.type;
       validateUrlCitation(citation);
     }
   }
@@ -260,7 +262,7 @@ export interface CanonicalSettings {
 export function settings(body: RequestRecord, { allowAutoModel = false }: { allowAutoModel?: boolean } = {}): CanonicalSettings {
   const model = body.model === undefined ? 'gemini-neon' : body.model;
   if (typeof model !== 'string') fail('UNSUPPORTED_MODEL', 400, 'model');
-  const alias = canonicalModel(model as string);
+  const alias = canonicalModel(model);
   const allowedModels: readonly string[] = allowAutoModel ? [...NATIVE_MODELS, 'gemini-auto'] : NATIVE_MODELS;
   if (!allowedModels.includes(alias)) fail('UNSUPPORTED_MODEL', 400, 'model');
   const thinking = thinkingSettings(body);
@@ -303,7 +305,7 @@ export function compatibility(payload: RequestRecord, responses: boolean = false
     const m = payload.client_metadata;
     const entries: Array<[string, unknown]> = plainObject(m) ? Object.entries(m) : [];
     const bytes = entries.reduce((total: number, [k, v]: [string, unknown]) => total + Buffer.byteLength(k) + (typeof v === 'string' ? Buffer.byteLength(v) : 0), 0);
-    if (!plainObject(m) || entries.length > 16 || entries.some(([k,v]: [string, unknown]) => !k.length || Buffer.byteLength(k) > 64 || typeof v !== 'string' || Buffer.byteLength(v as string) > 2048) || bytes > 8192) fail('INVALID_CLIENT_METADATA');
+    if (!plainObject(m) || entries.length > 16 || entries.some(([k,v]: [string, unknown]) => !k.length || Buffer.byteLength(k) > 64 || typeof v !== 'string' || Buffer.byteLength(v) > 2048) || bytes > 8192) fail('INVALID_CLIENT_METADATA');
     client_metadata = { ...(m as Record<string, unknown>) };
   }
   const tokenHints: Record<string, boolean> = {};
@@ -318,11 +320,11 @@ export function compatibility(payload: RequestRecord, responses: boolean = false
 const SERVICE_TIERS = new Set(['auto', 'default', 'flex', 'priority', 'scale']);
 const VERBOSITY_VALUES = new Set(['low', 'medium', 'high']);
 const TRUNCATION_VALUES = new Set(['auto', 'disabled']);
-function validBoundedUtf8(value: unknown, maxBytes: number): boolean {
+function validBoundedUtf8(value: unknown, maxBytes: number): value is string {
   return typeof value === 'string' && value.isWellFormed() && Buffer.byteLength(value, 'utf8') <= maxBytes;
 }
-export function validBoundedChars(value: unknown, maxChars: number, maxBytes: number = maxChars * 4): boolean {
-  return validBoundedUtf8(value, maxBytes) && Array.from(value as string).length <= maxChars;
+export function validBoundedChars(value: unknown, maxChars: number, maxBytes: number = maxChars * 4): value is string {
+  return validBoundedUtf8(value, maxBytes) && Array.from(value).length <= maxChars;
 }
 export function validateInertOpenAIFields(payload: RequestRecord, { responses = false }: { responses?: boolean } = {}): void {
   if (payload.user !== undefined && payload.user !== null && !validBoundedUtf8(payload.user, 256)) {
@@ -358,7 +360,7 @@ export function validateInertOpenAIFields(payload: RequestRecord, { responses = 
   if (payload.logit_bias !== undefined && payload.logit_bias !== null) {
     if (!plainObject(payload.logit_bias)) fail('INVALID_LOGIT_BIAS', 400, 'logit_bias');
     const entries = Object.entries(payload.logit_bias as Record<string, unknown>);
-    if (entries.length > 256 || entries.some(([k, v]: [string, unknown]) => !k.length || k.length > 32 || typeof v !== 'number' || !Number.isFinite(v) || (v as number) < -100 || (v as number) > 100)) {
+    if (entries.length > 256 || entries.some(([k, v]: [string, unknown]) => !k.length || k.length > 32 || typeof v !== 'number' || !Number.isFinite(v) || v < -100 || v > 100)) {
       fail('INVALID_LOGIT_BIAS', 400, 'logit_bias');
     }
   }
@@ -388,7 +390,7 @@ export function validateToolCallExtraContent(extraContent: unknown): void {
 
 function validateReplayItemId(value: unknown): void {
   if (value === undefined || value === null) return;
-  if (!validBoundedChars(value, 256, 256) || /[\u0000-\u001f\u007f]/.test(value as string)) {
+  if (!validBoundedChars(value, 256, 256) || hasControlChars(value)) {
     fail('INVALID_INPUT_ITEM', 400, 'input.id');
   }
 }

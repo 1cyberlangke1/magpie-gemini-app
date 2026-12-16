@@ -3,6 +3,7 @@ import type { NativeAttachmentKind } from '../native-wire/robin-current.ts';
 import { parseRemoteImageUrl } from './image-url.ts';
 import { protocolError } from './tool-protocol.ts';
 import { imageDimensions, hasCanonicalBase64Tail, validateMediaContainer } from './image-media-validation.ts';
+import { hasControlChars } from './text-guards.ts';
 export { jsCrc32, createCrc32, hasCanonicalBase64Tail, validateMediaContainer, MAX_GIF_BLOCKS, MAX_GIF_SUBBLOCKS } from './image-media-validation.ts';
 
 // Lib ES2023 lacks String.prototype.isWellFormed (ES2024); Node 24 provides it at runtime.
@@ -300,7 +301,7 @@ export function normalizeDocumentFile(file: unknown, decodedCache?: unknown): { 
       typeof fileRecord.filename !== 'string' ||
       !fileRecord.filename.trim() ||
       Buffer.byteLength(fileRecord.filename, 'utf8') > 255 ||
-      /[\x00-\x1f\x7f]/u.test(fileRecord.filename) ||
+      hasControlChars(fileRecord.filename) ||
       !fileRecord.filename.isWellFormed()
     ) {
       fail('INVALID_DOCUMENT_FILENAME');
@@ -331,10 +332,10 @@ export function normalizeImageUrl(url: unknown, detail: unknown, decodedCache?: 
 }
 export function resolveMaxImages(maxImages: number | null | undefined): number {
   if (maxImages === undefined || maxImages === null || maxImages === 0) return MAX_IMAGES;
-  if (!Number.isSafeInteger(maxImages) || (maxImages as number) < 1 || (maxImages as number) > MAX_IMAGES) {
-    throw new RangeError(`Invalid maxImages: expected integer 0..${MAX_IMAGES}`);
+  if (!Number.isSafeInteger(maxImages) || maxImages < 1 || maxImages > MAX_IMAGES) {
+    throw new RangeError(`Invalid maxImages: expected integer 0..${String(MAX_IMAGES)}`);
   }
-  return maxImages as number;
+  return maxImages;
 }
 export type CollectInputMessage = {
   role?: unknown;
@@ -391,7 +392,7 @@ export function collectImageInputs(messages: CollectInputMessage[], resolvedImag
       if ((total += (data?.length ?? 0)) > MAX_TOTAL_IMAGE_BYTES) fail('IMAGES_TOO_LARGE', 413);
       images.push((data ? { kind, data, mimeType, ...(width !== undefined ? { width, height } : {}) } : { kind, ...decoded }) as CollectedImage);
       const extension = (typeof mimeType === 'string' && Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType)) ? NATIVE_ATTACHMENT_EXTENSIONS[mimeType] as string : kind;
-      return `\n[Attached user ${kind} ${images.length}: ${kind}-${images.length}.${extension}]\n`;
+      return `\n[Attached user ${kind} ${String(images.length)}: ${kind}-${String(images.length)}.${extension}]\n`;
     }).join('');
     return { ...message, content };
   });

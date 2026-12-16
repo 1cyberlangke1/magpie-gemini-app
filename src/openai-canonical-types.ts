@@ -1,8 +1,7 @@
 import type { NormalizedResponseFormat } from './gateway/structured-output.ts';
 import type { ToolPolicy, SplitterToolCall } from './tool-protocol.ts';
-import type { DecodedCollectable, CollectedImage, CollectInputMessage } from './image-input.ts';
-import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.ts';
-import type { ResponsesToolIdentity } from './responses-tool-namespaces.ts';
+import type { CollectedImage, CollectInputMessage } from './image-input.ts';
+import type { RESPONSE_TOOL_IDENTITIES, ResponsesToolIdentity } from './responses-tool-namespaces.ts';
 
 export type RequestRecord = Record<string, unknown>;
 export type ChatRequestPayload = Record<string, unknown> & { [RESPONSE_TOOL_IDENTITIES]?: Map<string, ResponsesToolIdentity> | undefined };

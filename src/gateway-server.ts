@@ -16,10 +16,21 @@ import { loadLocalEnvironment } from "./gateway/environment.ts";
 import { parseRoutingAccountIds } from './gateway/routing-policy.ts';
 
 interface ClosableInstance {
-  close(): Promise<unknown> | unknown;
+  close(): unknown;
 }
 type GatewayApp = ReturnType<typeof createGateway>;
 type CloseResult = { ok: boolean };
+
+// Input: failure event payload. Output: none. Expected: write one JSON line to stderr;
+// if stderr itself fails, report through console.error instead of throwing during shutdown.
+function writeFailureEvent(payload: Record<string, unknown>): void {
+  try {
+    fs.writeSync(2, JSON.stringify(payload) + "\n");
+  } catch (writeError) {
+    const detail = writeError instanceof Error ? writeError.message : String(writeError);
+    console.error(`Failed to write gateway failure event (${String(payload.event)}): ${detail}`);
+  }
+}
 
 async function closeBounded(instance: ClosableInstance | null | undefined, timeoutMs: number = 7000): Promise<{ ok: boolean; timedOut: boolean }> {
   if (!instance) return { ok: true, timedOut: false };
@@ -63,7 +74,6 @@ try {
   const queueWaitMsDefault = parseQueueWaitMsEnv(process.env.GATEWAY_QUEUE_WAIT_MS);
   const queueMaxPendingDefault = parseQueueMaxPendingEnv(process.env.GATEWAY_QUEUE_MAX_PENDING);
   const downgradeBackoffRetriesDefault = parseDowngradeBackoffRetriesEnv(process.env.GATEWAY_DOWNGRADE_BACKOFF_RETRIES);
-  // External StateStore constructor parameter types are inferred from its JS defaults; cast via unknown to pass validated env values.
   store = new StateStore({
     nativeYoutubeDefault,
     prefixCacheDefault,
@@ -71,7 +81,7 @@ try {
     queueMaxPendingDefault,
     downgradeBackoffRetriesDefault,
     createIfMissing: false,
-  } as ConstructorParameters<typeof StateStore>[0]);
+  });
   store.lock();
   store.reload();
   const settings = store.settings();
@@ -136,7 +146,6 @@ try {
   const automaticRecovery = process.env.GATEWAY_AUTOMATIC_RECOVERY;
   if (automaticRecovery !== undefined && !['0', '1'].includes(automaticRecovery)) throw fault('INVALID_AUTOMATIC_RECOVERY');
   store.ensureInitialized();
-  // External createGateway parameter types are inferred from its JS defaults; cast via unknown to pass validated values.
   app = createGateway({
     store,
     publicOrigin,
@@ -149,13 +158,13 @@ try {
     probeHosts,
     callbackPort,
     callbackHost,
-  } as Parameters<typeof createGateway>[0]);
+  });
   const origin = await app.listen(settings);
   let stopping = false;
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
-    let closeResult = { ok: true, timedOut: false };
+    let closeResult: { ok: boolean; timedOut: boolean };
     let unlockFailed = false;
     try {
       closeResult = await closeBounded(app, 7000);
@@ -172,12 +181,7 @@ try {
         : unlockFailed
           ? "UNLOCK_FAILED"
           : "CLOSE_FAILED";
-      try {
-        fs.writeSync(
-          2,
-          JSON.stringify({ event: "gateway.shutdown_failed", code }) + "\n",
-        );
-      } catch {}
+      writeFailureEvent({ event: "gateway.shutdown_failed", code });
       process.exit(1);
     }
     process.exit(0);
@@ -211,22 +215,17 @@ try {
   const code = /^[A-Z0-9_]+$/.test(errorCode)
     ? errorCode
     : "STARTUP_FAILED";
-  try {
-    fs.writeSync(
-      2,
-      JSON.stringify({
-        event: "gateway.start_failed",
-        code,
-        ...(startupUnlockFailed ? { unlockFailed: true } : {}),
-        ...(!startupClose.ok
-          ? {
-              cleanupCode: startupClose.timedOut
-                ? "SHUTDOWN_TIMEOUT"
-                : "CLOSE_FAILED",
-            }
-          : {}),
-      }) + "\n",
-    );
-  } catch {}
+  writeFailureEvent({
+    event: "gateway.start_failed",
+    code,
+    ...(startupUnlockFailed ? { unlockFailed: true } : {}),
+    ...(!startupClose.ok
+      ? {
+          cleanupCode: startupClose.timedOut
+            ? "SHUTDOWN_TIMEOUT"
+            : "CLOSE_FAILED",
+        }
+      : {}),
+  });
   process.exit(1);
 }

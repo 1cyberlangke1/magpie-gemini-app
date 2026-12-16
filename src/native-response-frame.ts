@@ -20,7 +20,7 @@ function one(fields: ProtoField[], number: number): ProtoField | undefined {
 export function extractContinuationHandle(bytes: unknown): { conversationId: string; bytes: Buffer } | null {
   if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) return null;
   let outer: ProtoField[];
-  try { outer = parse(bytes as Buffer); } catch { return null; }
+  try { outer = parse(bytes); } catch { return null; }
   const ext = outer.find((field: ProtoField) => field.number === 1014 && field.wire === 2);
   if (!ext) return null;
   let decoded: ReturnType<typeof decodeContinuationResponse>;

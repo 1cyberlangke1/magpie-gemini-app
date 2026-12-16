@@ -11,7 +11,8 @@ import { MAX_IMAGES, createValidatedImageCache, resolveMaxImages, collectImageIn
 import type { ValidatedImageCache, CollectInputMessage, CollectedImage } from './image-input.ts';
 import { RESPONSE_TOOL_IDENTITIES, normalizeResponsesTools } from './responses-tool-namespaces.ts';
 import { isNativeSearchModeAllowed, isNativeYoutubeModeAllowed } from './openai-models.ts';
-import { fail, keys, requestBudget, text, content, settings, compatibility, validateInertOpenAIFields, validateToolCallExtraContent, validateReplayItemMeta, validateReasoningItem, PROMPT_MAX_BYTES, MAX_MESSAGES, validBoundedChars, strippedText, validateReplayAnnotations, id, TOOL_IDENTIFIER_RE } from './openai-request-validation.ts';
+import { fail, keys, requestBudget, text, content, settings, compatibility, validateInertOpenAIFields, validateToolCallExtraContent, validateReplayItemMeta, validateReasoningItem, MAX_MESSAGES, validBoundedChars, strippedText, validateReplayAnnotations, id, TOOL_IDENTIFIER_RE } from './openai-request-validation.ts';
+import { hasControlChars } from './text-guards.ts';
 import { stripToolAnnotations, buildCanonicalPrompt } from './openai-canonical-prompt.ts';
 import { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from './openai-canonical-types.ts';
 import type { CanonicalBody, CanonicalMessage, CanonicalToolCall, CanonicalContentPart, ChatRequestPayload, RequestRecord } from './openai-canonical-types.ts';
@@ -57,7 +58,7 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
     if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role as string)) fail('UNSUPPORTED_ROLE');
     if (message.name !== undefined && message.name !== null) {
       const messageName = message.name as string;
-      if (!messageName.length || !validBoundedChars(messageName, 128, 512) || /[\u0000-\u001f\u007f]/.test(messageName)) {
+      if (!messageName.length || !validBoundedChars(messageName, 128, 512) || hasControlChars(messageName)) {
         fail('INVALID_MESSAGE_NAME', 400, 'messages.name');
       }
     }
@@ -109,7 +110,7 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
   if (pending.size) fail('PENDING_TOOL_CALLS');
   const serializedTools = getCompiledSerializedTools(policy);
   const clonedTools: unknown[] = tools.length ? JSON.parse(serializedTools ?? JSON.stringify(tools)) as unknown[] : [];
-  const body: CanonicalBody = { ...resolved, ...compat, ...(response_format ? { response_format } : {}), messages: messages as CollectInputMessage[], tools: clonedTools, tool_choice: plainObject(choice) ? { type: 'function', function: { name: policy.forced as string } } : choice };
+  const body: CanonicalBody = { ...resolved, ...compat, ...(response_format ? { response_format } : {}), messages, tools: clonedTools, tool_choice: plainObject(choice) ? { type: 'function', function: { name: policy.forced as string } } : choice };
   if (payload[RESPONSE_TOOL_IDENTITIES]) body[RESPONSE_TOOL_IDENTITIES] = payload[RESPONSE_TOOL_IDENTITIES];
   if (payload.stream_options !== undefined && payload.stream_options !== null) {
     if (!plainObject(payload.stream_options)) fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
@@ -121,7 +122,7 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
     }
   }
   const built = buildCanonicalPrompt(body, undefined, imageCache, policy, imageLimit); // Validate budgets BEFORE any account reservation.
-  body[CANONICAL_PROMPT_CHARS] = built.messages.reduce((sum: number, m: CollectInputMessage) => sum + (typeof m?.content === 'string' ? (m.content as string).length : 0), 0);
+  body[CANONICAL_PROMPT_CHARS] = built.messages.reduce((sum: number, m: CollectInputMessage) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
   body[CANONICAL_IMAGE_COUNT] = built.images.filter((item: CollectedImage) => !item.kind || item.kind === 'image').length;
   Object.defineProperty(body, CANONICAL_BUILT, {
     value: Object.freeze({
@@ -170,11 +171,11 @@ export function normalizeResponsesRequest(payload: RequestRecord, { allowAutoMod
       const normalized = content(output, { user: true, responses: true, toolOutput: true, prefix: 'input.output', imageCache });
       if (Array.isArray(normalized)) {
         const toolTextParts: string[] = [];
-        for (const part of normalized as CanonicalContentPart[]) {
+        for (const part of normalized) {
           if (part.type === 'text') {
             toolTextParts.push(part.text);
           } else {
-            const label = `[Tool image ${++toolImageSeq} for ${callId}]`;
+            const label = `[Tool image ${String(++toolImageSeq)} for ${callId}]`;
             toolTextParts.push(toolTextParts.length ? `\n${label}\n` : label);
             deferredToolImages.push({ type: 'text', text: `${label}:` }, part);
           }
@@ -303,7 +304,8 @@ export function normalizeResponsesRequest(payload: RequestRecord, { allowAutoMod
   flushToolImages();
   if (!hasNormalizedInput) fail('INPUT_REQUIRED', 400, 'input');
   if (messages.length > MAX_MESSAGES) fail('REQUEST_TOO_LARGE', 413, 'input');
-  const { include: _include, ...inertCompat } = compat;
+  const inertCompat: Record<string, unknown> = { ...compat };
+  delete inertCompat.include;
   const body = normalizeChatRequest({ ...resolved, ...inertCompat, ...(response_format ? { response_format } : {}), messages, tools, tool_choice: choice, [RESPONSE_TOOL_IDENTITIES]: identities }, { allowAutoModel, maxImages: imageLimit, _imageCache: imageCache });
   if (!includePrompts) return { body };
   const projected = collectImageInputs(body.messages, undefined, imageCache, imageLimit).messages;

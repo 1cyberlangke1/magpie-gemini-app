@@ -3,7 +3,8 @@ import { TOOL_LIMITS } from '../native-wire/consumer-tool-codec.ts';
 import { parseBoundedJson } from './tool-protocol-json.ts';
 import { compileToolPolicy, validateToolCall } from './tool-protocol-policy.ts';
 import type { ToolPolicy } from './tool-protocol-policy.ts';
-import { plainObject, protocolError, fail, ProtocolError } from './tool-protocol-errors.ts';
+import { plainObject, protocolError, fail } from './tool-protocol-errors.ts';
+import type { ProtocolError } from './tool-protocol-errors.ts';
 
 const CALLER_RESULT_MARKER = '[Caller tool result]';
 
@@ -192,7 +193,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
     if (chunk.trim().length > 0) hasVisibleContent = true;
     events.push({ type: 'content', text: chunk });
   };
-  const malformed = (reason: string, offset: number | undefined = undefined): never => {
+  const malformed = (reason: string, offset?: number): never => {
     const error = protocolError('MALFORMED_TOOL_CALL', 502);
     error.toolProtocolReason = reason;
     if (offset !== undefined) error.postFenceOffset = offset;
@@ -375,7 +376,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
     const label = info.trim();
     if (label === 'tool_call' && run?.[0] === '`') {
       if (final && !eol) fail('TRUNCATED_TOOL_CALL', 502);
-      mode = 'tool'; inlineTicks = 0; fenceLength = (run ?? '').length; headerBytes = Buffer.byteLength(raw);
+      mode = 'tool'; inlineTicks = 0; fenceLength = run.length; headerBytes = Buffer.byteLength(raw);
       return;
     }
     if (label.startsWith('tool_call')) malformed('opening_fence');
@@ -408,17 +409,17 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       if (heldMarkerLine !== null) {
         if (classifyCallerResultWire(pending, { jsonOnly: true }) === 'match') {
           handleZeroCallHallucination(heldMarkerOffset);
-          if (suppressed) { consumedChars += pending.length; pending = ''; scanned = 0; return events; }
+          consumedChars += pending.length; pending = ''; scanned = 0; return events;
         } else if (classifyCallerResultWire(pending) === 'match') {
           pushContent(events, heldMarkerLine);
           heldMarkerLine = null;
           heldMarkerOffset = 0;
           handleZeroCallHallucination(consumedChars);
-          if (suppressed) { consumedChars += pending.length; pending = ''; scanned = 0; return events; }
+          consumedChars += pending.length; pending = ''; scanned = 0; return events;
         }
       } else if (classifyCallerResultWire(pending) === 'match') {
         handleZeroCallHallucination(consumedChars);
-        if (suppressed) { consumedChars += pending.length; pending = ''; scanned = 0; return events; }
+        consumedChars += pending.length; pending = ''; scanned = 0; return events;
       }
     }
     if (final && pending) {
@@ -579,7 +580,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
             else if (urlMatch === 'partial') { pIdx = i; return pOut; }
           }
         }
-        pOut += str[i];
+        pOut += str.charAt(i);
         i++; pIdx = i; continue;
       }
       let end = i;

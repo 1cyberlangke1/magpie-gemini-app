@@ -13,10 +13,10 @@ export function stripToolAnnotations(tools: unknown): unknown[] {
   if (!Array.isArray(tools)) return tools as unknown[];
   return (tools as unknown[]).map((toolRaw: unknown): unknown => {
     if (!plainObject(toolRaw)) return toolRaw;
-    const tool = toolRaw as Record<string, unknown>;
+    const tool = toolRaw;
     const fnRaw = tool.function ?? tool;
     if (!plainObject(fnRaw)) return tool;
-    const fn = fnRaw as Record<string, unknown>;
+    const fn = fnRaw;
     if (fn.parameters === undefined) return tool;
     const cleaned: Record<string, unknown> = { ...fn, parameters: stripSchemaAnnotations(fn.parameters) };
     return tool.function ? { ...tool, function: cleaned } : cleaned;
@@ -38,7 +38,7 @@ export function buildToolTailReminder(policy: ToolPolicy | null | undefined, isN
 export function buildCanonicalPrompt(body: CanonicalBody, resolvedImages?: readonly DecodedCollectable[] | null, decodedImageCache?: unknown, compiledPolicy?: unknown, maxImages: number | null | undefined = MAX_IMAGES): { messages: CollectInputMessage[]; images: CollectedImage[]; toolCount: number } {
   const { messages: transcript, images } = collectImageInputs(body.messages, resolvedImages, decodedImageCache, resolveMaxImages(maxImages));
   const isNativeTool = Boolean(body.native_search || body.native_youtube);
-  if (body.native_search && images.some((item: CollectedImage) => item?.kind !== 'image')) fail('NATIVE_SEARCH_MEDIA_UNSUPPORTED');
+  if (body.native_search && images.some((item: CollectedImage) => item.kind !== 'image')) fail('NATIVE_SEARCH_MEDIA_UNSUPPORTED');
   if (body.native_youtube && images.length) fail('NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
   const { systemText, userText } = flattenMessages(transcript, { maxChars: MAX_CHARS });
   if (body.native_search && Buffer.byteLength(userText) > 16 * 1024) fail('NATIVE_SEARCH_PROMPT_TOO_LARGE', 413);

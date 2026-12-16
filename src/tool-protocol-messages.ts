@@ -4,7 +4,7 @@ import { fail } from './tool-protocol-errors.ts';
 /** Single source of truth for serializing caller tool results with `tool_call_id`
  * first so `classifyCallerResultWire` detects echoed/hallucinated blocks identically
  * across both Full Replay and delta continuation turns. */
-export function formatCallerToolResult({ toolCallId, content, callIndex = undefined, name = undefined }: { toolCallId: unknown; content: unknown; callIndex?: number; name?: string }): string {
+export function formatCallerToolResult({ toolCallId, content, callIndex, name }: { toolCallId: unknown; content: unknown; callIndex?: number; name?: string }): string {
   return '[Caller tool result]\n' + JSON.stringify({
     tool_call_id: toolCallId,
     ...(Number.isInteger(callIndex) ? { call_index: callIndex } : {}),
@@ -27,9 +27,10 @@ export function flattenMessages(messages: unknown = [], { maxChars = 3_500_000 }
   const systems: string[] = [], transcript: string[] = [];
   for (const messageRaw of messages as unknown[]) {
     const message = messageRaw as FlattenMessage;
-    const content = message.content ?? '';
-    if (typeof content !== 'string') fail('INVALID_MESSAGE_CONTENT');
-    if (typeof message.role === 'string' && ['system', 'developer'].includes(message.role)) { systems.push(content as string); continue; }
+    const rawContent = message.content ?? '';
+    if (typeof rawContent !== 'string') return fail('INVALID_MESSAGE_CONTENT');
+    const content = rawContent;
+    if (typeof message.role === 'string' && ['system', 'developer'].includes(message.role)) { systems.push(content); continue; }
     if (message.role === 'user') transcript.push('[User]\n' + content);
     else if (message.role === 'assistant') {
       const calls = (message.tool_calls ?? []).map((call) => ({ id: call.id, name: (call.function as { name?: unknown }).name, arguments: parseBoundedJson((call.function as { arguments?: unknown }).arguments) }));

@@ -1,12 +1,13 @@
 import { BlockList, isIP } from 'node:net';
 import { protocolError } from './tool-protocol.ts';
+import { hasControlChars } from './text-guards.ts';
 
 export const MAX_REMOTE_IMAGE_URL_BYTES = 8192;
 const MAX_WEB_URL_LENGTH = 4096;
 const NON_PUBLIC_WEB_HOST_SUFFIX = /(?:^|\.)(?:localhost|local|localdomain|internal|home|lan|arpa|invalid|test|onion)$/i;
 export function isSafeWebUrl(urlString: unknown): boolean {
   if (typeof urlString !== 'string' || !urlString) return false;
-  if (/[\\\u0000-\u001f\u007f]/.test(urlString) || urlString.trim() !== urlString) return false;
+  if (urlString.includes('\\') || hasControlChars(urlString) || urlString.trim() !== urlString) return false;
   if (Buffer.byteLength(urlString) > MAX_WEB_URL_LENGTH) return false;
   let parsed: URL;
   try { parsed = new URL(urlString); } catch { return false; }
@@ -32,7 +33,7 @@ export function isPublicImageAddress(address: string): boolean {
 }
 export function parseRemoteImageUrl(value: unknown): URL {
   const fail = (): never => { throw protocolError('UNSAFE_IMAGE_URL', 400); };
-  if (typeof value !== 'string' || !value.length || Buffer.byteLength(value) > MAX_REMOTE_IMAGE_URL_BYTES || value.includes('#') || /[\s\\\x00-\x1f\x7f]/.test(value)) fail();
+  if (typeof value !== 'string' || !value.length || Buffer.byteLength(value) > MAX_REMOTE_IMAGE_URL_BYTES || value.includes('#') || hasControlChars(value) || /\s/.test(value)) fail();
   let url: URL | undefined; try { url = new URL(value as string); } catch { fail(); }
   const parsedUrl = url as URL;
   if (!['http:', 'https:'].includes(parsedUrl.protocol) || !/^https?:\/\//i.test(value as string) || parsedUrl.username || parsedUrl.password || parsedUrl.hash || parsedUrl.port || !parsedUrl.hostname) fail();

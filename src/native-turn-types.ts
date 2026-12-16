@@ -44,7 +44,7 @@ export interface NativeTurnContext {
   timing?: { openStart?: (() => unknown) | undefined; [key: string]: unknown } | undefined;
   [key: string]: unknown;
 }
-export type NativeDeltaHandler = (event: Record<string, unknown>) => Promise<unknown> | unknown;
+export type NativeDeltaHandler = (event: Record<string, unknown>) => unknown;
 export interface NativeToolRunnerRequest {
   provider: NativeDirectProvider;
   accountId: string;
@@ -53,6 +53,6 @@ export interface NativeToolRunnerRequest {
   context: NativeTurnContext;
 }
 export type NativeToolRunner = (request: NativeToolRunnerRequest) => Promise<NativeTurnResult>;
-export type NativeDeleteConversation = (...args: never[]) => Promise<unknown> | unknown;
+export type NativeDeleteConversation = (...args: never[]) => unknown;
 export type NativeTurnResult = ProviderResult & { [key: string]: unknown };
 

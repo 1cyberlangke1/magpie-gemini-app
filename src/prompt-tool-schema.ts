@@ -105,7 +105,7 @@ function jsonTree(
 // Input: unknown JSON-ish value. Output: deep clone (unknown). Expected: arrays/objects cloned, scalars as-is.
 function clone(v: unknown): unknown { return Array.isArray(v) ? v.map(clone) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]: [string, unknown]) => [k, clone(x)])) : v; }
 const own = (o: unknown, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
-const isPlainObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v));
+const isPlainObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) && [Object.prototype, null].includes(Reflect.getPrototypeOf(v));
 const SCHEMA_ANNOTATIONS = new Set([
   '$schema', '$id', 'title', 'default', 'examples', 'deprecated', 'readOnly', 'writeOnly', 'format',
 ]);
@@ -439,7 +439,7 @@ function validateValueAgainstSchema(value: unknown, schema: SchemaValue, mismatc
     let ts: string[] | null = schemaType(s);if(!ts&&!strictApplicability)ts=s.properties||s.required||s.additionalProperties!==undefined||s.patternProperties?['object']:null;
     const match=(t: string): boolean=>t==='null'?v===null:t==='boolean'?typeof v==='boolean':t==='string'?typeof v==='string':t==='number'?typeof v==='number'&&Number.isFinite(v):t==='integer'?Number.isSafeInteger(v):t==='array'?Array.isArray(v):t==='object'?v!==null&&typeof v==='object'&&!Array.isArray(v):false;
     if(ts&&!ts.some(match))mismatch();
-    if(typeof v==='string'){const n=[...v].length;if(s.minLength!==undefined&&n<(s.minLength as number)||s.maxLength!==undefined&&n>(s.maxLength as number))mismatch();}
+    if(typeof v==='string'){const n=Array.from(v).length;if(s.minLength!==undefined&&n<(s.minLength as number)||s.maxLength!==undefined&&n>(s.maxLength as number))mismatch();}
     if(typeof v==='number'){if(s.minimum!==undefined&&v<(s.minimum as number)||s.maximum!==undefined&&v>(s.maximum as number)||s.exclusiveMinimum!==undefined&&v<=(s.exclusiveMinimum as number)||s.exclusiveMaximum!==undefined&&v>=(s.exclusiveMaximum as number)||s.multipleOf!==undefined&&!isExactMultipleOf(v,s.multipleOf as number))mismatch();}
     if(Array.isArray(v)){
       if(s.minItems!==undefined&&v.length<(s.minItems as number)||s.maxItems!==undefined&&v.length>(s.maxItems as number))mismatch();

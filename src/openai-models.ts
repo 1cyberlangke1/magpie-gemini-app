@@ -55,7 +55,7 @@ export function extractPublicYouTubeVideoId(rawUrl: unknown): string | null {
 }
 export function normalizePublicYouTubeUrl(rawUrl: unknown): string {
   const id = extractPublicYouTubeVideoId(rawUrl);
-  if (!id) fail('INVALID_YOUTUBE_URL', 400, 'url');
+  if (!id) return fail('INVALID_YOUTUBE_URL', 400, 'url');
   return `https://www.youtube.com/watch?v=${id}`;
 }
 export function hasPublicYouTubeUrl(text: unknown): boolean {

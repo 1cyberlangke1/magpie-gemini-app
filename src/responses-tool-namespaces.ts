@@ -35,7 +35,7 @@ export function normalizeResponsesTools(payload: Record<string, unknown>): Norma
   const source = sourceRaw as unknown[];
   if (source.length > PROMPT_TOOL_LIMITS.tools) fail('TOOL_SIZE_LIMIT', 'tools.count');
   if (Buffer.byteLength(JSON.stringify(source)) > PROMPT_TOOL_LIMITS.declarationBytes) fail('TOOL_SIZE_LIMIT', 'tools.bytes');
-  const declarations: Array<{ tool: Record<string, unknown>; namespace: string | undefined; description: string | undefined }> = [], namespaces = new Set<string>(), reserved = new Set<string>(), identities = new Map<string, ResponsesToolIdentity>(), aliases = new Map<string, string>();
+  const declarations: Array<{ tool: Record<string, unknown>; namespace: string | undefined; description: string }> = [], namespaces = new Set<string>(), reserved = new Set<string>(), identities = new Map<string, ResponsesToolIdentity>(), aliases = new Map<string, string>();
   const add = (toolRaw: unknown, namespace?: string, description?: string): void => {
     if (!plainObject(toolRaw)) fail('INVALID_TOOL_DECLARATION');
     const tool = toolRaw as Record<string, unknown>;
@@ -44,7 +44,7 @@ export function normalizeResponsesTools(payload: Record<string, unknown>): Norma
     const validatedName = name(tool.name);
     if (tool.description !== undefined && typeof tool.description !== 'string') fail('INVALID_TOOL_DECLARATION');
     if (declarations.length >= PROMPT_TOOL_LIMITS.tools) fail('TOOL_SIZE_LIMIT', 'tools.count');
-    declarations.push({ tool, namespace, description });
+    declarations.push({ tool, namespace, description: description ?? '' });
     if (namespace === undefined) reserved.add(validatedName);
   };
   for (const tool of source) {
@@ -69,8 +69,8 @@ export function normalizeResponsesTools(payload: Record<string, unknown>): Norma
     const validatedNamespace = name(namespace);
     const key = JSON.stringify([validatedNamespace, validatedToolName]);
     if (!aliases.has(key)) {
-      let alias = '';
-      do { alias = `ns_${nextAlias++}`; } while (reserved.has(alias));
+      let alias: string;
+      do { alias = `ns_${String(nextAlias++)}`; } while (reserved.has(alias));
       reserved.add(alias); aliases.set(key, alias);
       identities.set(alias, { namespace: validatedNamespace, name: validatedToolName });
     }
@@ -79,7 +79,7 @@ export function normalizeResponsesTools(payload: Record<string, unknown>): Norma
   const tools: NormalizedResponsesTool[] = declarations.map(({ tool, namespace, description }) => {
     const { type, ...fn } = tool;
     const mapped: Record<string, unknown> = { ...fn, name: callName(fn.name, namespace) };
-    if (namespace !== undefined) mapped.description = `Namespace tool ${JSON.stringify({ namespace, name: fn.name })}. ${description}\n${fn.description ?? ''}`;
+    if (namespace !== undefined) mapped.description = `Namespace tool ${JSON.stringify({ namespace, name: fn.name })}. ${description}\n${typeof fn.description === 'string' ? fn.description : ''}`;
     return { type, function: mapped };
   });
   let choice: unknown = payload.tool_choice ?? 'auto';

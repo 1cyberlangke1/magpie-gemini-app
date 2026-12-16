@@ -62,8 +62,8 @@ export class NativeDirectProvider {
   modelAlias: string;
   continuationEnabled: boolean;
 
-  constructor(authManager: AuthManagerLike, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false }: NativeDirectProviderOptions = {} as NativeDirectProviderOptions) {
-    if (!authManager || typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
+  constructor(authManager: AuthManagerLike, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation, nativeToolRunner, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs, maxPostOutputThoughtHoldMs, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false }: NativeDirectProviderOptions = {} as NativeDirectProviderOptions) {
+    if (typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
     if (typeof downloadImages !== 'function') throw new TypeError('downloadImages required');
@@ -79,7 +79,7 @@ export class NativeDirectProvider {
     const resolvedMaxPostOutputThoughtHoldMs = maxPostOutputThoughtHoldMs === undefined
       ? undefined
       : validateIdleMs(maxPostOutputThoughtHoldMs, 'maxPostOutputThoughtHoldMs');
-    if (continuation !== false) throw protocolError('UNSUPPORTED_CONTINUATION', 400);
+    if (continuation) throw protocolError('UNSUPPORTED_CONTINUATION', 400);
     if (typeof allowAutoModel !== 'boolean') throw new TypeError('invalid auto model policy');
     const resolvedAlias = canonicalModel(modelAlias);
     const allowedModels = allowAutoModel ? [...NATIVE_MODELS, 'gemini-auto'] : NATIVE_MODELS;
@@ -116,10 +116,12 @@ export class NativeDirectProvider {
     const timeoutMs = context.timeoutMs ?? this.timeoutMs;
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
     const preNormalizedBody = canonicalChatBody as CanonicalBody | null | undefined;
+    const preNormalizedBuilt = preNormalizedBody?.[CANONICAL_BUILT];
     const body: CanonicalBody =
       context.preNormalized === true &&
-      preNormalizedBody?.[CANONICAL_BUILT]?.allowAutoModel === this.allowAutoModel
-        ? preNormalizedBody as CanonicalBody
+      preNormalizedBody != null &&
+      preNormalizedBuilt?.allowAutoModel === this.allowAutoModel
+        ? preNormalizedBody
         : normalizeChatRequest(canonicalChatBody as ChatRequestPayload, {
             allowAutoModel: this.allowAutoModel,
             ...(context.imageCache ? { _imageCache: context.imageCache } : {}),

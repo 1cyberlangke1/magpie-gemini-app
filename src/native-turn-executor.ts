@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion, errorCode } from './tool-protocol.ts';
+import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion, errorCode, plainObject } from './tool-protocol.ts';
 import type { SplitterEvent, SplitterToolCall, ToolCallSplitter } from './tool-protocol.ts';
 import { MODEL_MODES, PROMPT_MAX_BYTES, CANONICAL_BUILT, buildCanonicalPrompt } from './openai-contract.ts';
 import type { CanonicalBody } from './openai-contract.ts';
@@ -13,7 +13,7 @@ import { TOOL_ERRORS, toolRecoveryInstruction } from './gateway/automatic-recove
 import { validateStructuredOutputText } from './gateway/structured-output.ts';
 import { softErrorReason } from './gateway/soft-error.ts';
 import { observeNative } from './gateway/native-diagnostic.ts';
-import type { CollectedImage, DecodedCollectable, CollectInputMessage } from './image-input.ts';
+import type { CollectedImage, CollectInputMessage } from './image-input.ts';
 import type { ImageBlobCacheEntry } from './gateway/image-upload.ts';
 import type { NativeOutputInspection } from './gateway/output-recovery.ts';
 import { frameInfo, extractContinuationHandle } from './native-response-frame.ts';
@@ -23,8 +23,20 @@ import { safeFailure, failWithEvidence, commonPrefixBytes } from './native-error
 import { resolveProviderImageAttachments } from './native-image-attachments.ts';
 import type { NativeTurnContext, NativeDeltaHandler, NativeTurnResult, NativeTurnEvent, NativeTurnHandle } from './native-turn-types.ts';
 import type { NativeDirectProvider } from './native-provider.ts';
+import { bestEffort, bestEffortValue } from './best-effort.ts';
 
 const fail = (code: string, status: number = 502): never => { throw protocolError(code, status); };
+// Input: unknown thrown value and property key. Output: property value or undefined. Expected: never throws.
+function errorField(error: unknown, key: string): unknown {
+  if (error === null || typeof error !== 'object' || !(key in error)) return undefined;
+  const record: Record<string, unknown> = error as Record<string, unknown>;
+  return record[key];
+}
+// Input: unknown thrown value and property key. Output: none. Expected: deletes flag only when present on object.
+function clearErrorField(error: unknown, key: string): void {
+  if (error === null || typeof error !== 'object') return;
+  Reflect.deleteProperty(error, key);
+}
 const HYDROGEN_ATTRIBUTION = /\bhydrogen\b/i;
 const NEON_ATTRIBUTION = /\bneon\b/i;
 const CARBON_ATTRIBUTION = /\bcarbon\b/i;
@@ -80,9 +92,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   const allowTextSnapshotReplacement = typeof context.allowTextSnapshotReplacement === 'boolean'
     ? context.allowTextSnapshotReplacement
     : provider.allowTextSnapshotReplacement;
-  const recoveryInstruction = toolRecoveryInstruction(context.recoveryCode as string, context.recoveryReason as string | null);
+  const recoveryInstruction = toolRecoveryInstruction(context.recoveryCode as string, context.recoveryReason ?? null);
   const appendRecovery = (promptMessages: CollectInputMessage[]): CollectInputMessage[] => {
-    if (!recoveryInstruction || !promptMessages?.length) return promptMessages;
+    if (!recoveryInstruction || !promptMessages.length) return promptMessages;
     const next = promptMessages.map((msg: CollectInputMessage) => ({ ...msg }));
     const last = next[next.length - 1];
     const suffix = `\n\n${recoveryInstruction}`;
@@ -121,18 +133,21 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   if (context.signal?.aborted) fail('NATIVE_TURN_ABORTED', 499);
   const controller = new AbortController();
   const note = (name: string, values?: Record<string, unknown>): void => { if (values === undefined) observeNative(context.nativeDiagnostic, 'event', name); else observeNative(context.nativeDiagnostic, 'event', name, values); };
-  let turn: NativeTurnHandle | undefined, iterator: AsyncIterator<NativeTurnEvent> | undefined, timer: ReturnType<typeof setTimeout> | undefined, rejectDeadline: ((reason?: unknown) => void) | undefined;
+  let turn: NativeTurnHandle | undefined, iterator: AsyncIterator<NativeTurnEvent> | undefined, rejectDeadline: ((reason?: unknown) => void) | undefined;
   const deadline = new Promise<never>((_: unknown, reject: (reason?: unknown) => void) => { rejectDeadline = reject; });
   const stop = (error: ProtocolError): void => {
-    note('provider_stop', { code: error?.code });
+    note('provider_stop', { code: error.code });
     rejectDeadline?.(error);
     controller.abort();
-    try { turn?.cancel?.(); } catch {}
+    bestEffort(() => { turn?.cancel?.(); });
   };
-  const abort = (): void => stop(errorCode(context.signal?.reason as { code?: unknown }) === 'REQUEST_DEADLINE'
-    ? protocolError('NATIVE_TURN_TIMEOUT', 504) : protocolError('NATIVE_TURN_ABORTED', 499));
+  const abort = (): void => {
+    stop(errorCode(context.signal?.reason) === 'REQUEST_DEADLINE'
+      ? protocolError('NATIVE_TURN_TIMEOUT', 504) : protocolError('NATIVE_TURN_ABORTED', 499));
+  };
   context.signal?.addEventListener('abort', abort, { once: true });
-  timer = setTimeout(() => stop(protocolError('NATIVE_TURN_TIMEOUT', 504)), timeoutMs);
+  const timer = setTimeout(() => { stop(protocolError('NATIVE_TURN_TIMEOUT', 504)); }, timeoutMs);
+  const isControllerAborted = (): boolean => controller.signal.aborted;
   const bounded = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, deadline]);
   const requiresHydrogen = body.model === 'gemini-hydrogen';
   const requiresNeon = body.model === 'gemini-neon';
@@ -160,10 +175,12 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   const requireSplitter = (): ToolCallSplitter => liveSplitter as ToolCallSplitter;
   let liveItems: SplitterEvent[] = [], liveContent = '', livePreCallContent = '', liveCalls: SplitterToolCall[] = [], publishedContent = '', publishedCalls = 0, liveSyncedLength = 0;
   let liveToolError: ProtocolError | null = null, liveToolErrorTailStart = 0, liveToolErrorDeadline: number | null = null;
-  let validatedIdleOutput: ProbeSnapshot | null = null, readExit = 'none', sinkFailed = false;
+  let validatedIdleOutput: ProbeSnapshot | null = null, readExit = 'none';
+  const sink = { failed: false };
+  const isSinkFailed = (): boolean => sink.failed;
   const deliver = async (event: Record<string, unknown>): Promise<void> => {
     try { await onDelta(event); }
-    catch (error) { sinkFailed = true; throw error; }
+    catch (error) { sink.failed = true; throw error; }
   };
   const deliverNonIncremental = async (items: SplitterEvent[], content: string, calls: SplitterToolCall[], { includeMeta = false }: { includeMeta?: boolean } = {}): Promise<void> => {
     const extra = includeMeta ? { response: { ...identity, thinkingLevel: observedThinking } } : {};
@@ -178,11 +195,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   // The sink owns the commit boundary: provider-published text may still be held.
   // Missing/invalid feedback is conservative for streaming callers.
   const committedOutput = (): { publishedBytes: number; toolCallCount: number } => {
-    if (typeof context.getOutputCommitState === 'function') try {
-      const state = context.getOutputCommitState();
-      if (Number.isSafeInteger(state?.publishedBytes) && (state as { publishedBytes: number }).publishedBytes >= 0 &&
-          Number.isSafeInteger(state?.toolCallCount) && (state as { toolCallCount: number }).toolCallCount >= 0) return state;
-    } catch { /* Fall back to the stricter provider-published boundary. */ }
+    const state = bestEffortValue(() => context.getOutputCommitState?.());
+    if (state && Number.isSafeInteger(state.publishedBytes) && state.publishedBytes >= 0 &&
+        Number.isSafeInteger(state.toolCallCount) && state.toolCallCount >= 0) return state;
     return context.outputMode === 'buffered' ? { publishedBytes: 0, toolCallCount: 0 }
       : { publishedBytes: Buffer.byteLength(publishedContent), toolCallCount: publishedCalls };
   };
@@ -329,7 +344,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     for (let blobAttempt = 0; ; blobAttempt++) {
       phase = 'open';
       let markOpenHeaders: (() => void) | null = null;
-      try { const opened: unknown = context.timing?.openStart?.(); markOpenHeaders = typeof opened === 'function' ? opened as () => void : null; } catch {}
+      const opened = bestEffortValue(() => context.timing?.openStart?.());
+      if (typeof opened === 'function') markOpenHeaders = opened as () => void;
+      const markHeaders = markOpenHeaders;
       turn = openTurn(token, { messages, images: attachments, temporaryChat: true,
         ...(continuationRequest ? { continuation: continuationRequest.bytes } : {}),
         modeCategory: isAutoModel ? null : modeCategory,
@@ -337,9 +354,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         ...(isAutoModel ? { smartModelSelection: true } : {}),
         timeoutMs, signal: controller.signal,
         emitHeaders: incremental,
-        ...(typeof markOpenHeaders === 'function' ? { onHeaders: () => { try { (markOpenHeaders as () => void)(); } catch {} } } : {}),
+        ...(markHeaders ? { onHeaders: () => { bestEffort(markHeaders); } } : {}),
         ...(context.nativeDiagnostic ? { diagnostic: context.nativeDiagnostic } : {}) });
-      iterator = (turn as NativeTurnHandle).events[Symbol.asyncIterator]();
+      iterator = turn.events[Symbol.asyncIterator]();
       try {
     let cachedFallbackText: string | null = null, cachedFallbackRevision = -1, cachedFallbackComplete: boolean | null = null, cachedFallbackResult: ProbeSnapshot = { kind: 'none' };
     const probeFullRawText = (): ProbeSnapshot => {
@@ -351,7 +368,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         return (cachedFallbackResult = { kind: 'none' });
       }
       let probeItems: SplitterEvent[];
-      let probeSuppressed = false;
+      let probeSuppressed: boolean;
       try {
         const probe = makeSplitter();
         probeItems = [...probe.push(rawText), ...probe.flush({ interrupted: !modelComplete })];
@@ -430,8 +447,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         return await Promise.race([
           bounded(nextPromise),
           new Promise<IdleTimeoutItem>(resolve => {
-            idleTimer = setTimeout(() => resolve({ [IDLE_TIMEOUT_SENTINEL]: idleKind as string, verified, probeError: snap.error ?? null }), idleMs);
-            idleTimer.unref?.();
+            idleTimer = setTimeout(() => { resolve({ [IDLE_TIMEOUT_SENTINEL]: idleKind as string, verified, probeError: snap.error ?? null }); }, idleMs);
+            idleTimer.unref();
           }),
         ]);
       } finally {
@@ -445,17 +462,17 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         const idleKind = item[IDLE_TIMEOUT_SENTINEL];
         if (idleKind === 'post_complete' && item.verified && rawText.trim().length > 0) {
           note('post_complete_idle_finish', { bytes: Buffer.byteLength(rawText) });
-          try { turn?.cancel?.(); } catch {}
+          bestEffort(() => { turn?.cancel?.(); });
           readExit = 'complete_grace';
           ended = true;
-          httpStatus = httpStatus ?? 200;
-          grpc = grpc ?? 0;
+          httpStatus = 200;
+          grpc = 0;
           break;
         }
         if (idleKind === 'post_tool_error' && item.verified && (liveToolError || item.probeError)) {
           if (!liveToolError) liveToolError = item.probeError;
           note('post_tool_error_idle_finish', { code: liveToolError?.code, bytes: Buffer.byteLength(rawText) });
-          try { turn?.cancel?.(); } catch {}
+          bestEffort(() => { turn?.cancel?.(); });
           readExit = 'deferred_tool_error';
           break;
         }
@@ -465,7 +482,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           calls: liveCalls.length || (finalSnap.calls?.length ?? 0),
           textBytes: Buffer.byteLength(rawText),
         });
-        try { turn?.cancel?.(); } catch {}
+        bestEffort(() => { turn?.cancel?.(); });
         const idleError = protocolError('NATIVE_TURN_TIMEOUT', 504);
         if (idleKind === 'post_tool' && item.verified && (liveCalls.length > 0 || finalSnap.hasCalls === true)) {
           idleError.postToolIdleStall = true;
@@ -497,7 +514,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           if (ext1014) {
             if (continuationRequest) {
               if (ext1014.conversationId !== continuationRequest.expectedConvId) {
-                try { turn?.cancel?.(); } catch {}
+                bestEffort(() => { turn?.cancel?.(); });
                 fail('CONTINUATION_STALE_HANDLE', 502);
               }
               continuationVerified = true;
@@ -512,7 +529,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         if (captureContinuation && info?.conversationId) {
           if (continuationRequest) {
             if (info.conversationId !== continuationRequest.expectedConvId) {
-              try { turn?.cancel?.(); } catch {}
+              bestEffort(() => { turn?.cancel?.(); });
               fail('CONTINUATION_STALE_HANDLE', 502);
             }
             continuationVerified = true;
@@ -522,14 +539,14 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           }
           observed1003ConvId = info.conversationId;
         }
-        if (continuationRequest && !continuationVerified && info && ((info.text !== null && info.text.length > 0) || info.completed === true)) {
-          try { turn?.cancel?.(); } catch {}
+        if (continuationRequest && !continuationVerified && info && ((info.text !== null && info.text.length > 0) || info.completed)) {
+          bestEffort(() => { turn?.cancel?.(); });
           fail('CONTINUATION_STALE_HANDLE', 502);
         }
         if (info?.outputShape) {
           outputObserved = true;
           outputShape.nativeShareableTextBytes = Math.max(outputShape.nativeShareableTextBytes, info.outputShape.nativeShareableTextBytes);
-          outputShape.nativeThoughtBytes = Math.max(outputShape.nativeThoughtBytes, info.outputShape.nativeThoughtBytes ?? 0);
+          outputShape.nativeThoughtBytes = Math.max(outputShape.nativeThoughtBytes, info.outputShape.nativeThoughtBytes);
           for (const key of ['nativeThoughtsPresent', 'nativeStructuredOutputPresent', 'nativeRefusalPresent'] as const) outputShape[key] ||= info.outputShape[key];
           if (info.outputShape.nativeCompletenessState !== undefined) outputShape.nativeCompletenessState = info.outputShape.nativeCompletenessState;
         }
@@ -537,9 +554,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         observedFallback = info.fallback ?? observedFallback;
         downgradeReason = info.downgradeReason ?? downgradeReason;
         const frameMode = info.resolvedModeCategory;
-        const hasContentOrComplete = (info.text !== null && info.text.length > 0) || info.completed === true;
-        const frameResolved = (frameMode !== null && frameMode !== undefined && frameMode !== 0) || hasContentOrComplete;
-        if (frameMode !== null && frameMode !== undefined && (frameMode !== 0 || hasContentOrComplete || observedMode === null)) {
+        const hasContentOrComplete = (info.text !== null && info.text.length > 0) || info.completed;
+        const frameResolved = (frameMode !== null && frameMode !== 0) || hasContentOrComplete;
+        if (frameMode !== null && (frameMode !== 0 || hasContentOrComplete || observedMode === null)) {
           observedMode = frameMode;
         }
         if (frameResolved && info.attribution !== null && info.attribution.length > 0) {
@@ -550,9 +567,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         // Prior proven rejection is sticky; an unresolved zero is not a proven downgrade.
         if (!isAutoModel) {
           if (observedMode !== null && observedMode !== 0 && observedMode !== modeCategory) downgrade = true;
-          if (info.fallback === 1 || (info.downgradeReason !== null && info.downgradeReason !== undefined && info.downgradeReason !== 0)) downgrade = true;
+          if (info.fallback === 1 || (info.downgradeReason !== null && info.downgradeReason !== 0)) downgrade = true;
         }
-        if (info.thinkingLevel !== null && info.thinkingLevel !== undefined) {
+        if (info.thinkingLevel !== null) {
           if (!Number.isSafeInteger(info.thinkingLevel) || (info.thinkingLevel as number) < 0 || (info.thinkingLevel as number) > 4) fail('INVALID_NATIVE_THINKING_LEVEL');
           observedThinking = info.thinkingLevel as number;
         }
@@ -615,7 +632,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           modelComplete ||= info.completed;
           if (!wasComplete && modelComplete) modelCompleteAt = Date.now();
         }
-        const frameThoughtBytes = info.outputShape?.nativeThoughtBytes ?? 0;
+        const frameThoughtBytes = info.outputShape.nativeThoughtBytes;
         if (textProgressed) {
           // Keep allowThoughtRebase armed if this text-progress frame also carried the tail
           // of pre-text thoughts; if a smaller post-text block already started here, rebase now.
@@ -652,7 +669,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
               // Defer recoverable tool-protocol errors briefly until stream completion so
               // upstream completion/downgrade/refusal evidence is fully verified and
               // automatic tool_protocol recovery (or same-ID revision) can run cleanly.
-              if (!sinkFailed && TOOL_ERRORS.has(errorCode(splitError) ?? '')) {
+              if (!sink.failed && TOOL_ERRORS.has(errorCode(splitError) ?? '')) {
                 liveToolError = splitError as ProtocolError;
                 liveToolErrorTailStart = Number.isInteger((splitError as ProtocolError).postFenceOffset) ? (splitError as ProtocolError).postFenceOffset as number : rawText.length;
                 liveToolErrorDeadline = postToolIdleMs === null ? null : Date.now() + postToolIdleMs;
@@ -666,32 +683,32 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           // minutes for the model to finish generating discarded text.
           if (!liveToolError && requireSplitter().suppressed && (liveCalls.length > 0 || liveContent.trim().length > 0) && !downgrade && !outputShape.nativeRefusalPresent) {
             note('early_stop_post_tool_hallucination', { calls: liveCalls.length });
-            try { turn?.cancel?.(); } catch {}
+            bestEffort(() => { turn?.cancel?.(); });
             readExit = liveCalls.length > 0 ? 'suppressed_after_valid_call' : 'suppressed_after_valid_text';
             ended = true;
             modelComplete = true;
-            httpStatus = httpStatus ?? 200;
-            grpc = grpc ?? 0;
+            httpStatus = 200;
+            grpc = 0;
             break;
           }
         }
         if (!incremental && !allowTextSnapshotReplacement && rawText.length > 0 && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
           const snap = probeFullRawText();
           if (snap.kind === 'closed_tool_error' && snap.error?.toolProtocolReason === 'hallucinated_caller_result') {
-            liveToolError = snap.error as ProtocolError;
-            note('early_stop_post_tool_error', { code: liveToolError?.code, bytes: Buffer.byteLength(rawText) });
-            try { turn?.cancel?.(); } catch {}
+            liveToolError = snap.error;
+            note('early_stop_post_tool_error', { code: liveToolError.code, bytes: Buffer.byteLength(rawText) });
+            bestEffort(() => { turn?.cancel?.(); });
             readExit = 'deferred_tool_error';
             break;
           }
           if (snap.suppressed) {
             note('early_stop_post_tool_hallucination', { calls: snap.calls?.length ?? 0 });
-            try { turn?.cancel?.(); } catch {}
+            bestEffort(() => { turn?.cancel?.(); });
             readExit = snap.hasCalls ? 'suppressed_after_valid_call' : 'suppressed_after_valid_text';
             ended = true;
             modelComplete = true;
-            httpStatus = httpStatus ?? 200;
-            grpc = grpc ?? 0;
+            httpStatus = 200;
+            grpc = 0;
             break;
           }
         }
@@ -700,8 +717,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           const postErrorTailBytes = Buffer.byteLength(postErrorTail);
           const graceExpired = liveToolErrorDeadline !== null && Date.now() >= liveToolErrorDeadline;
           if (postErrorTail.includes('[Caller tool result]') || postErrorTailBytes > 4096 || graceExpired) {
-            note('early_stop_post_tool_error', { code: liveToolError?.code, bytes: postErrorTailBytes });
-            try { turn?.cancel?.(); } catch {}
+            note('early_stop_post_tool_error', { code: liveToolError.code, bytes: postErrorTailBytes });
+            bestEffort(() => { turn?.cancel?.(); });
             readExit = 'deferred_tool_error';
             break;
           }
@@ -718,7 +735,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         if (event.httpStatus === 403 || grpc === 7) fail('NATIVE_PERMISSION_REJECTED');
         if (event.httpStatus === 200 && grpc === 9) fail('NATIVE_PRECONDITION_REQUIRED');
         if (event.httpStatus === 503 || grpc === 14) fail('NATIVE_UPSTREAM_UNAVAILABLE', 503);
-        if (event.httpStatus !== 200 || (grpc !== null && grpc !== undefined && grpc !== 0)) fail('NATIVE_TURN_FAILED');
+        if (event.httpStatus !== 200 || (grpc !== null && grpc !== 0)) fail('NATIVE_TURN_FAILED');
         if (continuationRequest && !continuationVerified) fail('CONTINUATION_STALE_HANDLE', 502);
         break;
       } else fail('INVALID_NATIVE_EVENT');
@@ -735,7 +752,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           STALE_BLOB_CODES.has(safeErr.code);
         if (!canRetryFreshBlobs) throw turnErr;
         for (const key of usedCachedKeys) provider.blobCache?.delete(key);
-        try { turn?.cancel?.(); } catch {}
+        bestEffort(() => { turn?.cancel?.(); });
         turn = undefined; iterator = undefined; ended = false; grpc = null; httpStatus = null;
         phase = 'upload';
         observeNative(context.timing, 'blobRetry');
@@ -745,7 +762,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         } finally {
           observeNative(context.timing, 'imageUpload', performance.now() - retryUploadStart);
         }
-        if (controller.signal.aborted) await deadline;
+        if (isControllerAborted()) await deadline;
       }
     }
     phase = 'validate';
@@ -778,13 +795,13 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         await publish(requireSplitter().push(delta));
       }
       await publish(requireSplitter().flush(), { final: true });
-      outputSuppressed = Boolean(requireSplitter().suppressed);
+      outputSuppressed = requireSplitter().suppressed;
       items = liveItems;
     }
     else {
       const splitter = makeSplitter();
       items = [...splitter.push(rawText), ...splitter.flush()];
-      outputSuppressed = Boolean(splitter.suppressed);
+      outputSuppressed = splitter.suppressed;
     }
     const calls: SplitterToolCall[] = items.filter((item: SplitterEvent) => item.type === 'call').map((item: SplitterEvent) => (item as { call: SplitterToolCall }).call);
     let content = items.filter((item: SplitterEvent) => item.type === 'content').map((item: SplitterEvent) => (item as { text: string }).text).join('');
@@ -802,10 +819,10 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       captureContinuation &&
       readExit === 'wire_end' &&
       !outputSuppressed &&
-      ended === true &&
-      modelComplete === true &&
+      ended &&
+      modelComplete &&
       httpStatus === 200 &&
-      (grpc === 0 || grpc === null || grpc === undefined) &&
+      (grpc === 0 || grpc === null) &&
       !convIdConflict &&
       capturedContinuation !== null &&
       (!observed1003ConvId || observed1003ConvId === capturedContinuation.conversationId) &&
@@ -835,33 +852,33 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     if (!incremental) await deliverNonIncremental(items, content, calls, { includeMeta: context.incrementalOutput === true || calls.length > 0 });
     note('provider_success');
     return result;
-  } catch (error) {
+  } catch (caughtError) {
+    let error: unknown = caughtError;
     const modeVerified = !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
     // Only an accepted snapshot may authorize releasing held tool calls; a rejected
     // frame (wrong identity or failed rebase) must never promote old draft calls.
     const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(errorCode(error) as string);
-    const releaseHeld = snapshotAccepted && ((error as ProtocolError)?.postToolIdleStall === true || modelComplete || errorCode(error) === 'NATIVE_TURN_TIMEOUT');
-    if (incremental && !liveToolError && modeVerified && !sinkFailed) {
+    const releaseHeld = snapshotAccepted && (errorField(error, 'postToolIdleStall') === true || modelComplete || errorCode(error) === 'NATIVE_TURN_TIMEOUT');
+    if (incremental && !liveToolError && modeVerified && !isSinkFailed()) {
       try { await publish(requireSplitter().flush({ interrupted: true }), { final: releaseHeld }); }
       catch (flushError) {
-        if (sinkFailed) error = flushError;
+        if (isSinkFailed()) error = flushError;
         else if (releaseHeld && deferCalls) {
-          try { await publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
+          try { await publish([], { final: true }); } catch (releaseError) { if (isSinkFailed()) error = releaseError; }
         }
-        /* Otherwise (e.g. TRUNCATED_TOOL_CALL / parse error): retain already-published text without releasing an invalid/incomplete tool body. */
       }
     }
     // Deferred tool-protocol errors (or transport reset/timeout after a bad tail) leave
     // earlier validated calls from the same accepted snapshot eligible for salvage.
-    if (deferCalls && modeVerified && !sinkFailed && snapshotAccepted && publishedCalls < liveCalls.length &&
+    if (deferCalls && modeVerified && !isSinkFailed() && snapshotAccepted && publishedCalls < liveCalls.length &&
         (TOOL_ERRORS.has(errorCode(error) ?? '') || releaseHeld)) {
-      try { await publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
+      try { await publish([], { final: true }); } catch (releaseError) { if (isSinkFailed()) error = releaseError; }
     }
-    if (incremental && (error as ProtocolError)?.postToolIdleStall && publishedCalls === 0) delete (error as ProtocolError).postToolIdleStall;
-    if (incremental && (error as ProtocolError)?.postOutputIdleStall && !publishedContent.trim().length) delete (error as ProtocolError).postOutputIdleStall;
+    if (incremental && errorField(error, 'postToolIdleStall') === true && publishedCalls === 0) clearErrorField(error, 'postToolIdleStall');
+    if (incremental && errorField(error, 'postOutputIdleStall') === true && !publishedContent.trim().length) clearErrorField(error, 'postOutputIdleStall');
     let nonIncrementalDelivered: ProbeSnapshot | null = null;
-    if (!incremental && !liveToolError && modeVerified && !sinkFailed &&
-        ((error as ProtocolError)?.postOutputIdleStall || (error as ProtocolError)?.postToolIdleStall) &&
+    if (!incremental && !liveToolError && modeVerified && !isSinkFailed() &&
+        (errorField(error, 'postOutputIdleStall') === true || errorField(error, 'postToolIdleStall') === true) &&
         validatedIdleOutput && ((validatedIdleOutput.content as string).length || (validatedIdleOutput.calls as SplitterToolCall[]).length)) {
       try {
         await deliverNonIncremental(validatedIdleOutput.items as SplitterEvent[], validatedIdleOutput.content as string, validatedIdleOutput.calls as SplitterToolCall[], { includeMeta: true });
@@ -873,13 +890,14 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     const safe = safeFailure(error);
     if (!modeVerified) safe.unverifiedOutput = true;
     note('provider_failure', { code: safe.code });
-    let transport: Record<string, unknown> = {};
-    try { transport = turn?.getSafeStatus?.() ?? {}; } catch {}
+    const transport: Record<string, unknown> = bestEffortValue(() => turn?.getSafeStatus?.()) ?? {};
     const committedOnFailure = committedOutput();
+    const rawEvidence = errorField(error, 'nativeEvidence');
+    const errorEvidence: Record<string, unknown> = plainObject(rawEvidence) ? rawEvidence : {};
     safe.nativeEvidence = safeNativeEvidence({
       // Keep guard-site diagnostics raised deeper in this turn; they are byte counts only.
       ...((committedOnFailure.publishedBytes > 0 || committedOnFailure.toolCallCount > 0 || TOOL_ERRORS.has(safe.code)) ? committedOnFailure : {}),
-      ...(((error as ProtocolError | null)?.nativeEvidence as Record<string, unknown> | undefined) ?? {}),
+      ...errorEvidence,
       phase, upstreamHttpStatus: transport.httpStatus ?? httpStatus,
       grpcStatus: transport.grpcStatus ?? grpc,
       http2ResetCode: transport.http2ResetCode,
@@ -908,10 +926,10 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     note('provider_cleanup');
     clearTimeout(timer);
     context.signal?.removeEventListener('abort', abort);
-    try { turn?.cancel?.(); } catch {}
+    bestEffort(() => { turn?.cancel?.(); });
     controller.abort();
     // Do not wait for a stuck async generator on timeout/cancellation.
-    try { Promise.resolve(iterator?.return?.()).catch(() => {}); } catch {}
+    bestEffort(() => { void Promise.resolve(iterator?.return?.()).catch(() => undefined); });
   }
 }
 

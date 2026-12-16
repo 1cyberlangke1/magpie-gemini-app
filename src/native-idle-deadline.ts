@@ -26,7 +26,7 @@ export function selectIdleDeadline(facts: IdleDeadlineFacts | null | undefined, 
   if (!facts?.verified) return { kind: null, ms: null };
   const elapsed = (anchor: number | null | undefined): number => (anchor !== null && anchor !== undefined ? Math.max(0, now - anchor) : 0);
   const completeRemaining = (facts.modelComplete && facts.postCompleteGraceMs != null)
-    ? Math.max(0, (facts.postCompleteGraceMs as number) - elapsed(facts.modelCompleteAt))
+    ? Math.max(0, facts.postCompleteGraceMs - elapsed(facts.modelCompleteAt))
     : null;
   if (facts.hasLiveToolError || facts.hasClosedToolError) {
     const toolErrorRemaining = facts.hasLiveToolError

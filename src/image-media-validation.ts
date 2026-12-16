@@ -22,7 +22,7 @@ export function jsCrc32(bytes: Uint8Array): number {
 // Node 22 added zlib.crc32() in 22.2.0 while package.json supports >=22.0.0;
 // feature-detect once and keep the standard JS implementation as fallback.
 export function createCrc32(zlibModule: { crc32?: unknown } = zlib): (bytes: Uint8Array) => number {
-  return typeof zlibModule?.crc32 === 'function'
+  return typeof zlibModule.crc32 === 'function'
     ? (bytes: Uint8Array): number => (zlibModule.crc32 as (b: Uint8Array) => number)(bytes) >>> 0
     : jsCrc32;
 }
@@ -284,11 +284,11 @@ export function validateMediaContainer(bytes: Buffer, mimeType: string): void {
     const headLen = Math.min(bytes.length, 1024);
     const head = bytes.toString('latin1', 0, headLen);
     const headMatch = /%PDF-[12]\.[0-7]/.exec(head);
-    if (!headMatch) fail('INVALID_MEDIA_BYTES');
+    if (!headMatch) return fail('INVALID_MEDIA_BYTES');
     const tailStart = Math.max(0, bytes.length - 4096);
     const tail = bytes.toString('latin1', tailStart);
     const eofIdx = tail.lastIndexOf('%%EOF');
-    if (eofIdx < 0 || !headMatch || tailStart + eofIdx <= headMatch.index + (headMatch[0]?.length ?? 0)) fail('INVALID_MEDIA_BYTES');
+    if (eofIdx < 0 || tailStart + eofIdx <= headMatch.index + headMatch[0].length) fail('INVALID_MEDIA_BYTES');
     return;
   }
   fail('UNSUPPORTED_MEDIA_FORMAT');

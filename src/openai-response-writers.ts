@@ -51,7 +51,7 @@ export function writeResponsesResponse(res: ResponseWriterLike, result: Provider
   const itemStatus: string = result.incomplete ? 'incomplete' : 'completed';
   const annotations: UrlCitationAnnotation[] = !result.incomplete && Array.isArray(result.annotations) ? result.annotations.map((a: UrlCitationAnnotation) => ({ ...a })) : [];
   if (result.content.length) output.push({ id: unique('msg_'), type: 'message', status: itemStatus, role: 'assistant', content: [{ type: 'output_text', text: result.content, annotations, logprobs: [] }] });
-  for (const call of result.calls) output.push({ id: unique('fc_'), type: 'function_call', status: itemStatus, ...responsesCallFields(call, result) } as ResponsesOutputItem);
+  for (const call of result.calls) output.push({ id: unique('fc_'), type: 'function_call', status: itemStatus, ...responsesCallFields(call, result) });
   const response = { id: result.id.startsWith('resp_') ? result.id : 'resp_' + result.id.replace(/^chatcmpl-/, ''), object: 'response', created_at: created(result), status: itemStatus, error: result.outputError ?? null, incomplete_details: result.incompleteDetails ?? null, model: result.model, output, usage: toResponsesUsage(result.usage), parallel_tool_calls: result.parallelToolCalls ?? true, ...(result.nativeSearch ? {native_search: result.nativeSearch} : {}), ...(result.nativeYoutube ? {native_youtube: result.nativeYoutube} : {}), ...(result.requestedReasoningEffort === undefined ? {} : {reasoning:{effort:result.requestedReasoningEffort}}) };
   if (!stream) { res.writeHead(200, jsonHeaders(result)); res.end(JSON.stringify(response)); return; }
   res.writeHead(200, { ...streamHeaders, ...thinkingHeaders(result) });
