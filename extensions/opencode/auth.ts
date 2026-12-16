@@ -12,6 +12,12 @@ import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quo
 import { PROVIDER_ID, VIRTUAL_BASE_URL } from './models.ts';
 import { bestEffort } from '../../src/best-effort.ts';
 import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
+import {
+  AUTH_OPTION_ACCEPT_TERMS,
+  buildOpenCodeAuthOptions,
+  readPluginOption,
+  type PluginOptionValue,
+} from './options.ts';
 
 // 输入：OAuth 客户端默认配置；输出：解析配置时读取的字段视图；预期：未知字段忽略。
 export interface OAuthProfile {
@@ -106,6 +112,7 @@ export interface OpenCodeAuthHookDeps {
   client?: OpenCodeAuthClient | undefined;
   env?: NodeJS.ProcessEnv | undefined;
   acceptTerms?: boolean | undefined;
+  optionValue?: PluginOptionValue | undefined;
   startLoopbackLogin?: StartLoopbackLoginFunction | undefined;
   refreshNativeCredential?: RefreshNativeCredentialFunction | undefined;
   acceptGoogleMainTerms?: AcceptGoogleMainTermsFunction | undefined;
@@ -199,7 +206,8 @@ export function resolveOpenCodeAcceptTerms(env: NodeJS.ProcessEnv | null | undef
 export function createOpenCodeAuthHook({
   client,
   env = process.env,
-  acceptTerms = resolveOpenCodeAcceptTerms(env),
+  acceptTerms,
+  optionValue,
   startLoopbackLogin = defaultStartLoopbackLoginTyped,
   refreshNativeCredential = defaultRefreshNativeCredentialTyped,
   acceptGoogleMainTerms = defaultAcceptGoogleMainTermsTyped,
@@ -214,6 +222,10 @@ export function createOpenCodeAuthHook({
   uploadImages,
   now = Date.now,
 }: OpenCodeAuthHookDeps = {}) {
+  const defaultAcceptTerms = acceptTerms ?? resolveOpenCodeAcceptTerms(env);
+  // 输入：无；输出：当前是否接受条款。行为：优先读取 Magpie 实时 provider 开关。
+  const readAcceptTerms = (): boolean =>
+    readPluginOption(optionValue, AUTH_OPTION_ACCEPT_TERMS, defaultAcceptTerms, PROVIDER_ID);
   const subscriptionFetch: FetchPayloadFunction =
     fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscriptionTyped;
   // Advisory display-only tier for provider.models(); each loader maintains its own isolated { identity, tier }.
@@ -260,7 +272,7 @@ export function createOpenCodeAuthHook({
     if (!scoped?.accessToken) {
       return { type: 'failed' };
     }
-    if (acceptTerms) {
+    if (readAcceptTerms()) {
       try {
         await acceptGoogleMainTerms(scoped.accessToken, { timeoutMs: 15_000 });
       } catch {
@@ -284,6 +296,7 @@ export function createOpenCodeAuthHook({
   }
 
   async function beginLoopbackAuthorize({ remote = false }: { remote?: boolean | undefined } = {}) {
+    const acceptTermsNow = readAcceptTerms();
     const config = resolveOAuthConfig({ defaultProfile, env });
     const session = await startLoopbackLogin(config);
     const authUrl = typeof session.authorizationUrl === 'string' && session.authorizationUrl.trim()
@@ -297,7 +310,7 @@ export function createOpenCodeAuthHook({
     if (remote) {
       return {
         url: authUrl,
-        instructions: acceptTerms
+        instructions: acceptTermsNow
           ? 'Open the URL in your browser, complete Google sign-in, then paste the full localhost redirect URL (containing code=...) below. Completing sign-in also accepts native Gemini Terms of Service on your behalf (set GEMINI_OPENCODE_ACCEPT_TERMS=0 to opt out).'
           : 'Open the URL in your browser, complete Google sign-in, then paste the full localhost redirect URL (containing code=...) below. Native Gemini Terms of Service acceptance is disabled (GEMINI_OPENCODE_ACCEPT_TERMS=0).',
         method: 'code',
@@ -320,7 +333,7 @@ export function createOpenCodeAuthHook({
 
     return {
       url: authUrl,
-      instructions: acceptTerms
+      instructions: acceptTermsNow
         ? 'Complete Google sign-in in your browser. OpenCode will detect the localhost callback automatically and accept native Gemini Terms of Service on your behalf (set GEMINI_OPENCODE_ACCEPT_TERMS=0 to opt out).'
         : 'Complete Google sign-in in your browser. OpenCode will detect the localhost callback automatically. Native Gemini Terms of Service acceptance is disabled (GEMINI_OPENCODE_ACCEPT_TERMS=0).',
       method: 'auto',
@@ -605,23 +618,25 @@ export function createOpenCodeAuthHook({
     }
   }
 
+  const acceptTermsForLabels = readAcceptTerms();
   return {
     auth: {
       provider: PROVIDER_ID,
+      options: buildOpenCodeAuthOptions({ acceptTermsDefault: defaultAcceptTerms }),
       loader,
       refresh,
       usage,
       methods: [
         {
           type: 'oauth',
-          label: acceptTerms
+          label: acceptTermsForLabels
             ? 'Google Gemini OAuth (Browser — accepts native Gemini Terms)'
             : 'Google Gemini OAuth (Browser — automatic localhost callback)',
           authorize: () => beginLoopbackAuthorize({ remote: false }),
         },
         {
           type: 'oauth',
-          label: acceptTerms
+          label: acceptTermsForLabels
             ? 'Google Gemini OAuth (Remote / Paste URL — accepts native Gemini Terms)'
             : 'Google Gemini OAuth (Remote / Headless — paste redirect URL)',
           authorize: () => beginLoopbackAuthorize({ remote: true }),

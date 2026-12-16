@@ -26,6 +26,7 @@ export const ALLOWED_OPENCODE_RUNTIME_FILES = Object.freeze([
   'extensions/opencode/v2.ts',
   'extensions/opencode/models.ts',
   'extensions/opencode/auth.ts',
+  'extensions/opencode/options.ts',
   'extensions/opencode/fetch.ts',
   'extensions/opencode/fetch-request.ts',
   'extensions/opencode/v2-bridge.ts',
