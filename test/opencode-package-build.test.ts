@@ -17,6 +17,8 @@ void test('traceOpenCodeRuntimeClosure resolves zero-dependency ESM closure with
   assert.ok(files.includes('extensions/opencode/models.ts'));
   assert.ok(files.includes('extensions/opencode/auth.ts'));
   assert.ok(files.includes('extensions/opencode/options.ts'));
+  assert.ok(files.includes('extensions/opencode/tool-auth.ts'));
+  assert.ok(files.includes('extensions/opencode/tool-hook.ts'));
   assert.ok(files.includes('extensions/opencode/fetch.ts'));
   assert.ok(files.includes('src/native-provider.ts'));
   assert.equal(files.includes('src/gateway/state.ts'), false);

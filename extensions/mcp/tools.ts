@@ -72,6 +72,21 @@ import type { ValidatedImageCache } from './media-attachments.ts';
 export type McpToolArgs = Record<string, unknown>;
 
 // 输入：透传依赖函数；输出：可注入任意签名实现；预期：仅转发给上游生成/轮次函数。
+// 输入：工具处理器需要的认证能力；输出：Magpie 适配器与旧管理器都可满足的窄接口。
+// 预期：仅 getValidCredential 必填，账号/登录能力按需存在。
+export interface McpToolAuthManager {
+  getValidCredential: McpAuthManager['getValidCredential'];
+  recordVerifiedSubscription?: NonNullable<McpAuthManager['recordVerifiedSubscription']>;
+  ensureAccountEmail?: NonNullable<McpAuthManager['ensureAccountEmail']>;
+  status?: NonNullable<McpAuthManager['status']>;
+  beginLogin?: NonNullable<McpAuthManager['beginLogin']>;
+  cancelLogin?: NonNullable<McpAuthManager['cancelLogin']>;
+  completeLoginCallback?: NonNullable<McpAuthManager['completeLoginCallback']>;
+  acceptTermsNow?: NonNullable<McpAuthManager['acceptTermsNow']>;
+  logout?: NonNullable<McpAuthManager['logout']>;
+  dispose?: NonNullable<McpAuthManager['dispose']>;
+}
+
 export type PassThroughFunction = (...args: never[]) => Promise<unknown>;
 
 // 输入：Chat 载荷；输出：provider 消费视图；预期：未知扩展字段原样保留。
@@ -353,7 +368,7 @@ function formatFriendlyMcpError(err: unknown, loginCommand: string = 'npx mcp-ge
 
 // 输入：工具处理器依赖；输出：工厂参数视图；预期：authManager 必填，其余可注入测试替身。
 export interface McpToolHandlersDeps {
-  authManager: McpAuthManager;
+  authManager: McpToolAuthManager;
   clientLabel?: string | undefined;
   loginCommand?: string | undefined;
   openTurn?: PassThroughFunction | undefined;
