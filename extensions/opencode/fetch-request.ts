@@ -15,7 +15,7 @@ export interface CodedErrorView {
 
 // 输入：任意错误值；输出：CodedErrorView；预期：不抛错、非对象返回空对象。
 export function codedErrorView(error: unknown): CodedErrorView {
-  return error && typeof error === 'object' ? (error as CodedErrorView) : {};
+  return error && typeof error === 'object' ? error : {};
 }
 
 const NON_RETRYABLE_ERROR_CODES = new Set([
@@ -82,7 +82,7 @@ export function jsonErrorResponse(error: unknown): Response {
 
 // 输入：Chat 请求体；输出：文本与工具调用的字符数估算；预期：非数组字段按 0 计。
 export function measurePromptChars(payload: ChatBodyRecord): number {
-  if (!Array.isArray(payload?.messages)) return 0;
+  if (!Array.isArray(payload.messages)) return 0;
   let total = 0;
   for (const rawMessage of payload.messages as unknown[]) {
     const m = rawMessage as { content?: unknown; tool_calls?: unknown } | null;
@@ -97,7 +97,7 @@ export function measurePromptChars(payload: ChatBodyRecord): number {
       total += JSON.stringify(m.tool_calls).length;
     }
   }
-  if (Array.isArray(payload?.tools) && payload.tools.length) {
+  if (Array.isArray(payload.tools) && payload.tools.length) {
     total += JSON.stringify(payload.tools).length;
   }
   return total;
@@ -116,7 +116,7 @@ export async function readRequestJson(input: string | URL | Request, init: Reque
 export function getRequestUrl(input: string | URL | Request): string {
   if (typeof input === 'string') return input;
   if (input instanceof URL) return input.href;
-  if (input && typeof input.url === 'string') return input.url;
+  if (typeof input.url === 'string') return input.url;
   return '';
 }
 

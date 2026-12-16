@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { once } from 'node:events';
+import { bestEffort } from '../../src/best-effort.ts';
 
 // 输入：桥接令牌请求头；输出：不可猜测的本地桥接凭据名；预期：与原 v2.ts 的公开导出一致。
 export const BRIDGE_TOKEN_HEADER = 'x-gemini-app-bridge-token';
@@ -40,7 +41,7 @@ function readNodeRequestBody(
       req.off('aborted', onAborted);
     };
 
-    const fail = (err: unknown) => {
+    const fail = (err: Error) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -83,7 +84,7 @@ function readNodeRequestBody(
       resolve({ buffer, reserved: total });
     };
 
-    const onError = (err: Error) => fail(err);
+    const onError = (err: Error) => { fail(err); };
     const onAborted = () => {
       fail(Object.assign(new Error('Client aborted request'), { code: 'CLIENT_ABORTED', status: 499 }));
     };
@@ -122,7 +123,7 @@ function writeJsonError(
   );
   if (shouldClose) {
     res.once('finish', () => {
-      try { req.destroy(); } catch {}
+      bestEffort(() => { req.destroy(); });
     });
   }
 }
@@ -157,7 +158,7 @@ export async function startOpenCodeV2Bridge({
     inflightBodyBytes = Math.max(0, inflightBodyBytes - n);
   };
 
-  const server = http.createServer(async (req, res) => {
+  const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     const providedToken = typeof req.headers[BRIDGE_TOKEN_HEADER] === 'string'
       ? req.headers[BRIDGE_TOKEN_HEADER]
       : '';
@@ -166,7 +167,7 @@ export async function startOpenCodeV2Bridge({
       return;
     }
 
-    let pathname = '';
+    let pathname: string;
     try {
       pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
     } catch {
@@ -187,8 +188,11 @@ export async function startOpenCodeV2Bridge({
 
     const abortController = new AbortController();
     activeControllers.add(abortController);
+    const isResWritableEnded = (): boolean => res.writableEnded;
+    const isResDestroyed = (): boolean => res.destroyed;
+    const isAborted = (): boolean => abortController.signal.aborted;
     const onDisconnect = () => {
-      if (!res.writableEnded) {
+      if (!isResWritableEnded()) {
         abortController.abort(new Error('OpenCode client disconnected'));
       }
     };
@@ -214,7 +218,7 @@ export async function startOpenCodeV2Bridge({
       // On Bun's node:http, pre-header client aborts after body completion fire a second 'close' on req
       // rather than req 'aborted' or res 'close'. Do NOT attach this on Node, where req 'close' fires
       // normally on body completion.
-      if (process.versions?.bun) {
+      if (process.versions.bun) {
         req.on('close', onDisconnect);
       }
 
@@ -229,8 +233,9 @@ export async function startOpenCodeV2Bridge({
 
       const response = await fetchPromise;
 
-      if (res.writableEnded || res.destroyed || abortController.signal.aborted) {
-        await response?.body?.cancel?.().catch(() => {});
+      if (isResWritableEnded() || isResDestroyed() || isAborted()) {
+        const responseBody = response.body;
+        if (responseBody) await responseBody.cancel().catch(() => {});
         return;
       }
 
@@ -244,7 +249,7 @@ export async function startOpenCodeV2Bridge({
         outHeaders['content-type'] = 'application/json';
       }
       res.writeHead(response.status, outHeaders);
-      res.flushHeaders?.();
+      res.flushHeaders();
 
       if (!response.body) {
         res.end();
@@ -253,15 +258,15 @@ export async function startOpenCodeV2Bridge({
 
       const reader = response.body.getReader();
       try {
-        while (true) {
+        for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
-          if (res.writableEnded || res.destroyed || abortController.signal.aborted) {
+          if (isResWritableEnded() || isResDestroyed() || isAborted()) {
             await reader.cancel().catch(() => {});
             break;
           }
           const ok = res.write(Buffer.from(value));
-          if (!ok && !res.destroyed && !abortController.signal.aborted) {
+          if (!ok && !isResDestroyed() && !isAborted()) {
             try {
               await once(res, 'drain', { signal: abortController.signal });
             } catch {
@@ -273,14 +278,14 @@ export async function startOpenCodeV2Bridge({
       } finally {
         reader.releaseLock();
       }
-      if (!res.writableEnded && !res.destroyed) {
+      if (!isResWritableEnded() && !isResDestroyed()) {
         res.end();
       }
     } catch (err) {
       releaseReserved();
       if (abortController.signal.aborted || res.destroyed) {
         if (!res.writableEnded) {
-          try { res.end(); } catch {}
+          bestEffort(() => { res.end(); });
         }
         return;
       }
@@ -293,9 +298,8 @@ export async function startOpenCodeV2Bridge({
       } else if (!res.writableEnded) {
         // After SSE headers are sent, abort the socket rather than sending a clean EOF
         // so downstream clients observe a stream error instead of silent truncation.
-        try {
-          res.destroy(err instanceof Error ? err : new Error(String(err || 'Bridge stream error')));
-        } catch {}
+        const safeError = err instanceof Error ? err : Object.assign(new Error('Bridge stream error'), { cause: err });
+        bestEffort(() => { res.destroy(safeError); });
       }
     } finally {
       releaseReserved();
@@ -304,6 +308,9 @@ export async function startOpenCodeV2Bridge({
       req.off('close', onDisconnect);
       res.off('close', onDisconnect);
     }
+  };
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -319,7 +326,7 @@ export async function startOpenCodeV2Bridge({
     server.once('listening', onListening);
     server.listen(0, '127.0.0.1');
   });
-  server.unref?.();
+  server.unref();
 
   const address = server.address();
   if (!address || typeof address === 'string' || !Number.isInteger(address.port)) {
@@ -331,14 +338,12 @@ export async function startOpenCodeV2Bridge({
   return {
     token,
     port: address.port,
-    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    baseUrl: `http://127.0.0.1:${String(address.port)}/v1`,
     close() {
       if (closePromise) return closePromise;
       closePromise = (async () => {
         for (const ctrl of [...activeControllers]) {
-          try {
-            ctrl.abort(new Error('OpenCode V2 bridge closing'));
-          } catch {}
+          bestEffort(() => { ctrl.abort(new Error('OpenCode V2 bridge closing')); });
         }
         await new Promise<void>((resolve) => {
           let finished = false;
@@ -349,11 +354,11 @@ export async function startOpenCodeV2Bridge({
             resolve(undefined);
           };
           const fallbackTimer = setTimeout(finish, 2000);
-          fallbackTimer.unref?.();
+          fallbackTimer.unref();
           try {
             server.close(finish);
-            server.closeIdleConnections?.();
-            server.closeAllConnections?.();
+            server.closeIdleConnections();
+            server.closeAllConnections();
           } catch {
             finish();
           }

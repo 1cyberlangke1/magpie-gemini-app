@@ -7,6 +7,7 @@ import { canCompleteInterruptedOutput as canCompleteInterruptedOutputImpl } from
 import { measurePromptImagePayload as measurePromptImagePayloadImpl, estimateUsage as estimateUsageImpl } from '../../src/openai-usage.ts';
 import { toChatAnnotations as toChatAnnotationsImpl } from '../../src/openai-contract.ts';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts';
+import { bestEffort } from '../../src/best-effort.ts';
 import { normalizeOpenCodeModelId } from './models.ts';
 import { codedErrorView, getRequestSignal, getRequestUrl, jsonErrorResponse, measurePromptChars, readRequestJson } from './fetch-request.ts';
 import type { ChatBodyRecord } from './fetch-request.ts';
@@ -180,7 +181,7 @@ export function createOpenCodeFetch({
     let authRefreshed = false;
     let pinnedAccountEpoch: number | undefined;
 
-    while (true) {
+    for (;;) {
       let currentToken: string | undefined;
       let currentTier: string | undefined;
       let currentEpoch: number | undefined;
@@ -229,11 +230,11 @@ export function createOpenCodeFetch({
       onModelResolved?.(effectiveModel);
 
       const provider = new NativeDirectProvider(
-        { getValidAccessToken: async () => currentToken as string },
+        { getValidAccessToken: () => Promise.resolve(currentToken) },
         {
           openTurn,
           ...(uploadImages ? { uploadImages } : {}),
-          blobCache: blobCache as unknown,
+          blobCache,
           modelAlias: payload.model as string,
           allowAutoModel: isAuto,
           timeoutMs,
@@ -278,7 +279,7 @@ export function createOpenCodeFetch({
     init: RequestInit = {},
   ): Promise<Response> {
     const rawUrl = getRequestUrl(input);
-    let pathname = '';
+    let pathname: string;
     try {
       pathname = new URL(rawUrl).pathname;
     } catch {
@@ -297,15 +298,15 @@ export function createOpenCodeFetch({
       return jsonErrorResponse(Object.assign(err as object, { code: 'INVALID_JSON', status: 400 }));
     }
 
-    const requestedModel = normalizeOpenCodeModelId(rawBody?.model);
+    const requestedModel = normalizeOpenCodeModelId(rawBody.model);
     let effectiveModel = requestedModel;
 
-    const stream = Boolean(rawBody?.stream);
+    const stream = Boolean(rawBody.stream);
     const includeUsage = Boolean(
-      (rawBody?.stream_options as { include_usage?: unknown } | undefined)?.include_usage,
+      (rawBody.stream_options as { include_usage?: unknown } | undefined)?.include_usage,
     );
-    const promptChars = measurePromptChars(rawBody || {});
-    const { imageCount } = measurePromptImagePayload(rawBody || {});
+    const promptChars = measurePromptChars(rawBody);
+    const { imageCount } = measurePromptImagePayload(rawBody);
     const created = Math.floor(Date.now() / 1000);
     const completionId = `chatcmpl-${crypto.randomBytes(12).toString('hex')}`;
 
@@ -353,7 +354,9 @@ export function createOpenCodeFetch({
     // and link ReadableStream.cancel() to abort the underlying Google HTTP/2 turn.
     const encoder = new TextEncoder();
     const streamAbort = new AbortController();
-    const onCallerAbort = () => streamAbort.abort(callerSignal?.reason || new Error('Aborted'));
+    const onCallerAbort = () => {
+      streamAbort.abort(callerSignal?.reason || new Error('Aborted'));
+    };
     if (callerSignal) {
       if (callerSignal.aborted) streamAbort.abort(callerSignal.reason);
       else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
@@ -362,17 +365,28 @@ export function createOpenCodeFetch({
     let resolveStart: () => void = () => {};
     let rejectStart: (err: unknown) => void = () => {};
     let startSettled = false;
+    const isStartSettled = (): boolean => startSettled;
     const startGate = new Promise<void>((resolve, reject) => {
       resolveStart = () => {
-        if (!startSettled) {
+        if (!isStartSettled()) {
           startSettled = true;
           resolve(undefined);
         }
       };
       rejectStart = (err: unknown) => {
-        if (!startSettled) {
+        if (!isStartSettled()) {
           startSettled = true;
-          reject(err);
+          if (err instanceof Error) {
+            reject(err);
+            return;
+          }
+          const view = codedErrorView(err);
+          const message = typeof view.message === 'string' && view.message ? view.message : 'OpenCode stream failed';
+          reject(Object.assign(new Error(message), {
+            ...(typeof view.code === 'string' ? { code: view.code } : {}),
+            ...(typeof view.status === 'number' ? { status: view.status } : {}),
+            ...(view.param !== undefined ? { param: view.param } : {}),
+          }));
         }
       };
     });
@@ -391,8 +405,9 @@ export function createOpenCodeFetch({
     let streamReady = false;
     let streamEnded = false;
     let streamClosed = false;
+    const isStreamClosed = (): boolean => streamClosed;
     let streamError: unknown = null;
-    let drainWaiters: Array<(value: void) => void> = [];
+    let drainWaiters: Array<() => void> = [];
     let publishedBytes = 0;
     let toolCallCount = 0;
     let sentRole = false;
@@ -411,7 +426,7 @@ export function createOpenCodeFetch({
       if (!drainWaiters.length) return;
       const waiters = drainWaiters;
       drainWaiters = [];
-      for (const resolve of waiters) resolve(undefined);
+      for (const resolve of waiters) resolve();
     };
 
     const cleanup = () => {
@@ -433,7 +448,7 @@ export function createOpenCodeFetch({
           Object.assign(new Error('OpenCode stream timeout'), { code: 'NATIVE_TURN_TIMEOUT', status: 504 }),
         );
       }, timeoutMs);
-      deadlineTimer.unref?.();
+      deadlineTimer.unref();
     }
 
     const abortSlowConsumer = (err: unknown) => {
@@ -445,9 +460,8 @@ export function createOpenCodeFetch({
         pendingBytes = 0;
         cleanup();
         if (streamController) {
-          try {
-            streamController.error(err);
-          } catch {}
+          const controller = streamController;
+          bestEffort(() => { controller.error(err); });
         }
         streamAbort.abort(err);
       }
@@ -486,9 +500,8 @@ export function createOpenCodeFetch({
       }
       if (streamEnded && !streamClosed && streamController && pendingHead >= pendingChunks.length) {
         streamClosed = true;
-        try {
-          streamController.close();
-        } catch {}
+        const controller = streamController;
+        bestEffort(() => { controller.close(); });
       }
       if (streamClosed || currentQueuedBytes() < highWaterBytes) {
         wakeDrainWaiters();
@@ -500,7 +513,7 @@ export function createOpenCodeFetch({
         return Promise.resolve();
       }
       return new Promise<void>((resolve) => {
-        drainWaiters.push(resolve);
+        drainWaiters.push(() => { resolve(); });
       });
     };
 
@@ -513,7 +526,7 @@ export function createOpenCodeFetch({
       const bytes = encoder.encode(text);
       if (!keepalive && currentQueuedBytes() + bytes.byteLength > maxBufferedBytes) {
         const err = Object.assign(
-          new Error(`SSE consumer buffer exceeded ${maxBufferedBytes} byte limit`),
+          new Error(`SSE consumer buffer exceeded ${String(maxBufferedBytes)} byte limit`),
           { code: 'SLOW_CONSUMER_BUFFER_LIMIT', status: 503 },
         );
         abortSlowConsumer(err);
@@ -577,19 +590,19 @@ export function createOpenCodeFetch({
 
     const ensureRoleSent = () => {
       if (!sentRole) {
-        sendDeltaChunk({ role: 'assistant' }, null);
+        void sendDeltaChunk({ role: 'assistant' }, null);
         sentRole = true;
         resolveStart();
         if (keepaliveMs > 0 && !keepaliveTimer) {
           keepaliveTimer = setInterval(() => {
-            pushSse(': keepalive\n\n', { keepalive: true });
+            void pushSse(': keepalive\n\n', { keepalive: true });
           }, keepaliveMs);
-          keepaliveTimer.unref?.();
+          keepaliveTimer.unref();
         }
       }
     };
 
-    (async () => {
+    void (async () => {
       try {
         const result = await runWithRetry({
           rawBody,
@@ -598,7 +611,6 @@ export function createOpenCodeFetch({
           getOutputCommitState: () => ({ publishedBytes, toolCallCount }),
           onModelResolved: (m) => { effectiveModel = m; },
           onDelta: async (ev) => {
-            if (!ev || typeof ev !== 'object') return;
             if (ev.reset && !emittedAny) return;
             if (typeof ev.content === 'string' && ev.content.length > 0) {
               ensureRoleSent();
@@ -626,7 +638,7 @@ export function createOpenCodeFetch({
         }
         await pushSse('data: [DONE]\n\n');
       } catch (err) {
-        if (!startSettled) {
+        if (!isStartSettled()) {
           rejectStart(streamError || err);
           cleanup();
           streamEnded = true;
@@ -634,7 +646,7 @@ export function createOpenCodeFetch({
           wakeDrainWaiters();
           return;
         }
-        if (streamClosed || codedErrorView(err).code === 'SLOW_CONSUMER_BUFFER_LIMIT') {
+        if (isStreamClosed() || codedErrorView(err).code === 'SLOW_CONSUMER_BUFFER_LIMIT') {
           return;
         }
         try {
@@ -644,7 +656,7 @@ export function createOpenCodeFetch({
               publishedBytes,
               callCount: toolCallCount,
               hasVisibleText: publishedBytes > 0,
-              aborted: streamAbort.signal.aborted === true,
+              aborted: streamAbort.signal.aborted,
               allowPrefixPartialOnTransport: false,
               salvageToolErrors: true,
               toolErrors: TOOL_ERRORS,
@@ -659,7 +671,8 @@ export function createOpenCodeFetch({
           } else {
             const upstreamMessage = extractSafeUpstreamMessage(err, { singleLine: true });
             const errView = codedErrorView(err);
-            const errCode = errView.code || 'UPSTREAM_ERROR';
+            const rawErrCode = errView.code;
+            const errCode = typeof rawErrCode === 'string' && rawErrCode ? rawErrCode : 'UPSTREAM_ERROR';
             await pushSse(
               `data: ${JSON.stringify({
                 error: {
@@ -693,9 +706,7 @@ export function createOpenCodeFetch({
           streamController = controller;
           streamReady = true;
           if (streamError) {
-            try {
-              controller.error(streamError);
-            } catch {}
+            bestEffort(() => { controller.error(streamError); });
             return;
           }
           flushPending();

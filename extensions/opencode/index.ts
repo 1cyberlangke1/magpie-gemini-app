@@ -8,7 +8,7 @@ export interface OpenCodePluginInput {
 
 // 输入：可选依赖覆盖（测试注入）；输出：Magpie/OpenCode 插件函数；预期：deps 可覆盖默认 auth 依赖。
 export function createGeminiAppOpenCodePlugin(deps: OpenCodeAuthHookDeps = {}) {
-  return async function GeminiAppOpenCodePlugin(
+  return function GeminiAppOpenCodePlugin(
     input: OpenCodePluginInput | null | undefined = {},
   ) {
     const { auth, getSubscriptionTier } = createOpenCodeAuthHook({
@@ -16,14 +16,15 @@ export function createGeminiAppOpenCodePlugin(deps: OpenCodeAuthHookDeps = {}) {
       ...deps,
     });
 
-    return {
-      async config(cfg: OpenCodeConfig) {
+    return Promise.resolve({
+      config(cfg: OpenCodeConfig) {
         mergeOpenCodeConfig(cfg);
+        return Promise.resolve();
       },
       auth,
       provider: {
         id: PROVIDER_ID,
-        async models(
+        models(
           provider: { models?: Record<string, unknown> | undefined } | null | undefined,
           { auth }: { auth?: StoredAuthRecord | undefined } = {},
         ) {
@@ -32,10 +33,10 @@ export function createGeminiAppOpenCodePlugin(deps: OpenCodeAuthHookDeps = {}) {
           const tier = typeof auth?.subscriptionTier === 'string' && auth.subscriptionTier
             ? auth.subscriptionTier
             : getSubscriptionTier();
-          return filterOpenCodeModels(provider?.models, tier);
+          return Promise.resolve(filterOpenCodeModels(provider?.models, tier));
         },
       },
-    };
+    });
   };
 }
 

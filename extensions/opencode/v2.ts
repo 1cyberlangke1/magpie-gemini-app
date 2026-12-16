@@ -8,7 +8,8 @@ import { decodeSubscription as defaultDecodeSubscription } from '../../src/gatew
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.ts';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.ts';
 import { PROVIDER_ID, PROVIDER_NAME, buildOpenCodeV2Models, isModelExcludedForTier } from './models.ts';
-import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
+import { createOpenCodeFetch, type ResolvedAccessToken } from './fetch.ts';
+import { bestEffort } from '../../src/best-effort.ts';
 import {
   resolveOAuthConfig,
   resolveOpenCodeAcceptTerms,
@@ -23,7 +24,7 @@ import {
   type IdentifyGoogleAccountFunction,
 } from './auth.ts';
 import { BRIDGE_TOKEN_HEADER, BRIDGE_TIMEOUT_MS, MAX_BRIDGE_BODY_BYTES, MAX_BRIDGE_TOTAL_BODY_BYTES, startOpenCodeV2Bridge } from './v2-bridge.ts';
-import type { V2ConnectionLike, V2Credential, V2CredentialMetadata, V2OAuthCredential, V2PluginContext, V2ResolvedCredential, OpenCodeV2PluginDeps } from './v2-types.ts';
+import type { V2ConnectionLike, V2CredentialMetadata, V2OAuthCredential, V2PluginContext, V2ResolvedCredential, OpenCodeV2PluginDeps } from './v2-types.ts';
 export type { V2ConnectionLike, V2Credential, V2CredentialMetadata, V2OAuthCredential, V2PluginContext, V2PluginEvent, V2ResolvedCredential, OpenCodeV2PluginDeps } from './v2-types.ts';
 export { BRIDGE_TOKEN_HEADER };
 
@@ -85,7 +86,7 @@ function awaitWithSignal<T>(promise: Promise<T> | null | undefined, signal?: Abo
       },
       (err: unknown) => {
         signal.removeEventListener('abort', onAbort);
-        reject(err);
+        reject(err instanceof Error ? err : Object.assign(new Error('Request failed'), { cause: err }));
       },
     );
   });
@@ -103,7 +104,7 @@ function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promise<void>
       signal?.removeEventListener('abort', onAbort);
       resolve(undefined);
     }, ms);
-    timer.unref?.();
+    timer.unref();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -156,16 +157,18 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
       let inflightTierProbeIdentity: string | null = null;
 
       const eventAbort = new AbortController();
+      const isEventAborted = (): boolean => eventAbort.signal.aborted;
       const activeLoginSessions = new Set<LoopbackLoginSession>();
       const registrations: Registration[] = [];
       let setupReady = false;
       let modelReloadNeeded = false;
+      const isModelReloadNeeded = (): boolean => modelReloadNeeded;
 
       async function detectSubscriptionTier(accessToken: string, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<string> {
         try {
           const { payload } = await subscriptionFetch(accessToken, { signal, timeoutMs: 8000 });
           const sub = decodeSubscription(payload);
-          return typeof sub?.tier === 'string' && sub.tier ? sub.tier : 'unknown';
+          return typeof sub.tier === 'string' && sub.tier ? sub.tier : 'unknown';
         } catch {
           return 'unknown';
         }
@@ -210,7 +213,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
         if (!scoped?.accessToken) {
           throw new Error('Google OAuth token exchange did not return an access token');
         }
-        if (acceptTerms === true) {
+        if (acceptTerms) {
           try {
             await acceptGoogleMainTerms(scoped.accessToken, { ...(signal ? { signal } : {}), timeoutMs: 15_000 });
           } catch (err) {
@@ -224,10 +227,10 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
           detectAccountId(scoped.accessToken),
         ]);
         throwIfAborted();
-        const refresh: string = scoped.refreshToken || (tokens.refreshToken as string);
+        const refresh: string = scoped.refreshToken || tokens.refreshToken;
         const priorTier = verifiedMetaTier(previousMetadata);
         const resolvedTier = tier !== 'unknown' ? tier : (priorTier || 'unknown');
-        const resolvedEmail = accountId || (typeof previousMetadata?.email === 'string' ? previousMetadata.email : undefined);
+        const resolvedEmail = accountId || (typeof previousMetadata.email === 'string' ? previousMetadata.email : undefined);
         const metadata: V2CredentialMetadata = {
           ...(resolvedEmail ? { email: resolvedEmail } : {}),
           ...(resolvedTier !== 'unknown' ? { tier: resolvedTier, tierRpc: 'GetUserStatus' } : {}),
@@ -250,17 +253,17 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
 
       async function resolveActiveOAuthSnapshot(): Promise<ActiveOAuthSnapshot> {
         const startGen = switchGeneration;
-        const connection = await ctx?.integration?.connection?.active?.(PROVIDER_ID);
+        const connection = await ctx.integration.connection?.active?.(PROVIDER_ID);
         if (!connection) {
           if (switchGeneration !== startGen) return { stale: true };
           return { stale: false, connKey: null, cred: null, startGen };
         }
         const connKey = connectionKey(connection);
-        const cred = await ctx?.integration?.connection?.resolve?.(connection);
+        const cred = await ctx.integration.connection?.resolve?.(connection);
         if (switchGeneration !== startGen) {
           return { stale: true };
         }
-        const verifyConn = await ctx?.integration?.connection?.active?.(PROVIDER_ID);
+        const verifyConn = await ctx.integration.connection?.active?.(PROVIDER_ID);
         if (switchGeneration !== startGen || connectionKey(verifyConn) !== connKey) {
           return { stale: true };
         }
@@ -271,14 +274,15 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
       }
 
       async function reloadModelsIfTierDiverged() {
-        if (eventAbort.signal.aborted) return;
+        if (isEventAborted()) return;
         if (!setupReady) {
           modelReloadNeeded = true;
           return;
         }
         if (activeTier === appliedModelTier) return;
         const targetTier = activeTier;
-        await ctx?.model?.reload?.()?.catch?.(() => {});
+        const reload = ctx.model?.reload;
+        if (reload) await reload().catch(() => {});
         // If ctx.model.reload() doesn't re-run transform synchronously (e.g. minimal mocks), mark applied.
         if (activeTier === targetTier) {
           appliedModelTier = targetTier;
@@ -287,7 +291,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
 
       async function updateTierFromActiveConnection({ reloadModels = false }: { reloadModels?: boolean | undefined } = {}): Promise<void> {
         for (let attempt = 0; attempt < 3; attempt++) {
-          if (eventAbort.signal.aborted) return;
+          if (isEventAborted()) return;
           let snap;
           try {
             snap = await resolveActiveOAuthSnapshot();
@@ -380,12 +384,12 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
           probePromise.catch(() => {});
           inflightTierProbe = probePromise;
           inflightTierProbeIdentity = identity;
-          probePromise.finally(() => {
+          void probePromise.finally(() => {
             if (inflightTierProbe === probePromise) {
               inflightTierProbe = null;
               inflightTierProbeIdentity = null;
             }
-          });
+          }).catch(() => {});
         }
         return awaitWithSignal(inflightTierProbe, signal);
       }
@@ -429,14 +433,18 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
 
         if (!forceRefresh) {
           const forced = forcedCred;
-          const useForced =
+          let candidateAccess = cred.access;
+          let candidateExpires = cred.expires;
+          if (
             forced &&
             forced.identity === cred.refresh &&
             forced.connKey === connKey &&
             forced.expires > now() + 60_000 &&
-            (typeof cred.expires !== 'number' || !Number.isFinite(cred.expires) || forced.expires >= cred.expires);
-          const candidateAccess = useForced && forced ? forced.access : cred.access;
-          const candidateExpires = useForced && forced ? forced.expires : cred.expires;
+            (typeof cred.expires !== 'number' || !Number.isFinite(cred.expires) || forced.expires >= cred.expires)
+          ) {
+            candidateAccess = forced.access;
+            candidateExpires = forced.expires;
+          }
           if (
             typeof candidateAccess === 'string' &&
             candidateAccess &&
@@ -511,12 +519,12 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
           refreshPromise.catch(() => {});
           inflightForceRefresh = refreshPromise;
           inflightForceRefreshIdentity = startIdentity;
-          refreshPromise.finally(() => {
+          void refreshPromise.finally(() => {
             if (inflightForceRefresh === refreshPromise) {
               inflightForceRefresh = null;
               inflightForceRefreshIdentity = null;
             }
-          });
+          }).catch(() => {});
         }
         return awaitWithSignal(inflightForceRefresh, signal);
       }
@@ -537,14 +545,18 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
         disposed = true;
         eventAbort.abort(new Error('OpenCode V2 plugin unloaded'));
         for (const session of [...activeLoginSessions]) {
-          try { session.close('PLUGIN_UNLOADED'); } catch {}
+          bestEffort(() => { session.close('PLUGIN_UNLOADED'); });
         }
         activeLoginSessions.clear();
         while (registrations.length > 0) {
           const reg = registrations.pop();
+          const dispose = reg?.dispose;
+          if (typeof dispose !== 'function') continue;
           try {
-            await reg?.dispose?.();
-          } catch {}
+            await dispose();
+          } catch {
+            continue;
+          }
         }
         await bridge.close();
       };
@@ -570,12 +582,12 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
                 : eventAbort.signal;
               const session = await startLoopbackLogin(config, { signal: loginSignal });
               activeLoginSessions.add(session);
-              const authUrl = typeof session?.authorizationUrl === 'string' && session.authorizationUrl.trim()
+              const authUrl = typeof session.authorizationUrl === 'string' && session.authorizationUrl.trim()
                 ? session.authorizationUrl.trim()
                 : '';
               if (!authUrl) {
                 activeLoginSessions.delete(session);
-                try { session?.close?.('NO_AUTH_URL'); } catch {}
+                bestEffort(() => { session.close('NO_AUTH_URL'); });
                 throw new Error('OAuth loopback login did not return an authorization URL');
               }
               const callback = (async () => {
@@ -584,7 +596,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
                   return await finalizeOAuthCredential(config, tokens, {}, { signal: loginSignal });
                 } finally {
                   activeLoginSessions.delete(session);
-                  try { session.close('LOGIN_CLEANUP'); } catch {}
+                  bestEffort(() => { session.close('LOGIN_CLEANUP'); });
                 }
               })();
               // Prevent UnhandledPromiseRejection if OpenCode cancels/abandons an attempt without awaiting callback.
@@ -614,11 +626,13 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
                 detectSubscriptionTier(refreshed.accessToken, { signal: eventAbort.signal }),
                 detectAccountId(refreshed.accessToken),
               ]);
-              const priorTier = verifiedMetaTier(credential?.metadata);
+              const priorTier = verifiedMetaTier(credential.metadata);
               const resolvedTier = tier !== 'unknown' ? tier : (priorTier || 'unknown');
-              const resolvedEmail = accountId || (typeof credential?.metadata?.email === 'string' ? credential.metadata.email : undefined);
-              const { tier: _oldTier, tierRpc: _oldRpc, ...restMeta } =
-                credential?.metadata && typeof credential.metadata === 'object' ? credential.metadata : {};
+              const resolvedEmail = accountId || (typeof credential.metadata?.email === 'string' ? credential.metadata.email : undefined);
+              const priorMetadata = credential.metadata;
+              const restMeta: Record<string, unknown> = priorMetadata && typeof priorMetadata === 'object' ? { ...priorMetadata } : {};
+              delete restMeta.tier;
+              delete restMeta.tierRpc;
               const metadata = {
                 ...restMeta,
                 ...(resolvedEmail ? { email: resolvedEmail } : {}),
@@ -645,19 +659,19 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
 
         // Subscribe to credential/integration events BEFORE taking the initial snapshot so switches
         // occurring during startup are never lost; reconnect with bounded backoff on unexpected stream errors.
-        if (typeof ctx?.event?.subscribe === 'function') {
+        if (typeof ctx.event?.subscribe === 'function') {
           void (async () => {
             let backoffMs = 500;
-            while (!eventAbort.signal.aborted) {
+            while (!isEventAborted()) {
               try {
                 const stream = ctx.event?.subscribe?.({ signal: eventAbort.signal });
                 if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') return;
                 backoffMs = 500;
                 for await (const event of stream) {
-                  if (eventAbort.signal.aborted) return;
-                  const type = event?.type;
+                  if (isEventAborted()) return;
+                  const type = event.type;
                   const integrationID =
-                    event?.data?.integrationID ?? event?.properties?.integrationID ?? event?.integrationID;
+                    event.data?.integrationID ?? event.properties?.integrationID ?? event.integrationID;
                   const isRelevantType =
                     typeof type === 'string' &&
                     (type.startsWith('credential.') || type === 'integration.updated');
@@ -666,11 +680,11 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
                     await updateTierFromActiveConnection({ reloadModels: true });
                   }
                 }
-                if (eventAbort.signal.aborted) return;
+                if (isEventAborted()) return;
                 // Clean EOF on a finite test/mock stream: do not spin forever.
                 return;
               } catch {
-                if (eventAbort.signal.aborted) return;
+                if (isEventAborted()) return;
                 await sleepWithSignal(backoffMs, eventAbort.signal);
                 backoffMs = Math.min(5000, backoffMs * 2);
               }
@@ -703,7 +717,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
         });
         if (providerReg) registrations.push(providerReg);
 
-        if (typeof ctx?.model?.transform === 'function') {
+        if (typeof ctx.model?.transform === 'function') {
           const modelReg = await ctx.model.transform((editor) => {
             appliedModelTier = activeTier;
             const freeTier = activeTier === 'free';
@@ -721,7 +735,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps: OpenCodeV2PluginDeps = {})
         }
 
         setupReady = true;
-        if (modelReloadNeeded || activeTier !== appliedModelTier) {
+        if (isModelReloadNeeded() || activeTier !== appliedModelTier) {
           modelReloadNeeded = false;
           await reloadModelsIfTierDiverged();
         }

@@ -107,7 +107,7 @@ export function normalizeOpenCodeModelId(raw: unknown): string {
   if (typeof raw !== 'string') return 'gemini-neon';
   let trimmed = raw.trim();
   if (trimmed.startsWith(`${PROVIDER_ID}/`)) trimmed = trimmed.slice(PROVIDER_ID.length + 1);
-  return canonicalModel(trimmed) as string;
+  return canonicalModel(trimmed);
 }
 
 // 输入：可选 providerID；输出：V2 模型列表；预期：每个模型带能力、限额与零成本信息。
@@ -151,9 +151,9 @@ export function filterOpenCodeModels<T>(
     const auto = models['gemini-auto'];
     return auto ? { 'gemini-auto': auto } : {};
   }
-  const all: Record<string, T> = { ...models };
-  for (const id of Object.keys(all)) {
-    if (isModelExcludedForTier(id, subscriptionTier)) delete all[id];
+  const filtered: Record<string, T> = {};
+  for (const [id, model] of Object.entries(models)) {
+    if (!isModelExcludedForTier(id, subscriptionTier)) filtered[id] = model;
   }
-  return all;
+  return filtered;
 }

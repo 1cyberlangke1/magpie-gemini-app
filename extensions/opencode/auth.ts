@@ -10,6 +10,7 @@ import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.t
 import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.ts';
 import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quota.ts';
 import { PROVIDER_ID, VIRTUAL_BASE_URL } from './models.ts';
+import { bestEffort } from '../../src/best-effort.ts';
 import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
 
 // 输入：OAuth 客户端默认配置；输出：解析配置时读取的字段视图；预期：未知字段忽略。
@@ -152,20 +153,20 @@ export function resolveOAuthConfig(
     env?: NodeJS.ProcessEnv | undefined;
   } = {},
 ): OAuthConfig {
-  const envClientId = typeof env?.GEMINI_OAUTH_CLIENT_ID === 'string' ? env.GEMINI_OAUTH_CLIENT_ID.trim() : '';
+  const envClientId = typeof env.GEMINI_OAUTH_CLIENT_ID === 'string' ? env.GEMINI_OAUTH_CLIENT_ID.trim() : '';
   const hasEnvClientId = envClientId.length > 0;
   const clientId = hasEnvClientId
     ? envClientId
-    : (typeof defaultProfile?.clientId === 'string' ? defaultProfile.clientId.trim() : '');
+    : (typeof defaultProfile.clientId === 'string' ? defaultProfile.clientId.trim() : '');
   if (!clientId) {
     throw new Error('OAuth client ID is not configured; set GEMINI_OAUTH_CLIENT_ID.');
   }
-  const envClientSecret = typeof env?.GEMINI_OAUTH_CLIENT_SECRET === 'string' ? env.GEMINI_OAUTH_CLIENT_SECRET.trim() : '';
+  const envClientSecret = typeof env.GEMINI_OAUTH_CLIENT_SECRET === 'string' ? env.GEMINI_OAUTH_CLIENT_SECRET.trim() : '';
   const clientSecret = hasEnvClientId
     ? envClientSecret
-    : (envClientSecret || (typeof defaultProfile?.clientSecret === 'string' ? defaultProfile.clientSecret.trim() : ''));
-  const refreshScopes = Array.isArray(defaultProfile?.scopes) && defaultProfile.scopes.length > 0
-    ? [...(defaultProfile.scopes as string[])]
+    : (envClientSecret || (typeof defaultProfile.clientSecret === 'string' ? defaultProfile.clientSecret.trim() : ''));
+  const refreshScopes = Array.isArray(defaultProfile.scopes) && defaultProfile.scopes.length > 0
+    ? [...defaultProfile.scopes]
     : [...FALLBACK_REFRESH_SCOPES];
   return {
     clientId,
@@ -222,7 +223,7 @@ export function createOpenCodeAuthHook({
     try {
       const { payload } = await subscriptionFetch(accessToken, { signal, timeoutMs: 8000 });
       const sub = decodeSubscription(payload);
-      return typeof sub?.tier === 'string' && sub.tier ? sub.tier : 'unknown';
+      return typeof sub.tier === 'string' && sub.tier ? sub.tier : 'unknown';
     } catch {
       return 'unknown';
     }
@@ -259,7 +260,7 @@ export function createOpenCodeAuthHook({
     if (!scoped?.accessToken) {
       return { type: 'failed' };
     }
-    if (acceptTerms === true) {
+    if (acceptTerms) {
       try {
         await acceptGoogleMainTerms(scoped.accessToken, { timeoutMs: 15_000 });
       } catch {
@@ -285,11 +286,11 @@ export function createOpenCodeAuthHook({
   async function beginLoopbackAuthorize({ remote = false }: { remote?: boolean | undefined } = {}) {
     const config = resolveOAuthConfig({ defaultProfile, env });
     const session = await startLoopbackLogin(config);
-    const authUrl = typeof session?.authorizationUrl === 'string' && session.authorizationUrl.trim()
+    const authUrl = typeof session.authorizationUrl === 'string' && session.authorizationUrl.trim()
       ? session.authorizationUrl.trim()
       : '';
     if (!authUrl) {
-      try { session?.close?.('NO_AUTH_URL'); } catch {}
+      bestEffort(() => { session.close('NO_AUTH_URL'); });
       throw new Error('OAuth loopback login did not return an authorization URL');
     }
 
@@ -311,7 +312,7 @@ export function createOpenCodeAuthHook({
           } catch {
             return { type: 'failed' };
           } finally {
-            try { session.close('LOGIN_CLEANUP'); } catch {}
+            bestEffort(() => { session.close('LOGIN_CLEANUP'); });
           }
         },
       };
@@ -330,7 +331,7 @@ export function createOpenCodeAuthHook({
         } catch {
           return { type: 'failed' };
         } finally {
-          try { session.close('LOGIN_CLEANUP'); } catch {}
+          bestEffort(() => { session.close('LOGIN_CLEANUP'); });
         }
       },
     };
