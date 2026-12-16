@@ -11,11 +11,11 @@ type Lang = 'en' | 'zh-HK' | 'zh-CN';
 type Theme = 'light' | 'dark';
 type RouteName = 'overview' | 'accounts' | 'sessions' | 'requests' | 'models' | 'playground' | 'keys' | 'settings';
 type ChildNode = Node | string | number | boolean | null | undefined | ChildNode[];
-type Listener<E extends HTMLElement = HTMLElement> = (event: Event & { currentTarget: E }) => void;
-type MouseListener<E extends HTMLElement = HTMLElement> = (event: MouseEvent & { currentTarget: E }) => void;
-type KeyboardListener<E extends HTMLElement = HTMLElement> = (event: KeyboardEvent & { currentTarget: E }) => void;
-type FocusListener<E extends HTMLElement = HTMLElement> = (event: FocusEvent & { currentTarget: E }) => void;
-type SubmitListener<E extends HTMLElement = HTMLElement> = (event: SubmitEvent & { currentTarget: E }) => void;
+type Listener<E extends HTMLElement = HTMLElement> = (event: Event & { currentTarget: E }) => unknown;
+type MouseListener<E extends HTMLElement = HTMLElement> = (event: MouseEvent & { currentTarget: E }) => unknown;
+type KeyboardListener<E extends HTMLElement = HTMLElement> = (event: KeyboardEvent & { currentTarget: E }) => unknown;
+type FocusListener<E extends HTMLElement = HTMLElement> = (event: FocusEvent & { currentTarget: E }) => unknown;
+type SubmitListener<E extends HTMLElement = HTMLElement> = (event: SubmitEvent & { currentTarget: E }) => unknown;
 type AttrValue<E extends HTMLElement = HTMLElement> =
   | string | number | boolean | null | undefined
   | Listener<E> | MouseListener<E> | KeyboardListener<E> | FocusListener<E> | SubmitListener<E>;
@@ -56,6 +56,24 @@ function errorStatus(error: unknown): number | undefined {
 function isAbortError(error: unknown): boolean {
   return errorProp(error, 'name') === 'AbortError';
 }
+type ApiFault = Error & { code: string; status?: number | undefined };
+function apiFault(code: string, status?: number): ApiFault {
+  return Object.assign(new Error(code), { code, ...(status !== undefined ? { status } : {}) });
+}
+function abortFault(error: unknown): Error {
+  if (error instanceof Error) return error;
+  const message = errorProp(error, 'message');
+  const wrapped = new Error(typeof message === 'string' ? message : 'Request cancelled');
+  wrapped.name = 'AbortError';
+  return wrapped;
+}
+function textValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  return '';
+}
 // 输入：任意元素与子节点列表；输出：无返回值副作用；预期：与原 el/svg 的过滤规则一致（跳过 false/null/undefined 并递归展开数组）。
 function appendChildren(node: ParentNode, children: readonly ChildNode[]): void {
   for (const child of children) {
@@ -63,6 +81,13 @@ function appendChildren(node: ParentNode, children: readonly ChildNode[]): void 
     if (Array.isArray(child)) appendChildren(node, child);
     else node.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
+}
+function childText(value: ChildNode): string {
+  if (value === null || value === undefined || typeof value === 'boolean') return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number') return String(value);
+  if (Array.isArray(value)) return value.map(childText).join('');
+  return value.textContent || '';
 }
 interface ModelStateInfo { state?: string | undefined; checkedAt?: string | number | undefined; mode?: number | undefined; [key: string]: unknown }
 interface QuotaHelpItem { label?: string | undefined; description?: string | undefined; [key: string]: unknown }
@@ -247,14 +272,14 @@ interface OAuthAttempt {
   callbackInput: HTMLInputElement | null; callbackSubmit: HTMLButtonElement | null; callbackFeedback: HTMLElement | null;
 }
 interface ClickEventLike { isTrusted: boolean; currentTarget: HTMLElement | null }
-const $ = (id: string): IdElement | null => document.getElementById(id) as IdElement | null;
+const $ = (id: string): IdElement | null => document.getElementById(id);
 const DEMO = new URLSearchParams(location.search).get('demo') === '1';
 const pref = (key: string): string | null => { try { return localStorage.getItem(key); } catch { return null; } };
 const savePref = (key: string, value: string): void => { try { localStorage.setItem(key, value); } catch { /* Storage is optional. */ } };
 const savedLang = pref('gemini_lang') || '';
 const S: AppState = {
   lang: savedLang === 'zh-CN' ? 'zh-CN' : /^(zh|zh-HK)$/.test(savedLang) ? 'zh-HK' : 'en',
-  theme: pref('gemini_theme') === 'light' ? 'light' as Theme : 'dark' as Theme,
+  theme: pref('gemini_theme') === 'light' ? 'light' : 'dark',
   authenticated: false, authRequired: true, checkingSession: !DEMO, csrf: '', epoch: 0, routeEpoch: 0, overview: null, accounts: null, keys: null,
   demoScenario: 'sample', demoFault: false,
   settings: null, draft: null, diagnostics: null, lastLoaded: null, error: '', loading: false,
@@ -268,6 +293,11 @@ const S: AppState = {
   accountQuickFilter: '', selectedAccountId: '', pendingAccountLookup: '', preset: 'codex', drawerReturnFocus: null,
   starPromptDismissed: pref('gemini_star_prompt_dismissed') === '1',
 };
+const isAuthenticated = (): boolean => S.authenticated;
+const isRefreshQueued = (): boolean => S.refreshQueued;
+const isOAuthStopped = (attempt: OAuthAttempt): boolean => attempt.stopped;
+const hasObservedRequests = (): boolean => Boolean(S.overview?.requests.length);
+const isTimerSet = (timer: ReturnType<typeof setTimeout> | null): boolean => timer !== null;
 const GITHUB_REPO_URL = 'https://github.com/ShawTim/gemini-app2api';
 const revealedKeys = new Map<string, string>();
 const ZH_CN_PHRASES: Array<[string, string]> = [
@@ -295,7 +325,7 @@ const ZH_CN_PHRASES: Array<[string, string]> = [
 ];
 const ZH_CN_TRAD = '並佈來係個偵備傳僅優儲允內兩別則動務匯區協卻參員啟單嘗圍圖執報境增實寫將專尋對導尚層屬帳延後徑從復態憑憶應戶捨採探接控換據擇擬敗數斷於明晰時暫會期條棄概構標樣橋機檔檢欄權次歡歷段沒測游源準滿瀏為無營狀獨環產畫當登發盡監確碼稱稽稿穩空窗站端筆範簽簿籤精紀約級細終組結絕絡統綁網綴緒線緩總繁繼續置義耗聯脈致與舊草薦藏處衝補裡製複覆見規視覽觀言訂計訊託記設許診詞詢試話詳誌認語誤說請證識議護讀變費貼資起蹤軟較載輪輸轉迎返追送透這速連週進逾運過道達遠適遲選還部郵銷錄錯鎖鐘鑰閉開間閘閱關限階際障隨隱集雙雜離零電需露響頁項須預題額類顯餘驗驟體鮮點';
 const ZH_CN_SIMP = '并布来系个侦备传仅优储允内两别则动务汇区协却参员启单尝围图执报境增实写将专寻对导尚层属帐延后径从复态凭忆应户舍采探接控换据择拟败数断于明晰时暂会期条弃概构标样桥机档检栏权次欢历段没测游源准满浏为无营状独环产画当登发尽监确码称稽稿稳空窗站端笔范签簿签精纪约级细终组结绝络统绑网缀绪线缓总繁继续置义耗联脉致与旧草荐藏处冲补里制复复见规视览观言订计讯托记设许诊词询试话详志认语误说请证识议护读变费贴资起踪软较载轮输转迎返追送透这速连周进逾运过道达远适迟选还部邮销录错锁钟钥闭开间闸阅关限阶际障随隐集双杂离零电需露响页项须预题额类显余验骤体鲜点';
-const ZH_CN_MAP = new Map([...ZH_CN_TRAD].map((ch, idx) => [ch, ZH_CN_SIMP[idx]]));
+const ZH_CN_MAP = new Map(Array.from(ZH_CN_TRAD).map((ch, idx) => [ch, ZH_CN_SIMP[idx]]));
 function toZhCN(text: string): string {
   if (typeof text !== 'string' || !text) return text;
   let out = text;
@@ -347,7 +377,7 @@ const I18N: Record<Lang, Record<string, string>> = {
   'zh-HK': Object.fromEntries([...Object.entries(words), ...Object.entries(failoverReasons)].map(([k, [, zh]]) => [k, zh || ''])),
   'zh-CN': Object.fromEntries([...Object.entries(words), ...Object.entries(failoverReasons)].map(([k, [, , cn]]) => [k, cn || ''])),
 };
-const t = (key: string): string => (I18N[S.lang] || I18N.en)[key] || key;
+const t = (key: string): string => I18N[S.lang][key] || key;
 const paths: Record<string, string> = {
   overview: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   accounts: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M16 3a4 4 0 0 1 0 8M22 21v-2a4 4 0 0 0-3-3.87M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
@@ -372,8 +402,8 @@ const paths: Record<string, string> = {
   close: 'M18 6 6 18M6 6l12 12',
 };
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: ElementAttrs<HTMLElementTagNameMap[K]>, ...children: ChildNode[]): HTMLElementTagNameMap[K];
-function el(tag: string, attrs?: ElementAttrs<HTMLElement>, ...children: ChildNode[]): HTMLElement;
-function el(tag: string, attrs: ElementAttrs<HTMLElement> = {}, ...children: ChildNode[]): HTMLElement {
+function el(tag: string, attrs?: ElementAttrs, ...children: ChildNode[]): HTMLElement;
+function el(tag: string, attrs: ElementAttrs = {}, ...children: ChildNode[]): HTMLElement {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
     if (value === null || value === undefined || value === false) continue;
@@ -389,7 +419,7 @@ function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs?: Record<string
 function svg(tag: string, attrs?: Record<string, string | number | boolean | null | undefined>, ...children: ChildNode[]): SVGElement;
 function svg(tag: string, attrs: Record<string, string | number | boolean | null | undefined> = {}, ...children: ChildNode[]): SVGElement {
   const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
-  Object.entries(attrs).forEach(([k, v]) => node.setAttribute(k, String(v)));
+  Object.entries(attrs).forEach(([k, v]) => { node.setAttribute(k, String(v)); });
   appendChildren(node, children);
   return node;
 }
@@ -406,9 +436,9 @@ const duration = (ms: unknown): string => finite(ms) ? `${num(ms)} ms` : '—';
 function empty(title: string = t('empty'), description: string = L('New activity will appear here after the gateway reports it.', '閘道回報新活動後，紀錄會在這裡顯示。')): HTMLDivElement { return el('div', { class: 'empty' }, icon('requests'), el('strong', {}, title), el('p', {}, description)); }
 function table(headers: ChildNode[], rows: ChildNode[][], caption: string): HTMLElement {
   if (!rows.length) return empty();
-  return el('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': caption }, el('table', {}, el('caption', { class: 'sr-only' }, caption), el('thead', {}, el('tr', {}, headers.map(h => el('th', { scope: 'col' }, h)))), el('tbody', {}, rows.map(row => el('tr', {}, row.map((cell, index) => el('td', { 'data-label': String(headers[index] ?? '') }, cell)))))));
+  return el('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': caption }, el('table', {}, el('caption', { class: 'sr-only' }, caption), el('thead', {}, el('tr', {}, headers.map(h => el('th', { scope: 'col' }, h)))), el('tbody', {}, rows.map(row => el('tr', {}, row.map((cell, index) => el('td', { 'data-label': childText(headers[index]) }, cell)))))));
 }
-function panel(title: ChildNode, sub: ChildNode, body: ChildNode, action: ChildNode = null, attrs: ElementAttrs<HTMLElement> = {}): HTMLElement { return el('section', { class: 'panel', ...attrs }, el('header', { class: 'panel-head' }, el('div', {}, el('h2', {}, title), sub && el('p', {}, sub)), action), body); }
+function panel(title: ChildNode, sub: ChildNode, body: ChildNode, action: ChildNode = null, attrs: ElementAttrs = {}): HTMLElement { return el('section', { class: 'panel', ...attrs }, el('header', { class: 'panel-head' }, el('div', {}, el('h2', {}, title), sub && el('p', {}, sub)), action), body); }
 const body = (...nodes: ChildNode[]): HTMLDivElement => el('div', { class: 'panel-body' }, nodes);
 const definition = (pairs: Array<[ChildNode, ChildNode]>): HTMLDListElement => el('dl', { class: 'definition' }, pairs.map(([key, value]) => [el('dt', {}, key), el('dd', {}, value ?? '—')]));
 const accountName = (id: string | undefined): string => (S.accounts || S.overview?.accounts || []).find(a => a.id === id)?.label || id || '—';
@@ -421,7 +451,7 @@ function accountCoolingDown(a: AccountInfo | null | undefined): boolean {
 }
 const accountAuthBroken = (a: AccountInfo | null | undefined): boolean => ['login_required', 'auth_error'].includes(a?.authenticationStatus || '') || ['login_required', 'auth_error'].includes(a?.status || '');
 const accountNeedsSignIn = (a: AccountInfo | null | undefined): boolean => Boolean(a?.enabled) && accountAuthBroken(a);
-const accountAtCapacity = (a: AccountInfo): boolean => Boolean(a?.enabled) && a.routingAllowed !== false && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && finite(a.inFlight) && a.inFlight >= 2;
+const accountAtCapacity = (a: AccountInfo): boolean => Boolean(a.enabled) && a.routingAllowed !== false && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && finite(a.inFlight) && a.inFlight >= 2;
 const accountRoutingEligible = (a: AccountInfo): boolean => a.routingEligible === true ? !accountCoolingDown(a) : (a.routingEligible === undefined && a.routingAllowed !== false && Boolean(a.enabled) && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && (typeof a.inFlight !== 'number' || !Number.isFinite(a.inFlight) || a.inFlight < 2));
 function accountRoutingLabel(a: AccountInfo | null | undefined): string {
   if (!a) return t('unknown');
@@ -454,8 +484,8 @@ function modelEvidence(accounts: AccountInfo[] = []): ModelEvidence {
   return result;
 }
 function modelEvidenceLabel(evidence: ModelEvidence, compact: boolean = false): string {
-  if (evidence.verified) return L(`Prior model success · ${evidence.verified}`, `曾成功驗證模型 · ${evidence.verified}`);
-  if (evidence.rejected) return L(`No verified success · ${evidence.rejected} previous upstream rejections`, `未有成功驗證 · ${evidence.rejected} 個過往上游拒絕紀錄`);
+  if (evidence.verified) return L(`Prior model success · ${textValue(evidence.verified)}`, `曾成功驗證模型 · ${textValue(evidence.verified)}`);
+  if (evidence.rejected) return L(`No verified success · ${textValue(evidence.rejected)} previous upstream rejections`, `未有成功驗證 · ${textValue(evidence.rejected)} 個過往上游拒絕紀錄`);
   return compact ? L('No successful model evidence', '未有成功模型驗證') : L('No successful model response observed', '未觀察到成功模型回應');
 }
 function localRoutingState(): { ready: boolean | null; label: string; detail: string } {
@@ -470,7 +500,7 @@ async function copy(value: string, message: string = t('copied')): Promise<boole
 function download(name: string, data: unknown): void {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob); const a = el('a', { href: url, download: `admin-${DEMO ? 'demo-' : ''}${name}.json` });
-  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => { URL.revokeObjectURL(url); }, 1000);
   toast(L('JSON exported locally. No secrets or model content included.', '已在本機匯出 JSON，不包含秘密或模型內容。'));
 }
 function applyPreferences(): void { document.documentElement.lang = S.lang; document.documentElement.dataset.theme = S.theme; document.title = `Gemini App2API · ${L('Operations', '營運管理')}`; const skipLink = $('skip-link'); if (skipLink) skipLink.textContent = L('Skip to content', '跳至內容'); }
@@ -528,14 +558,14 @@ function safeError(error: unknown): string {
     QUOTA_RATE_LIMITED: L('Google temporarily rate-limited usage lookups. Wait briefly and retry.', 'Google 暫時限制用量查詢頻率，請稍後重試。', 'Google 暂时限制用量查询频率，请稍后重试。'),
     DEMO_ONLY: L('Demo only: this action did not contact a provider.', '僅為示範，此操作沒有連接供應商。'),
   };
-  return `${messages[code] || L('The operation failed. Your current view and input have been retained. Check sanitized server diagnostics.', '操作失敗，已保留目前畫面及輸入。請檢查已清理的伺服器診斷資料。')} (${code}${errorLike.status ? ` · HTTP ${errorLike.status}` : ''})`;
+  return `${messages[code] || L('The operation failed. Your current view and input have been retained. Check sanitized server diagnostics.', '操作失敗，已保留目前畫面及輸入。請檢查已清理的伺服器診斷資料。')} (${code}${errorLike.status ? ` · HTTP ${textValue(errorLike.status)}` : ''})`;
 }
 async function api<T = ApiEnvelope>(path: string, { method = 'GET', data, signal, onResponse }: ApiCallOptions = {}): Promise<T> {
   if (DEMO) { const demoResult: unknown = await demoApi(path, method, data as ApiRequestData | undefined); return demoResult as T; }
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (data !== undefined) headers['Content-Type'] = 'application/json';
   if (method !== 'GET' && path !== '/login') {
-    if (!S.authenticated || !S.csrf) throw { code: 'UNAUTHORIZED', status: 401 };
+    if (!S.authenticated || !S.csrf) throw apiFault('UNAUTHORIZED', 401);
     headers['X-CSRF-Token'] = S.csrf;
   }
   let response: Response;
@@ -545,14 +575,14 @@ async function api<T = ApiEnvelope>(path: string, { method = 'GET', data, signal
     if (signal) init.signal = signal;
     response = await fetch(`/admin/api${path}`, init);
   }
-  catch (error) { if (isAbortError(error)) throw error; throw { code: 'NETWORK_ERROR' }; }
+  catch (error) { if (isAbortError(error)) throw abortFault(error); throw apiFault('NETWORK_ERROR'); }
   onResponse?.(response);
   let result: unknown = null;
-  try { if (response.status !== 204) result = await response.json(); } catch { if (response.ok) throw { code: 'INVALID_RESPONSE', status: response.status }; }
+  try { if (response.status !== 204) result = await response.json(); } catch { if (response.ok) throw apiFault('INVALID_RESPONSE', response.status); }
   if (!response.ok) {
     const payloadCodeValue = errorProp(errorProp(result, 'error'), 'code');
     const payloadCode = typeof payloadCodeValue === 'string' ? payloadCodeValue : undefined;
-    const error: ApiErrorLike = { code: payloadCode || (response.status === 401 ? (path === '/login' ? 'INVALID_PASSWORD' : 'UNAUTHORIZED') : 'REQUEST_FAILED'), status: response.status };
+    const error = apiFault(payloadCode || (response.status === 401 ? (path === '/login' ? 'INVALID_PASSWORD' : 'UNAUTHORIZED') : 'REQUEST_FAILED'), response.status);
     if (response.status === 401 && path !== '/login' && payloadCode === 'ADMIN_LOGIN_REQUIRED') expireSession();
     throw error;
   }
@@ -575,7 +605,7 @@ function brandMark(): HTMLSpanElement {
     el('img', { src: './logo.png', alt: '', width: 24, height: 24 }));
 }
 function versionTag(): string {
-  const raw = String(S.overview?.version || '').trim();
+  const raw = (S.overview?.version || '').trim();
   if (!raw) return '';
   return raw.startsWith('v') ? raw : `v${raw}`;
 }
@@ -584,12 +614,12 @@ function renderLogin(): void {
   if (S.checkingSession) { $('app')?.replaceChildren(el('main', { id: 'main', class: 'login-area', 'aria-busy': 'true' }, el('p', { role: 'status' }, L('Opening workspace…', '正在開啟工作區…')))); return; }
   const password = el('input', { id: 'admin-password', type: 'password', name: 'password', required: true, autocomplete: 'current-password', maxlength: '1024', disabled: S.checkingSession });
   const error = notice(S.loginError, 'rose', { id: 'login-error', role: 'alert', hidden: !S.loginError });
-  const submit = el('button', { type: 'submit', class: 'primary', id: 'login-submit', disabled: S.checkingSession }, S.checkingSession ? L('Checking session…', '正在檢查登入階段…') : L('Sign in to workspace', '登入工作區'), icon('arrow'));
+  const submit = el('button', { type: 'submit', class: 'primary', id: 'login-submit', disabled: S.checkingSession }, L('Sign in to workspace', '登入工作區'), icon('arrow'));
   const form = el('form', { id: 'login-form', onSubmit: async (event: SubmitEvent & { currentTarget: HTMLFormElement }) => {
     event.preventDefault(); if (submit.disabled) return; submit.disabled = true; password.readOnly = true; submit.textContent = t('loading'); error.hidden = true;
     try {
       const result = await api('/login', { method: 'POST', data: { password: password.value } });
-      if (!result.csrf) throw { code: 'INVALID_RESPONSE' };
+      if (!result.csrf) throw apiFault('INVALID_RESPONSE');
       password.value = ''; S.csrf = result.csrf; S.authRequired = result.authRequired !== false; S.authenticated = true; S.loginError = ''; applyRouteFromHash(); render(); await refresh();
     } catch (err) { S.loginError = safeError(err); error.textContent = S.loginError; error.hidden = false; password.focus(); }
     finally { submit.disabled = false; password.readOnly = false; submit.replaceChildren(L('Sign in to workspace', '登入工作區'), icon('arrow')); }
@@ -605,7 +635,7 @@ function renderLogin(): void {
       el('p', { class: 'eyebrow' }, L('PRIVATE WORKSPACE', '私人工作區')), el('h2', {}, L('Welcome back.', '歡迎回來。')),
       el('p', { class: 'muted' }, L('Sign in with the admin password configured on your gateway. This is not your Google password.', '使用閘道設定的管理員密碼登入，並非 Google 密碼。')),
       DEMO ? badge(L('Demo · no network', '示範 · 不會連線'), 'amber') : null, error,
-      DEMO ? btn(L('Return to demo workspace', '返回示範工作區'), () => { S.authenticated = true; applyRouteFromHash(); render(); refresh(); }, { id: 'demo-enter', class: 'primary' }) : form,
+      DEMO ? btn(L('Return to demo workspace', '返回示範工作區'), () => { S.authenticated = true; applyRouteFromHash(); render(); void refresh(); }, { id: 'demo-enter', class: 'primary' }) : form,
       el('p', { class: 'login-security' }, icon('lock'), L('Protected by an HttpOnly session. Use HTTPS when accessing remotely.', '使用 HttpOnly 登入階段保護。遠端存取時請使用 HTTPS。')),
       el('div', { class: 'login-demo' }, L('Just exploring?', '想先看看？'), el('a', { href: demoUrl.href, id: 'demo-link' }, L('Open isolated demo ↗', '開啟獨立示範 ↗')))))));
 }
@@ -622,7 +652,7 @@ const descriptions: Record<RouteName, () => string> = {
 function routeActions(): ChildNode {
   if (S.route === 'accounts') return [btn([icon('refresh'), L('Refresh all', '全部更新')], () => startBulkRefresh('manual'), { id: 'refresh-all', class: 'primary', disabled: S.bulkBusy || S.loading, title: L('Read Google usage for all eligible accounts. No generation.', '查詢所有合資格帳戶的 Google 用量，不會生成回應。') }), signInControls()];
   if (S.route === 'keys') return btn([icon('plus'), L('Create key', '建立金鑰')], createKey, { id: 'create-key', class: 'primary' });
-  if (S.route === 'requests') return btn([icon('download'), t('export')], () => exportRequests(), { id: 'export-requests', disabled: !S.overview });
+  if (S.route === 'requests') return btn([icon('download'), t('export')], () => { exportRequests(); }, { id: 'export-requests', disabled: !S.overview });
   return null;
 }
 function captureFocus(): DrawerFocusSaved | null {
@@ -631,14 +661,14 @@ function captureFocus(): DrawerFocusSaved | null {
   const drawer = $('account-drawer'), inDrawer = Boolean(drawer?.contains(node));
   if (!$('app')?.contains(node) && !inDrawer) return null;
   const inAccountsResults = !inDrawer && Boolean($('accounts-results')?.contains(node));
-  const accountId = node.dataset?.id || node.dataset?.accountCard || (node.closest?.('[data-account-card]') as HTMLElement | null)?.dataset?.accountCard || '';
-  const selector = node.id ? `#${CSS.escape(node.id)}` : node.dataset?.action && node.dataset?.id ? `[data-action="${CSS.escape(node.dataset.action)}"][data-id="${CSS.escape(node.dataset.id)}"]${node.dataset.model ? `[data-model="${CSS.escape(node.dataset.model)}"]` : ''}` : node.dataset?.snippet ? `[data-snippet="${CSS.escape(node.dataset.snippet)}"]` : node.dataset?.requestId ? `[data-request-id="${CSS.escape(node.dataset.requestId)}"]` : node.dataset?.route ? `[data-route="${CSS.escape(node.dataset.route)}"]` : null;
+  const accountId = node.dataset.id || node.dataset.accountCard || node.closest<HTMLElement>('[data-account-card]')?.dataset.accountCard || '';
+  const selector = node.id ? `#${CSS.escape(node.id)}` : node.dataset.action && node.dataset.id ? `[data-action="${CSS.escape(node.dataset.action)}"][data-id="${CSS.escape(node.dataset.id)}"]${node.dataset.model ? `[data-model="${CSS.escape(node.dataset.model)}"]` : ''}` : node.dataset.snippet ? `[data-snippet="${CSS.escape(node.dataset.snippet)}"]` : node.dataset.requestId ? `[data-request-id="${CSS.escape(node.dataset.requestId)}"]` : node.dataset.route ? `[data-route="${CSS.escape(node.dataset.route)}"]` : null;
   const inputNode = node as HTMLInputElement;
-  return (selector || inAccountsResults) ? { selector, inDrawer, inAccountsResults, accountId, action: node.dataset?.action || '', start: typeof inputNode.selectionStart === 'number' ? inputNode.selectionStart : null, end: typeof inputNode.selectionEnd === 'number' ? inputNode.selectionEnd : null } : null;
+  return (selector || inAccountsResults) ? { selector, inDrawer, inAccountsResults, accountId, action: node.dataset.action || '', start: typeof inputNode.selectionStart === 'number' ? inputNode.selectionStart : null, end: typeof inputNode.selectionEnd === 'number' ? inputNode.selectionEnd : null } : null;
 }
 function ensureVisibleInDrawer(target: Element): void {
   const body = $('drawer-body');
-  if (!body || !target || typeof body.contains !== 'function' || !body.contains(target) || typeof body.getBoundingClientRect !== 'function' || typeof target.getBoundingClientRect !== 'function') return;
+  if (!body || !body.contains(target)) return;
   const bodyRect = body.getBoundingClientRect(), targetRect = target.getBoundingClientRect();
   if (!bodyRect.height || !targetRect.height) return;
   const pad = 12;
@@ -704,9 +734,9 @@ function gatewayMcpUrl(): string { return location.protocol === 'file:' ? 'http:
 function mcpEndpointEnabled(): boolean { return (S.settings?.mcpEnabled ?? S.overview?.settings?.mcpEnabled) !== false; }
 function hasSignedInAccountOrActivity(): boolean {
   const accounts = Array.isArray(S.accounts) ? S.accounts : Array.isArray(S.overview?.accounts) ? S.overview.accounts : [];
-  const hasSignedIn = accounts.some(a => a && (a.status === 'ready' || a.authenticationStatus === 'ready' || a.authenticationStatus === 'signed_in'));
-  const totalReq = S.overview?.metrics?.totalRequests;
-  const hasActivity = (typeof totalReq === 'number' && totalReq > 0) || (Array.isArray(S.overview?.requests) && (S.overview?.requests.length || 0) > 0);
+  const hasSignedIn = accounts.some(a => (a.status === 'ready' || a.authenticationStatus === 'ready' || a.authenticationStatus === 'signed_in'));
+  const totalReq = S.overview?.metricstotalRequests;
+  const hasActivity = (typeof totalReq === 'number' && totalReq > 0) || (Array.isArray(S.overview?.requests) && (S.overview.requests.length || 0) > 0);
   return hasSignedIn || hasActivity;
 }
 function shouldShowStarPrompt(): boolean {
@@ -774,8 +804,8 @@ function render(): void {
   const base = gatewayBaseUrl();
   const topbar = el('header', { class: 'topbar' }, brand(true), desktopNavigation(), el('div', { class: 'toolbar' },
     el('div', { class: 'endpoint-pill', id: 'topbar-endpoint' }, el('span', { class: 'live-dot', 'aria-hidden': true }), mono(base), btn(t('copy'), () => copy(base), { class: 'compact quiet', 'aria-label': L('Copy gateway Base URL', '複製閘道 Base URL') })),
-    btn([icon('models'), L('Client setup', '客戶端設定')], () => goto('models'), { id: 'shortcut-models', class: `topbar-shortcut quiet${S.route === 'models' ? ' is-active' : ''}` }),
-    btn([icon('playground'), t('playground')], () => goto('playground'), { id: 'shortcut-playground', class: `topbar-shortcut quiet${S.route === 'playground' ? ' is-active' : ''}` }),
+    btn([icon('models'), L('Client setup', '客戶端設定')], () => { goto('models'); }, { id: 'shortcut-models', class: `topbar-shortcut quiet${S.route === 'models' ? ' is-active' : ''}` }),
+    btn([icon('playground'), t('playground')], () => { goto('playground'); }, { id: 'shortcut-playground', class: `topbar-shortcut quiet${S.route === 'playground' ? ' is-active' : ''}` }),
     settingsDirty() && S.route !== 'settings' && link('settings', L('Unsaved settings draft', '有未儲存設定草稿'), { class: 'draft-indicator', id: 'settings-draft-indicator' }),
     topbarStarControl(),
     preferenceControls(),
@@ -792,7 +822,7 @@ function render(): void {
   keepDrawerFocus(savedFocus);
 }
 function select(id: string, options: Array<[string | number, string | number]>, value: string | number | undefined, action: (value: string) => void): HTMLSelectElement {
-  const node = el('select', { id, onChange: event => action(event.currentTarget.value) }, options.map(([v, label]) => el('option', { value: v }, label)));
+  const node = el('select', { id, onChange: event => { action(event.currentTarget.value); } }, options.map(([v, label]) => el('option', { value: v }, label)));
   node.value = String(value ?? ''); return node;
 }
 function renderPage(): HTMLElement {
@@ -813,15 +843,15 @@ function bulkStatusText(): string {
   if (S.bulkError) return L('Update failed. Showing previous values. Try again.', '更新失敗，顯示上次數字，請重試。');
   if (S.bulkBusy && j?.status !== 'running') return L('Starting usage check… Saved values stay visible.', '正在開始用量查詢… 會繼續顯示已儲存數值。');
   if (!j) return L('Read-only usage check · no model generation', '唯讀用量查詢 · 不會生成模型回應');
-  const counts = L(`${j.updated} updated · ${j.missing} missing · ${j.failed} failed · ${j.skipped} skipped`, `${j.updated} 已更新 · ${j.missing} 未提供 · ${j.failed} 失敗 · ${j.skipped} 已略過`);
-  return `${DEMO ? L('Simulated · ', '模擬 · ') : ''}${j.completed}/${j.total} · ${counts}${j.status === 'running' ? L(' · refreshing…', ' · 更新中…') : j.status === 'cancelled' ? L(' · cancelled', ' · 已取消') : L(' · finished', ' · 完成')}${j.failed ? L(' — failed accounts show previous values.', ' — 更新失敗的帳戶會顯示上次數值。') : ''}`;
+  const counts = L(`${textValue(j.updated)} updated · ${textValue(j.missing)} missing · ${textValue(j.failed)} failed · ${textValue(j.skipped)} skipped`, `${textValue(j.updated)} 已更新 · ${textValue(j.missing)} 未提供 · ${textValue(j.failed)} 失敗 · ${textValue(j.skipped)} 已略過`);
+  return `${DEMO ? L('Simulated · ', '模擬 · ') : ''}${textValue(j.completed)}/${textValue(j.total)} · ${counts}${j.status === 'running' ? L(' · refreshing…', ' · 更新中…') : j.status === 'cancelled' ? L(' · cancelled', ' · 已取消') : L(' · finished', ' · 完成')}${j.failed ? L(' — failed accounts show previous values.', ' — 更新失敗的帳戶會顯示上次數值。') : ''}`;
 }
 function updateBulkUI(): void {
   const status = $('bulk-status'); if (status) { status.textContent = bulkStatusText(); status.dataset.state = S.bulkError || S.bulkJob?.failed ? 'error' : S.bulkBusy ? 'running' : 'idle'; }
   const button = $('refresh-all'); if (button) button.disabled = S.bulkBusy || S.loading;
 }
 function applyBulkJob(job: BulkJob | undefined): void {
-  if (!job || !Array.isArray(job.results) || !['running', 'completed', 'cancelled'].includes(job.status)) throw { code: 'INVALID_RESPONSE' };
+  if (!job || !Array.isArray(job.results) || !['running', 'completed', 'cancelled'].includes(job.status)) throw apiFault('INVALID_RESPONSE');
   S.bulkJob = job;
   let terminalCount = 0;
   for (const result of job.results) {
@@ -889,7 +919,7 @@ async function requestBulkJob(trigger: string, epoch: number): Promise<BulkJobRe
     try { return await api<BulkJobResponse>(`/accounts/quota-refresh/${encodeURIComponent(S.bulkJob.id)}`); }
     catch (error) { if (epoch !== S.epoch || !S.authenticated || errorCode(error) !== 'QUOTA_REFRESH_JOB_NOT_FOUND') throw error; S.bulkJob = null; }
   }
-  if (epoch !== S.epoch || !S.authenticated || document.hidden) throw { code: 'REQUEST_CANCELLED' };
+  if (epoch !== S.epoch || !S.authenticated || document.hidden) throw apiFault('REQUEST_CANCELLED');
   return api<BulkJobResponse>('/accounts/quota-refresh', { method: 'POST', data: { trigger } });
 }
 async function startBulkRefresh(trigger: string = 'manual'): Promise<void> {
@@ -898,31 +928,33 @@ async function startBulkRefresh(trigger: string = 'manual'): Promise<void> {
   const epoch = S.epoch;
   try {
     const result = await requestBulkJob(trigger, epoch);
-    if (epoch !== S.epoch || !S.authenticated) return;
+    if (epoch !== S.epoch || !isAuthenticated()) return;
     applyBulkJob(result.job);
     if (result.job.status === 'running') { scheduleBulkPoll(epoch); return; }
-  } catch (error) { if (epoch === S.epoch && S.authenticated) S.bulkError = safeError(error); }
+  } catch (error) { if (epoch === S.epoch && isAuthenticated()) S.bulkError = safeError(error); }
   if (epoch === S.epoch) { S.bulkBusy = false; updateBulkUI(); }
 }
 function scheduleBulkPoll(epoch: number): void {
   if (S.bulkPoll !== null) clearTimeout(S.bulkPoll);
-  S.bulkPoll = setTimeout(async () => {
-    if (epoch !== S.epoch || !S.authenticated) return;
-    if (document.hidden) { scheduleBulkPoll(epoch); return; }
-    try {
-      const { job } = await api<BulkJobResponse>(`/accounts/quota-refresh/${encodeURIComponent(S.bulkJob?.id || '')}`);
-      if (epoch !== S.epoch || !S.authenticated) return;
-      applyBulkJob(job);
-      if (job.status === 'running') { scheduleBulkPoll(epoch); return; }
-    } catch (error) {
-      if (epoch !== S.epoch) return;
-      if (errorCode(error) === 'QUOTA_REFRESH_JOB_NOT_FOUND') {
-        S.bulkJob = null; S.bulkBusy = false; S.bulkError = ''; S.nextAuto = 0;
-        await refresh(); return;
+  S.bulkPoll = setTimeout(() => {
+    void (async () => {
+      if (epoch !== S.epoch || !isAuthenticated()) return;
+      if (document.hidden) { scheduleBulkPoll(epoch); return; }
+      try {
+        const { job } = await api<BulkJobResponse>(`/accounts/quota-refresh/${encodeURIComponent(S.bulkJob?.id || '')}`);
+        if (epoch !== S.epoch || !isAuthenticated()) return;
+        applyBulkJob(job);
+        if (job.status === 'running') { scheduleBulkPoll(epoch); return; }
+      } catch (error) {
+        if (epoch !== S.epoch) return;
+        if (errorCode(error) === 'QUOTA_REFRESH_JOB_NOT_FOUND') {
+          S.bulkJob = null; S.bulkBusy = false; S.bulkError = ''; S.nextAuto = 0;
+          await refresh(); return;
+        }
+        S.bulkError = safeError(error);
       }
-      S.bulkError = safeError(error);
-    }
-    S.bulkBusy = false; updateBulkUI();
+      S.bulkBusy = false; updateBulkUI();
+    })();
   }, 700);
 }
 async function refresh(): Promise<void> {
@@ -931,28 +963,29 @@ async function refresh(): Promise<void> {
   S.refreshQueued = false;
   const epoch = S.epoch; const route = S.route; const lookupEpoch = S.routeEpoch; S.loading = true; S.error = ''; render();
   try {
-    const overview = await api<OverviewInfo>('/overview');
-    if (!overview || !Array.isArray(overview.accounts) || !Array.isArray(overview.requests) || !overview.metrics) throw { code: 'INVALID_RESPONSE' };
-    if (epoch !== S.epoch || !S.authenticated) return;
-    S.overview = overview; S.accounts = overview.accounts; S.lastLoaded = new Date().toISOString();
-    if (!S.settings) S.settings = overview.settings ?? null;
-    if (route === 'accounts') { const result = await api<{ accounts: AccountInfo[] }>('/accounts'); if (!Array.isArray(result.accounts)) throw { code: 'INVALID_RESPONSE' }; if (epoch === S.epoch) S.accounts = result.accounts; }
-    if (route === 'keys') { const result = await api<{ keys: ApiKeyInfo[] }>('/keys'); if (!Array.isArray(result.keys)) throw { code: 'INVALID_RESPONSE' }; if (epoch === S.epoch) S.keys = result.keys; }
-    if (route === 'settings') { const result = await api<GatewaySettings>('/settings'); if (!editableSettings.every(key => key in result)) throw { code: 'INVALID_RESPONSE' }; if (epoch === S.epoch) S.settings = result; }
-  } catch (error) { if (epoch === S.epoch && S.authenticated) S.error = safeError(error); }
+    const overview = await api<Partial<OverviewInfo>>('/overview');
+    if (!Array.isArray(overview.accounts) || !Array.isArray(overview.requests) || !overview.metrics) throw apiFault('INVALID_RESPONSE');
+    if (epoch !== S.epoch || !isAuthenticated()) return;
+    const validOverview = overview as OverviewInfo;
+    S.overview = validOverview; S.accounts = validOverview.accounts; S.lastLoaded = new Date().toISOString();
+    if (!S.settings) S.settings = validOverview.settings ?? null;
+    if (route === 'accounts') { const result = await api<{ accounts: AccountInfo[] }>('/accounts'); if (!Array.isArray(result.accounts)) throw apiFault('INVALID_RESPONSE'); if (epoch === S.epoch) S.accounts = result.accounts; }
+    if (route === 'keys') { const result = await api<{ keys: ApiKeyInfo[] }>('/keys'); if (!Array.isArray(result.keys)) throw apiFault('INVALID_RESPONSE'); if (epoch === S.epoch) S.keys = result.keys; }
+    if (route === 'settings') { const result = await api<GatewaySettings>('/settings'); if (!editableSettings.every(key => key in result)) throw apiFault('INVALID_RESPONSE'); if (epoch === S.epoch) S.settings = result; }
+  } catch (error) { if (epoch === S.epoch && isAuthenticated()) S.error = safeError(error); }
   finally {
     if (epoch === S.epoch) {
       S.loading = false;
-      const queued = S.refreshQueued || route !== S.route || lookupEpoch !== S.routeEpoch;
+      const queued = isRefreshQueued() || route !== S.route || lookupEpoch !== S.routeEpoch;
       if (!queued && route === 'accounts' && !S.error) S.pendingAccountLookup = '';
       render();
       focusRouteTarget();
       scheduleRefresh();
-      if (queued) refresh(); else maybeAutoRefresh();
+      if (queued) void refresh(); else maybeAutoRefresh();
     }
   }
 }
-async function logout(): Promise<void> {
+function logout(): void {
   confirmDialog(L('Sign out of this workspace?', '登出此工作區？'), L('Your admin session will end. Gateway requests and API keys are unaffected.', '管理員登入階段將結束，閘道請求及 API 金鑰不受影響。'), L('Admin session', '管理員登入階段'), async () => {
     await api('/logout', { method: 'POST' }); expireSession(); S.loginError = ''; render();
   }, t('logout'));
@@ -989,7 +1022,7 @@ function focusRouteTarget(): void {
     if (account) {
       S.selectedAccountId = account.id;
       clearAccountCardSelection();
-      document.querySelector(`[data-account-card="${CSS.escape(account.id)}"]`)?.classList?.add('is-selected');
+      document.querySelector(`[data-account-card="${CSS.escape(account.id)}"]`)?.classList.add('is-selected');
       document.querySelector(`.account-drawer-trigger[data-id="${CSS.escape(account.id)}"]`)?.setAttribute('aria-expanded', 'true');
       renderAccountDrawer();
       target = S.deepLink.model && (S.overview?.models || []).includes(S.deepLink.model)
@@ -1003,8 +1036,8 @@ function focusRouteTarget(): void {
   if (!target) return;
   S.pendingRouteFocus = false; target.focus({ preventScroll: true }); target.scrollIntoView({ block: 'nearest', behavior: 'auto' }); ensureVisibleInDrawer(target);
 }
-function goto(route: RouteName, params: Record<string, string | undefined> = {}): void { const next = routeHash(route, params); if (location.hash === next) { applyRouteFromHash(); render(); focusRouteTarget(); refresh(); } else location.hash = next.slice(1); }
-window.addEventListener('hashchange', () => { if (!S.authenticated) return; applyRouteFromHash(); render(); focusRouteTarget(); refresh(); });
+function goto(route: RouteName, params: Record<string, string | undefined> = {}): void { const next = routeHash(route, params); if (location.hash === next) { applyRouteFromHash(); render(); focusRouteTarget(); void refresh(); } else location.hash = next.slice(1); }
+window.addEventListener('hashchange', () => { if (!S.authenticated) return; applyRouteFromHash(); render(); focusRouteTarget(); void refresh(); });
 
 function metric(label: ChildNode, value: ChildNode, note: ChildNode, symbol: string, unit: string = ''): HTMLElement { return el('article', { class: 'metric' }, el('div', { class: 'metric-label' }, label, icon(symbol)), el('div', { class: 'metric-value' }, value, unit && el('span', { class: 'unit' }, unit)), el('div', { class: 'metric-note' }, note)); }
 function latencyChart(requests: RequestInfo[], compact: boolean = false): ChildNode {
@@ -1012,12 +1045,12 @@ function latencyChart(requests: RequestInfo[], compact: boolean = false): ChildN
   if (!sample.length) return compact ? mono('—') : empty(L('No measured requests', '暫無請求耗時資料'), L('The chart uses only measured durations in the returned sample.', '圖表只使用已回傳樣本中實際量度的耗時。'));
   const width = compact ? 76 : 640, height = compact ? 24 : 180, top = compact ? 2 : 16, bottom = compact ? 2 : 12;
   const max = Math.max(1, ...sample.map(r => r.durationMs));
-  const chart = svg('svg', { viewBox: `0 0 ${width} ${height}`, class: compact ? 'spark' : 'chart', preserveAspectRatio: 'none', role: 'img', 'aria-label': L(`Recent measured request durations, maximum ${max} milliseconds`, `近期請求耗時，最高 ${max} 毫秒`) });
-  chart.append(svg('title', {}, document.createTextNode(L(`${sample.length} measured requests · maximum ${max} ms`, `${sample.length} 筆已量度請求 · 最高 ${max} 毫秒`))));
+  const chart = svg('svg', { viewBox: `0 0 ${textValue(width)} ${textValue(height)}`, class: compact ? 'spark' : 'chart', preserveAspectRatio: 'none', role: 'img', 'aria-label': L(`Recent measured request durations, maximum ${textValue(max)} milliseconds`, `近期請求耗時，最高 ${textValue(max)} 毫秒`) });
+  chart.append(svg('title', {}, document.createTextNode(L(`${textValue(sample.length)} measured requests · maximum ${textValue(max)} ms`, `${textValue(sample.length)} 筆已量度請求 · 最高 ${textValue(max)} 毫秒`))));
   if (!compact) for (let i = 0; i < 4; i++) chart.append(svg('line', { x1: 0, y1: top + i * (height - top - bottom) / 3, x2: width, y2: top + i * (height - top - bottom) / 3, stroke: 'var(--border)', 'stroke-dasharray': '3 5', 'stroke-width': 1 }));
   const step = width / sample.length;
   sample.forEach((r, index) => { const h = Math.max(2, r.durationMs / max * (height - top - bottom)); chart.append(svg('rect', { x: index * step + step * .18, y: height - bottom - h, width: Math.max(1, step * .64), height: h, rx: compact ? 1 : 2, fill: Number(r.status) >= 400 ? 'var(--rose)' : 'var(--violet)', opacity: compact ? .8 : .85 })); });
-  return compact ? chart : el('div', { class: 'chart-wrap' }, chart, el('div', { class: 'chart-axis' }, el('span', {}, date(sample[0]?.at, true)), el('span', {}, L('Each bar = one request', '每條柱代表一筆請求')), el('span', {}, date(sample.at(-1)?.at, true))), el('p', { class: 'chart-note' }, L(`Latest ${sample.length} measured requests · relative height · max ${num(max)} ms. Not a full historical timeseries.`, `最近 ${sample.length} 筆已量度請求 · 相對高度 · 最高 ${num(max)} 毫秒，並非完整歷史時間序列。`)));
+  return compact ? chart : el('div', { class: 'chart-wrap' }, chart, el('div', { class: 'chart-axis' }, el('span', {}, date(sample[0]?.at, true)), el('span', {}, L('Each bar = one request', '每條柱代表一筆請求')), el('span', {}, date(sample.at(-1)?.at, true))), el('p', { class: 'chart-note' }, L(`Latest ${textValue(sample.length)} measured requests · relative height · max ${num(max)} ms. Not a full historical timeseries.`, `最近 ${textValue(sample.length)} 筆已量度請求 · 相對高度 · 最高 ${num(max)} 毫秒，並非完整歷史時間序列。`)));
 }
 const quotaPending = new Set<string>();
 const quotaPercentLabel = (q: QuotaInfo, row: QuotaUsageRow): string => q.source === 'official' && q.provider === 'google-robin' && row.percentMeaning === 'used' ? L('Used', '已用') : L('Provider percentage (meaning unspecified)', '供應商百分比（未指明含義）');
@@ -1030,8 +1063,8 @@ function quotaView(account: AccountInfo, detailed: boolean = false): HTMLElement
   return el('div', { class: 'overview-quota', 'data-quota': account.id },
     el('div', { class: 'overview-quota-head' }, el('strong', {}, L('Usage', '用量')), failed && el('span', { class: 'help' }, L('Update failed', '更新失敗'))),
     el('p', { class: 'help' }, known ? L('Raw provider values; not inferred remaining balances.', '供應商原始數值，不會推算為剩餘額度。') : L('No provider quota snapshot. Local counts remain separate.', '未有供應商配額快照。本地計數會分開顯示。')),
-    rows.map(row => el('div', { class: 'overview-quota-row' }, el('span', {}, row.label), el('strong', { class: 'number' }, `${quotaPercentLabel(q, row)}: ` + (finite(row.providerPercent) ? `${num(row.providerPercent)}%` : L('Not supplied', '未提供'))), finite(row.providerPercent) && el('div', { class: 'mini-bar', 'aria-hidden': 'true' }, el('span', { style: `width:${Math.max(0, Math.min(100, row.providerPercent))}%` })), el('small', { class: 'quota-time' }, quotaTimestampLabel(q, row), row.providerTimestamp ? el('time', { datetime: row.providerTimestamp, title: row.providerTimestamp }, date(row.providerTimestamp)) : '—'))),
-    budgets.map((budget, index) => el('div', { class: 'overview-quota-row' }, el('span', {}, L(`Budget ${index + 1} · scope not supplied`, `額度 ${index + 1} · 未提供適用範圍`)), el('strong', { class: 'number' }, finite(budget.available) || finite(budget.max) ? `${finite(budget.available) ? num(budget.available) : '—'} / ${finite(budget.max) ? num(budget.max) : '—'}` : L('Not supplied', '未提供')), finite(budget.remainingPercent) && el('small', {}, L('Remaining: ', '剩餘：') + `${num(budget.remainingPercent)}%`))),
+    rows.map(row => el('div', { class: 'overview-quota-row' }, el('span', {}, row.label), el('strong', { class: 'number' }, `${quotaPercentLabel(q, row)}: ` + (finite(row.providerPercent) ? `${num(row.providerPercent)}%` : L('Not supplied', '未提供'))), finite(row.providerPercent) && el('div', { class: 'mini-bar', 'aria-hidden': 'true' }, el('span', { style: `width:${textValue(Math.max(0, Math.min(100, row.providerPercent)))}%` })), el('small', { class: 'quota-time' }, quotaTimestampLabel(q, row), row.providerTimestamp ? el('time', { datetime: row.providerTimestamp, title: row.providerTimestamp }, date(row.providerTimestamp)) : '—'))),
+    budgets.map((budget, index) => el('div', { class: 'overview-quota-row' }, el('span', {}, L(`Budget ${textValue(index + 1)} · scope not supplied`, `額度 ${textValue(index + 1)} · 未提供適用範圍`)), el('strong', { class: 'number' }, finite(budget.available) || finite(budget.max) ? `${finite(budget.available) ? num(budget.available) : '—'} / ${finite(budget.max) ? num(budget.max) : '—'}` : L('Not supplied', '未提供')), finite(budget.remainingPercent) && el('small', {}, L('Remaining: ', '剩餘：') + `${num(budget.remainingPercent)}%`))),
     known && !rows.length && !budgets.length && el('p', { class: 'help' }, L('Quota not supplied', '未提供額度')),
     el('small', { class: 'quota-time' }, q.updatedAt ? L('Observed ', '觀察時間 ') + date(q.updatedAt) : L('Observation time not supplied', '未提供觀察時間')),
     failed && el('small', { class: 'help' }, L('Showing previous values. Refresh on the account page.', '顯示上次數字，可到帳戶頁更新。')));
@@ -1060,7 +1093,7 @@ function quotaRefreshBlockReason(a: AccountInfo): string {
   return '';
 }
 function bulkResultView(a: AccountInfo): HTMLElement | null {
-  const result = S.bulkJob?.results?.find(r => r.accountId === a.id);
+  const result = S.bulkJob?.results.find(r => r.accountId === a.id);
   if (!result) return null;
   const status = ({ queued: L('Waiting', '等候中'), running: L('Checking', '查詢中'), updated: L('Usage updated', '用量已更新'), missing: L('No new usage values supplied', '未提供新用量數值'), failed: L('Lookup failed; saved values kept where available', '查詢失敗；如有已儲存數值會保留'), skipped: L('Skipped', '已略過') } as Record<string, string>)[result.status] || t('unknown');
   const reason = result.reason ? ({ ACCOUNT_DISABLED: L('account disabled', '帳戶已停用'), ACCOUNT_LOGIN_REQUIRED: L('sign-in needed', '需要登入'), ACCOUNT_BUSY: L('account busy', '帳戶忙碌中'), QUOTA_REFRESH_THROTTLED: L('checked less than 30 seconds ago', '30 秒內已查詢'), QUOTA_SNAPSHOT_NEWER: L('newer saved usage kept', '保留較新用量') } as Record<string, string>)[result.reason] : undefined;
@@ -1078,7 +1111,7 @@ function accountQuotaView(a: AccountInfo): HTMLElement {
   const blocked = quotaRefreshBlockReason(a), hasData = rows.length > 0 || budgets.length > 0 || refills.length > 0;
   const quotaErr = quotaRefreshErrors.get(a.id);
   const quotaErrMessage = typeof quotaErr === 'string' ? quotaErr : quotaErr?.message;
-  const throttled = typeof quotaErr === 'object' && quotaErr?.code === 'QUOTA_REFRESH_THROTTLED';
+  const throttled = typeof quotaErr === 'object' && quotaErr.code === 'QUOTA_REFRESH_THROTTLED';
   const failed = q.status === 'error' || (Boolean(quotaErr) && !throttled);
   const observedAt = (r: QuotaUsageRow): string | null | undefined => r.observedAt || r.updatedAt || q.usageUpdatedAt || q.updatedAt;
   const firstObservedAt = rows.length ? observedAt(rows[0] as QuotaUsageRow) : undefined;
@@ -1095,11 +1128,11 @@ function accountQuotaView(a: AccountInfo): HTMLElement {
     rows.length > 0 && el('p', { class: 'quota-value-note', 'data-quota-value-note': '' }, L('Google raw percentages — not a remaining balance or a local request count.', 'Google 原始百分比 — 不等於剩餘額度或本地請求數。')),
     el('div', { class: 'quota-tiles', 'aria-busy': String(pending) }, rows.map(r => el('div', { class: 'quota-tile', 'data-quota-usage': '' },
       el('h4', {}, r.label), el('span', { class: 'quota-time', 'data-quota-percent-meaning': '' }, quotaPercentLabel(q, r)), el('strong', { class: 'quota-value number', 'data-quota-percent': '' }, finite(r.providerPercent) ? `${num(r.providerPercent)}%` : L('Not supplied', '未提供')),
-      finite(r.providerPercent) && el('div', { class: 'quota-bar', 'aria-hidden': true }, el('span', { style: `width:${Math.max(0, Math.min(100, r.providerPercent))}%` })),
+      finite(r.providerPercent) && el('div', { class: 'quota-bar', 'aria-hidden': true }, el('span', { style: `width:${textValue(Math.max(0, Math.min(100, r.providerPercent)))}%` })),
       stamp(quotaTimestampLabel(q, r), r.providerTimestamp, { 'data-quota-provider-time': '' }),
       !commonObservation && stamp(L('Display observed: ', '顯示值觀察時間：'), observedAt(r), { 'data-quota-observed': '' }))),
     budgets.map((b, i) => el('div', { class: 'quota-tile quota-budget', 'data-quota-budget': '' },
-      el('h4', {}, L(`Budget ${i + 1} · scope not supplied`, `額度 ${i + 1} · 未提供適用範圍`)),
+      el('h4', {}, L(`Budget ${textValue(i + 1)} · scope not supplied`, `額度 ${textValue(i + 1)} · 未提供適用範圍`)),
       (finite(b.available) || finite(b.max)) && el('div', {}, el('span', { class: 'quota-time' }, L('Available / maximum', '可用／上限')), el('strong', { class: 'quota-value number' }, `${finite(b.available) ? num(b.available) : '—'} / ${finite(b.max) ? num(b.max) : '—'}`)),
       finite(b.remainingPercent) && el('span', {}, L('Remaining: ', '剩餘：') + `${num(b.remainingPercent)}%`),
       finite(b.providerPercent) && el('span', {}, L('Provider percentage (meaning unspecified): ', '供應商百分比（未指明含義）：') + `${num(b.providerPercent)}%`),
@@ -1114,7 +1147,7 @@ function accountQuotaView(a: AccountInfo): HTMLElement {
       el('p', {}, L('Missing values stay unknown. Refresh only queries this account; no model response is generated.', '未提供的數值會保持未知。更新只查詢此帳戶，不會生成模型回應。')),
       stamp(L('Last attempt: ', '上次查詢：'), q.lastAttemptAt), el('span', { class: 'quota-time' }, L('Source: ', '來源：') + (q.source || 'unknown')),
       !refills.length && !budgets.some(b => b.refillAt) && !rows.some(r => r.providerTimestamp) && el('p', {}, L('Refill / reset time not supplied', '未提供補充／重置時間')),
-      refills.map(r => el('div', {}, stamp(L('Next refill: ', '下次補充：'), r.refillAt), (r.action != null || r.featureMode != null) && mono(`action ${String(r.action ?? '—')} · feature ${String(r.featureMode ?? '—')}`))),
+      refills.map(r => el('div', {}, stamp(L('Next refill: ', '下次補充：'), r.refillAt), (r.action != null || r.featureMode != null) && mono(`action ${textValue(r.action ?? '—')} · feature ${textValue(r.featureMode ?? '—')}`))),
       rows.filter(r => r.helpItems?.length).map(r => el('div', {}, el('strong', {}, r.helpTitle || r.label), (r.helpItems || []).map(h => el('p', {}, el('strong', {}, `${h.label ?? ''}: `), h.description)))))));
 }
 async function refreshAccountQuota(account: AccountInfo): Promise<void> {
@@ -1147,7 +1180,7 @@ function accountSubscriptionView(a: AccountInfo): HTMLElement {
     el('div', { class: 'subscription-summary' }, el('h3', { class: 'help', style: 'font-size:inherit;font-weight:inherit' }, L('Subscription', '訂閱')), badge(known ? subscriptionTierLabel(s.tier) : t('unknown'), known ? 'teal' : failed ? 'amber' : '', false, { 'data-subscription-tier': '' }),
       btn(pending ? L('Checking…', '查詢中…') : L('Check subscription', '查詢訂閱'), () => refreshAccountSubscription(a), { class: 'compact quiet', 'data-action': 'refresh-subscription', 'data-id': a.id, disabled: pending || Boolean(blocked), title: blocked || L('Read-only GetUserStatus tier; no generation or quota changes', '唯讀 GetUserStatus 層級，不會生成或更改配額') })),
     el('div', { class: 'subscription-meta help', role: 'status', 'aria-live': 'polite', 'data-subscription-feedback': '' },
-      pending ? L('Checking Google subscription tier…', '正在查詢 Google 訂閱層級…') : throttled ? refreshErr?.message || '' : failed ? L('Current tier unknown — ', '目前層級未知 — ') + (refreshErr?.message || s.errorCode || 'SUBSCRIPTION_FETCH_FAILED') : known ? L('Google GetUserStatus access tier, not billing-owner proof.', 'Google GetUserStatus 回報的權限層級，不代表付款人證明。') : L('Not checked or no recognized tier returned.', '未查詢或未回報可識別層級。'),
+      pending ? L('Checking Google subscription tier…', '正在查詢 Google 訂閱層級…') : throttled ? refreshErr.message || '' : failed ? L('Current tier unknown — ', '目前層級未知 — ') + (refreshErr?.message || s.errorCode || 'SUBSCRIPTION_FETCH_FAILED') : known ? L('Google GetUserStatus access tier, not billing-owner proof.', 'Google GetUserStatus 回報的權限層級，不代表付款人證明。') : L('Not checked or no recognized tier returned.', '未查詢或未回報可識別層級。'),
       hasPrevious && el('span', {}, L('Last confirmed: ', '上次確認：') + subscriptionTierLabel(s.tier)),
       s.updatedAt && el('time', { datetime: s.updatedAt, title: s.updatedAt, 'data-subscription-observed': '' }, L('Last checked ', '上次查詢 ') + date(s.updatedAt))));
 }
@@ -1175,18 +1208,18 @@ function setupJourney(): HTMLElement {
   const inspected = Boolean(success && S.lastInspectedRequestId === success.id);
   const steps: Array<[string, boolean, string]> = [
     [L('Connect an account', '連接帳戶'), signedIn, L('Signed in; model access is verified separately.', '已登入；模型存取會獨立驗證。')],
-    [L('Create a client key', '建立客戶端金鑰'), keyCount !== null && keyCount > 0, keyCount === null ? L('Key count not supplied.', '未提供金鑰數量。') : L(`${keyCount} active keys reported.`, `已回報 ${keyCount} 個有效金鑰。`)],
+    [L('Create a client key', '建立客戶端金鑰'), keyCount !== null && keyCount > 0, keyCount === null ? L('Key count not supplied.', '未提供金鑰數量。') : L(`${textValue(keyCount)} active keys reported.`, `已回報 ${textValue(keyCount)} 個有效金鑰。`)],
     [L('Copy client configuration', '複製客戶端設定'), S.configCopied, L('Local clipboard action only; not a connection check.', '只記錄本次畫面的複製操作，並非連線檢查。')],
     [L('Observe a normal request', '觀察正常請求'), Boolean(success), L('Based on the current process request sample, not durable history.', '依據目前程序的請求樣本，並非持久歷史紀錄。')],
     [L('Inspect the result', '檢視結果'), inspected, L('Check the recorded outcome and evidence.', '檢查已記錄的結果及證據。')],
   ];
-  let title: string = '', note: string = '', action: ChildNode = null;
+  let title: string, note: string, action: ChildNode;
   if (!accounts.length) { title = L('Connect your first account', '連接第一個帳戶'); note = L('Sign in with Google, then create a separate key for your client. No generation starts automatically.', '先使用 Google 登入，再為客戶端建立獨立金鑰。不會自動開始生成。'); action = signInControls(); }
   else if (!signedIn) { title = L('Review account access', '檢查帳戶存取'); note = L('No enabled, signed-in account is reported. Review the account evidence before connecting a client.', '未回報已啟用並登入的帳戶。請先檢查帳戶證據。'); action = link('accounts', L('Review accounts', '檢查帳戶'), { class: 'button primary' }); }
   else if (keyCount === null || keyCount === 0) { title = L('Create a key for your client', '為客戶端建立金鑰'); note = L('Account sign-in is recorded. A caller key is separate from your admin session and Google credentials.', '已記錄帳戶登入。呼叫端金鑰與管理員登入階段及 Google 憑證分開。'); action = link('keys', L('Create an API key', '建立 API 金鑰'), { class: 'button primary' }); }
   else if (!S.configCopied) { title = L('Connect your client', '設定客戶端連線'); note = L('Copy a supported example with the actual base URL. Supply your key through an environment variable.', '複製包含實際 Base URL 的支援範例，並透過環境變數提供金鑰。'); action = link('models', L('Open client setup', '開啟客戶端設定'), { class: 'button primary', id: 'connect-client' }); }
   else if (!success) { title = L('Make your first normal request', '發出第一個正常請求'); note = L('The example was copied in this view; no successful caller response is observed in this process sample yet. Run it in your client, then refresh here.', '本次畫面已複製範例；目前程序樣本尚未觀察到成功呼叫端回應。請在客戶端執行，再重新整理此頁。'); action = link('models', L('Review client configuration', '檢查客戶端設定'), { class: 'button primary' }); }
-  else if (!inspected) { title = L('Inspect the observed result', '檢視已觀察結果'); note = L('A successful normal request is present in the current sample. Review its metadata; this is not a future availability guarantee.', '目前樣本有成功正常請求。請檢視其中繼資料；這不保證之後的可用性。'); action = btn(L('Inspect request', '檢視請求'), () => inspectRequest(requestMetadata(success)), { class: 'primary' }); }
+  else if (!inspected) { title = L('Inspect the observed result', '檢視已觀察結果'); note = L('A successful normal request is present in the current sample. Review its metadata; this is not a future availability guarantee.', '目前樣本有成功正常請求。請檢視其中繼資料；這不保證之後的可用性。'); action = btn(L('Inspect request', '檢視請求'), () => { inspectRequest(requestMetadata(success)); }, { class: 'primary' }); }
   else { title = L('Your next operation, without the noise', '專注下一項操作'); note = L('Review current routing and failures below. Observations are historical evidence, not a live upstream health probe.', '在下方檢查目前路由及失敗紀錄。觀察屬歷史證據，並非即時上游健康探測。'); action = link('requests', L('Explore requests', '檢視請求紀錄'), { class: 'button primary' }); }
   return el('section', { class: 'panel setup-journey', id: 'setup-journey' }, el('div', { class: 'journey-main' }, el('div', {}, el('p', { class: 'eyebrow' }, L('NEXT SAFE STEP', '下一步')), el('h2', {}, title), el('p', {}, note)), action), fold('setup-progress', L('Connection journey & evidence', '接入流程與證據'), el('ol', { class: 'journey-steps' }, steps.map(([label, done, detail]) => el('li', { 'data-observed': String(done) }, el('span', { class: 'journey-marker', 'aria-hidden': 'true' }, done ? '✓' : '—'), el('div', {}, el('strong', {}, label), el('p', {}, detail)), badge(done ? L('Observed', '已觀察') : L('Not observed here', '本畫面未觀察'), done ? 'teal' : ''))))));
 }
@@ -1199,7 +1232,7 @@ function formatBytes(bytes: unknown): string {
   let value = bytes / 1024;
   let idx = 0;
   while (value >= 1024 && idx < units.length - 1) { value /= 1024; idx++; }
-  return `${num(Math.round(value * 10) / 10)} ${units[idx]}`;
+  return `${num(Math.round(value * 10) / 10)} ${textValue(units[idx])}`;
 }
 function telemetryErrorLabel(category: TelemetryCategory): string {
   return ({
@@ -1291,7 +1324,7 @@ function overviewPage(): ChildNode {
   const attention = (label: string, category: string, tone: string): HTMLButtonElement => btn([el('span', {}, label), el('strong', { class: 'number' }, num(count(category)))], () => { S.accountCategory = category; S.accountAttention = category === 'action'; S.accountStatus = ''; S.accountQuickFilter = ''; goto('accounts'); }, { class: `attention-tile ${tone}`, 'data-overview-category': category });
   const setupNeeded = !accounts.some(a => a.enabled && (a.authenticationStatus === 'signed_in' || a.status === 'ready')) || !o.keyCount;
   return [
-    panel(L('Gateway', '閘道'), null, body(el('div', { class: 'overview-status', id: 'overview-status' }, badge(routing.label, routing.ready ? 'teal' : 'amber'), el('span', {}, L(`${accounts.filter(accountRoutingEligible).length} routable accounts`, `${accounts.filter(accountRoutingEligible).length} 個可路由帳戶`)), el('span', {}, L(`${m.requests} requests · ${m.errors} errors since restart`, `重啟後 ${m.requests} 個請求 · ${m.errors} 個錯誤`))), el('div', { class: 'actions overview-shortcuts' }, link('playground', [icon('playground'), L('Test request', '測試請求')], { id: 'open-test-request', class: 'button primary' }), link('models', L('Client setup', '客戶端設定'), { class: 'button' }))), null, { id: 'overview-quickstart' }),
+    panel(L('Gateway', '閘道'), null, body(el('div', { class: 'overview-status', id: 'overview-status' }, badge(routing.label, routing.ready ? 'teal' : 'amber'), el('span', {}, L(`${textValue(accounts.filter(accountRoutingEligible).length)} routable accounts`, `${textValue(accounts.filter(accountRoutingEligible).length)} 個可路由帳戶`)), el('span', {}, L(`${textValue(m.requests)} requests · ${textValue(m.errors)} errors since restart`, `重啟後 ${textValue(m.requests)} 個請求 · ${textValue(m.errors)} 個錯誤`))), el('div', { class: 'actions overview-shortcuts' }, link('playground', [icon('playground'), L('Test request', '測試請求')], { id: 'open-test-request', class: 'button primary' }), link('models', L('Client setup', '客戶端設定'), { class: 'button' }))), null, { id: 'overview-quickstart' }),
     overviewModelTelemetry(),
     setupNeeded ? setupJourney() : fold('overview-setup', L('Client connection guide', '客戶端接入指引'), setupJourney(), false, { class: 'panel section-fold' }),
     panel(L('Recent requests', '最近請求'), null, o.requests.length ? requestsTable(o.requests.slice(0, 5)) : empty(L('No requests yet', '尚未有請求'), L('Send a test request to check the gateway.', '發送測試請求以檢查閘道。')), link('requests', L('All requests →', '全部請求 →'), { class: 'button quiet' })),
@@ -1304,8 +1337,8 @@ function overviewPage(): ChildNode {
 function upstreamErrorView(evidence: NativeEvidence | null | undefined, status: number | string | undefined): HTMLElement | null {
   if (!evidence || (evidence.upstreamHttpStatus == null && evidence.grpcStatus == null && evidence.http2ResetCode == null && !evidence.upstreamMessage)) return null;
   return el('div', { class: 'form-stack', 'data-upstream-error': '' },
-    el('div', { class: 'row' }, mono(`Gateway HTTP ${status ?? '—'} · Google HTTP ${evidence.upstreamHttpStatus ?? '—'} · gRPC ${evidence.grpcStatus ?? '—'}`)),
-    Number.isSafeInteger(evidence.http2ResetCode) && el('div', { class: 'row', 'data-http2-reset': '' }, mono(`HTTP/2 RST_STREAM ${evidence.http2ResetCode}`), el('span', { class: 'help' }, L('Transport reset code, not gRPC status.', '傳輸重設碼，並非 gRPC 狀態。'))),
+    el('div', { class: 'row' }, mono(`Gateway HTTP ${textValue(status ?? '—')} · Google HTTP ${textValue(evidence.upstreamHttpStatus ?? '—')} · gRPC ${textValue(evidence.grpcStatus ?? '—')}`)),
+    Number.isSafeInteger(evidence.http2ResetCode) && el('div', { class: 'row', 'data-http2-reset': '' }, mono(`HTTP/2 RST_STREAM ${textValue(evidence.http2ResetCode)}`), el('span', { class: 'help' }, L('Transport reset code, not gRPC status.', '傳輸重設碼，並非 gRPC 狀態。'))),
     definition([[L('Native completion flag (not task completion)', '原生完成標記（並非任務完成）'), typeof evidence.modelCompleted === 'boolean' ? String(evidence.modelCompleted) : L('Not supplied', '未提供')], [L('Resolved native mode', '實際原生模式'), evidence.observedMode ?? L('Not supplied', '未提供')], [L('Resolved thinking level', '實際 Thinking level'), evidence.observedThinking ?? L('Not supplied', '未提供')], ...(Number.isSafeInteger(evidence.nativeCompletenessState) ? [[L('Model field19 (raw enum)', '模型欄位19（原始 enum）'), evidence.nativeCompletenessState] as [ChildNode, ChildNode]] : [])]),
     evidence.outputFailureSource === 'exact_text_signature' && notice(L('Gateway output check: known whole-answer error text. This is a gateway text-signature rule, not a Google error status.', '閘道輸出檢查：已知整段錯誤正文。呢個係閘道文字簽名規則，並非 Google 錯誤狀態。'), 'amber', { 'data-output-failure-source': evidence.outputFailureSource }),
     (Number(status) >= 400 || evidence.upstreamMessage) && el('strong', {}, L('Google error message (original)', 'Google 錯誤原文')),
@@ -1317,19 +1350,19 @@ async function testAccountModel(a: AccountInfo, model: string): Promise<void> {
   if (modelTests.get(key)?.status === 'busy') return;
   const epoch = S.epoch;
   const active = document.activeElement as HTMLElement | null;
-  const returnFocus = active?.dataset?.action === 'test-model' && active?.dataset?.id === a.id && active?.dataset?.model === model;
+  const returnFocus = active?.dataset.action === 'test-model' && active.dataset.id === a.id && active.dataset.model === model;
   const inDrawer = Boolean($('account-drawer')?.contains(active));
   modelTests.set(key, { status: 'busy' }); updateContent();
   try {
-    if (a.routingAllowed === false) throw { code: 'ACCOUNT_ROUTING_EXCLUDED' };
-    const result = DEMO ? { model, choices: [{ message: { content: 'Synthetic OK' } }] } : await api<ApiEnvelope>(`/accounts/${encodeURIComponent(a.id)}/test`, { method: 'POST', data: { model } });
+    if (a.routingAllowed === false) throw apiFault('ACCOUNT_ROUTING_EXCLUDED');
+    const result = DEMO ? { model, choices: [{ message: { content: 'Synthetic OK' } }] } : await api(`/accounts/${encodeURIComponent(a.id)}/test`, { method: 'POST', data: { model } });
     const testContent = result.choices?.[0]?.message?.content;
-    if (result.model !== model || typeof testContent !== 'string' || !testContent.trim()) throw { code: 'INVALID_RESPONSE' };
-    if (epoch !== S.epoch || !S.authenticated) return;
+    if (result.model !== model || typeof testContent !== 'string' || !testContent.trim()) throw apiFault('INVALID_RESPONSE');
+    if (epoch !== S.epoch || !isAuthenticated()) return;
     modelTests.set(key, { status: 'ok', at: Date.now() });
-  } catch (error) { if (epoch !== S.epoch || !S.authenticated) return; modelTests.set(key, { status: 'fail', at: Date.now(), error: /^[A-Z0-9_]{1,64}$/.test(errorCode(error)) ? errorCode(error) : 'REQUEST_FAILED' }); }
+  } catch (error) { if (epoch !== S.epoch || !isAuthenticated()) return; modelTests.set(key, { status: 'fail', at: Date.now(), error: /^[A-Z0-9_]{1,64}$/.test(errorCode(error)) ? errorCode(error) : 'REQUEST_FAILED' }); }
   updateContent();
-  if (returnFocus && epoch === S.epoch && S.authenticated && S.route === 'accounts' && !$('action-dialog')?.open && (!document.activeElement || document.activeElement === document.body || (inDrawer && document.activeElement === $('account-drawer')) || ((document.activeElement as HTMLElement | null)?.dataset?.action === 'test-model' && (document.activeElement as HTMLElement | null)?.dataset?.id === a.id && (document.activeElement as HTMLElement | null)?.dataset?.model === model))) {
+  if (returnFocus && epoch === S.epoch && isAuthenticated() && S.route === 'accounts' && !$('action-dialog')?.open && (!document.activeElement || document.activeElement === document.body || (inDrawer && document.activeElement === $('account-drawer')) || ((document.activeElement as HTMLElement | null)?.dataset.action === 'test-model' && (document.activeElement as HTMLElement | null)?.dataset.id === a.id && (document.activeElement as HTMLElement | null)?.dataset.model === model))) {
     const drawer = $('account-drawer');
     const target = [...document.querySelectorAll<IdElement>(`[data-action="test-model"][data-id="${CSS.escape(a.id)}"][data-model="${CSS.escape(model)}"]`)].find(n => inDrawer ? Boolean(drawer?.contains(n)) : !drawer?.contains(n));
     if (target && !target.disabled) { target.focus({ preventScroll: true }); if (inDrawer) ensureVisibleInDrawer(target); }
@@ -1338,7 +1371,7 @@ async function testAccountModel(a: AccountInfo, model: string): Promise<void> {
 const modelExcludedByPlan = (a: AccountInfo, model: string): boolean =>
   Array.isArray(a.planExcludedModels) && a.planExcludedModels.includes(model);
 // Both Neon and Carbon require Pro / Ultra (excluded on confirmed Free and Plus plans).
-const planExcludedLabel = (_model: string): string =>
+const planExcludedLabel = (): string =>
   L('Requires Pro / Ultra · not routed', '需 Pro / Ultra 方案 · 不路由', '需 Pro / Ultra 方案 · 不路由');
 function modelStateLabel(state: string): string {
   return ({ unverified: L('Not verified', '未驗證'), verified: L('Last verified', '曾成功驗證'), rejected: L('Previous upstream rejection', '曾被上游拒絕'), blocked: L('Previous account rejection (historical)', '過往帳戶拒絕紀錄') } as Record<string, string>)[state] || L('Not verified', '未驗證');
@@ -1347,17 +1380,17 @@ function accountModelStates(a: AccountInfo): HTMLElement {
   const entries = Object.entries(a.modelStates || {});
   const models: Array<[string, ModelStateInfo]> = entries.length ? entries : (S.overview?.models || []).map(m => [m, { state: 'unverified' }] as [string, ModelStateInfo]);
   return el('div', { class: 'compact-models', 'data-account-model-states': a.id }, models.map(([model, state]) => {
-    const currentState = state?.state || 'unverified';
+    const currentState = state.state || 'unverified';
     const planExcluded = currentState !== 'verified' && modelExcludedByPlan(a, model);
     const result = modelTests.get(`${a.id}:${model}`), blocked = a.routingAllowed === false || a.authenticationStatus !== 'signed_in';
     return el('div', { class: 'compact-model-row', 'data-provider-model': model, 'data-provider-state': currentState, ...(planExcluded ? { 'data-plan-excluded': 'true' } : {}) },
       mono(model),
       el('div', { class: 'model-row-controls' },
-        badge(planExcluded ? planExcludedLabel(model) : modelStateLabel(currentState), currentState === 'verified' ? 'teal' : ['rejected', 'blocked'].includes(currentState) ? 'rose' : ''),
+        badge(planExcluded ? planExcludedLabel() : modelStateLabel(currentState), currentState === 'verified' ? 'teal' : ['rejected', 'blocked'].includes(currentState) ? 'rose' : ''),
         el('span', { role: 'status', class: `model-test-result ${result?.status || ''}`, title: result?.error || (result?.at ? date(result.at) : ''), 'data-model-test-result': '' }, result?.status === 'busy' ? '…' : result?.status === 'ok' ? 'OK' : result?.status === 'fail' ? 'Fail' : '—'),
         btn('Test', () => testAccountModel(a, model), { class: 'compact', 'data-action': 'test-model', 'data-id': a.id, 'data-model': model, disabled: blocked || result?.status === 'busy', title: blocked ? L('Account unavailable or excluded by routing policy', '帳戶未登入或被路由政策排除') : L('Test this account and model', '測試此帳戶及模型') })),
       result?.status === 'fail' && el('small', { class: 'model-test-error' }, result.error),
-      Boolean(state?.checkedAt) && el('span', { class: 'help', 'data-model-checked-at': '' }, (currentState === 'verified' ? L('Last verified: ', '上次成功驗證：') : currentState === 'rejected' ? L('Last rejected: ', '上次拒絕：') : L('Last checked: ', '上次檢查：')) + date(state.checkedAt)));
+      Boolean(state.checkedAt) && el('span', { class: 'help', 'data-model-checked-at': '' }, (currentState === 'verified' ? L('Last verified: ', '上次成功驗證：') : currentState === 'rejected' ? L('Last rejected: ', '上次拒絕：') : L('Last checked: ', '上次檢查：')) + date(state.checkedAt)));
   }));
 }
 function accountAttentionReasons(a: AccountInfo): AttentionReason[] {
@@ -1368,7 +1401,7 @@ function accountAttentionReasons(a: AccountInfo): AttentionReason[] {
   const hasQuotaError = a.quota?.status === 'error' || isQuotaRefreshError(a.id);
   if (hasQuotaError) reasons.push({ key: 'quota', label: L('Quota refresh failed', '額度更新失敗'), tone: 'amber' });
   const rejected = Object.values(a.modelStates || {}).filter(s => ['rejected', 'blocked'].includes(s.state || '')).length;
-  if (rejected) reasons.push({ key: 'models', label: L(`${rejected} previous upstream rejection${rejected === 1 ? '' : 's'}`, `${rejected} 個過往上游拒絕紀錄`), tone: 'rose' });
+  if (rejected) reasons.push({ key: 'models', label: L(`${textValue(rejected)} previous upstream rejection${rejected === 1 ? '' : 's'}`, `${textValue(rejected)} 個過往上游拒絕紀錄`), tone: 'rose' });
   return reasons.map(reason => ({ ...reason, category: reason.key === 'quota' ? 'freshness' : reason.key === 'cooldown' ? 'pause' : 'action' }));
 }
 const accountHasAttention = (a: AccountInfo): boolean => accountAttentionReasons(a).length > 0;
@@ -1385,7 +1418,7 @@ function filteredAccounts(all: AccountInfo[] = S.accounts || []): AccountInfo[] 
 }
 // Label identity, never row position, group number or sourcePath, determines the slots.
 function quotaRowIdentity(row: QuotaUsageRow): 'current' | 'weekly' | null {
-  const label = typeof row?.label === 'string' ? row.label.normalize('NFKC').trim().toLowerCase().replace(/[\s_-]+/g, ' ') : '';
+  const label = typeof row.label === 'string' ? row.label.normalize('NFKC').trim().toLowerCase().replace(/[\s_-]+/g, ' ') : '';
   return label === 'current usage' ? 'current' : label === 'weekly limit' ? 'weekly' : null;
 }
 function dailyQuota(a: AccountInfo): HTMLElement {
@@ -1397,7 +1430,7 @@ function dailyQuota(a: AccountInfo): HTMLElement {
     const barTone = pct === null ? '' : pct >= 92 ? 'rose' : pct >= 75 ? 'amber' : '';
     return el('section', { class: 'daily-slot', 'data-slot': identity }, el('h3', {}, identity === 'current' ? L('Current usage', '目前用量') : L('Weekly limit', '每週限額')),
       el('strong', { class: 'daily-value number' }, pct !== null ? `${num(row?.providerPercent)}%` : t('unknown'), el('small', {}, pct !== null ? L(' used', ' 已用') : '')),
-      pct !== null && el('div', { class: 'daily-bar', 'aria-hidden': true }, el('span', { class: barTone || null, style: `width:${pct}%` })),
+      pct !== null && el('div', { class: 'daily-bar', 'aria-hidden': true }, el('span', { class: barTone || null, style: `width:${textValue(pct)}%` })),
       row?.providerTimestamp && row.timestampMeaning === 'window_refresh' && el('small', { class: 'daily-window' }, L('Updates ', '額度更新 '), el('time', { datetime: row.providerTimestamp, title: L('Update time does not guarantee a full refill.', '額度更新時間不代表一定補滿。') }, new Intl.DateTimeFormat(S.lang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(row.providerTimestamp)))));
   }), el('small', { class: 'daily-data-time', 'data-usage-observed-at': dataAt || '' }, (isQuotaRefreshError(a.id) || q.status === 'error') ? rows.length ? L('Update failed · showing saved data', '更新失敗 · 顯示已儲存資料') : L('Update failed · no saved usage', '更新失敗 · 尚未有已儲存用量') : q.status === 'missing' && rows.length ? L('No newer usage · showing saved data', '未有新用量 · 顯示已儲存資料') : dataAt ? L('Data ', '資料 ') + date(dataAt) : L('No usage data yet', '尚未有用量資料')));
 }
@@ -1405,13 +1438,13 @@ function relativeTime(value: string | number | null | undefined): string {
   if (!value) return '—';
   const diff = Math.max(0, Math.round((Date.now() - new Date(value).getTime()) / 1000));
   if (!Number.isFinite(diff)) return '—';
-  if (diff < 60) return L(`${diff}s ago`, `${diff} 秒前`);
-  if (diff < 3600) return L(`${Math.floor(diff / 60)}m ago`, `${Math.floor(diff / 60)} 分鐘前`);
-  if (diff < 86400) return L(`${Math.floor(diff / 3600)}h ago`, `${Math.floor(diff / 3600)} 小時前`);
-  return L(`${Math.floor(diff / 86400)}d ago`, `${Math.floor(diff / 86400)} 天前`);
+  if (diff < 60) return L(`${textValue(diff)}s ago`, `${textValue(diff)} 秒前`);
+  if (diff < 3600) return L(`${textValue(Math.floor(diff / 60))}m ago`, `${textValue(Math.floor(diff / 60))} 分鐘前`);
+  if (diff < 86400) return L(`${textValue(Math.floor(diff / 3600))}h ago`, `${textValue(Math.floor(diff / 3600))} 小時前`);
+  return L(`${textValue(Math.floor(diff / 86400))}d ago`, `${textValue(Math.floor(diff / 86400))} 天前`);
 }
 function accountInitials(a: AccountInfo): string {
-  const parts = String(a.label || a.id || '?').trim().split(/[\s._-]+/).filter(Boolean);
+  const parts = (a.label || a.id || '?').trim().split(/[\s._-]+/).filter(Boolean);
   return (parts.length >= 2 ? (parts[0]?.[0] || '') + (parts[1]?.[0] || '') : (parts[0] || '?').slice(0, 2)).toUpperCase();
 }
 function accountModelChips(a: AccountInfo): HTMLElement {
@@ -1422,7 +1455,7 @@ function accountModelChips(a: AccountInfo): HTMLElement {
     const planExcluded = st !== 'verified' && modelExcludedByPlan(a, m);
     const short = m === 'gemini-hydrogen' ? 'hydrogen' : m === 'gemini-neon' ? 'neon' : m === 'gemini-carbon' ? 'carbon' : m === 'gemini-flash-lite' ? 'lite' : m;
     const cls = st === 'verified' ? 'ok' : ['rejected', 'blocked'].includes(st) ? 'rejected' : planExcluded ? 'unavailable' : '';
-    const title = planExcluded ? `${m}: ${planExcludedLabel(m)}` : `${m}: ${modelStateLabel(st)}`;
+    const title = planExcluded ? `${m}: ${planExcludedLabel()}` : `${m}: ${modelStateLabel(st)}`;
     return el('span', { class: `m-chip ${cls}`.trim(), title, 'data-model-chip': m, ...(planExcluded ? { 'data-plan-excluded': 'true' } : {}) }, el('i', { 'aria-hidden': true }), short);
   }));
 }
@@ -1455,7 +1488,7 @@ function poolCurrentWindowSummary(all: AccountInfo[] = S.accounts || []): { usag
 function poolPulseGrid(): HTMLElement {
   const all = S.accounts || [];
   const routable = all.filter(accountRoutingEligible).length;
-  const proCount = all.filter(a => a.subscription?.source === 'official' && ['pro', 'ultra', 'ultra_neon'].includes(a.subscription?.tier || '')).length;
+  const proCount = all.filter(a => a.subscription?.source === 'official' && ['pro', 'ultra', 'ultra_neon'].includes(a.subscription.tier || '')).length;
   const attnCount = all.filter(accountHasAttention).length;
   const { usages: currentUsages, avgUsed, nextRefresh } = poolCurrentWindowSummary(all);
   const m = S.overview?.metrics || { requests: 0, errors: 0, successRate: null, p50Ms: null, p95Ms: null };
@@ -1464,16 +1497,16 @@ function poolPulseGrid(): HTMLElement {
   return el('section', { class: 'pulse-grid', id: 'pool-pulse', 'aria-label': L('Pool pulse summary', '帳戶池狀態脈搏') },
     el('article', { class: 'pulse-card' },
       el('div', { class: 'pulse-head' }, el('span', {}, L('ROUTABLE ACCOUNT POOL', '可路由帳戶池')), badge(routable > 0 ? L('Ready', '就緒') : L('Unavailable', '暫不可用'), routable > 0 ? 'teal' : 'amber', true)),
-      el('div', { class: 'pulse-main' }, el('span', { class: 'pulse-value number' }, num(routable), el('small', {}, ` / ${num(all.length)}`)), el('span', { class: 'pulse-sub' }, L(`${proCount} Pro+ · ${attnCount} attention`, `${proCount} Pro+ · ${attnCount} 需關注`))),
-      el('div', { class: 'segmented-bar', 'aria-hidden': true }, all.length ? all.map(a => el('span', { style: `width:${100 / all.length}%;background:${!a.enabled && !accountHasAttention(a) ? 'var(--subtle)' : accountHasAttention(a) ? 'var(--amber)' : accountRoutingEligible(a) ? 'var(--teal)' : accountAtCapacity(a) ? 'var(--accent)' : 'var(--subtle)'}` })) : el('span', { style: 'width:100%;background:var(--border)' }))),
+      el('div', { class: 'pulse-main' }, el('span', { class: 'pulse-value number' }, num(routable), el('small', {}, ` / ${num(all.length)}`)), el('span', { class: 'pulse-sub' }, L(`${textValue(proCount)} Pro+ · ${textValue(attnCount)} attention`, `${textValue(proCount)} Pro+ · ${textValue(attnCount)} 需關注`))),
+      el('div', { class: 'segmented-bar', 'aria-hidden': true }, all.length ? all.map(a => el('span', { style: `width:${textValue(100 / all.length)}%;background:${!a.enabled && !accountHasAttention(a) ? 'var(--subtle)' : accountHasAttention(a) ? 'var(--amber)' : accountRoutingEligible(a) ? 'var(--teal)' : accountAtCapacity(a) ? 'var(--accent)' : 'var(--subtle)'}` })) : el('span', { style: 'width:100%;background:var(--border)' }))),
     el('article', { class: 'pulse-card' },
       el('div', { class: 'pulse-head' }, el('span', {}, L('CURRENT WINDOW AVG', '目前視窗平均已用')), mono('GetUsageInfo')),
       el('div', { class: 'pulse-main' }, el('span', { class: 'pulse-value number' }, avgUsed !== null ? `${num(avgUsed)}%` : t('unknown')), el('span', { class: 'pulse-sub' }, nextRefresh ? L('Refreshes ', '視窗更新 ') + date(nextRefresh, true) : L('Raw used % only', '僅顯示原始已用 %'))),
-      el('div', { class: 'segmented-bar', 'aria-hidden': true }, currentUsages.length ? currentUsages.map((pct, idx) => el('span', { style: `width:${pct / Math.max(1, currentUsages.length)}%;background:${idx % 2 ? 'var(--teal)' : 'var(--accent)'}` })) : el('span', { style: 'width:100%;background:var(--border)' }))),
+      el('div', { class: 'segmented-bar', 'aria-hidden': true }, currentUsages.length ? currentUsages.map((pct, idx) => el('span', { style: `width:${textValue(pct / Math.max(1, currentUsages.length))}%;background:${idx % 2 ? 'var(--teal)' : 'var(--accent)'}` })) : el('span', { style: 'width:100%;background:var(--border)' }))),
     el('article', { class: 'pulse-card' },
       el('div', { class: 'pulse-head' }, el('span', {}, L('GATEWAY THROUGHPUT', '閘道吞吐與成功率')), el('span', { class: 'mono pulse-accent' }, m.requests > 0 && finite(m.successRate) ? `${num(m.successRate)}% OK` : L('No samples', '未有樣本'))),
       el('div', { class: 'pulse-main' }, el('span', { class: 'pulse-value number' }, num(m.requests), el('small', {}, L(' reqs', ' 請求'))), el('span', { class: 'pulse-sub number' }, sample.length ? `P50 ${duration(m.p50Ms)} · P95 ${duration(m.p95Ms)}` : L('Measured durations', '已量度延遲'))),
-      el('div', { class: 'spark-bars', 'aria-hidden': true }, sample.length ? sample.map(r => el('i', { class: Number(r.status) >= 400 ? 'err' : null, style: `height:${Math.max(14, Math.round((r.durationMs / maxMs) * 100))}%` })) : el('i', { style: 'height:18%;opacity:0.25' }))),
+      el('div', { class: 'spark-bars', 'aria-hidden': true }, sample.length ? sample.map(r => el('i', { class: Number(r.status) >= 400 ? 'err' : null, style: `height:${textValue(Math.max(14, Math.round((r.durationMs / maxMs) * 100)))}%` })) : el('i', { style: 'height:18%;opacity:0.25' }))),
     el('article', { class: 'pulse-card' },
       el('div', { class: 'pulse-head' }, el('span', {}, L('QUOTA EFFICIENCY', '配額效率策略')), versionTag() && badge(versionTag())),
       el('div', { class: 'pulse-main' }, el('span', { class: 'pulse-value mono', style: 'font-size:15px' }, 'gemini-neon / hydrogen'), el('span', { class: 'pulse-sub pulse-accent' }, L('Neon ~1.6–2× quota vs Hydrogen', 'Neon 僅約 Hydrogen 1.6–2× 配額'))),
@@ -1511,7 +1544,7 @@ function bottomDeck(): HTMLElement {
     el('div', { class: 'panel' },
       el('div', { class: 'panel-head' },
         el('div', {}, el('h2', {}, L('Recent Traffic & Failovers', '近期流量與故障轉移')), el('p', {}, L('Metadata only · Zero prompt logging', '僅記錄中繼資料 · 零提示詞日誌'))),
-        el('div', { class: 'actions' }, btn([icon('download'), L('Export JSON', '匯出 JSON')], () => exportRequests(), { class: 'compact' }), link('requests', L('All requests →', '全部請求 →'), { class: 'button compact quiet' }))),
+        el('div', { class: 'actions' }, btn([icon('download'), L('Export JSON', '匯出 JSON')], () => { exportRequests(); }, { class: 'compact' }), link('requests', L('All requests →', '全部請求 →'), { class: 'button compact quiet' }))),
       latestFailover && el('div', { class: 'failover-banner' },
         el('span', {}, el('strong', {}, L('Auto-failover recorded: ', '已記錄自動故障轉移：')), mono(latestFailover.sessionId), ' ', mono(`${accountName(latestFailover.from)} → ${accountName(latestFailover.to)}`), ` (${reasonLabel(latestFailover.reason)})`),
         mono(relativeTime(latestFailover.at))),
@@ -1527,7 +1560,7 @@ function bottomDeck(): HTMLElement {
           el('div', { class: 'feed-right' },
             el('span', { class: 'mono number muted' }, duration(r.durationMs)),
             el('span', { class: 'subtle', style: 'font-size:11px' }, relativeTime(r.at)),
-            btn(L('Inspect', '檢視'), () => inspectRequest(r), { class: 'compact quiet' })));
+            btn(L('Inspect', '檢視'), () => { inspectRequest(r); }, { class: 'compact quiet' })));
       })) : body(empty(L('No requests yet', '尚未有請求'), L('Run a request from your client or Playground to observe gateway traffic.', '從客戶端或測試頁發送請求後，流量中繼資料會顯示於此。')))),
     el('div', { class: 'panel' },
       el('div', { class: 'panel-head' },
@@ -1535,7 +1568,7 @@ function bottomDeck(): HTMLElement {
         el('div', { class: 'actions' }, btn([icon('plus'), L('New key', '建立金鑰')], createKey, { class: 'compact primary' }), link('keys', L('Keys →', '金鑰 →'), { class: 'button compact quiet' }))),
       el('div', { class: 'connect-body' },
         el('div', { class: 'key-mini-row' },
-          el('div', {}, el('strong', {}, L('Client API Keys', '客戶端 API 金鑰')), el('span', { class: 'muted', style: 'margin-left:8px' }, L(`${keyCount} active`, `${keyCount} 個有效`))),
+          el('div', {}, el('strong', {}, L('Client API Keys', '客戶端 API 金鑰')), el('span', { class: 'muted', style: 'margin-left:8px' }, L(`${textValue(keyCount)} active`, `${textValue(keyCount)} 個有效`))),
           link('keys', L('Manage / Reveal →', '管理／顯示 →'), { class: 'button compact' })),
         el('div', { class: 'row' },
           el('span', { class: 'muted', style: 'font-size:11.5px;font-weight:560' }, L('Recommended Dual-Model Preset:', '推薦雙模型配置預設：', '推荐双模型配置预设：')),
@@ -1550,12 +1583,12 @@ function bottomDeck(): HTMLElement {
 function setBackgroundInert(inert: boolean): void {
   for (const id of ['app', 'skip-link']) {
     const node = $(id);
-    if (node) node.inert = Boolean(inert);
+    if (node) node.inert = inert;
   }
 }
 function clearAccountCardSelection(): void {
-  document.querySelectorAll('.daily-account.is-selected').forEach(n => n.classList?.remove('is-selected'));
-  document.querySelectorAll('.account-drawer-trigger[aria-expanded="true"]').forEach(n => n.setAttribute('aria-expanded', 'false'));
+  document.querySelectorAll('.daily-account.is-selected').forEach(n => { n.classList.remove('is-selected'); });
+  document.querySelectorAll('.account-drawer-trigger[aria-expanded="true"]').forEach(n => { n.setAttribute('aria-expanded', 'false'); });
 }
 function syncAccountRouteHash(accountId: string = '', model: string = ''): void {
   if (S.route !== 'accounts') return;
@@ -1594,7 +1627,7 @@ function closeAccountDrawer(restore: boolean = true): void {
   if (restore) {
     S.pendingAccountLookup = '';
     S.pendingRouteFocus = false;
-    if (S.deepLink?.account) {
+    if (S.deepLink.account) {
       S.deepLink.account = '';
       S.deepLink.model = '';
     }
@@ -1664,7 +1697,7 @@ function renderAccountDrawer(): void {
   }
   const a = S.accounts.find(item => item.id === S.selectedAccountId);
   if (!a) {
-    if ((S.loading || S.pendingAccountLookup === S.selectedAccountId) && S.deepLink?.account === S.selectedAccountId) {
+    if ((S.loading || S.pendingAccountLookup === S.selectedAccountId) && S.deepLink.account === S.selectedAccountId) {
       setBackgroundInert(false);
       backdrop.hidden = true; drawer.hidden = true; delete drawer.dataset.accountId; drawer.removeAttribute('role'); drawer.removeAttribute('aria-modal'); drawer.replaceChildren();
       return;
@@ -1673,7 +1706,7 @@ function renderAccountDrawer(): void {
     S.selectedAccountId = '';
     S.pendingAccountLookup = '';
     S.drawerReturnFocus = null;
-    if (S.deepLink?.account === vanishedId) {
+    if (S.deepLink.account === vanishedId) {
       S.deepLink.account = '';
       S.deepLink.model = '';
     }
@@ -1681,7 +1714,7 @@ function renderAccountDrawer(): void {
     clearAccountCardSelection();
     setBackgroundInert(false);
     backdrop.hidden = true; drawer.hidden = true; delete drawer.dataset.accountId; drawer.removeAttribute('role'); drawer.removeAttribute('aria-modal'); drawer.replaceChildren();
-    if (S.authenticated && !$('action-dialog')?.open && (!document.activeElement || document.activeElement === document.body || drawer.contains(document.activeElement))) {
+    if (isAuthenticated() && !$('action-dialog')?.open && (!document.activeElement || document.activeElement === document.body || drawer.contains(document.activeElement))) {
       ($('account-search') || $('page-title') || $('main'))?.focus({ preventScroll: true });
     }
     return;
@@ -1692,12 +1725,12 @@ function renderAccountDrawer(): void {
   drawer.dataset.accountId = a.id;
   setBackgroundInert(true);
   backdrop.hidden = false;
-  backdrop.onclick = () => closeAccountDrawer(true);
+  backdrop.onclick = () => { closeAccountDrawer(true); };
   drawer.hidden = false;
   drawer.setAttribute('role', 'dialog');
   drawer.setAttribute('aria-modal', 'true');
   drawer.setAttribute('tabindex', '-1');
-  const plan = a.subscription?.source === 'official' && a.subscription?.tier && a.subscription.tier !== 'unknown' ? subscriptionTierLabel(a.subscription.tier) : '';
+  const plan = a.subscription?.source === 'official' && a.subscription.tier && a.subscription.tier !== 'unknown' ? subscriptionTierLabel(a.subscription.tier) : '';
   const routingLabel = accountRoutingLabel(a);
   const drawerBody = el('div', { class: 'drawer-body', id: 'drawer-body' },
     el('section', { class: 'drawer-section' },
@@ -1707,7 +1740,7 @@ function renderAccountDrawer(): void {
         [L('Authentication', '登入驗證'), t(a.authenticationStatus || 'unknown')],
         [t('status'), accountStatus(a)],
         [L('Request routing', '請求路由'), routingLabel],
-        [L('Requests / failures / in flight', '請求／失敗／執行中'), `${a.requests ?? '—'} / ${a.failures ?? '—'} / ${a.inFlight ?? '—'}`],
+        [L('Requests / failures / in flight', '請求／失敗／執行中'), `${textValue(a.requests ?? '—')} / ${textValue(a.failures ?? '—')} / ${textValue(a.inFlight ?? '—')}`],
         [L('Last used', '上次使用'), date(a.lastUsedAt)],
       ]),
       el('div', { id: `drawer-raw-paths-${a.id}` }, accountRawRowIdentities(a))),
@@ -1724,14 +1757,14 @@ function renderAccountDrawer(): void {
     el('div', { class: 'drawer-head' },
       el('div', {},
         el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, el('h2', { id: 'drawer-title', style: 'margin:0;font-size:15.5px' }, accountDisplayName(a)), plan && el('span', { class: 'plan-pill' }, plan), accountStatus(a)),
-        el('div', { class: 'mono muted', style: 'font-size:11px;margin-top:4px' }, L(`${a.id} · ${a.requests ?? '—'} reqs · ${a.failures ?? '—'} errors · ${a.inFlight ?? '—'} in flight`, `${a.id} · ${a.requests ?? '—'} 請求 · ${a.failures ?? '—'} 錯誤 · ${a.inFlight ?? '—'} 執行中`))),
-      btn(`✕ ${t('close')}`, () => closeAccountDrawer(true), { id: 'drawer-close', class: 'compact' })),
+        el('div', { class: 'mono muted', style: 'font-size:11px;margin-top:4px' }, L(`${a.id} · ${textValue(a.requests ?? '—')} reqs · ${textValue(a.failures ?? '—')} errors · ${textValue(a.inFlight ?? '—')} in flight`, `${a.id} · ${textValue(a.requests ?? '—')} 請求 · ${textValue(a.failures ?? '—')} 錯誤 · ${textValue(a.inFlight ?? '—')} 執行中`))),
+      btn(`✕ ${t('close')}`, () => { closeAccountDrawer(true); }, { id: 'drawer-close', class: 'compact' })),
     drawerBody,
     el('div', { class: 'drawer-foot' },
       el('div', { class: 'row' },
         btn(L('Sign in again', '重新登入', '重新登录'), addAccount, { id: 'drawer-reconnect', class: `compact${accountAuthBroken(a) ? ' reconnect-btn' : ''}`, 'data-action': 'reconnect-account', 'data-id': a.id, disabled: Boolean(OAuth.attempt) }),
-        btn(t('rename'), () => renameAccount(a), { id: 'drawer-rename', class: 'compact', 'data-action': 'rename-account', 'data-id': a.id })),
-      btn(L('Remove local secrets', '移除本機秘密'), () => removeAccount(a), { id: 'drawer-remove', class: 'compact danger', 'data-action': 'remove-account', 'data-id': a.id })));
+        btn(t('rename'), () => { renameAccount(a); }, { id: 'drawer-rename', class: 'compact', 'data-action': 'rename-account', 'data-id': a.id })),
+      btn(L('Remove local secrets', '移除本機秘密'), () => { removeAccount(a); }, { id: 'drawer-remove', class: 'compact danger', 'data-action': 'remove-account', 'data-id': a.id })));
   if (prevScrollTop > 0) drawerBody.scrollTop = prevScrollTop;
 }
 function quickFilterPills(): HTMLElement {
@@ -1745,9 +1778,9 @@ function quickFilterPills(): HTMLElement {
   };
   const activePill = S.accountQuickFilter || (!S.accountStatus && !S.accountCategory && !S.accountAttention ? 'all' : '');
   return el('div', { class: 'filter-pills', id: 'account-quick-filters', role: 'group', 'aria-label': L('Quick account filters', '快速帳戶篩選') },
-    btn(`${L('All', '全部')} (${all.length})`, () => setQuickFilter('all'), { id: 'quick-filter-all', class: `filter-pill${activePill === 'all' ? ' active' : ''}`, 'aria-pressed': String(activePill === 'all') }),
-    btn(`${L('Ready', '就緒')} (${readyCount})`, () => setQuickFilter('ready'), { id: 'quick-filter-ready', class: `filter-pill${activePill === 'ready' ? ' active' : ''}`, 'aria-pressed': String(activePill === 'ready') }),
-    btn(`${L('Attention', '需關注')} (${attnCount})`, () => setQuickFilter('attention'), { id: 'quick-filter-attention', class: `filter-pill${activePill === 'attention' ? ' active' : ''}`, 'aria-pressed': String(activePill === 'attention') }));
+    btn(`${L('All', '全部')} (${textValue(all.length)})`, () => { setQuickFilter('all'); }, { id: 'quick-filter-all', class: `filter-pill${activePill === 'all' ? ' active' : ''}`, 'aria-pressed': String(activePill === 'all') }),
+    btn(`${L('Ready', '就緒')} (${textValue(readyCount)})`, () => { setQuickFilter('ready'); }, { id: 'quick-filter-ready', class: `filter-pill${activePill === 'ready' ? ' active' : ''}`, 'aria-pressed': String(activePill === 'ready') }),
+    btn(`${L('Attention', '需關注')} (${textValue(attnCount)})`, () => { setQuickFilter('attention'); }, { id: 'quick-filter-attention', class: `filter-pill${activePill === 'attention' ? ' active' : ''}`, 'aria-pressed': String(activePill === 'attention') }));
 }
 function accountsPage(): ChildNode {
   const models = S.overview?.models || [];
@@ -1769,17 +1802,17 @@ function accountResults(): HTMLElement {
   const categoryChip = S.accountCategory && el('div', { class: 'filter-chips account-category-bar', id: 'account-category-filter', 'data-account-category': S.accountCategory, role: 'region', 'aria-label': L('Active category filter', '生效分類篩選') },
     badge(`${L('Category', '分類')}: ${accountCategoryLabel(S.accountCategory)}`, ({ action: 'rose', pause: 'amber', freshness: 'violet' } as Record<string, string>)[S.accountCategory] || '', true),
     btn(`${L('Clear category filter', '清除分類篩選')} ×`, clearAccountCategory, { id: 'clear-account-category', class: 'compact', 'data-action': 'clear-account-category' }));
-  return el('div', { class: 'account-list' }, categoryChip, el('p', { class: 'account-count', role: 'status' }, L(`${filtered.length} of ${all.length} accounts`, `${all.length} 個帳戶中顯示 ${filtered.length} 個`)),
+  return el('div', { class: 'account-list' }, categoryChip, el('p', { class: 'account-count', role: 'status' }, L(`${textValue(filtered.length)} of ${textValue(all.length)} accounts`, `${textValue(all.length)} 個帳戶中顯示 ${textValue(filtered.length)} 個`)),
     !filtered.length ? el('div', { class: 'panel' }, empty(all.length ? t('noMatch') : L('No accounts connected', '尚未連接帳戶'), all.length ? L('Try another search or clear filters.', '請嘗試其他搜尋或清除篩選。') : L('Choose Google sign-in to add your first account.', '選擇 Google 登入以新增第一個帳戶。')), all.length > 0 && btn(L('Clear filters', '清除篩選'), () => { S.accountQuery = ''; S.accountStatus = ''; S.accountCategory = ''; S.accountAttention = false; S.accountQuickFilter = ''; updateContent(); }, { id: 'clear-account-filters', class: 'account-clear' })) : filtered.map((a, i) => {
       const model = S.testModel, result = modelTests.get(`${a.id}:${model}`), blocked = a.routingAllowed === false || a.authenticationStatus !== 'signed_in';
-      const plan = a.subscription?.source === 'official' && a.subscription?.tier && a.subscription.tier !== 'unknown' ? subscriptionTierLabel(a.subscription.tier) : '';
-      return el('article', { class: `account-card panel daily-account${S.selectedAccountId === a.id ? ' is-selected' : ''}`, id: `account-card-${a.id}`, tabindex: '-1', 'data-account-card': a.id, style: `--account-stagger:${Math.min(i, 5) * 24}ms`, 'aria-label': accountDisplayName(a) },
+      const plan = a.subscription?.source === 'official' && a.subscription.tier && a.subscription.tier !== 'unknown' ? subscriptionTierLabel(a.subscription.tier) : '';
+      return el('article', { class: `account-card panel daily-account${S.selectedAccountId === a.id ? ' is-selected' : ''}`, id: `account-card-${a.id}`, tabindex: '-1', 'data-account-card': a.id, style: `--account-stagger:${textValue(Math.min(i, 5) * 24)}ms`, 'aria-label': accountDisplayName(a) },
         el('div', { class: 'daily-account-main' },
           el('div', { class: 'daily-identity' },
             el('div', { class: 'identity-row' },
               el('span', { class: 'avatar', 'aria-hidden': true }, accountInitials(a)),
               el('div', { class: 'identity-copy' },
-                el('button', { type: 'button', class: 'identity-title-btn', 'data-action': 'open-drawer-title', 'data-id': a.id, onClick: () => openAccountDrawer(a.id) }, el('h2', {}, accountDisplayName(a))),
+                el('button', { type: 'button', class: 'identity-title-btn', 'data-action': 'open-drawer-title', 'data-id': a.id, onClick: () => { openAccountDrawer(a.id); } }, el('h2', {}, accountDisplayName(a))),
                 el('div', { class: 'daily-identity-meta' }, plan && el('span', { class: 'plan-pill' }, plan), accountNeedsSignIn(a) && el('small', { class: 'identity-flag amber' }, L('Sign-in needed', '需要重新登入')), a.routingAllowed === false && el('small', { class: 'identity-flag muted', 'data-routing-excluded': '' }, L('Not used for requests', '不會用於請求')), accountModelChips(a))))),
           btn(t(a.enabled ? 'disable' : 'enable'), () => toggleAccount(a), { class: 'enabled-switch', role: 'switch', 'aria-checked': String(a.enabled), 'data-action': 'toggle-account', 'data-id': a.id, 'aria-label': `${t(a.enabled ? 'disable' : 'enable')} ${accountDisplayName(a)}` }),
           dailyQuota(a),
@@ -1788,7 +1821,7 @@ function accountResults(): HTMLElement {
             el('small', { role: 'status', 'data-model-test-result': '', title: result?.error || '' }, result?.status === 'ok' ? 'OK' : result?.status === 'fail' ? L('Failed', '失敗') : L('Uses quota', '消耗配額')))),
         accountReconnectView(a),
         accountTermsView(a),
-        btn([el('span', {}, L('More / details', '更多／詳細資料')), el('span', { class: 'drawer-trigger-arrow', 'aria-hidden': 'true' }, '›')], () => openAccountDrawer(a.id), {
+        btn([el('span', {}, L('More / details', '更多／詳細資料')), el('span', { class: 'drawer-trigger-arrow', 'aria-hidden': 'true' }, '›')], () => { openAccountDrawer(a.id); }, {
           class: 'account-drawer-trigger',
           'data-action': 'open-drawer',
           'data-id': a.id,
@@ -1803,11 +1836,11 @@ function accountResults(): HTMLElement {
 function sessionsPage(): ChildNode {
   return [el('div', { class: 'panel' }, el('div', { class: 'filterbar' }, el('label', { class: 'search' }, L('Find session, account or reason', '尋找工作階段、帳戶或原因'), el('input', { id: 'session-search', type: 'search', value: S.sessionQuery, placeholder: L('Filter routing activity…', '篩選路由活動…'), onInput: event => { S.sessionQuery = event.currentTarget.value; $('session-results')?.replaceChildren(sessionResults()); } })))), el('div', { id: 'session-results', class: 'stack', tabindex: '-1' }, sessionResults())];
 }
-function reasonLabel(reason: string | null | undefined): string { return reason ? (I18N[S.lang] || I18N.en)[reason] || reason : '—'; }
+function reasonLabel(reason: string | null | undefined): string { return reason ? I18N[S.lang][reason] || reason : '—'; }
 function sessionResults(): HTMLElement {
   const query = S.sessionQuery.toLowerCase();
-  const sessions = (S.overview?.sessions || []).filter(s => `${s.id} ${s.accountId} ${accountName(s.accountId)}`.toLowerCase().includes(query));
-  const failovers = (S.overview?.failovers || []).filter(f => `${f.sessionId} ${f.from} ${f.to} ${f.reason} ${reasonLabel(f.reason)} ${accountName(f.from)} ${accountName(f.to)}`.toLowerCase().includes(query));
+  const sessions = (S.overview?.sessions || []).filter(s => `${s.id} ${textValue(s.accountId)} ${accountName(s.accountId)}`.toLowerCase().includes(query));
+  const failovers = (S.overview?.failovers || []).filter(f => `${textValue(f.sessionId)} ${textValue(f.from)} ${textValue(f.to)} ${textValue(f.reason)} ${reasonLabel(f.reason)} ${accountName(f.from)} ${accountName(f.to)}`.toLowerCase().includes(query));
   return el('div', { class: 'stack' }, panel(L('Session routing preferences', '工作階段路由偏好'), L('Account preferences and activity, not session admission locks or conversation content.', '帳戶偏好及活動紀錄，並非 session 拒收鎖，亦不包含對話內容。'), table([L('Session ID', '工作階段識別碼'), t('account'), L('Turns', '輪數'), L('In flight', '執行中'), L('Last used', '上次使用')], sessions.map(s => [mono(s.id), accountName(s.accountId), mono(num(s.turns)), badge(num(s.inFlightCount ?? Number(s.inFlight)), s.inFlight ? 'violet' : ''), date(s.lastUsedAt)]), t('sessions')), badge(num(sessions.length))),
     panel(L('Failover history', '故障轉移紀錄'), L('Recorded account changes, not a claim that interrupted output was replayed.', '已記錄的帳戶變更，不代表已重播中斷的輸出。'), table([t('time'), L('Session', '工作階段'), L('From → to', '來源 → 目標'), L('Reason', '原因')], failovers.map(f => [date(f.at), mono(f.sessionId), el('span', {}, accountName(f.from), el('span', { class: 'muted' }, ' → '), accountName(f.to)), el('div', {}, reasonLabel(f.reason), f.reason && reasonLabel(f.reason) !== f.reason && el('span', { class: 'subline mono' }, f.reason))]), L('Failover history', '故障轉移紀錄')), badge(num(failovers.length), failovers.length ? 'amber' : '')));
 }
@@ -1826,19 +1859,19 @@ function requestMetadata(r: RequestMeta): RequestMeta {
 }
 function filteredRequests(): RequestMeta[] {
   const f = S.filters;
-  return (S.overview?.requests || []).map(requestMetadata).filter(r => (!f.query || `${r.id} ${r.path} ${r.model} ${r.accountId} ${r.errorCode || ''}`.toLowerCase().includes(f.query.toLowerCase())) && (!f.status || (f.status === 'errors' ? Number(r.status) >= 400 : Number(r.status) >= 200 && Number(r.status) < 400)) && (!f.model || r.model === f.model) && (!f.account || r.accountId === f.account));
+  return (S.overview?.requests || []).map(requestMetadata).filter(r => (!f.query || `${textValue(r.id)} ${textValue(r.path)} ${textValue(r.model)} ${textValue(r.accountId)} ${r.errorCode || ''}`.toLowerCase().includes(f.query.toLowerCase())) && (!f.status || (f.status === 'errors' ? Number(r.status) >= 400 : Number(r.status) >= 200 && Number(r.status) < 400)) && (!f.model || r.model === f.model) && (!f.account || r.accountId === f.account));
 }
 function requestsTable(requests: RequestMeta[]): HTMLElement {
-  return table([L('Request / time', '請求／時間'), t('model'), t('account'), t('status'), t('latency'), L('Details', '詳細資料')], requests.map(raw => { const r = requestMetadata(raw); return [el('div', {}, mono(r.id), el('span', { class: 'subline' }, date(r.at, true))), el('div', {}, mono(r.model), el('span', { class: 'subline mono' }, r.path)), accountName(r.accountId), el('div', {}, badge(r.status ?? '—', Number(r.status) >= 400 ? 'rose' : Number(r.status) >= 200 && Number(r.status) < 400 ? 'teal' : ''), r.continued === true && el('span', { class: 'subline' }, badge(L('Prefix hit', '前綴命中', '前缀命中'), 'teal')), r.errorCode && el('span', { class: 'subline mono request-error-code' }, r.errorCode)), mono(duration(r.durationMs)), btn(L('Inspect', '檢視'), () => inspectRequest(r), { class: 'compact quiet', 'data-request-id': r.id })]; }), L('Request metadata', '請求中繼資料'));
+  return table([L('Request / time', '請求／時間'), t('model'), t('account'), t('status'), t('latency'), L('Details', '詳細資料')], requests.map(raw => { const r = requestMetadata(raw); return [el('div', {}, mono(r.id), el('span', { class: 'subline' }, date(r.at, true))), el('div', {}, mono(r.model), el('span', { class: 'subline mono' }, r.path)), accountName(r.accountId), el('div', {}, badge(r.status ?? '—', Number(r.status) >= 400 ? 'rose' : Number(r.status) >= 200 && Number(r.status) < 400 ? 'teal' : ''), r.continued === true && el('span', { class: 'subline' }, badge(L('Prefix hit', '前綴命中', '前缀命中'), 'teal')), r.errorCode && el('span', { class: 'subline mono request-error-code' }, r.errorCode)), mono(duration(r.durationMs)), btn(L('Inspect', '檢視'), () => { inspectRequest(r); }, { class: 'compact quiet', 'data-request-id': r.id })]; }), L('Request metadata', '請求中繼資料'));
 }
 function requestsPage(): ChildNode {
   const f = S.filters, o = S.overview;
   const changed = (key: string, value: string): void => { f[key] = value; f.page = 1; $('request-results')?.replaceChildren(requestResults()); };
   return [panel(L('Request explorer', '請求檢視器'), L('Latest returned sample only. Export includes all matching rows, not just this page.', '只顯示最近回傳的樣本。匯出包含所有符合的紀錄，並非只有此頁。'), [el('div', { class: 'filterbar' },
-    el('label', { class: 'search' }, L('Search metadata', '搜尋中繼資料'), el('input', { type: 'search', id: 'request-search', value: f.query, placeholder: L('Request ID, path, error…', '請求識別碼、路徑、錯誤…'), onInput: e => changed('query', e.currentTarget.value) })),
-    el('label', {}, t('status'), select('request-status', [['', L('All outcomes', '所有結果')], ['errors', L('Errors (4xx / 5xx)', '錯誤 (4xx／5xx)')], ['success', L('Success (2xx / 3xx)', '成功 (2xx／3xx)')]], f.status, value => changed('status', value))),
-    el('label', {}, t('model'), select('request-model', [['', L('All models', '所有模型')], ...[...new Set([...((o?.models) || []), ...(o?.requests || []).map(r => r.model).filter((m): m is string => Boolean(m))])].map(m => [m, m] as [string, string])], f.model, value => changed('model', value))),
-    el('label', {}, t('account'), select('request-account', [['', L('All accounts', '所有帳戶')], ...(S.accounts || []).map(a => [a.id, a.label || a.id] as [string, string])], f.account, value => changed('account', value)))),
+    el('label', { class: 'search' }, L('Search metadata', '搜尋中繼資料'), el('input', { type: 'search', id: 'request-search', value: f.query, placeholder: L('Request ID, path, error…', '請求識別碼、路徑、錯誤…'), onInput: e => { changed('query', e.currentTarget.value); } })),
+    el('label', {}, t('status'), select('request-status', [['', L('All outcomes', '所有結果')], ['errors', L('Errors (4xx / 5xx)', '錯誤 (4xx／5xx)')], ['success', L('Success (2xx / 3xx)', '成功 (2xx／3xx)')]], f.status, value => { changed('status', value); })),
+    el('label', {}, t('model'), select('request-model', [['', L('All models', '所有模型')], ...[...new Set([...((o?.models) || []), ...(o?.requests || []).map(r => r.model).filter((m): m is string => Boolean(m))])].map(m => [m, m] as [string, string])], f.model, value => { changed('model', value); })),
+    el('label', {}, t('account'), select('request-account', [['', L('All accounts', '所有帳戶')], ...(S.accounts || []).map(a => [a.id, a.label || a.id] as [string, string])], f.account, value => { changed('account', value); }))),
     el('div', { id: 'request-results', tabindex: '-1' }, requestResults())]), notice(L('Privacy by design: no prompts, replies, tool arguments, tokens or OAuth links are included in this view or its export.', '私隱優先：此畫面及匯出不包含提示詞、回覆、工具參數、憑證或 OAuth 連結。'))];
 }
 function repaintRequests(focusId?: string): void { const saved = captureFocus(); $('request-results')?.replaceChildren(requestResults()); if (focusId) $(focusId)?.focus({ preventScroll: true }); else restoreFocus(saved); }
@@ -1851,9 +1884,9 @@ function requestResults(): HTMLElement {
   const rows = filteredRequests(), f = S.filters, pages = Math.max(1, Math.ceil(rows.length / f.size)); f.page = Math.min(f.page, pages);
   const active = ['query', 'status', 'model', 'account'].filter(key => Boolean(f[key]));
   const labels: Record<string, string> = { query: L('Search', '搜尋'), status: t('status'), model: t('model'), account: t('account') };
-  const chips = active.length > 0 && el('div', { class: 'filter-chips', 'aria-label': L('Active filters', '生效篩選') }, active.map(key => btn(`${labels[key]}: ${f[key]} ×`, () => clearRequestFilter(key), { id: `clear-request-${key}`, 'aria-label': L('Clear ', '清除') + labels[key] })), btn(L('Clear all filters', '清除全部篩選'), () => clearRequestFilter(), { id: 'clear-request-filters' }));
-  return el('div', {}, chips, rows.length ? requestsTable(rows.slice((f.page - 1) * f.size, f.page * f.size)) : el('div', {}, empty((S.overview?.requests.length || 0) ? t('noMatch') : L('No requests observed yet', '尚未觀察到請求'), (S.overview?.requests.length || 0) ? L('Clear a filter to see the returned sample.', '清除篩選以查看已回傳樣本。') : L('Run a normal request from your configured client, then refresh. This page does not generate requests.', '請在已設定的客戶端發出正常請求，再重新整理。此頁不會生成請求。')), active.length > 0 && btn(L('Clear filters', '清除篩選'), () => clearRequestFilter(), { class: 'empty-clear' })),
-    el('div', { class: 'table-foot' }, el('span', { id: 'request-count', role: 'status' }, L(`${rows.length} matching / ${(S.overview?.requests.length || 0)} returned · page ${f.page} of ${pages}`, `符合 ${rows.length} 筆／已回傳 ${(S.overview?.requests.length || 0)} 筆 · 第 ${f.page}／${pages} 頁`)), el('div', { class: 'actions' }, el('label', { class: 'row' }, L('Rows', '每頁筆數'), select('request-page-size', [10, 25, 50].map(n => [n, n] as [number, number]), f.size, value => { f.size = Number(value); f.page = 1; repaintRequests('request-page-size'); })), btn(t('previous'), () => { f.page--; repaintRequests('request-prev'); }, { id: 'request-prev', disabled: f.page <= 1 }), btn(t('next'), () => { f.page++; repaintRequests('request-next'); }, { id: 'request-next', disabled: f.page >= pages }))));
+  const chips = active.length > 0 && el('div', { class: 'filter-chips', 'aria-label': L('Active filters', '生效篩選') }, active.map(key => btn(`${textValue(labels[key])}: ${textValue(f[key])} ×`, () => { clearRequestFilter(key); }, { id: `clear-request-${key}`, 'aria-label': L('Clear ', '清除') + (labels[key] ?? '') })), btn(L('Clear all filters', '清除全部篩選'), () => { clearRequestFilter(); }, { id: 'clear-request-filters' }));
+  return el('div', {}, chips, rows.length ? requestsTable(rows.slice((f.page - 1) * f.size, f.page * f.size)) : el('div', {}, empty(hasObservedRequests() ? t('noMatch') : L('No requests observed yet', '尚未觀察到請求'), hasObservedRequests() ? L('Clear a filter to see the returned sample.', '清除篩選以查看已回傳樣本。') : L('Run a normal request from your configured client, then refresh. This page does not generate requests.', '請在已設定的客戶端發出正常請求，再重新整理。此頁不會生成請求。')), active.length > 0 && btn(L('Clear filters', '清除篩選'), () => { clearRequestFilter(); }, { class: 'empty-clear' })),
+    el('div', { class: 'table-foot' }, el('span', { id: 'request-count', role: 'status' }, L(`${textValue(rows.length)} matching / ${textValue((S.overview?.requests.length || 0))} returned · page ${textValue(f.page)} of ${textValue(pages)}`, `符合 ${textValue(rows.length)} 筆／已回傳 ${textValue((S.overview?.requests.length || 0))} 筆 · 第 ${textValue(f.page)}／${textValue(pages)} 頁`)), el('div', { class: 'actions' }, el('label', { class: 'row' }, L('Rows', '每頁筆數'), select('request-page-size', [10, 25, 50].map(n => [n, n] as [number, number]), f.size, value => { f.size = Number(value); f.page = 1; repaintRequests('request-page-size'); })), btn(t('previous'), () => { f.page--; repaintRequests('request-prev'); }, { id: 'request-prev', disabled: f.page <= 1 }), btn(t('next'), () => { f.page++; repaintRequests('request-next'); }, { id: 'request-next', disabled: f.page >= pages }))));
 }
 function exportRequests(): void { download('requests', { schema: 'admin-request-metadata-v1', demo: DEMO, exportedAt: new Date().toISOString(), snapshotAt: S.lastLoaded, sampleCount: (S.overview?.requests.length || 0), requests: filteredRequests() }); }
 function requestRecovery(r: RequestMeta): HTMLElement {
@@ -1867,7 +1900,7 @@ function requestRecovery(r: RequestMeta): HTMLElement {
   return el('section', { class: 'recovery-guide', 'data-request-recovery': '' }, el('h3', {}, L('Safe next step', '安全下一步')), el('p', {}, message), btn(label, () => { closeDialog(); goto(route, params); }, { id: 'request-recovery-link' }));
 }
 function inspectRequest(raw: RequestMeta): void {
-  const r = requestMetadata(raw), original = S.overview?.requests?.find(item => item.id === r.id);
+  const r = requestMetadata(raw), original = S.overview?.requests.find(item => item.id === r.id);
   S.lastInspectedRequestId = r.id || '';
   const failed = Number(r.status) >= 400, succeeded = Number(r.status) >= 200 && Number(r.status) < 300;
   openDialog(L('Request details', '請求詳細資料'), L('Recorded outcome first. Original evidence and safe metadata are available below; unknown causes are not inferred.', '先顯示已記錄結果，下方提供原始證據及安全中繼資料；不會推斷未知原因。'), el('div', { class: 'form-stack' },
@@ -1876,7 +1909,7 @@ function inspectRequest(raw: RequestMeta): void {
     failed && requestRecovery(r),
     fold('request-metadata-details', L('Safe request metadata', '安全請求中繼資料'), el('pre', { tabindex: '0' }, JSON.stringify(r, null, 2))),
     original?.nativeEvidence && fold('request-provider-details', L('Native verification & output diagnostics', '原生驗證與輸出診斷'), upstreamErrorView(original.nativeEvidence, r.status)),
-    btn([icon('download'), L('Export this request', '匯出此請求')], () => download('request', { schema: 'admin-request-metadata-v1', request: r }), { id: 'export-one-request' })), null);
+    btn([icon('download'), L('Export this request', '匯出此請求')], () => { download('request', { schema: 'admin-request-metadata-v1', request: r }); }, { id: 'export-one-request' })), null);
 }
 function modelOptions(): Array<[string, string]> { return (S.overview?.models || []).map(model => [model, model] as [string, string]); }
 function snippet(): string {
@@ -1960,7 +1993,7 @@ function playgroundPage(): ChildNode {
       fold('test-request-details', L('Request details', '請求詳情'), el('p', { class: 'help' }, L('Admin-session request · thinking_level: 2 · non-streaming · no tools. Tests the gateway, not an external client API key. Content stays in this page memory, not exports or browser storage.', '管理員登入階段請求 · thinking_level: 2 · 非串流 · 不含工具。測試閘道，並非外部客戶端 API 金鑰。內容只留在頁面記憶體，不會加入匯出或瀏覽器儲存。')))))),
     panel(L('Response', '回應'), null, body(el('div', { class: 'form-stack', 'aria-busy': String(S.testBusy) },
       el('p', { id: 'playground-state', role: 'status', class: 'help' }, S.testBusy ? L('Waiting for a response…', '正在等候回應…') : S.testError ? L('Request did not complete successfully.', '請求未成功完成。') : S.output ? L('Response received.', '已收到回應。') : L('No request sent yet.', '尚未發送請求。')),
-      result && el('div', { id: 'playground-result', class: 'test-result' }, badge(S.testError ? L('Failed / canceled', '失敗／已取消') : S.output ? L('Completed', '已完成') : L('Pending', '處理中'), S.testError ? 'rose' : S.output ? 'teal' : ''), mono(result.model), finite(result.status) && mono(`HTTP ${result.status}`), finite(result.durationMs) && mono(duration(result.durationMs)), fold('test-response-details', L('Response details', '回應詳情'), definition([[L('Requested thinking level', '請求 Thinking level'), '2'], [L('Resolved thinking level', '實際 Thinking level'), result.thinking ?? L('Not supplied', '未提供')], [L('Resolved native mode', '實際原生模式'), result.mode ?? L('Not supplied', '未提供')], [t('time'), date(result.at)]]))),
+      result && el('div', { id: 'playground-result', class: 'test-result' }, badge(S.testError ? L('Failed / canceled', '失敗／已取消') : S.output ? L('Completed', '已完成') : L('Pending', '處理中'), S.testError ? 'rose' : S.output ? 'teal' : ''), mono(result.model), finite(result.status) && mono(`HTTP ${textValue(result.status)}`), finite(result.durationMs) && mono(duration(result.durationMs)), fold('test-response-details', L('Response details', '回應詳情'), definition([[L('Requested thinking level', '請求 Thinking level'), '2'], [L('Resolved thinking level', '實際 Thinking level'), result.thinking ?? L('Not supplied', '未提供')], [L('Resolved native mode', '實際原生模式'), result.mode ?? L('Not supplied', '未提供')], [t('time'), date(result.at)]]))),
       S.testError && notice(S.testError, 'rose', { id: 'playground-error', role: 'alert' }),
       S.output && el('pre', { id: 'playground-output', tabindex: '0', 'aria-label': L('Test response', '測試回應') }, S.output),
       !S.testBusy && (S.output || S.testError) && el('div', { class: 'actions' }, S.output && btn([icon('copy'), L('Copy response', '複製回應')], () => copy(S.output), { id: 'copy-test-response' }), btn(L('Clear result', '清除結果'), () => { S.output = ''; S.testError = ''; S.testResult = null; updateContent(); }, { id: 'clear-test-result' }), link('requests', L('Request history →', '請求紀錄 →')))))))];
@@ -1969,7 +2002,7 @@ async function fetchKeySecret(k: ApiKeyInfo): Promise<string> {
   const existingSecret = revealedKeys.get(k.id);
   if (existingSecret !== undefined) return existingSecret;
   const result = await api(`/keys/${encodeURIComponent(k.id)}/reveal`, { method: 'POST', data: {} });
-  if (typeof result.key !== 'string' || !result.key) throw { code: 'INVALID_RESPONSE' };
+  if (typeof result.key !== 'string' || !result.key) throw apiFault('INVALID_RESPONSE');
   return result.key;
 }
 async function copyApiKey(k: ApiKeyInfo): Promise<void> {
@@ -1977,11 +2010,11 @@ async function copyApiKey(k: ApiKeyInfo): Promise<void> {
   const epoch = S.epoch, routeEpoch = S.routeEpoch, startRoute = S.route;
   const stale = () => epoch !== S.epoch || routeEpoch !== S.routeEpoch || !S.authenticated || S.route !== startRoute || (Array.isArray(S.keys) && !S.keys.some(item => item.id === k.id && !item.revokedAt));
   try {
-    if (!revealedKeys.has(k.id) && typeof ClipboardItem === 'function' && navigator.clipboard?.write) {
+    if (!revealedKeys.has(k.id) && typeof ClipboardItem === 'function' && typeof navigator.clipboard.write === 'function') {
       let fetched = '';
       try {
         const itemPromise = fetchKeySecret(k).then(v => {
-          if (stale()) throw { code: 'UNAUTHORIZED' };
+          if (stale()) throw apiFault('UNAUTHORIZED');
           fetched = v;
           return new Blob([v], { type: 'text/plain' });
         });
@@ -2038,12 +2071,12 @@ function keysPage(): ChildNode {
         : el('div', { class: 'key-secret-cell' }, el('code', { class: `mono key-preview${shown ? ' is-revealed' : ''}`, 'data-key-preview': k.id }, shown || k.preview || 'gsk_••••••••••••'), btn([icon(shown ? 'eyeOff' : 'eye'), shown ? L('Hide', '隱藏') : L('Show', '顯示')], () => toggleRevealKey(k), { class: 'compact quiet', 'data-action': 'reveal-key', 'data-id': k.id, 'aria-pressed': String(Boolean(shown)), 'aria-label': `${shown ? L('Hide', '隱藏') : L('Show', '顯示')} ${k.label || ''}`.trim() }));
       const actionCell = el('div', { class: 'row key-actions' },
         btn([icon('copy'), L('Copy key', '複製金鑰')], () => copyApiKey(k), { class: 'compact', 'data-action': 'copy-key', 'data-id': k.id, disabled: k.copyable === false, title: k.copyable === false ? L('Legacy key stored as hash only; create a new key to copy.', '舊版金鑰僅儲存雜湊值；請建立新金鑰以支援複製。') : L('Copy full API key to clipboard', '複製完整 API 金鑰到剪貼簿') }),
-        btn(L('Revoke', '撤銷'), () => revokeKey(k), { class: 'compact danger', 'data-action': 'revoke-key', 'data-id': k.id }));
+        btn(L('Revoke', '撤銷'), () => { revokeKey(k); }, { class: 'compact danger', 'data-action': 'revoke-key', 'data-id': k.id }));
       return [k.label || '—', secretCell, date(k.createdAt), date(k.lastUsedAt), actionCell];
     }), t('keys')) : empty(L('No active API keys', '沒有有效 API 金鑰'), L('Create a separate key for each client so you can copy or revoke it independently.', '為每個客戶端建立獨立金鑰，方便隨時複製或撤銷。')))];
 }
 const editableSettings: string[] = ['timeoutMs', 'maxConcurrent', 'maxRequestImages', 'queueWaitMs', 'queueMaxPending', 'downgradeBackoffRetries', 'prefixCacheEnabled', 'continuation', 'allowRemoteImages', 'mcpEnabled', 'nativeYoutubeEnabled', 'sessionTtlMs', 'maxSessions'];
-function readableMilliseconds(value: unknown): string { return finite(value) && Number.isInteger(value) && value >= 0 ? `${value} ms = ${value / 1000} s = ${value / 60000} min` : L('Enter whole milliseconds.', '請輸入整數毫秒。'); }
+function readableMilliseconds(value: unknown): string { return finite(value) && Number.isInteger(value) && value >= 0 ? `${textValue(value)} ms = ${textValue(value / 1000)} s = ${textValue(value / 60000)} min` : L('Enter whole milliseconds.', '請輸入整數毫秒。'); }
 function settingsPage(): ChildNode {
   const settings: GatewaySettings = S.settings || {};
   const draft: Record<string, number | string | boolean | undefined> = {};
@@ -2059,37 +2092,37 @@ function settingsPage(): ChildNode {
     sessionTtlMs: L('Sticky routing TTL (ms)', '固定路由有效期（毫秒）'),
     maxSessions: L('Max routing sessions', '路由工作階段上限'),
   };
-  const changed = (key: string, value: number | string | boolean): void => { const next: Record<string, number | string | boolean | undefined> = { ...(S.draft || {}) }; if (value === S.settings?.[key]) delete next[key]; else next[key] = value; S.draft = Object.keys(next).length ? next : null; S.settingsSaved = false; const saveBtn = $('save-settings'); if (saveBtn) saveBtn.disabled = S.settingsBusy || !settingsDirty(); const discardBtn = $('discard-settings'); if (discardBtn) discardBtn.disabled = S.settingsBusy || !S.draft; const feedback = $('settings-feedback'); if (feedback) feedback.hidden = true; const conversion = $(`conversion-${key}`); if (conversion) conversion.textContent = readableMilliseconds(value); const draftState = $('draft-state'); if (draftState) draftState.textContent = settingsDirty() ? L('Unsaved draft retained when changing pages.', '未儲存草稿會在切換頁面時保留。') : L('No unsaved changes.', '沒有未儲存變更。'); };
+  const changed = (key: string, value: number | string | boolean): void => { const next: Record<string, number | string | boolean | undefined> = { ...(S.draft || {}) }; if (value === S.settings?.[key]) Reflect.deleteProperty(next, key); else next[key] = value; S.draft = Object.keys(next).length ? next : null; S.settingsSaved = false; const saveBtn = $('save-settings'); if (saveBtn) saveBtn.disabled = S.settingsBusy || !settingsDirty(); const discardBtn = $('discard-settings'); if (discardBtn) discardBtn.disabled = S.settingsBusy || !S.draft; const feedback = $('settings-feedback'); if (feedback) feedback.hidden = true; const conversion = $(`conversion-${key}`); if (conversion) conversion.textContent = readableMilliseconds(value); const draftState = $('draft-state'); if (draftState) draftState.textContent = settingsDirty() ? L('Unsaved draft retained when changing pages.', '未儲存草稿會在切換頁面時保留。') : L('No unsaved changes.', '沒有未儲存變更。'); };
   const field = (key: string, { min = '1', max = '2147483647', help = null, validate = null }: { min?: string | undefined; max?: string | undefined; help?: ChildNode; validate?: ((value: number) => string) | null | undefined } = {}): HTMLElement => el('label', {}, names[key], el('input', { id: `setting-${key}`, name: key, type: 'number', min, max, step: '1', required: true, value: draft[key] ?? '', disabled: S.settingsBusy, onInput: event => { const parsed = event.currentTarget.value === '' ? '' : Number(event.currentTarget.value); if (validate) event.currentTarget.setCustomValidity(validate(parsed as number) || ''); changed(key, parsed); } }), key.endsWith('Ms') && el('span', { class: 'help setting-conversion', id: `conversion-${key}` }, readableMilliseconds(draft[key])), help && el('span', { class: 'help' }, help));
-  const form = el('form', { id: 'settings-form', class: 'form-stack', onSubmit: (event: SubmitEvent & { currentTarget: HTMLFormElement }) => { event.preventDefault(); saveSettings(); } },
+  const form = el('form', { id: 'settings-form', class: 'form-stack', onSubmit: (event: SubmitEvent & { currentTarget: HTMLFormElement }) => { event.preventDefault(); void saveSettings(); } },
     el('fieldset', {}, el('legend', {}, L('Request limits', '請求限制')), el('div', { class: 'form-grid' }, field('timeoutMs'), field('maxConcurrent'), field('maxRequestImages', { min: '0', max: '256', help: L('Default 24 returns HTTP 413 context-overflow before upstream multimodal stalls so clients auto-compact; pure-text 512K sessions are unaffected. Set 0 for the 256 protocol ceiling.', '預設 24；超出上限即刻回傳 HTTP 413 上下文超限，觸發客戶端自動壓縮並避開上游多圖卡死，純文字 512K 不受影響。設 0 使用 256 協議硬上限。', '默认 24；超出上限立刻返回 HTTP 413 上下文超限，触发客户端自动压缩并避开上游多图卡死，纯文本 512K 不受影响。设 0 使用 256 协议硬上限。') }))),
     el('fieldset', {}, el('legend', {}, L('Traffic shaping & burst queueing', '流量整形與突發排隊', '流量整形与突发排队')), el('div', { class: 'form-grid' },
       field('queueWaitMs', { min: '0', max: '90000', validate: v => (Number.isInteger(v) && v !== 0 && (v < 100 || v > 90000)) ? L('Use 0 (disabled) or 100–90000 ms.', '請填寫 0（關閉）或 100–90000 毫秒。', '请填写 0（关闭）或 100–90000 毫秒。') : '', help: L('Default 0 keeps fail-fast HTTP 429. Set 100–90000 ms (e.g. 15000) to hold burst traffic in a bounded FIFO queue until an account or global slot frees up. Applies immediately on save.', '預設 0 維持即時回傳 HTTP 429。設為 100–90000 毫秒（例如 15000）可將突發請求放入有界 FIFO 佇列等候空位，儲存後即時生效。', '默认 0 保持即时返回 HTTP 429。设为 100–90000 毫秒（例如 15000）可将突发请求放入有界 FIFO 队列等待空位，保存后立即生效。') }),
       field('queueMaxPending', { min: '1', max: '32', help: L('Maximum queued requests when burst queueing is enabled (1–32, default 16; also capped at 16 MiB queued payload and 96 active+queued sockets).', '啟用排隊時最多等候請求數（1–32，預設 16；同時受 16 MiB 排隊總量與 96 並行連線預留上限保護）。', '启用排队时最多等待请求数（1–32，默认 16；同时受 16 MiB 排队总量与 96 并行连接预留上限保护）。') }),
       field('downgradeBackoffRetries', { min: '0', max: '2', help: L('Default 0 (off). Set 1–2 to retry transient quota-downgrade 429 (downgradeReason=8) on the same account with 4–9s jittered pacing when no alternative account is available. Hard exhaustion (429) never retries.', '預設 0（關閉）。設為 1–2 時，若無其他可用帳號且遇到瞬時降級 429（downgradeReason=8），會在同帳號持位退避 4–9 秒重試；真正的配額耗盡絕不重試。', '默认 0（关闭）。设为 1–2 时，若无其他可用账号且遇到瞬时降级 429（downgradeReason=8），会在同账号持位退避 4–9 秒重试；真正的配额耗尽绝不重试。') }))),
     el('fieldset', {}, el('legend', {}, L('Sticky routing sessions', '固定路由工作階段')), el('div', { class: 'form-grid' }, field('sessionTtlMs'), field('maxSessions'))),
-    el('fieldset', {}, el('legend', {}, L('Remote image URLs', '遠端圖片網址')), el('label', { class: 'check-label' }, el('input', { id: 'setting-allowRemoteImages', name: 'allowRemoteImages', type: 'checkbox', role: 'switch', checked: draft.allowRemoteImages === true, disabled: S.settingsBusy, 'aria-describedby': 'remote-images-help', onChange: event => changed('allowRemoteImages', event.currentTarget.checked) }), L('Allow remote image URLs', '允許遠端圖片 URL')), el('p', { class: 'help', id: 'remote-images-help' }, L('Off by default. When enabled, the gateway downloads public images and uploads them to Google. The image host sees the gateway IP. Public-address, redirect, size and timeout protections always apply. Base64 images are unaffected. Save to apply to new requests; requests already running may finish.', '預設關閉。開啟後，閘道會下載公網圖片並上傳 Google；圖片網站會見到閘道 IP。公網位址、重新導向、大小及逾時保護一直有效。Base64 圖片不受影響。儲存後套用至新請求；已執行的請求可能繼續完成。'))),
-    el('fieldset', {}, el('legend', {}, L('MCP endpoint (POST /mcp)', 'MCP 端點（POST /mcp）')), el('label', { class: 'check-label' }, el('input', { id: 'setting-mcpEnabled', name: 'mcpEnabled', type: 'checkbox', role: 'switch', checked: draft.mcpEnabled !== false, disabled: S.settingsBusy, 'aria-describedby': 'mcp-enabled-help', onChange: event => changed('mcpEnabled', event.currentTarget.checked) }), L('Enable MCP Streamable HTTP endpoint', '啟用 MCP Streamable HTTP 端點')), el('p', { class: 'help', id: 'mcp-enabled-help' }, L('On by default. Exposes ask_gemini, gemini_search, and gemini_quota at POST /mcp using the same Bearer API keys, Origin allowlist, and multi-account pool. Local image file paths are blocked on HTTP /mcp. Save to apply to new requests; requests already running may finish.', '預設開啟。於 POST /mcp 提供 ask_gemini、gemini_search 與 gemini_quota 工具，共用 Bearer API 金鑰、Origin 白名單及多帳戶路由池；HTTP /mcp 會封鎖本機圖片檔案路徑。儲存後套用至新請求；已執行的請求可能繼續完成。'))),
-    el('fieldset', {}, el('legend', {}, L('Native YouTube analysis (native_youtube)', '原生 YouTube 影片分析（native_youtube）', '原生 YouTube 视频分析（native_youtube）')), el('label', { class: 'check-label' }, el('input', { id: 'setting-nativeYoutubeEnabled', name: 'nativeYoutubeEnabled', type: 'checkbox', role: 'switch', checked: draft.nativeYoutubeEnabled === true, disabled: S.settingsBusy, 'aria-describedby': 'native-youtube-help native-youtube-risk', onChange: event => changed('nativeYoutubeEnabled', event.currentTarget.checked) }), L('Enable Native YouTube video analysis', '啟用原生 YouTube 影片分析', '启用原生 YouTube 视频分析')), el('p', { class: 'help', id: 'native-youtube-help' }, L('Off by default (can also be defaulted via GATEWAY_NATIVE_YOUTUBE=1|0 or set via gemini-gateway native-youtube). Enables native_youtube on /v1/* and gemini_youtube on POST /mcp using Google native youtube_tool. Ordinary turns and native_search stay temporaryChat: true. Save to apply to new requests.', '預設關閉（亦可透過 GATEWAY_NATIVE_YOUTUBE=1|0 設預設值，或用 gemini-gateway native-youtube 指令控制）。開啟後於 /v1/* 提供 native_youtube 及於 POST /mcp 提供 gemini_youtube；一般對話及 native_search 仍維持臨時對話（temporaryChat: true）。儲存後套用至新請求。', '默认关闭（也可通过 GATEWAY_NATIVE_YOUTUBE=1|0 设置默认值，或用 gemini-gateway native-youtube 命令控制）。开启后在 /v1/* 提供 native_youtube 并在 POST /mcp 提供 gemini_youtube；普通对话及 native_search 仍维持临时对话（temporaryChat: true）。保存后应用于新请求。')), notice(L('Risk & boundary: Google upstream has no YouTube-only scope — each native_youtube turn temporarily disables temporaryChat with global native tools enabled. The gateway rejects and withholds any response reporting other native tools (502) and runs best-effort DeleteConversation cleanup afterward, but cannot prevent Google server-side from attempting connected personal extensions (e.g. Gmail/Drive) under prompt injection, and a network error during cleanup may leave that conversation in Gemini history (conversationCleanedUp: false). Enable only for trusted callers, or disable personal Workspace extensions / use a dedicated Google account when sharing access.', '風險與邊界：Google 上游協議沒有「僅限 YouTube」權限鎖，每次 native_youtube 回合均須暫時停用 temporaryChat 並開啟全域原生工具。閘道會攔截並扣留任何回報非 YouTube 工具的回應（502），並於結束後盡力以 DeleteConversation 刪除該對話，但無法阻止 Google 伺服器端在遭遇提示詞注入時嘗試存取已連結的個人擴充功能（如 Gmail／Drive）；若刪除時斷網，該回合亦可能殘留於 Gemini 歷史紀錄（conversationCleanedUp: false）。建議只對受信任呼叫端啟用；如需共用存取，請關閉個人 Workspace 擴充功能或改用不含私人資料的獨立帳號。', '风险与边界：Google 上游协议没有“仅限 YouTube”权限锁，每次 native_youtube 回合均须暂时停用 temporaryChat 并开启全局原生工具。网关会拦截并扣留任何回报非 YouTube 工具的响应（502），并在结束后尽力通过 DeleteConversation 删除该对话，但无法阻止 Google 服务器端在遭遇提示词注入时尝试访问已关联的个人扩展（如 Gmail/Drive）；若删除时断网，该回合也可能残留在 Gemini 历史记录中（conversationCleanedUp: false）。建议仅对受信任调用方启用；如需共享访问，请关闭个人 Workspace 扩展或改用不含私人数据的独立账号。'), 'amber', { id: 'native-youtube-risk' })),
-    el('fieldset', {}, el('legend', {}, L('Prefix cache (Robin continuation)', '前綴重用（Robin 對話續接）', '前缀复用（Robin 对话续接）')), el('label', { class: 'check-label' }, el('input', { id: 'setting-prefixCacheEnabled', name: 'prefixCacheEnabled', type: 'checkbox', role: 'switch', checked: draft.prefixCacheEnabled === true, disabled: S.settingsBusy, 'aria-describedby': 'prefix-cache-help', onChange: event => changed('prefixCacheEnabled', event.currentTarget.checked) }), L('Enable stateless prefix-cache continuation', '啟用無狀態前綴重用續接', '启用无状态前缀复用续接')), S.overview?.prefixCache && el('p', { class: 'help mono', id: 'prefix-cache-stats' }, (() => { const pc = S.overview.prefixCache; const kb = (Number(pc.savedWireBytes || 0) / 1024).toFixed(1); return L(`Live stats: ${pc.hits ?? 0} hits · ${pc.misses ?? 0} misses · ${pc.seeds ?? 0} seeds · ${pc.fallbacks ?? 0} fallbacks · ${kb} KB saved · ${pc.entries ?? 0}/${pc.maxEntries ?? 128} cursors`, `即時統計：${pc.hits ?? 0} 次命中 · ${pc.misses ?? 0} 次未命中 · ${pc.seeds ?? 0} 次播種 · ${pc.fallbacks ?? 0} 次回退 · 省下 ${kb} KB · 游標 ${pc.entries ?? 0}/${pc.maxEntries ?? 128}`, `实时统计：${pc.hits ?? 0} 次命中 · ${pc.misses ?? 0} 次未命中 · ${pc.seeds ?? 0} 次播种 · ${pc.fallbacks ?? 0} 次回退 · 节省 ${kb} KB · 游标 ${pc.entries ?? 0}/${pc.maxEntries ?? 128}`); })()), el('p', { class: 'help', id: 'prefix-cache-help' }, L('Off by default (can also be defaulted via GATEWAY_PREFIX_CACHE=1|0). Reuses ephemeral temporaryChat: true Robin continuation handles for exact-matching conversation prefixes so multi-turn text and prompt-tool sessions send only the new delta (~78–85% lower weekly quota use) with zero Gemini history saved. Clients remain 100% stateless; store: false, images, structured output, native search/YouTube, and gemini-auto bypass automatically, and stale handles fall back seamlessly to full replay. Turning off immediately clears in-memory cursors.', '預設關閉（亦可透過 GATEWAY_PREFIX_CACHE=1|0 設預設值）。對完全吻合的對話前綴重用臨時對話（temporaryChat: true）Robin 續接控制碼，讓多輪文字與工具迴圈只傳送新 Delta（每週配額實測慳約 78–85%），且不會寫入 Gemini 歷史紀錄。客戶端維持 100% 無狀態；store: false、圖片、結構化輸出、原生搜尋／YouTube 與 gemini-auto 會自動略過，失效控制碼則於首字輸出前無縫回退完整重播。關閉時會立即清空記憶體游標。', '默认关闭（也可通过 GATEWAY_PREFIX_CACHE=1|0 设置默认值）。对完全匹配的对话前缀复用临时对话（temporaryChat: true）Robin 续接句柄，让多轮文本与工具循环只发送新 Delta（每周配额实测节省约 78–85%），且不写入 Gemini 历史记录。客户端保持 100% 无状态；store: false、图片、结构化输出、原生搜索／YouTube 与 gemini-auto 会自动跳过，失效句柄在首字输出前无缝回退完整重播。关闭时会立即清空内存游标。'))),
+    el('fieldset', {}, el('legend', {}, L('Remote image URLs', '遠端圖片網址')), el('label', { class: 'check-label' }, el('input', { id: 'setting-allowRemoteImages', name: 'allowRemoteImages', type: 'checkbox', role: 'switch', checked: draft.allowRemoteImages === true, disabled: S.settingsBusy, 'aria-describedby': 'remote-images-help', onChange: event => { changed('allowRemoteImages', event.currentTarget.checked); } }), L('Allow remote image URLs', '允許遠端圖片 URL')), el('p', { class: 'help', id: 'remote-images-help' }, L('Off by default. When enabled, the gateway downloads public images and uploads them to Google. The image host sees the gateway IP. Public-address, redirect, size and timeout protections always apply. Base64 images are unaffected. Save to apply to new requests; requests already running may finish.', '預設關閉。開啟後，閘道會下載公網圖片並上傳 Google；圖片網站會見到閘道 IP。公網位址、重新導向、大小及逾時保護一直有效。Base64 圖片不受影響。儲存後套用至新請求；已執行的請求可能繼續完成。'))),
+    el('fieldset', {}, el('legend', {}, L('MCP endpoint (POST /mcp)', 'MCP 端點（POST /mcp）')), el('label', { class: 'check-label' }, el('input', { id: 'setting-mcpEnabled', name: 'mcpEnabled', type: 'checkbox', role: 'switch', checked: draft.mcpEnabled !== false, disabled: S.settingsBusy, 'aria-describedby': 'mcp-enabled-help', onChange: event => { changed('mcpEnabled', event.currentTarget.checked); } }), L('Enable MCP Streamable HTTP endpoint', '啟用 MCP Streamable HTTP 端點')), el('p', { class: 'help', id: 'mcp-enabled-help' }, L('On by default. Exposes ask_gemini, gemini_search, and gemini_quota at POST /mcp using the same Bearer API keys, Origin allowlist, and multi-account pool. Local image file paths are blocked on HTTP /mcp. Save to apply to new requests; requests already running may finish.', '預設開啟。於 POST /mcp 提供 ask_gemini、gemini_search 與 gemini_quota 工具，共用 Bearer API 金鑰、Origin 白名單及多帳戶路由池；HTTP /mcp 會封鎖本機圖片檔案路徑。儲存後套用至新請求；已執行的請求可能繼續完成。'))),
+    el('fieldset', {}, el('legend', {}, L('Native YouTube analysis (native_youtube)', '原生 YouTube 影片分析（native_youtube）', '原生 YouTube 视频分析（native_youtube）')), el('label', { class: 'check-label' }, el('input', { id: 'setting-nativeYoutubeEnabled', name: 'nativeYoutubeEnabled', type: 'checkbox', role: 'switch', checked: draft.nativeYoutubeEnabled === true, disabled: S.settingsBusy, 'aria-describedby': 'native-youtube-help native-youtube-risk', onChange: event => { changed('nativeYoutubeEnabled', event.currentTarget.checked); } }), L('Enable Native YouTube video analysis', '啟用原生 YouTube 影片分析', '启用原生 YouTube 视频分析')), el('p', { class: 'help', id: 'native-youtube-help' }, L('Off by default (can also be defaulted via GATEWAY_NATIVE_YOUTUBE=1|0 or set via gemini-gateway native-youtube). Enables native_youtube on /v1/* and gemini_youtube on POST /mcp using Google native youtube_tool. Ordinary turns and native_search stay temporaryChat: true. Save to apply to new requests.', '預設關閉（亦可透過 GATEWAY_NATIVE_YOUTUBE=1|0 設預設值，或用 gemini-gateway native-youtube 指令控制）。開啟後於 /v1/* 提供 native_youtube 及於 POST /mcp 提供 gemini_youtube；一般對話及 native_search 仍維持臨時對話（temporaryChat: true）。儲存後套用至新請求。', '默认关闭（也可通过 GATEWAY_NATIVE_YOUTUBE=1|0 设置默认值，或用 gemini-gateway native-youtube 命令控制）。开启后在 /v1/* 提供 native_youtube 并在 POST /mcp 提供 gemini_youtube；普通对话及 native_search 仍维持临时对话（temporaryChat: true）。保存后应用于新请求。')), notice(L('Risk & boundary: Google upstream has no YouTube-only scope — each native_youtube turn temporarily disables temporaryChat with global native tools enabled. The gateway rejects and withholds any response reporting other native tools (502) and runs best-effort DeleteConversation cleanup afterward, but cannot prevent Google server-side from attempting connected personal extensions (e.g. Gmail/Drive) under prompt injection, and a network error during cleanup may leave that conversation in Gemini history (conversationCleanedUp: false). Enable only for trusted callers, or disable personal Workspace extensions / use a dedicated Google account when sharing access.', '風險與邊界：Google 上游協議沒有「僅限 YouTube」權限鎖，每次 native_youtube 回合均須暫時停用 temporaryChat 並開啟全域原生工具。閘道會攔截並扣留任何回報非 YouTube 工具的回應（502），並於結束後盡力以 DeleteConversation 刪除該對話，但無法阻止 Google 伺服器端在遭遇提示詞注入時嘗試存取已連結的個人擴充功能（如 Gmail／Drive）；若刪除時斷網，該回合亦可能殘留於 Gemini 歷史紀錄（conversationCleanedUp: false）。建議只對受信任呼叫端啟用；如需共用存取，請關閉個人 Workspace 擴充功能或改用不含私人資料的獨立帳號。', '风险与边界：Google 上游协议没有“仅限 YouTube”权限锁，每次 native_youtube 回合均须暂时停用 temporaryChat 并开启全局原生工具。网关会拦截并扣留任何回报非 YouTube 工具的响应（502），并在结束后尽力通过 DeleteConversation 删除该对话，但无法阻止 Google 服务器端在遭遇提示词注入时尝试访问已关联的个人扩展（如 Gmail/Drive）；若删除时断网，该回合也可能残留在 Gemini 历史记录中（conversationCleanedUp: false）。建议仅对受信任调用方启用；如需共享访问，请关闭个人 Workspace 扩展或改用不含私人数据的独立账号。'), 'amber', { id: 'native-youtube-risk' })),
+    el('fieldset', {}, el('legend', {}, L('Prefix cache (Robin continuation)', '前綴重用（Robin 對話續接）', '前缀复用（Robin 对话续接）')), el('label', { class: 'check-label' }, el('input', { id: 'setting-prefixCacheEnabled', name: 'prefixCacheEnabled', type: 'checkbox', role: 'switch', checked: draft.prefixCacheEnabled === true, disabled: S.settingsBusy, 'aria-describedby': 'prefix-cache-help', onChange: event => { changed('prefixCacheEnabled', event.currentTarget.checked); } }), L('Enable stateless prefix-cache continuation', '啟用無狀態前綴重用續接', '启用无状态前缀复用续接')), S.overview?.prefixCache && el('p', { class: 'help mono', id: 'prefix-cache-stats' }, (() => { const pc = S.overview.prefixCache; const kb = ((pc.savedWireBytes || 0) / 1024).toFixed(1); return L(`Live stats: ${textValue(pc.hits ?? 0)} hits · ${textValue(pc.misses ?? 0)} misses · ${textValue(pc.seeds ?? 0)} seeds · ${textValue(pc.fallbacks ?? 0)} fallbacks · ${kb} KB saved · ${textValue(pc.entries ?? 0)}/${textValue(pc.maxEntries ?? 128)} cursors`, `即時統計：${textValue(pc.hits ?? 0)} 次命中 · ${textValue(pc.misses ?? 0)} 次未命中 · ${textValue(pc.seeds ?? 0)} 次播種 · ${textValue(pc.fallbacks ?? 0)} 次回退 · 省下 ${kb} KB · 游標 ${textValue(pc.entries ?? 0)}/${textValue(pc.maxEntries ?? 128)}`, `实时统计：${textValue(pc.hits ?? 0)} 次命中 · ${textValue(pc.misses ?? 0)} 次未命中 · ${textValue(pc.seeds ?? 0)} 次播种 · ${textValue(pc.fallbacks ?? 0)} 次回退 · 节省 ${kb} KB · 游标 ${textValue(pc.entries ?? 0)}/${textValue(pc.maxEntries ?? 128)}`); })()), el('p', { class: 'help', id: 'prefix-cache-help' }, L('Off by default (can also be defaulted via GATEWAY_PREFIX_CACHE=1|0). Reuses ephemeral temporaryChat: true Robin continuation handles for exact-matching conversation prefixes so multi-turn text and prompt-tool sessions send only the new delta (~78–85% lower weekly quota use) with zero Gemini history saved. Clients remain 100% stateless; store: false, images, structured output, native search/YouTube, and gemini-auto bypass automatically, and stale handles fall back seamlessly to full replay. Turning off immediately clears in-memory cursors.', '預設關閉（亦可透過 GATEWAY_PREFIX_CACHE=1|0 設預設值）。對完全吻合的對話前綴重用臨時對話（temporaryChat: true）Robin 續接控制碼，讓多輪文字與工具迴圈只傳送新 Delta（每週配額實測慳約 78–85%），且不會寫入 Gemini 歷史紀錄。客戶端維持 100% 無狀態；store: false、圖片、結構化輸出、原生搜尋／YouTube 與 gemini-auto 會自動略過，失效控制碼則於首字輸出前無縫回退完整重播。關閉時會立即清空記憶體游標。', '默认关闭（也可通过 GATEWAY_PREFIX_CACHE=1|0 设置默认值）。对完全匹配的对话前缀复用临时对话（temporaryChat: true）Robin 续接句柄，让多轮文本与工具循环只发送新 Delta（每周配额实测节省约 78–85%），且不写入 Gemini 历史记录。客户端保持 100% 无状态；store: false、图片、结构化输出、原生搜索／YouTube 与 gemini-auto 会自动跳过，失效句柄在首字输出前无缝回退完整重播。关闭时会立即清空内存游标。'))),
     el('div', { class: 'capability-fact', id: 'setting-continuation' }, el('strong', {}, L('Opaque continuation: unsupported', '不透明對話續接：不支援')), el('p', { class: 'help' }, L('Read-only capability. Clients replay full history; the gateway does not summarize it. Session limits control local routing, not stored conversations.', '唯讀能力說明。客戶端重播完整歷史，閘道不會另做摘要。工作階段限制僅控制本機路由，並非對話儲存。'))),
     el('p', { class: 'help', id: 'draft-state', role: 'status' }, settingsDirty() ? L('Unsaved draft retained when changing pages.', '未儲存草稿會在切換頁面時保留。') : L('No unsaved changes.', '沒有未儲存變更。')),
     el('div', { class: 'actions' }, el('button', { type: 'submit', id: 'save-settings', class: 'primary', disabled: S.settingsBusy || !settingsDirty() }, S.settingsBusy ? L('Saving…', '儲存中…') : L('Save changes', '儲存變更')), btn(L('Discard draft', '捨棄草稿'), () => { S.draft = null; S.settingsError = ''; S.settingsSaved = false; updateContent(); }, { id: 'discard-settings', disabled: S.settingsBusy || !S.draft })),
     notice(S.settingsError || (S.settingsSaved ? t('saved') : ''), S.settingsError ? 'rose' : 'teal', { id: 'settings-feedback', role: S.settingsError ? 'alert' : 'status', hidden: !S.settingsError && !S.settingsSaved }));
   const diagnostics = panel(L('Sanitized diagnostics', '已清理的診斷資料'), L('Manual snapshots only; no prompts, raw logs or credentials.', '只會手動讀取快照；不含提示詞、原始日誌或憑證。'), body(el('div', { class: 'form-stack' },
     el('p', { class: 'help', id: 'diagnostics-snapshot' }, S.diagnosticsAt ? L('Read at: ', '讀取時間：') + date(S.diagnosticsAt) : L('Not loaded. No background diagnostic request.', '尚未讀取，不會在背景請求診斷。')),
-    el('div', { class: 'actions' }, btn(S.diagnostics ? L('Refresh diagnostics', '重新讀取診斷') : L('Load diagnostics', '讀取診斷資料'), loadDiagnostics, { id: 'load-diagnostics', disabled: Boolean(S.diagnosticsBusy) }), btn([icon('download'), L('Export diagnostics', '匯出診斷資料')], () => download('diagnostics', { demo: DEMO, snapshotAt: S.diagnosticsAt, diagnostics: S.diagnostics }), { id: 'export-diagnostics', disabled: !S.diagnostics })),
+    el('div', { class: 'actions' }, btn(S.diagnostics ? L('Refresh diagnostics', '重新讀取診斷') : L('Load diagnostics', '讀取診斷資料'), loadDiagnostics, { id: 'load-diagnostics', disabled: S.diagnosticsBusy }), btn([icon('download'), L('Export diagnostics', '匯出診斷資料')], () => { download('diagnostics', { demo: DEMO, snapshotAt: S.diagnosticsAt, diagnostics: S.diagnostics }); }, { id: 'export-diagnostics', disabled: !S.diagnostics })),
     S.diagnostics && fold('diagnostics-details', L('Sanitized diagnostic JSON', '已清理的診斷 JSON'), el('pre', { id: 'diagnostics-output', tabindex: '0' }, JSON.stringify(S.diagnostics, null, 2)), S.diagnosticsOpen), S.diagnosticsError && notice(S.diagnosticsError, 'rose', { role: 'alert' }))));
-  return [panel(L('Resource limits', '資源限制'), L('Changes apply only when saved.', '儲存後才會套用變更。'), body(form)), fold('advanced', L('Advanced', '進階'), el('div', { class: 'stack' }, el('div', { class: 'advanced-links' }, (['models', 'requests', 'sessions', 'playground', 'overview'] as RouteName[]).map(navLink)), btn(L('Reload saved admin data', '重新載入已儲存管理資料'), () => refresh(), { id: 'refresh' }), el('p', { class: 'help' }, L('Reloads local records only; use Refresh all on Accounts to read Google usage.', '只重新載入本機紀錄；請在帳戶頁按「全部更新」查詢 Google 用量。')), panel(L('Runtime facts', '執行環境資料'), null, body(definition([[L('Version', '版本'), S.overview?.version], [L('Transport', '傳輸'), mono(S.overview?.mode)], [L('Tool protocol', '工具協議'), mono(S.overview?.toolProtocol)], [L('MCP endpoint', 'MCP 端點'), settings.mcpEnabled === false ? L('Disabled', '已停用') : mono(gatewayMcpUrl())], [L('Native YouTube', '原生 YouTube'), settings.nativeYoutubeEnabled === true ? L('Enabled', '已啟用') : L('Disabled', '已停用')], [L('Prefix cache', '前綴重用', '前缀复用'), settings.prefixCacheEnabled === true ? L('Enabled', '已啟用', '已启用') : L('Disabled', '已停用', '已停用')], [L('Burst queueing', '突發排隊', '突发排队'), (settings.queueWaitMs ?? 0) > 0 ? mono(`${settings.queueWaitMs} ms · max ${settings.queueMaxPending ?? 16}`) : L('Disabled', '已停用', '已停用')], [L('Downgrade backoff', '降級退避重試', '降级退避重试'), (settings.downgradeBackoffRetries ?? 0) > 0 ? mono(`${settings.downgradeBackoffRetries}x`) : L('Disabled', '已停用', '已停用')], [L('Bind host', '綁定位址'), mono(settings.host)], [L('Port', '連接埠'), mono(settings.port)], [L('Maximum body size', '請求內容大小上限'), finite(settings.maxBodyBytes) ? `${num(settings.maxBodyBytes)} bytes` : L('Not supplied', '未提供')]]))), diagnostics), false, { class: 'panel advanced-area' })];
+  return [panel(L('Resource limits', '資源限制'), L('Changes apply only when saved.', '儲存後才會套用變更。'), body(form)), fold('advanced', L('Advanced', '進階'), el('div', { class: 'stack' }, el('div', { class: 'advanced-links' }, (['models', 'requests', 'sessions', 'playground', 'overview'] as RouteName[]).map(navLink)), btn(L('Reload saved admin data', '重新載入已儲存管理資料'), () => refresh(), { id: 'refresh' }), el('p', { class: 'help' }, L('Reloads local records only; use Refresh all on Accounts to read Google usage.', '只重新載入本機紀錄；請在帳戶頁按「全部更新」查詢 Google 用量。')), panel(L('Runtime facts', '執行環境資料'), null, body(definition([[L('Version', '版本'), S.overview?.version], [L('Transport', '傳輸'), mono(S.overview?.mode)], [L('Tool protocol', '工具協議'), mono(S.overview?.toolProtocol)], [L('MCP endpoint', 'MCP 端點'), settings.mcpEnabled === false ? L('Disabled', '已停用') : mono(gatewayMcpUrl())], [L('Native YouTube', '原生 YouTube'), settings.nativeYoutubeEnabled === true ? L('Enabled', '已啟用') : L('Disabled', '已停用')], [L('Prefix cache', '前綴重用', '前缀复用'), settings.prefixCacheEnabled === true ? L('Enabled', '已啟用', '已启用') : L('Disabled', '已停用', '已停用')], [L('Burst queueing', '突發排隊', '突发排队'), (settings.queueWaitMs ?? 0) > 0 ? mono(`${textValue(settings.queueWaitMs)} ms · max ${textValue(settings.queueMaxPending ?? 16)}`) : L('Disabled', '已停用', '已停用')], [L('Downgrade backoff', '降級退避重試', '降级退避重试'), (settings.downgradeBackoffRetries ?? 0) > 0 ? mono(`${textValue(settings.downgradeBackoffRetries)}x`) : L('Disabled', '已停用', '已停用')], [L('Bind host', '綁定位址'), mono(settings.host)], [L('Port', '連接埠'), mono(settings.port)], [L('Maximum body size', '請求內容大小上限'), finite(settings.maxBodyBytes) ? `${num(settings.maxBodyBytes)} bytes` : L('Not supplied', '未提供')]]))), diagnostics), false, { class: 'panel advanced-area' })];
 }
 function settingsDirty(): boolean { const draft = S.draft; return Boolean(draft && Object.keys(draft).some(key => editableSettings.includes(key) && draft[key] !== S.settings?.[key])); }
 async function saveSettings(): Promise<void> {
   if (S.settingsBusy || !settingsDirty() || !$('settings-form')?.reportValidity?.()) return;
   S.settingsBusy = true; S.settingsError = ''; S.settingsSaved = false; const epoch = S.epoch;
   const draft = S.draft; if (!draft) return; const payload = Object.fromEntries(Object.keys(draft).filter(key => editableSettings.includes(key) && draft[key] !== S.settings?.[key]).map(key => [key, draft[key]])); updateContent();
-  try { const updated = await api<GatewaySettings>('/settings', { method: 'PATCH', data: payload }); if (epoch !== S.epoch) return; S.settings = updated && typeof updated === 'object' ? { ...S.settings, ...updated } : { ...S.settings, ...payload }; if (S.overview) S.overview.settings = S.settings ?? undefined; S.draft = null; S.settingsSaved = true; toast(t('saved')); }
+  try { const updated = await api<unknown>('/settings', { method: 'PATCH', data: payload }); if (epoch !== S.epoch) return; const updatedSettings = updated !== null && typeof updated === 'object' ? updated as Partial<GatewaySettings> : payload; S.settings = { ...S.settings, ...updatedSettings }; if (S.overview) S.overview.settings = S.settings; S.draft = null; S.settingsSaved = true; toast(t('saved')); }
   catch (error) { if (epoch === S.epoch) S.settingsError = safeError(error); }
-  finally { S.settingsBusy = false; if (epoch === S.epoch && S.authenticated) updateContent(); }
+  finally { S.settingsBusy = false; if (epoch === S.epoch && isAuthenticated()) updateContent(); }
 }
 function sanitizeDiagnostics(value: unknown, depth: number = 0): JsonValue {
   if (depth > 8) return '[omitted]';
@@ -2102,7 +2135,7 @@ async function loadDiagnostics(): Promise<void> {
   if (S.diagnosticsBusy) return; S.diagnosticsBusy = true; S.diagnosticsError = ''; const epoch = S.epoch; updateContent();
   try { const result = await api('/diagnostics'); if (epoch !== S.epoch) return; S.diagnostics = sanitizeDiagnostics(result); S.diagnosticsAt = new Date().toISOString(); S.diagnosticsOpen = true; S.folds['diagnostics-details'] = true; }
   catch (error) { if (epoch === S.epoch) S.diagnosticsError = safeError(error); }
-  finally { S.diagnosticsBusy = false; if (epoch === S.epoch && S.authenticated) updateContent(); }
+  finally { S.diagnosticsBusy = false; if (epoch === S.epoch && isAuthenticated()) updateContent(); }
 }
 
 interface DialogState { generation: number; busy: boolean; returnFocus: IdElement | null; returnSelector: DrawerFocusSaved | null; cleanup: (() => void) | null }
@@ -2111,10 +2144,10 @@ function closeDialog(): void {
   const dialog = $('action-dialog'); const focus = D.returnFocus;
   D.generation++; D.busy = false; D.cleanup?.(); D.cleanup = null;
   if (dialog?.open) dialog.close?.(); dialog?.replaceChildren();
-  if (focus && focus !== document.body && focus.isConnected && !focus.disabled && focus.getClientRects?.().length) focus.focus({ preventScroll: true }); else if (D.returnSelector?.selector && [...document.querySelectorAll<HTMLElement>(D.returnSelector.selector)].some(node => node.getClientRects().length)) restoreFocus(D.returnSelector); else (S.selectedAccountId && !$('account-drawer')?.hidden ? $('account-drawer') : $('main'))?.focus({ preventScroll: true });
+  if (focus && focus !== document.body && focus.isConnected && !focus.disabled && focus.getClientRects().length) focus.focus({ preventScroll: true }); else if (D.returnSelector?.selector && [...document.querySelectorAll<HTMLElement>(D.returnSelector.selector)].some(node => node.getClientRects().length)) restoreFocus(D.returnSelector); else (S.selectedAccountId && !$('account-drawer')?.hidden ? $('account-drawer') : $('main'))?.focus({ preventScroll: true });
 }
 $('action-dialog')?.addEventListener('cancel', event => { event.preventDefault(); if (!D.busy) closeDialog(); });
-function openDialog(title: string, description: string, content: ChildNode, onSubmit: (() => Promise<boolean | void> | boolean | void) | null, submitText: string = t('confirm'), danger: boolean = false): HTMLFormElement {
+function openDialog(title: string, description: string, content: ChildNode, onSubmit: (() => Promise<boolean | undefined> | boolean | undefined) | null, submitText: string = t('confirm'), danger: boolean = false): HTMLFormElement {
   const dialog = $('action-dialog');
   if (dialog && !dialog.open) { D.returnFocus = document.activeElement as IdElement | null; D.returnSelector = captureFocus(); }
   D.cleanup?.(); D.cleanup = null; D.busy = false; const generation = ++D.generation;
@@ -2132,13 +2165,13 @@ function openDialog(title: string, description: string, content: ChildNode, onSu
   dialog?.replaceChildren(form); if (dialog && !dialog.open) dialog.showModal?.(); cancel.focus();
   return form;
 }
-function confirmDialog(title: string, description: string, context: ChildNode, action: () => Promise<boolean | void> | boolean | void, submitText: string = t('confirm'), danger: boolean = false): HTMLFormElement {
+function confirmDialog(title: string, description: string, context: ChildNode, action: () => Promise<boolean | undefined> | boolean | undefined, submitText: string = t('confirm'), danger: boolean = false): HTMLFormElement {
   return openDialog(title, description, el('div', { class: 'dialog-context' }, context), action, submitText, danger);
 }
-function labelDialog(title: string, description: string, value: string, submitText: string, action: (label: string) => Promise<boolean | void>): void {
+function labelDialog(title: string, description: string, value: string, submitText: string, action: (label: string) => Promise<boolean | undefined>): void {
   const input = el('input', { id: 'dialog-label', name: 'label', required: true, maxlength: '120', value, autocomplete: 'off' });
   openDialog(title, description, el('label', {}, t('label'), input), async () => { const label = input.value.trim(); if (!label) { input.setCustomValidity(L('Enter a label.', '請輸入標籤。')); input.reportValidity(); return false; } return action(label); }, submitText);
-  input.addEventListener('input', () => input.setCustomValidity('')); input.focus();
+  input.addEventListener('input', () => { input.setCustomValidity(''); }); input.focus();
 }
 async function mutationDone(message: string = t('saved')): Promise<void> { closeDialog(); toast(DEMO ? `${t('demo')} · ${message}` : message); await refresh(); }
 function toggleAccount(a: AccountInfo): Promise<void> {
@@ -2147,7 +2180,7 @@ function toggleAccount(a: AccountInfo): Promise<void> {
   return Promise.resolve().then(async () => {
     await api(`/accounts/${encodeURIComponent(a.id)}`, { method: 'PATCH', data: { enabled: !a.enabled } });
     await mutationDone();
-  }).catch(error => toast(safeError(error))).finally(() => { S.actionBusy = false; });
+  }).catch((error: unknown) => { toast(safeError(error)); }).finally(() => { S.actionBusy = false; });
 }
 function renameAccount(a: AccountInfo): void { labelDialog(L('Rename account', '重新命名帳戶'), L('The verified email is used automatically. You can set a local display name instead; do not enter secrets.', '預設自動使用已驗證電郵，你亦可改用本地顯示名稱，請勿輸入秘密。'), a.label || '', L('Save label', '儲存標籤'), async label => { await api(`/accounts/${encodeURIComponent(a.id)}`, { method: 'PATCH', data: { enabled: Boolean(a.enabled), label } }); await mutationDone(); }); }
 function removeAccount(a: AccountInfo): void {
@@ -2173,14 +2206,14 @@ function accountTermsView(a: AccountInfo): HTMLElement {
   const explanation = accepted ? L('Acceptance recorded here; later changes in the official App are not checked.', '此處已記錄接受；未檢查官方 App 之後的變更。') : L('No acceptance confirmed here. You can accept below or open the official Gemini App, then return and Test. App acceptance is not automatically reflected here.', '此處未確認已接受。您可點擊下方接受，或開啟官方 Gemini App 接受後返回按 Test；App 內的接受不會自動反映於此。');
   return el('div', { class: 'account-terms', 'data-account-terms': a.id },
     el('span', { class: 'account-terms-status', title: explanation }, L('Gemini terms', 'Gemini 條款'), badge(accepted ? L('Acceptance recorded', '已記錄接受') : status === 'error' ? L('Acceptance failed', '接受失敗') : L('Not confirmed', '未確認'), accepted ? 'teal' : status === 'error' ? 'rose' : '', false, { 'data-terms-status': status || 'unknown' })),
-    !accepted && btn(L('Accept terms', '接受條款'), () => acceptAccountTerms(a), { class: 'compact', 'data-action': 'accept-terms', 'data-id': a.id, disabled: a.authenticationStatus !== 'signed_in', title: a.authenticationStatus !== 'signed_in' ? L('Sign in first.', '請先登入。') : explanation }),
+    !accepted && btn(L('Accept terms', '接受條款'), () => { acceptAccountTerms(a); }, { class: 'compact', 'data-action': 'accept-terms', 'data-id': a.id, disabled: a.authenticationStatus !== 'signed_in', title: a.authenticationStatus !== 'signed_in' ? L('Sign in first.', '請先登入。') : explanation }),
     !accepted && el('a', { class: 'terms-app-link', 'data-action': 'open-terms-app', 'data-id': a.id, href: 'https://gemini.google.com/', target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer', title: explanation }, L('Use official Gemini App ↗', '到官方 Gemini App 接受 ↗')),
     status === 'error' && el('small', { class: 'terms-error', role: 'status' }, L('Not recorded as accepted. Retry explicitly, or accept in the official App.', '未記錄為已接受。請重試，或到官方 App 接受。')));
 }
 function acceptAccountTerms(a: AccountInfo): void {
   openDialog(L('Accept Gemini terms for this account?', '為此帳戶接受 Gemini 條款？'), L('Confirm only if you agree to the Gemini main-service terms. This sends an acceptance to Google for the selected account, not a model request. You can cancel and accept in the official Gemini App instead.', '僅在同意 Gemini 主服務條款時再確認。確認會為所選帳戶向 Google 提交接受，不會發送模型請求。您可取消並自行至官方 Gemini App 接受。'),
     el('div', { class: 'form-stack' }, el('strong', {}, accountDisplayName(a)), el('a', { href: 'https://gemini.google.com/', target: '_blank', rel: 'noopener noreferrer' }, L('Open official Gemini App ↗', '開啟官方 Gemini App ↗')), DEMO && notice(L('Synthetic demo only. No Google request.', '僅為合成示範，不會向 Google 發送請求。'), 'amber')),
-    async () => { const epoch = S.epoch; try { await api(`/accounts/${encodeURIComponent(a.id)}/terms/accept`, { method: 'POST', data: { confirmed: true } }); } catch (error) { if (epoch === S.epoch && S.authenticated) await refresh(); throw error; } if (epoch !== S.epoch) return; await mutationDone(L('Gemini terms acceptance recorded. No model request sent.', '已記錄接受 Gemini 條款，未發送模型請求。')); }, L('I agree · accept terms', '我同意 · 接受條款'));
+    async () => { const epoch = S.epoch; try { await api(`/accounts/${encodeURIComponent(a.id)}/terms/accept`, { method: 'POST', data: { confirmed: true } }); } catch (error) { if (epoch === S.epoch && isAuthenticated()) await refresh(); throw error; } if (epoch !== S.epoch) return; await mutationDone(L('Gemini terms acceptance recorded. No model request sent.', '已記錄接受 Gemini 條款，未發送模型請求。')); }, L('I agree · accept terms', '我同意 · 接受條款'));
 }
 // OAuth is user-initiated only. Never read a popup's Google page, URL or credentials.
 const OAuth: { attempt: OAuthAttempt | null } = { attempt: null };
@@ -2190,9 +2223,9 @@ function closeOAuthPopup(attempt: OAuthAttempt): void { try { if (attempt.popup 
 async function deleteOAuthFlow(attempt: OAuthAttempt): Promise<void> {
   if (!attempt.flowId || attempt.deleted || !S.authenticated || attempt.epoch !== S.epoch) return;
   attempt.deleted = true;
-  const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 10000);
+  const controller = new AbortController(); const timeout = setTimeout(() => { controller.abort(); }, 10000);
   try { await api(`/accounts/login/${encodeURIComponent(attempt.flowId)}`, { method: 'DELETE', signal: controller.signal }); }
-  catch (error) { if (S.authenticated && attempt.epoch === S.epoch) toast(L('Could not confirm sign-in cancellation on the server. The flow will expire. ', '未能確認伺服器已取消登入，流程將會到期。 ') + safeError(error)); }
+  catch (error) { if (isAuthenticated() && attempt.epoch === S.epoch) toast(L('Could not confirm sign-in cancellation on the server. The flow will expire. ', '未能確認伺服器已取消登入，流程將會到期。 ') + safeError(error)); }
   finally { clearTimeout(timeout); }
 }
 function setOAuthControlsDisabled(disabled: boolean): void {
@@ -2201,8 +2234,8 @@ function setOAuthControlsDisabled(disabled: boolean): void {
   document.querySelectorAll<IdElement>('[data-action="reconnect-account"]').forEach(node => { node.disabled = disabled; });
 }
 function stopOAuth(attempt: OAuthAttempt, cancelRemote: boolean = true, closeTab: boolean = true): void {
-  if (!attempt.stopped) {
-    attempt.stopped = true; if (attempt.pollTimer !== null) if (attempt.pollTimer !== null) clearTimeout(attempt.pollTimer); if (attempt.deadlineTimer !== null) clearTimeout(attempt.deadlineTimer);
+  if (!isOAuthStopped(attempt)) {
+    attempt.stopped = true; if (attempt.pollTimer !== null) clearTimeout(attempt.pollTimer); if (attempt.deadlineTimer !== null) clearTimeout(attempt.deadlineTimer);
     attempt.pollController?.abort(); if (closeTab) closeOAuthPopup(attempt); attempt.fallback?.removeAttribute('href');
     attempt.callbackController?.abort(); disableOAuthCallbackControls(attempt, true);
     if (OAuth.attempt === attempt) OAuth.attempt = null;
@@ -2214,10 +2247,10 @@ function stopOAuth(attempt: OAuthAttempt, cancelRemote: boolean = true, closeTab
 function termsEvidenceView(value: TermsEvidence | null | undefined): HTMLElement | null {
   if (!value || (value.operation !== 'version' && value.operation !== 'accept')) return null;
   const http = Number.isSafeInteger(value.upstreamHttpStatus) ? value.upstreamHttpStatus : '—', grpc = Number.isSafeInteger(value.grpcStatus) ? value.grpcStatus : '—';
-  return el('div', { class: 'form-stack', 'data-tos-evidence': '' }, el('strong', {}, value.operation === 'version' ? L('Failed step: read terms version', '失敗步驟：讀取條款版本') : L('Failed step: accept terms', '失敗步驟：接受條款')), mono(`Google HTTP ${http} · gRPC ${grpc}`), typeof value.upstreamMessage === 'string' && value.upstreamMessage && el('pre', { tabindex: '0', 'data-tos-message': '' }, value.upstreamMessage.slice(0, 2048)));
+  return el('div', { class: 'form-stack', 'data-tos-evidence': '' }, el('strong', {}, value.operation === 'version' ? L('Failed step: read terms version', '失敗步驟：讀取條款版本') : L('Failed step: accept terms', '失敗步驟：接受條款')), mono(`Google HTTP ${textValue(http)} · gRPC ${textValue(grpc)}`), typeof value.upstreamMessage === 'string' && value.upstreamMessage && el('pre', { tabindex: '0', 'data-tos-message': '' }, value.upstreamMessage.slice(0, 2048)));
 }
 function oauthFailure(attempt: OAuthAttempt, code: string | undefined, detail: string = '', evidence: TermsEvidence | null = null): void {
-  if (attempt.stopped || attempt.epoch !== S.epoch || !S.authenticated) return;
+  if (isOAuthStopped(attempt) || attempt.epoch !== S.epoch || !S.authenticated) return;
   const isTerms = typeof code === 'string' && code.startsWith('TOS_');
   stopOAuth(attempt, true, !isTerms);
   const description = typeof code === 'string' && code.startsWith('TOS_') ? L('Google sign-in succeeded, but Gemini terms did not complete. The signed-in account is retained; the error below is not treated as acceptance.', 'Google 已登入，但 Gemini 條款處理未完成。已保留登入帳戶；以下錯誤不會當作已接受條款。') : code === 'OAUTH_ACCOUNT_MISMATCH' ? L('The Google account you signed into did not match the selected account. No changes were saved.', '您登入的 Google 帳戶與所選目標不相符，未儲存任何變更。', '你登录的 Google 账号与所选目标不符，未保存任何更改。') : code === 'OAUTH_EXPIRED' ? L('Google sign-in expired before completion. Start again when you are ready.', 'Google 登入尚未完成便已到期。準備好後請重新開始。') : code === 'OAUTH_CANCELLED' ? L('Google sign-in was cancelled.', 'Google 登入已取消。') : L('Google sign-in did not complete.', 'Google 登入未完成。');
@@ -2238,8 +2271,8 @@ function disableOAuthCallbackControls(attempt: OAuthAttempt, clearInput: boolean
   if (attempt.callbackSubmit) attempt.callbackSubmit.disabled = true;
 }
 async function submitOAuthCallback(attempt: OAuthAttempt): Promise<void> {
-  if (attempt.stopped || attempt.epoch !== S.epoch || !S.authenticated || !attempt.flowId || attempt.callbackBusy) return;
-  const raw = attempt.callbackInput?.value?.trim() || '';
+  if (isOAuthStopped(attempt) || attempt.epoch !== S.epoch || !S.authenticated || !attempt.flowId || attempt.callbackBusy) return;
+  const raw = attempt.callbackInput?.value.trim() || '';
   if (!raw || raw.length > 4096) {
     setOAuthCallbackFeedback(attempt, safeError({ code: 'INVALID_CALLBACK_URL' }), 'rose');
     attempt.callbackInput?.focus();
@@ -2250,16 +2283,16 @@ async function submitOAuthCallback(attempt: OAuthAttempt): Promise<void> {
   setOAuthCallbackFeedback(attempt, L('Submitting callback URL…', '正在提交回呼網址…', '正在提交回调网址…'), 'violet');
   const controller = new AbortController();
   attempt.callbackController = controller;
-  const timeout = setTimeout(() => controller.abort(), 15000);
+  const timeout = setTimeout(() => { controller.abort(); }, 15000);
   try {
     await api(`/accounts/login/${encodeURIComponent(attempt.flowId)}/callback`, { method: 'POST', data: { callbackUrl: raw }, signal: controller.signal });
-    if (attempt.stopped || attempt.epoch !== S.epoch) return;
+    if (isOAuthStopped(attempt) || attempt.epoch !== S.epoch) return;
     disableOAuthCallbackControls(attempt, true);
     setOAuthCallbackFeedback(attempt, L('Callback submitted. Verifying Google account…', '已提交回呼網址，正在驗證 Google 帳戶…', '已提交回调网址，正在验证 Google 账号…'), 'teal');
     if (attempt.pollTimer !== null) clearTimeout(attempt.pollTimer);
     if (!attempt.pollController) void pollOAuth(attempt);
   } catch (error) {
-    if (attempt.stopped || attempt.epoch !== S.epoch) return;
+    if (isOAuthStopped(attempt) || attempt.epoch !== S.epoch) return;
     const code = isAbortError(error) ? 'OAUTH_CALLBACK_TIMEOUT' : (errorCode(error) || 'REQUEST_FAILED');
     if (code === 'INVALID_CALLBACK_URL' || code === 'INVALID_LOGIN_STATE' || code === 'REQUEST_TOO_LARGE') {
       if (attempt.callbackInput) attempt.callbackInput.disabled = false;
@@ -2325,17 +2358,17 @@ function oauthWaiting(attempt: OAuthAttempt): void {
       : L('Complete Google sign-in and MFA in the new tab. Sign-in only: Gemini terms will not be accepted for you. Accept them from the account card or official Gemini App before use.', '請在新分頁完成 Google 登入及多重驗證。今次只登入，不會代你接受 Gemini 條款；使用前請於帳戶卡或官方 Gemini App 接受。');
   openDialog(targetLabel ? L('Waiting to reconnect account', '正在等候重新登入帳戶', '正在等待重新登录账号') : L('Waiting for Google sign-in', '正在等候 Google 登入'), waitDesc, details, null);
   const dialogCancel = $('dialog-cancel'); if (dialogCancel) dialogCancel.textContent = L('Cancel sign-in', '取消登入');
-  D.cleanup = () => stopOAuth(attempt);
+  D.cleanup = () => { stopOAuth(attempt); };
   attempt.state = state; attempt.details = details; attempt.callbackInput = callbackInput; attempt.callbackSubmit = callbackSubmit; attempt.callbackFeedback = callbackFeedback;
 }
 async function pollOAuth(attempt: OAuthAttempt): Promise<void> {
-  if (attempt.stopped || attempt.epoch !== S.epoch) return;
+  if (isOAuthStopped(attempt) || attempt.epoch !== S.epoch) return;
   if (Date.now() >= attempt.deadline || attempt.polls++ >= 600) { oauthFailure(attempt, 'OAUTH_EXPIRED'); return; }
   const controller = new AbortController(); attempt.pollController = controller;
-  const timeout = setTimeout(() => controller.abort(), 10000);
+  const timeout = setTimeout(() => { controller.abort(); }, 10000);
   try {
     const result = await api<OAuthPollResult>(`/accounts/login/${encodeURIComponent(attempt.flowId)}`, { signal: controller.signal });
-    if (attempt.stopped || attempt.epoch !== S.epoch) return;
+    if (isOAuthStopped(attempt) || attempt.epoch !== S.epoch) return;
     if (result.status === 'completed') {
       stopOAuth(attempt, false); D.cleanup = null; closeDialog();
       S.accountQuery = ''; S.accountStatus = ''; S.accountAttention = false; S.accountCategory = ''; S.accountQuickFilter = '';
@@ -2345,17 +2378,17 @@ async function pollOAuth(attempt: OAuthAttempt): Promise<void> {
     }
     if (result.status === 'failed') { if (result.errorCode?.startsWith('TOS_')) await refresh(); oauthFailure(attempt, result.errorCode || 'OAUTH_FAILED', '', result.termsEvidence); return; }
     if (result.status === 'cancelled') { oauthFailure(attempt, 'OAUTH_CANCELLED'); return; }
-    if (result.status !== 'pending') throw { code: 'INVALID_RESPONSE' };
+    if (result.status !== 'pending') throw apiFault('INVALID_RESPONSE');
     if (result.expiresAt) {
       const expires = new Date(result.expiresAt).getTime();
-      if (!Number.isFinite(expires)) throw { code: 'INVALID_RESPONSE' };
+      if (!Number.isFinite(expires)) throw apiFault('INVALID_RESPONSE');
       attempt.deadline = Math.min(attempt.deadline, expires);
     }
     if (Date.now() >= attempt.deadline) { oauthFailure(attempt, 'OAUTH_EXPIRED'); return; }
     if (result.phase === 'terms') disableOAuthCallbackControls(attempt, true);
     if (attempt.state) attempt.state.textContent = result.phase === 'terms' && attempt.acceptTerms ? L('Accepting Gemini terms with your consent…', '正在依您的同意接受 Gemini 條款…') : L('Waiting for Google sign-in…', '正在等候 Google 登入…');
-    attempt.pollTimer = setTimeout(() => pollOAuth(attempt), OAUTH_POLL_MS);
-  } catch (error) { if (!attempt.stopped && attempt.epoch === S.epoch) oauthFailure(attempt, isAbortError(error) ? 'OAUTH_STATUS_TIMEOUT' : errorCode(error), safeError(error)); }
+    attempt.pollTimer = setTimeout(() => { void pollOAuth(attempt); }, OAUTH_POLL_MS);
+  } catch (error) { if (!isOAuthStopped(attempt) && attempt.epoch === S.epoch) oauthFailure(attempt, isAbortError(error) ? 'OAUTH_STATUS_TIMEOUT' : errorCode(error), safeError(error)); }
   finally { clearTimeout(timeout); if (attempt.pollController === controller) attempt.pollController = null; }
 }
 async function addAccount(event?: ClickEventLike): Promise<void> {
@@ -2367,29 +2400,29 @@ async function addAccount(event?: ClickEventLike): Promise<void> {
   let popup: Window | null = null;
   try { popup = window.open('about:blank', '_blank'); } catch { /* No popup/size features: use the browser's normal new-tab behavior. */ }
   const trigger = event.currentTarget;
-  const targetAccountId = trigger?.dataset?.action === 'reconnect-account'
+  const targetAccountId = trigger?.dataset.action === 'reconnect-account'
     ? (trigger.dataset.id || '')
     : (trigger?.id === 'oauth-retry' ? (trigger.dataset.targetAccountId || '') : '');
-  const attempt: OAuthAttempt = { popup, targetAccountId, acceptTerms: !targetAccountId && S.loginAcceptTerms === true, epoch: S.epoch, flowId: '', stopped: false, deleted: false, polls: 0, deadline: Date.now() + OAUTH_MAX_WAIT_MS, pollTimer: null, deadlineTimer: null, pollController: null, callbackController: null, callbackBusy: false, fallback: null, state: null, details: null, callbackInput: null, callbackSubmit: null, callbackFeedback: null };
+  const attempt: OAuthAttempt = { popup, targetAccountId, acceptTerms: !targetAccountId && S.loginAcceptTerms, epoch: S.epoch, flowId: '', stopped: false, deleted: false, polls: 0, deadline: Date.now() + OAUTH_MAX_WAIT_MS, pollTimer: null, deadlineTimer: null, pollController: null, callbackController: null, callbackBusy: false, fallback: null, state: null, details: null, callbackInput: null, callbackSubmit: null, callbackFeedback: null };
   OAuth.attempt = attempt;
   oauthWaiting(attempt);
   setOAuthControlsDisabled(true);
-  attempt.deadlineTimer = setTimeout(() => oauthFailure(attempt, 'OAUTH_EXPIRED'), OAUTH_MAX_WAIT_MS);
-  const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 15000);
+  attempt.deadlineTimer = setTimeout(() => { oauthFailure(attempt, 'OAUTH_EXPIRED'); }, OAUTH_MAX_WAIT_MS);
+  const controller = new AbortController(); const timeout = setTimeout(() => { controller.abort(); }, 15000);
   try {
     const flow = await api<OAuthFlowResult>('/accounts/login', { method: 'POST', data: { acceptTerms: attempt.acceptTerms, ...(attempt.targetAccountId ? { accountId: attempt.targetAccountId } : {}) }, signal: controller.signal });
-    if (typeof flow.flowId !== 'string' || !flow.flowId) throw { code: 'INVALID_RESPONSE' };
+    if (typeof flow.flowId !== 'string' || !flow.flowId) throw apiFault('INVALID_RESPONSE');
     attempt.flowId = flow.flowId;
     // Cancel may have happened while POST was in flight: retire the eventual flow without opening Google.
-    if (attempt.stopped || attempt.epoch !== S.epoch) { void deleteOAuthFlow(attempt); return; }
+    if (isOAuthStopped(attempt) || attempt.epoch !== S.epoch) { void deleteOAuthFlow(attempt); return; }
     if (attempt.callbackInput) attempt.callbackInput.disabled = false;
     if (attempt.callbackSubmit) attempt.callbackSubmit.disabled = false;
-    let url; try { url = new URL(flow.authorizationUrl || ''); } catch { throw { code: 'INVALID_RESPONSE' }; }
+    let url; try { url = new URL(flow.authorizationUrl || ''); } catch { throw apiFault('INVALID_RESPONSE'); }
     const expires = new Date(flow.expiresAt || '').getTime();
-    if (url.origin !== 'https://accounts.google.com' || url.username || url.password || !Number.isFinite(expires)) throw { code: 'INVALID_RESPONSE' };
+    if (url.origin !== 'https://accounts.google.com' || url.username || url.password || !Number.isFinite(expires)) throw apiFault('INVALID_RESPONSE');
     attempt.deadline = Math.min(attempt.deadline, expires);
     if (Date.now() >= attempt.deadline) { oauthFailure(attempt, 'OAUTH_EXPIRED'); return; }
-    if (attempt.deadlineTimer !== null) clearTimeout(attempt.deadlineTimer); attempt.deadlineTimer = setTimeout(() => oauthFailure(attempt, 'OAUTH_EXPIRED'), attempt.deadline - Date.now());
+    if (isTimerSet(attempt.deadlineTimer)) clearTimeout(attempt.deadlineTimer); attempt.deadlineTimer = setTimeout(() => { oauthFailure(attempt, 'OAUTH_EXPIRED'); }, attempt.deadline - Date.now());
     let navigated = false;
     try { if (popup && !popup.closed) { popup.location.replace(url.href); navigated = true; } } catch { /* Never inspect the Google window; expose a fallback only if navigation failed. */ }
     if (!navigated) {
@@ -2398,14 +2431,14 @@ async function addAccount(event?: ClickEventLike): Promise<void> {
     }
     attempt.details?.append(el('p', { class: 'help' }, L('Expires ', '到期時間：') + date(attempt.deadline)));
     void pollOAuth(attempt);
-  } catch (error) { if (!attempt.stopped && attempt.epoch === S.epoch) oauthFailure(attempt, isAbortError(error) ? 'OAUTH_START_TIMEOUT' : errorCode(error), safeError(error)); }
+  } catch (error) { if (!isOAuthStopped(attempt) && attempt.epoch === S.epoch) oauthFailure(attempt, isAbortError(error) ? 'OAUTH_START_TIMEOUT' : errorCode(error), safeError(error)); }
   finally { clearTimeout(timeout); }
 }
 function createKey(): void {
   labelDialog(L('Create an API key', '建立 API 金鑰'), L('Name the client or tool that will use this key (for example: Cursor, Codex CLI, or Open WebUI).', '為使用此金鑰的客戶端或工具命名（例如：Cursor、Codex CLI 或 Open WebUI）。'), '', L('Create key', '建立金鑰'), async label => {
     const epoch = S.epoch; const result = await api('/keys', { method: 'POST', data: { label } }); if (epoch !== S.epoch || !S.authenticated) return false;
-    if (!result.key || !result.id) throw { code: 'INVALID_RESPONSE' };
-    const secret = String(result.key);
+    if (!result.key || !result.id) throw apiFault('INVALID_RESPONSE');
+    const secret = result.key;
     const secretNode = el('pre', { id: 'created-key-secret', tabindex: '0', 'aria-label': L('API key secret', 'API 金鑰秘密') }, secret);
     openDialog(L('API key ready', 'API 金鑰已就緒'), L('Copy this key into your client. You can also copy or reveal it anytime from API keys on this gateway; it is not written to browser storage, diagnostics, URLs or examples.', '請複製此金鑰至你的客戶端。你之後亦可隨時在此閘道的「API 金鑰」頁複製或顯示；金鑰不會寫入瀏覽器儲存、診斷、URL 或範例。'), el('div', { class: 'form-stack' }, DEMO && badge(L('SYNTHETIC DEMO KEY · NOT VALID', '合成示範金鑰 · 無效'), 'amber'), el('div', { class: 'dialog-context' }, el('strong', {}, label)), secretNode, btn([icon('copy'), L('Copy API key', '複製 API 金鑰')], () => copy(secret), { id: 'copy-created-key' }), btn(L('Continue to client setup', '前往客戶端設定'), () => { closeDialog(); goto('models'); }, { id: 'continue-key-setup', class: 'primary' })), null);
     D.cleanup = () => { secretNode.textContent = ''; }; toast(L('API key created.', '已建立 API 金鑰。'));
@@ -2413,19 +2446,19 @@ function createKey(): void {
   });
 }
 function revokeKey(key: ApiKeyInfo): void {
-  confirmDialog(L('Revoke this API key?', '撤銷此 API 金鑰？'), L('Clients using this key will lose access. This cannot be undone. Create a replacement first if uninterrupted access is needed.', '使用此金鑰的客戶端將失去存取權，此操作無法還原。如需保持存取，請先建立替代金鑰。'), key.preview ? `${key.label} · ${key.preview}` : key.label, async () => { revealedKeys.delete(key.id); await api(`/keys/${encodeURIComponent(key.id)}`, { method: 'DELETE' }); await mutationDone(L('API key revoked.', '已撤銷 API 金鑰。')); }, L('Revoke key', '撤銷金鑰'), true);
+  confirmDialog(L('Revoke this API key?', '撤銷此 API 金鑰？'), L('Clients using this key will lose access. This cannot be undone. Create a replacement first if uninterrupted access is needed.', '使用此金鑰的客戶端將失去存取權，此操作無法還原。如需保持存取，請先建立替代金鑰。'), key.preview ? `${textValue(key.label)} · ${key.preview}` : key.label, async () => { revealedKeys.delete(key.id); await api(`/keys/${encodeURIComponent(key.id)}`, { method: 'DELETE' }); await mutationDone(L('API key revoked.', '已撤銷 API 金鑰。')); }, L('Revoke key', '撤銷金鑰'), true);
 }
 function reviewPlayground(): void {
   if (S.testBusy || !S.prompt.trim() || !S.testModel || !modelOptions().some(([m]) => m === S.testModel)) return;
   const model = S.testModel, prompt = S.prompt;
-  confirmDialog(L('Send a model request?', '發送模型請求？'), DEMO ? L('This demo returns a clearly labelled synthetic response. No network or provider request will occur.', '此示範會回傳有明確標示的合成回應，不會發送網絡或供應商請求。') : L('Your message will be sent to the selected model and may consume provider quota. This is a real non-streaming request. Canceling locally does not guarantee that usage is avoided.', '訊息將發送至所選模型，可能消耗供應商配額。這是真實非串流請求，在本地取消並不保證不會產生用量。'), el('div', {}, mono(model), el('p', { class: 'help' }, L(`${prompt.length} characters · thinking_level: 2 · no tools`, `${prompt.length} 個字元 · thinking_level: 2 · 不含工具`))), () => { closeDialog(); runPlayground(model, prompt); }, DEMO ? L('Run synthetic demo', '執行合成示範') : L('Confirm & send request', '確認並發送請求'));
+  confirmDialog(L('Send a model request?', '發送模型請求？'), DEMO ? L('This demo returns a clearly labelled synthetic response. No network or provider request will occur.', '此示範會回傳有明確標示的合成回應，不會發送網絡或供應商請求。') : L('Your message will be sent to the selected model and may consume provider quota. This is a real non-streaming request. Canceling locally does not guarantee that usage is avoided.', '訊息將發送至所選模型，可能消耗供應商配額。這是真實非串流請求，在本地取消並不保證不會產生用量。'), el('div', {}, mono(model), el('p', { class: 'help' }, L(`${textValue(prompt.length)} characters · thinking_level: 2 · no tools`, `${textValue(prompt.length)} 個字元 · thinking_level: 2 · 不含工具`))), () => { closeDialog(); void runPlayground(model, prompt); }, DEMO ? L('Run synthetic demo', '執行合成示範') : L('Confirm & send request', '確認並發送請求'));
 }
 async function runPlayground(model: string, prompt: string): Promise<void> {
   if (S.testBusy) return; S.testBusy = true; S.output = ''; S.testError = ''; S.testResult = null; const epoch = S.epoch, started = Date.now();
   const metadata: PlaygroundResult = { model, at: new Date().toISOString(), status: null, mode: null, thinking: null, durationMs: null };
   const controller = new AbortController(); S.testController = controller; updateContent();
   try {
-    const result = await api<ApiEnvelope>('/playground', { method: 'POST', data: { model, messages: [{ role: 'user', content: prompt }], thinking_level: 2 }, signal: controller.signal, onResponse: response => {
+    const result = await api('/playground', { method: 'POST', data: { model, messages: [{ role: 'user', content: prompt }], thinking_level: 2 }, signal: controller.signal, onResponse: response => {
       metadata.status = response.status;
       const integerHeader = (name: string, max: number): number | null => { const value = response.headers.get(name); return /^(?:0|[1-9][0-9]?)$/.test(value || '') && Number(value) <= max ? Number(value) : null; };
       metadata.mode = integerHeader('X-Native-Mode', 32); metadata.thinking = integerHeader('X-Thinking-Level', 4);
@@ -2434,11 +2467,11 @@ async function runPlayground(model: string, prompt: string): Promise<void> {
     if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
     const message = result.choices?.[0]?.message;
     const content = message?.content;
-    if (typeof content !== 'string' || !content.trim()) throw { code: 'INVALID_RESPONSE' };
+    if (typeof content !== 'string' || !content.trim()) throw apiFault('INVALID_RESPONSE');
     S.output = `${DEMO ? L('[Synthetic demo response — no provider contacted]\n\n', '[合成示範回應 — 沒有連接供應商]\n\n') : ''}${content}`;
     if (result.model && result.model !== model) S.testError = L(`Model mismatch: requested ${model}; response reports ${result.model}. Do not treat this as verification of the requested model.`, `模型不一致：請求 ${model}，回應回報 ${result.model}。請勿將此視為已驗證所請求的模型。`);
   } catch (error) { if (epoch === S.epoch) S.testError = isAbortError(error) ? L('Canceled locally. Provider usage may already have occurred.', '已在本地取消，供應商可能已產生用量。') : safeError(error); }
-  finally { S.testBusy = false; S.testController = null; if (epoch === S.epoch && S.authenticated) { metadata.durationMs = Date.now() - started; S.testResult = metadata; updateContent(); } }
+  finally { S.testBusy = false; S.testController = null; if (epoch === S.epoch && isAuthenticated()) { metadata.durationMs = Date.now() - started; S.testResult = metadata; updateContent(); } }
 }
 
 /* Synthetic fixture exists only in memory, and is constructed only under ?demo=1. */
@@ -2566,20 +2599,20 @@ function demoUsage(index: number = 0): QuotaInfo {
 function setDemoScenario(value: string): void {
   if (!DEMO || S.loading || S.settingsBusy || S.testBusy) return;
   closeDialog(); S.demoScenario = value; S.demoFault = value === 'failure';
-  if (S.demoFault) { refresh(); return; }
+  if (S.demoFault) { void refresh(); return; }
   const fixture = makeDemo();
   if (value === 'empty') { fixture.accounts = []; fixture.sessions = []; fixture.failovers = []; fixture.requests = []; fixture.audit = []; fixture.keys = []; fixture.keyCount = 0; fixture.metrics = { requests: 0, errors: 0, active: 0, successRate: null, p50Ms: null, p95Ms: null }; fixture.modelTelemetry = emptyDemoModelTelemetry(fixture.models); }
   if (value === 'auth') { const firstAccount = fixture.accounts[0]; const secondAccount = fixture.accounts[1]; if (firstAccount) { firstAccount.status = 'auth_error'; firstAccount.authenticationStatus = 'auth_error'; } if (secondAccount) { secondAccount.status = 'login_required'; secondAccount.authenticationStatus = 'login_required'; } }
   if (value === 'quota') fixture.accounts.forEach((a, i) => { a.quota = demoUsage(i); });
   syncDemoState(fixture);
-  if (!demo) return; Object.keys(demo).forEach(key => delete demo[key]); Object.assign(demo, fixture);
-  S.keys = null; S.settings = null; S.draft = null; S.diagnostics = null; S.settingsError = ''; S.settingsSaved = false; S.output = ''; S.testError = ''; refresh();
+  if (!demo) return; Object.keys(demo).forEach(key => { Reflect.deleteProperty(demo, key); }); Object.assign(demo, fixture);
+  S.keys = null; S.settings = null; S.draft = null; S.diagnostics = null; S.settingsError = ''; S.settingsSaved = false; S.output = ''; S.testError = ''; void refresh();
 }
 async function demoApi(path: string, method: string, data: ApiRequestData | undefined): Promise<unknown> {
   await new Promise<void>(resolve => setTimeout(resolve, 180));
   const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
-  if (!demo) throw { code: 'DEMO_ONLY' };
-  if (S.demoFault && path !== '/logout') throw { code: 'DEMO_SIMULATED_FAILURE', status: 503 };
+  if (!demo) throw apiFault('DEMO_ONLY');
+  if (S.demoFault && path !== '/logout') throw apiFault('DEMO_SIMULATED_FAILURE', 503);
   if (path === '/accounts/quota-refresh' && method === 'POST') {
     const results = demo.accounts.map(a => ({ accountId: a.id, status: a.enabled && a.authenticationStatus === 'signed_in' ? 'queued' : 'skipped', reason: a.enabled ? 'ACCOUNT_LOGIN_REQUIRED' : 'ACCOUNT_DISABLED' }));
     const skipped = results.filter(r => r.status === 'skipped').length;
@@ -2587,7 +2620,7 @@ async function demoApi(path: string, method: string, data: ApiRequestData | unde
     return { job: clone(demoBulkJob), reused: false };
   }
   if (path === '/accounts/quota-refresh/demo-simulated-batch' && method === 'GET') {
-    if (!demoBulkJob) throw { code: 'DEMO_ONLY' };
+    if (!demoBulkJob) throw apiFault('DEMO_ONLY');
     const next = demoBulkJob.results.find(r => r.status === 'queued');
     if (next) { const index = demo.accounts.findIndex(a => a.id === next.accountId); next.status = 'updated'; next.reason = null; next.quota = demoUsage(index); const demoAccount = demo.accounts[index]; if (demoAccount) demoAccount.quota = next.quota; demoBulkJob.updated++; demoBulkJob.completed++; }
     if (demoBulkJob.completed === demoBulkJob.total) { demoBulkJob.status = 'completed'; demoBulkJob.finishedAt = new Date().toISOString(); }
@@ -2595,27 +2628,27 @@ async function demoApi(path: string, method: string, data: ApiRequestData | unde
   }
   if (method === 'GET') {
     if (path === '/session') return { authenticated: true, csrf: 'demo-csrf-not-a-real-session' };
-    if (path === '/overview') { syncDemoState(); const { keys, ...overview } = demo; return clone(overview); }
+    if (path === '/overview') { syncDemoState(); const overview = { ...demo }; Reflect.deleteProperty(overview, 'keys'); return clone(overview); }
     if (path === '/accounts') { syncDemoState(); return { accounts: clone(demo.accounts) }; }
-    if (path === '/keys') return { keys: demo.keys.filter(k => !k.revokedAt).map(({ secret: _secret, ...rest }) => clone(rest)) };
+    if (path === '/keys') return { keys: demo.keys.filter(k => !k.revokedAt).map(k => { const rest = { ...k }; Reflect.deleteProperty(rest, 'secret'); return clone(rest); }) };
     if (path === '/settings') return clone(demo.settings);
     if (path === '/diagnostics') { syncDemoState(); return { demo: true, version: demo.version, mode: demo.mode, toolProtocol: demo.toolProtocol, ready: demo.ready, metrics: clone(demo.metrics), modelTelemetry: clone(demo.modelTelemetry), accountCounts: { total: demo.accounts.length, ready: demo.accounts.filter(accountRoutingEligible).length }, settings: clone(demo.settings) }; }
   }
-  const audit = (action: string, target: string): void => { demo.audit?.unshift({ id: `audit_demo_${(demo.audit?.length || 0) + 1}`, at: new Date().toISOString(), action, target }); };
+  const audit = (action: string, target: string): void => { demo.audit?.unshift({ id: `audit_demo_${textValue((demo.audit.length || 0) + 1)}`, at: new Date().toISOString(), action, target }); };
   if (path === '/logout') return {};
   if (path === '/accounts/login') return { flowId: 'demo-flow-no-authorization', authorizationUrl: null, expiresAt: null };
   const termsMatch = /^\/accounts\/([^/]+)\/terms\/accept$/.exec(path);
   if (termsMatch && method === 'POST') {
     const a = demo.accounts.find(acc => acc.id === decodeURIComponent(termsMatch[1] || ''));
-    if (!a) throw { code: 'ACCOUNT_NOT_FOUND', status: 404 };
-    if (data?.confirmed !== true) throw { code: 'CONFIRMATION_REQUIRED', status: 400 };
-    if (a.authenticationStatus !== 'signed_in') throw { code: 'ACCOUNT_LOGIN_REQUIRED', status: 409 };
+    if (!a) throw apiFault('ACCOUNT_NOT_FOUND', 404);
+    if (data?.confirmed !== true) throw apiFault('CONFIRMATION_REQUIRED', 400);
+    if (a.authenticationStatus !== 'signed_in') throw apiFault('ACCOUNT_LOGIN_REQUIRED', 409);
     a.terms = { status: 'accepted', acceptedAt: new Date().toISOString(), version: 1 }; audit('account.terms.accepted', a.id); return { terms: clone(a.terms), generationRequests: 0 };
   }
   if (path.startsWith('/accounts/')) {
     const id = decodeURIComponent(path.slice('/accounts/'.length));
     const a = demo.accounts.find(a => a.id === id);
-    if (!a) throw { code: 'ACCOUNT_NOT_FOUND', status: 404 };
+    if (!a) throw apiFault('ACCOUNT_NOT_FOUND', 404);
     if (method === 'PATCH') {
       Object.assign(a, data);
       if (typeof data?.enabled === 'boolean') a.status = data.enabled ? (a.authenticationStatus === 'auth_error' ? 'auth_error' : a.authenticationStatus === 'signed_in' ? 'ready' : 'login_required') : 'disabled';
@@ -2628,13 +2661,13 @@ async function demoApi(path: string, method: string, data: ApiRequestData | unde
     }
     return {};
   }
-  if (path === '/keys' && method === 'POST') { const id = `key_demo_${Date.now()}`, secret = 'DEMO_ONLY_NOT_A_REAL_KEY_7a4e9f2b'; demo.keys.push({ id, label: data?.label, secret, preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: new Date().toISOString(), lastUsedAt: null, revokedAt: null }); demo.keyCount++; audit('key.created', data?.label || ''); return { id, label: data?.label, key: secret, preview: 'DEMO_O••••••9f2b', copyable: true }; }
+  if (path === '/keys' && method === 'POST') { const id = `key_demo_${textValue(Date.now())}`, secret = 'DEMO_ONLY_NOT_A_REAL_KEY_7a4e9f2b'; demo.keys.push({ id, label: data?.label, secret, preview: 'DEMO_O••••••9f2b', copyable: true, createdAt: new Date().toISOString(), lastUsedAt: null, revokedAt: null }); demo.keyCount++; audit('key.created', data?.label || ''); return { id, label: data?.label, key: secret, preview: 'DEMO_O••••••9f2b', copyable: true }; }
   const keyReveal = /^\/keys\/([^/]+)\/reveal$/.exec(path);
-  if (keyReveal && method === 'POST') { const id = decodeURIComponent(keyReveal[1] || ''), key = demo.keys.find(k => k.id === id && !k.revokedAt); if (!key) throw { code: 'KEY_NOT_FOUND', status: 404 }; if (!key.secret) throw { code: 'KEY_SECRET_UNAVAILABLE', status: 409 }; audit('key.revealed', key.label || ''); return { id: key.id, label: key.label, key: key.secret }; }
-  if (path.startsWith('/keys/') && method === 'DELETE') { const id = decodeURIComponent(path.slice('/keys/'.length)); const key = demo.keys.find(k => k.id === id); if (!key) throw { code: 'KEY_NOT_FOUND', status: 404 }; key.revokedAt = new Date().toISOString(); delete key.secret; demo.keyCount--; audit('key.revoked', key.label || ''); return {}; }
+  if (keyReveal && method === 'POST') { const id = decodeURIComponent(keyReveal[1] || ''), key = demo.keys.find(k => k.id === id && !k.revokedAt); if (!key) throw apiFault('KEY_NOT_FOUND', 404); if (!key.secret) throw apiFault('KEY_SECRET_UNAVAILABLE', 409); audit('key.revealed', key.label || ''); return { id: key.id, label: key.label, key: key.secret }; }
+  if (path.startsWith('/keys/') && method === 'DELETE') { const id = decodeURIComponent(path.slice('/keys/'.length)); const key = demo.keys.find(k => k.id === id); if (!key) throw apiFault('KEY_NOT_FOUND', 404); key.revokedAt = new Date().toISOString(); delete key.secret; demo.keyCount--; audit('key.revoked', key.label || ''); return {}; }
   if (path === '/settings' && method === 'PATCH') { if (demo.settings) Object.assign(demo.settings, data); audit('settings.updated', 'runtime'); return clone(demo.settings); }
   if (path === '/playground' && method === 'POST') return { model: data?.model, choices: [{ message: { role: 'assistant', content: L('The demo is working. This is a fixed synthetic response, not model output. Your message was not sent to a provider.', '示範運作正常。這是固定的合成回應，並非模型輸出。你的訊息沒有發送至供應商。') }, finish_reason: 'stop' }] };
-  throw { code: 'DEMO_ONLY' };
+  throw apiFault('DEMO_ONLY');
 }
 async function boot(): Promise<void> {
   applyPreferences(); applyRouteFromHash();
@@ -2645,4 +2678,4 @@ async function boot(): Promise<void> {
   catch (error) { if (errorStatus(error) !== 401) S.loginError = safeError(error); else S.loginError = ''; }
   finally { S.checkingSession = false; if (!S.authenticated) render(); }
 }
-boot();
+void boot();
