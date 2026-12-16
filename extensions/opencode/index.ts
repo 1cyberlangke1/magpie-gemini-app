@@ -28,7 +28,7 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
       ...authDeps,
       ...(optionValue ? { optionValue } : {}),
     });
-    const tool = createMagpiePluginToolHook({ client: input?.client, deps: toolDeps });
+    const tool = createMagpiePluginToolHook({ client: input?.client, deps: toolDeps, optionValue });
 
     return Promise.resolve({
       config(cfg: OpenCodeConfig) {

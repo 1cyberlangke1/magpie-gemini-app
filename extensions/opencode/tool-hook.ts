@@ -1,6 +1,11 @@
 import { createMcpToolHandlers, type McpToolHandlersDeps, type McpToolResult } from '../mcp/tools.ts';
 import type { McpToolDefinition } from '../mcp/tool-definitions.ts';
 import { createMagpieToolAuth, type MagpieToolAuthClient } from './tool-auth.ts';
+import {
+  AUTH_OPTION_NATIVE_YOUTUBE,
+  readPluginOption,
+  type PluginOptionValue,
+} from './options.ts';
 
 // 输入：Magpie 工具调用上下文；输出：本地视图；预期：仅透传取消信号与调用代理。
 export interface MagpieToolContext {
@@ -87,11 +92,28 @@ export function buildMagpieToolHook(
 export function createMagpiePluginToolHook({
   client,
   deps = {},
+  optionValue,
 }: {
   client?: MagpieToolAuthClient | null | undefined;
   deps?: MagpieToolHandlerDeps | undefined;
+  optionValue?: PluginOptionValue | undefined;
 } = {}): Record<string, MagpieToolDefinition> {
   const authManager = createMagpieToolAuth(client);
-  const handlers = createMcpToolHandlers({ ...deps, authManager });
-  return buildMagpieToolHook(handlers);
+  const handlers = createMcpToolHandlers({ ...deps, authManager, enableYoutube: true });
+  const hook = buildMagpieToolHook(handlers);
+  const youtube = hook.gemini_youtube;
+  if (youtube) {
+    hook.gemini_youtube = {
+      ...youtube,
+      execute: async (args: unknown, ctx: MagpieToolContext = {}) => {
+        if (!readPluginOption(optionValue, AUTH_OPTION_NATIVE_YOUTUBE, false)) {
+          throw new Error(
+            '[FEATURE_DISABLED] gemini_youtube is disabled; turn on the native_youtube provider option.',
+          );
+        }
+        return youtube.execute(args, ctx);
+      },
+    };
+  }
+  return hook;
 }

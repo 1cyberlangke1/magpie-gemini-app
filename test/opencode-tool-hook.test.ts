@@ -18,6 +18,7 @@ void test('root plugin exposes retained Magpie tools and drops host-managed acco
     'gemini_generate_music',
     'gemini_generate_video',
     'gemini_search',
+    'gemini_youtube',
   ]);
   for (const [name, definition] of Object.entries(tool)) {
     assert.equal(typeof definition.description, 'string', `${name} description`);
@@ -27,6 +28,33 @@ void test('root plugin exposes retained Magpie tools and drops host-managed acco
   assert.equal(Object.hasOwn(tool, 'gemini_account'), false);
   assert.equal(Object.hasOwn(tool, 'gemini_account_ui_action'), false);
   assert.equal(Object.hasOwn(tool, 'gemini_quota'), false);
+  await assert.rejects(must(tool.gemini_youtube).execute({ url: 'https://www.youtube.com/watch?v=test' }, {}), {
+    message: /\[FEATURE_DISABLED\].*native_youtube/,
+  });
+});
+
+void test('native_youtube provider option exposes gemini_youtube alongside the core tools', async () => {
+  const plugin = createGeminiAppOpenCodePlugin();
+  const hooks = await plugin({
+    magpie: {
+      option: (provider, key) => {
+        assert.equal(provider, 'gemini-app');
+        return key === 'native_youtube';
+      },
+    },
+  });
+  const tool = hooks.tool;
+  assert.ok(tool);
+  assert.deepEqual(Object.keys(tool).sort(), [
+    'ask_gemini',
+    'gemini_generate_image',
+    'gemini_generate_music',
+    'gemini_generate_video',
+    'gemini_search',
+    'gemini_youtube',
+  ]);
+  const option = must(hooks.auth.options.find((entry) => entry.key === 'native_youtube'));
+  assert.equal(Object.hasOwn(option, 'default'), false);
 });
 
 void test('buildMagpieToolHook filters tools, preserves schema, executes with abort signal, and throws errors', async () => {

@@ -11,12 +11,20 @@ import { asParam } from './gateway-fixture-types.ts';
 import { must, runAsync } from './strict-helpers.ts';
 
 void test('accept_terms option declaration keeps only true defaults and reads provider/key safely', () => {
-  const withDefault = must(buildOpenCodeAuthOptions({ acceptTermsDefault: true })[0]);
+  const allOptions = buildOpenCodeAuthOptions({ acceptTermsDefault: true });
+  const withDefault = must(allOptions[0]);
+  assert.equal(allOptions.length, 2);
   assert.equal(withDefault.key, AUTH_OPTION_ACCEPT_TERMS);
   assert.equal(withDefault.default, true);
   assert.equal(withDefault.placement, 'top');
   assert.equal(withDefault.labels.zh, '登录后自动接受 Gemini 原生服务条款');
   assert.match(withDefault.confirm, /accept native Gemini Terms of Service/i);
+
+  const youtubeOption = must(allOptions[1]);
+  assert.equal(youtubeOption.key, 'native_youtube');
+  assert.equal(Object.hasOwn(youtubeOption, 'default'), false);
+  assert.match(youtubeOption.description, /YouTube/i);
+  assert.match(must(youtubeOption.confirms.zh), /YouTube|gemini_youtube/);
 
   const withoutDefault = must(buildOpenCodeAuthOptions({ acceptTermsDefault: false })[0]);
   assert.equal(Object.hasOwn(withoutDefault, 'default'), false);
