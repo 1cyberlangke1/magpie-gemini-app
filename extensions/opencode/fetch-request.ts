@@ -1,0 +1,126 @@
+import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts';
+
+// 输入：fetch 桥接请求体；输出：Chat 形态的记录视图；预期：字段按需读取且不改原对象。
+export type ChatBodyRecord = Record<string, unknown>;
+
+// 输入：上游错误任意值；输出：可安全读取 code/status/message 的视图；预期：非对象值视为空视图。
+export interface CodedErrorView {
+  code?: unknown;
+  status?: unknown;
+  message?: unknown;
+  param?: unknown;
+  toolProtocolReason?: unknown;
+  nativeEvidence?: { toolProtocolReason?: unknown } | null;
+}
+
+// 输入：任意错误值；输出：CodedErrorView；预期：不抛错、非对象返回空对象。
+export function codedErrorView(error: unknown): CodedErrorView {
+  return error && typeof error === 'object' ? (error as CodedErrorView) : {};
+}
+
+const NON_RETRYABLE_ERROR_CODES = new Set([
+  'NATIVE_PRECONDITION_REQUIRED',
+  'MODEL_DOWNGRADE_REJECTED',
+  'NATIVE_RESPONSE_REFUSED',
+  'NATIVE_ASYNC_RESPONSE_UNSUPPORTED',
+  'NATIVE_DEEP_THINK_UNSUPPORTED',
+  'OAUTH_LOGGED_OUT',
+  'OAUTH_REFRESH_FAILED',
+  'OAUTH_ACCOUNT_CHANGED',
+]);
+
+// 输入：任意错误值；输出：OpenAI 风格 JSON 错误响应；预期：状态码按错误码映射且不泄露不安全正文。
+export function jsonErrorResponse(error: unknown): Response {
+  const view = codedErrorView(error);
+  const code = typeof view.code === 'string' && view.code ? view.code : 'UPSTREAM_ERROR';
+  // Standalone OpenCode bridge maps deterministic precondition failures to 412 so AI SDK does not
+  // waste retries on 5xx; shared gateway /v1/* keeps its documented 502 contract unchanged.
+  const status = code === 'NATIVE_PRECONDITION_REQUIRED'
+    ? 412
+    : Number.isInteger(view.status) && (view.status as number) >= 400 && (view.status as number) < 600
+      ? (view.status as number)
+      : code === 'NATIVE_PERMISSION_OR_AUTH' ||
+          code === 'OAUTH_REFRESH_FAILED' ||
+          code === 'OAUTH_LOGGED_OUT' ||
+          code === 'OAUTH_ACCOUNT_CHANGED'
+        ? 401
+        : code === 'NATIVE_QUOTA_EXHAUSTED' || code === 'NATIVE_QUOTA_INSUFFICIENT'
+          ? 429
+          : 502;
+  const type = status === 429
+    ? 'rate_limit_error'
+    : status === 401 || status === 403
+      ? 'authentication_error'
+      : status >= 500
+        ? 'server_error'
+        : 'invalid_request_error';
+  const upstreamMessage = extractSafeUpstreamMessage(error, { singleLine: true });
+  const message: unknown = code === 'NATIVE_PRECONDITION_REQUIRED'
+    ? `[${code}] Google rejected this request as a precondition failure${upstreamMessage ? ` (upstream: ${upstreamMessage})` : ''}. Try gemini-app/gemini-auto to check whether an explicit model mode is restricted, or if native Gemini Terms of Service have not been accepted, run /connect again (with GEMINI_OPENCODE_ACCEPT_TERMS unset or 1) or accept terms in the official Gemini mobile app.`
+    : upstreamMessage
+      ? `${code} (upstream: ${upstreamMessage})`
+      : view.message || code;
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (status === 413 || NON_RETRYABLE_ERROR_CODES.has(code)) {
+    headers['x-should-retry'] = 'false';
+  }
+  return new Response(
+    JSON.stringify({
+      error: {
+        message,
+        type,
+        code,
+        param: view.param ?? null,
+      },
+    }),
+    {
+      status,
+      headers,
+    },
+  );
+}
+
+// 输入：Chat 请求体；输出：文本与工具调用的字符数估算；预期：非数组字段按 0 计。
+export function measurePromptChars(payload: ChatBodyRecord): number {
+  if (!Array.isArray(payload?.messages)) return 0;
+  let total = 0;
+  for (const rawMessage of payload.messages as unknown[]) {
+    const m = rawMessage as { content?: unknown; tool_calls?: unknown } | null;
+    if (typeof m?.content === 'string') total += m.content.length;
+    else if (Array.isArray(m?.content)) {
+      for (const rawPart of m.content as unknown[]) {
+        const p = rawPart as { text?: unknown } | null;
+        if (typeof p?.text === 'string') total += p.text.length;
+      }
+    }
+    if (Array.isArray(m?.tool_calls)) {
+      total += JSON.stringify(m.tool_calls).length;
+    }
+  }
+  if (Array.isArray(payload?.tools) && payload.tools.length) {
+    total += JSON.stringify(payload.tools).length;
+  }
+  return total;
+}
+
+// 输入：fetch 输入与 init；输出：解析后的 JSON 值；预期：无 JSON body 时抛 INVALID_JSON。
+export async function readRequestJson(input: string | URL | Request, init: RequestInit | undefined): Promise<unknown> {
+  if (typeof init?.body === 'string') return JSON.parse(init.body);
+  if (init?.body instanceof Uint8Array) return JSON.parse(Buffer.from(init.body).toString('utf8'));
+  if (init?.body instanceof ArrayBuffer) return JSON.parse(Buffer.from(init.body).toString('utf8'));
+  if (input instanceof Request) return await input.clone().json();
+  throw Object.assign(new Error('Expected JSON request body'), { code: 'INVALID_JSON', status: 400 });
+}
+
+// 输入：fetch 输入；输出：请求 URL 字符串；预期：无法识别时返回空字符串。
+export function getRequestUrl(input: string | URL | Request): string {
+  if (typeof input === 'string') return input;
+  if (input instanceof URL) return input.href;
+  if (input && typeof input.url === 'string') return input.url;
+  return '';
+}
+
+// 输入：fetch 输入与 init；输出：调用方 AbortSignal（若有）；预期：init.signal 优先。
+export function getRequestSignal(input: string | URL | Request, init: RequestInit | undefined): AbortSignal | undefined {
+  return init?.signal ?? (input instanceof Request ? input.signal : undefined);
+}

@@ -1,0 +1,362 @@
+import { decodeGrpcMessage } from "./native-evidence.ts";
+/** Product-only native HTTP2 transport. No App, IPC, research ledger or retry.
+ * Prompt tools finish one generation; caller results are new checked API turns.
+ */
+import http2 from "node:http2";
+import net from "node:net";
+import crypto from "node:crypto";
+import { buildConsumerToolInitial } from "../../native-wire/consumer-tool-codec.ts";
+import {
+  GrpcMessageReader,
+} from "../../native-wire/robin-current.ts";
+import { buildTurnWire, DEFAULT_HTTP2_PING_INTERVAL_MS, DEFAULT_HTTP2_PING_TIMEOUT_MS, NATIVE_ORIGIN, NATIVE_RPC, NATIVE_COMPATIBILITY_VERSION } from './native-transport-wire.ts';
+export { DEFAULT_HTTP2_PING_INTERVAL_MS, DEFAULT_HTTP2_PING_TIMEOUT_MS, MIN_CONNECT_ATTEMPT_TIMEOUT_MS, NATIVE_ORIGIN, NATIVE_RPC, NATIVE_COMPATIBILITY_VERSION, ensureConnectAttemptTimeout } from './native-transport-wire.ts';
+import { fault } from "./oauth-client-defaults.ts";
+import type { FaultError } from "./oauth-client-defaults.ts";
+import type { ConsumerToolInitialOptions } from "../../native-wire/consumer-tool-codec.ts";
+import type tls from "node:tls";
+import { PROMPT_MAX_BYTES } from "../openai-contract.ts";
+import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './native-response-limits.ts';
+import { observeNative } from './native-diagnostic.ts';
+import { NativeTurnEventQueue } from './native-transport-queue.ts';
+import { NativePingWatchdog } from './native-transport-ping.ts';
+import type { NativeTransportEvent, NativeTransportEventIterator } from './native-transport-queue.ts';
+import { connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
+/** 输入：单条用户消息与生成选项；输出：事件迭代器与安全状态；行为：单次请求不重试。 */
+export interface NativeTurnMessage {
+  role: string;
+  content: string;
+  [key: string]: unknown;
+}
+export interface OpenDirectTurnOptions {
+  messages?: NativeTurnMessage[] | undefined;
+  images?: ConsumerToolInitialOptions['images'] | undefined;
+  modeCategory?: number | null | undefined;
+  thinkingLevel?: number | null | undefined;
+  smartModelSelection?: boolean | undefined;
+  temporaryChat?: boolean | undefined;
+  continuation?: Buffer | undefined;
+  timeoutMs?: number | undefined;
+  pingIntervalMs?: number | undefined;
+  pingTimeoutMs?: number | undefined;
+  signal?: AbortSignal | null | undefined;
+  allowNativeTools?: boolean | undefined;
+  nativeToolMode?: string | null | undefined;
+  videoAspectRatio?: string | undefined;
+  videoFormat?: string | undefined;
+  emitHeaders?: boolean | undefined;
+  diagnostic?: unknown;
+  onHeaders?: (() => void) | undefined;
+}
+export interface OpenDirectTurnDeps {
+  connect?: typeof connectHttp2 | undefined;
+}
+export type { NativeTransportEvent, NativeTransportEventIterator } from './native-transport-queue.ts';
+export interface NativeTransportSafeStatus {
+  httpStatus: number | null;
+  grpcStatus: number | null;
+  grpcMessage?: string;
+  http2ResetCode?: number;
+  connectionEndObserved?: boolean;
+  streamCloseCode?: number;
+  ended: boolean;
+  receivedBytes: number;
+  requestBytes: number;
+}
+export interface NativeTransportTurn {
+  events: AsyncIterable<NativeTransportEvent>;
+  cancel: () => void;
+  getSafeStatus: () => NativeTransportSafeStatus;
+  [key: string]: unknown;
+}
+export function openDirectTurn(
+  token: unknown,
+  {
+    messages,
+    images = [],
+    modeCategory = 3,
+    thinkingLevel = 2,
+    smartModelSelection = false,
+    temporaryChat = true,
+    continuation,
+    timeoutMs = 180000,
+    pingIntervalMs = DEFAULT_HTTP2_PING_INTERVAL_MS,
+    pingTimeoutMs = DEFAULT_HTTP2_PING_TIMEOUT_MS,
+    signal,
+    allowNativeTools = false,
+    nativeToolMode = null,
+    videoAspectRatio = "16:9",
+    videoFormat = "mp4",
+    emitHeaders = false,
+    diagnostic,
+    onHeaders,
+  }: OpenDirectTurnOptions = {},
+  { connect = connectHttp2 }: OpenDirectTurnDeps = {},
+): NativeTransportTurn {
+  if (
+    typeof token !== "string" ||
+    !token ||
+    token.length > 65536 ||
+    /\s/.test(token)
+  )
+    throw fault("NATIVE_CREDENTIAL_REQUIRED", 503);
+  const firstMessage = Array.isArray(messages) ? messages[0] : undefined;
+  if (
+    !Array.isArray(messages) ||
+    messages.length !== 1 ||
+    !firstMessage ||
+    firstMessage.role !== "user" ||
+    typeof firstMessage.content !== "string" ||
+    !firstMessage.content
+  )
+    throw fault("INVALID_NATIVE_INPUT");
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000)
+    throw fault("INVALID_TIMEOUT");
+  if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
+  const text = firstMessage.content;
+  if (Buffer.byteLength(text, "utf8") > PROMPT_MAX_BYTES) throw fault("PROMPT_TOO_LARGE", 413);
+  const textBytes = Buffer.from(text, "utf8");
+  const initial = buildConsumerToolInitial({
+    userText: text,
+    images,
+    modeCategory,
+    thinkingLevel,
+    smartModelSelection,
+    temporaryChat,
+    continuation,
+    allowNativeTools,
+    nativeToolMode,
+    videoAspectRatio,
+    videoFormat,
+    clientMetadata: {
+      clientType: 21,
+      languageCode: "en",
+      interfaceLanguageCode: "en",
+      clientVersion: NATIVE_COMPATIBILITY_VERSION,
+      clientInstanceId: crypto.randomUUID(),
+      triggerType: 1,
+      uiSource: 1,
+    },
+  }, { maxInputBytes: PROMPT_MAX_BYTES });
+  let wire: Buffer | null = buildTurnWire(initial, textBytes);
+  const requestBytes = wire.length;
+  const note = (name: string, values?: Record<string, unknown>): void => observeNative(diagnostic, 'event', name, values);
+  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: requestBytes });
+  let client: http2.ClientHttp2Session | undefined,
+    socket: net.Socket | tls.TLSSocket | null | undefined,
+    connectionEnd: { rstCode: number } | null = null,
+    streamCloseCode: number | null = null,
+    request: http2.ClientHttp2Stream | undefined,
+    timer: NodeJS.Timeout | undefined,
+    ended = false,
+    httpStatus: number | null = null,
+    grpcStatus: number | null = null,
+    grpcMessage: string | null = null,
+    http2ResetCode: number | null = null,
+    received = 0;
+  let pingWatchdog: NativePingWatchdog | null = null;
+  const reader = new GrpcMessageReader({ maxBytes: RESPONSE_LIMITS.frameBytes });
+  const queue = new NativeTurnEventQueue(RESPONSE_LIMITS.queuedBytes, { onReturn: () => cancel() });
+  const detachSocketListeners = (): void => {
+    const current = socket;
+    socket = null;
+    if (!current) return;
+    try { current.removeListener?.('end', socketEnd); } catch {}
+    try { current.removeListener?.('close', socketClose); } catch {}
+  };
+  const connectionEnded = (kind: string): void => {
+    if (queue.closed || ended || connectionEnd) return;
+    // Node's socketOnClose() locally closes unfinished streams with CANCEL.
+    // Capture the code BEFORE that handler so its synthetic 8 is not peer RST evidence.
+    const code = request?.rstCode;
+    connectionEnd = { rstCode: typeof code === 'number' && Number.isInteger(code) ? code : 0 };
+    note(`peer_connection_${kind}`, { rstCode: connectionEnd.rstCode });
+    if (kind === 'close') detachSocketListeners();
+  };
+  const socketEnd = (): void => connectionEnded('end');
+  const socketClose = (): void => connectionEnded('close');
+  const stopPing = (): void => {
+    pingWatchdog?.stop();
+  };
+  const stop = (): void => {
+    clearTimeout(timer);
+    stopPing();
+    signal?.removeEventListener("abort", abort);
+    detachSocketListeners();
+    note('local_stream_close', { requestedCode: ended ? 0 : 8, rstCode: request?.rstCode });
+    try {
+      request?.close(ended ? http2.constants.NGHTTP2_NO_ERROR : http2.constants.NGHTTP2_CANCEL);
+    } catch {}
+    const session = client;
+    const destroy = () => { note('local_session_destroy'); try { session?.destroy(); } catch {} };
+    if (typeof session?.close !== "function") { destroy(); return; }
+    // Graceful session shutdown flushes RST_STREAM before closing the socket.
+    // A hard bound still prevents a peer from holding cleanup open forever.
+    try { session?.socket?.unref?.(); } catch {}
+    const cleanup = setTimeout(destroy, 250); cleanup.unref();
+    session.once?.("close", () => clearTimeout(cleanup));
+    try { session.close(); } catch { clearTimeout(cleanup); destroy(); }
+  };
+  const push = (event: NativeTransportEvent): void => {
+    if (queue.closed) return;
+    if (!queue.push(event)) fail("NATIVE_RECEIVE_LIMIT");
+  };
+  const fail = (code: string, status: number = 502): void => {
+    if (queue.closed) return;
+    note('transport_failure', { code });
+    queue.fail(fault(code, status));
+    stop();
+  };
+  const abort = (): void => { note('local_signal_abort'); fail("REQUEST_CANCELLED", 499); };
+  const events: NativeTransportEventIterator = queue;
+  const cancel = (): void => {
+    if (queue.closed) return;
+    queue.cancel(() => note('local_cancel'));
+    stop();
+  };
+  const rejectPeerReset = (): boolean => {
+    // Sample before our own stop()/cancel(); local cleanup must not become upstream evidence.
+    if (queue.closed) return false;
+    const code = request?.rstCode;
+    if (typeof code !== 'number' || !Number.isInteger(code) || code <= 0 || code > 0xffffffff) return false;
+    if (connectionEnd?.rstCode === 0) {
+      streamCloseCode = code;
+      fail("NATIVE_STREAM_CLOSED_EARLY");
+      return true;
+    }
+    http2ResetCode = code;
+    note('peer_reset', { rstCode: code });
+    fail("NATIVE_STREAM_RESET");
+    return true;
+  };
+  const status = (headers: Record<string, string | string[] | undefined>): void => {
+    if (headers["grpc-message"] !== undefined)
+      grpcMessage = decodeGrpcMessage(headers["grpc-message"]);
+    if (headers[":status"] !== undefined)
+      httpStatus = Number(headers[":status"]);
+    if (headers["grpc-status"] !== undefined) {
+      const parsed = Number(headers["grpc-status"]);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 16)
+        return fail("NATIVE_INVALID_STATUS");
+      grpcStatus = parsed;
+    }
+    if (httpStatus === 429 || grpcStatus === 8)
+      return fail("NATIVE_QUOTA_EXHAUSTED", 429);
+    const httpAuthRejected = httpStatus === 401 || httpStatus === 403;
+    if (httpAuthRejected || grpcStatus === 7 || grpcStatus === 16)
+      return fail(
+        "NATIVE_PERMISSION_OR_AUTH",
+        httpAuthRejected ? (httpStatus as number) : 403,
+      );
+    if (httpStatus === 503) {
+      if (grpcStatus !== null && grpcStatus !== 0 && grpcStatus !== 14)
+        return fail("NATIVE_TURN_FAILED");
+      return fail("NATIVE_UPSTREAM_UNAVAILABLE", 503);
+    }
+    if (httpStatus !== null && httpStatus !== 200)
+      return fail("NATIVE_HTTP_REJECTED");
+  };
+  timer = setTimeout(() => { note('transport_deadline'); fail("NATIVE_TRANSPORT_TIMEOUT"); }, timeoutMs);
+  timer.unref();
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    client = connect(NATIVE_ORIGIN);
+    try {
+      socket = client.socket;
+      socket?.setKeepAlive?.(true, 15_000);
+      socket?.prependOnceListener?.('end', socketEnd);
+      socket?.prependOnceListener?.('close', socketClose);
+    } catch {
+      detachSocketListeners();
+    }
+    client.on("error", () => fail("NATIVE_CONNECTION_FAILED"));
+    if (diagnostic) client.on('goaway', code => note('peer_goaway', { goawayCode: code }));
+    pingWatchdog = new NativePingWatchdog(client, {
+      intervalMs: pingIntervalMs,
+      timeoutMs: pingTimeoutMs,
+      isStopped: () => queue.closed || ended,
+      onFailure: () => { note('transport_ping_timeout'); fail('NATIVE_CONNECTION_FAILED'); },
+    });
+    pingWatchdog.start();
+    request = client.request({
+      ":method": "POST",
+      ":path": NATIVE_RPC,
+      authorization: "Bearer " + token,
+      "content-type": "application/grpc",
+      "grpc-timeout": `${timeoutMs}m`,
+      te: "trailers",
+      "user-agent": resolveOutboundUserAgent(),
+    });
+    request.on("response", headers => {
+      pingWatchdog?.noteInbound();
+      note('peer_headers', { httpStatus: Number(headers[':status']), grpcStatus: Number(headers['grpc-status']) });
+      if (typeof onHeaders === 'function') try { onHeaders(); } catch {}
+      status(headers);
+      if (emitHeaders && !queue.closed && httpStatus === 200) push({ type: 'headers', httpStatus });
+    });
+    request.on("trailers", headers => { pingWatchdog?.noteInbound(); note('peer_trailers', { grpcStatus: Number(headers['grpc-status']) }); status(headers); });
+    request.on("error", () => {
+      note('stream_error', { rstCode: request?.rstCode });
+      if (!rejectPeerReset()) fail("NATIVE_STREAM_FAILED");
+    });
+    request.on("close", () => {
+      note('stream_close', { rstCode: request?.rstCode });
+      if (!ended && !queue.closed && !rejectPeerReset())
+        fail("NATIVE_STREAM_CLOSED_EARLY");
+    });
+    request.on("data", (chunk) => {
+      if (queue.closed) return;
+      pingWatchdog?.noteInbound();
+      note('peer_data', { bytes: chunk.length });
+      try {
+        received += chunk.length;
+        if (received > RESPONSE_LIMITS.wireBytes) return fail("NATIVE_RECEIVE_LIMIT");
+        for (const bytes of reader.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string))) {
+          observeNative(diagnostic, 'frame', bytes);
+          push({ type: "frame", bytes });
+        }
+      } catch {
+        fail("NATIVE_FRAME_REJECTED");
+      }
+    });
+    request.on("end", () => {
+      pingWatchdog?.noteInbound();
+      note('stream_end', { rstCode: request?.rstCode });
+      if (queue.closed) return;
+      // Node may emit readable 'end' for RST_STREAM(CANCEL). That is not a successful end.
+      if (rejectPeerReset()) return;
+      try {
+        reader.finish();
+        push({ type: "end", httpStatus, grpcStatus });
+        ended = true;
+        queue.markEnded();
+        clearTimeout(timer);
+        stopPing();
+      } catch {
+        fail("NATIVE_FRAME_REJECTED");
+      }
+    });
+    note('local_half_close', { bytes: requestBytes });
+    const payloadToSend = wire as Buffer;
+    wire = null;
+    request.end(payloadToSend);
+  } catch {
+    wire = null;
+    fail("NATIVE_CONNECTION_FAILED");
+  }
+  return {
+    events,
+    cancel,
+    getSafeStatus: () => ({
+      httpStatus,
+      grpcStatus,
+      ...(grpcMessage ? { grpcMessage } : {}),
+      ...(http2ResetCode !== null ? { http2ResetCode } : {}),
+      ...(connectionEnd ? { connectionEndObserved: true } : {}),
+      ...(streamCloseCode !== null ? { streamCloseCode } : {}),
+      ended,
+      receivedBytes: received,
+      requestBytes,
+    }),
+  };
+}

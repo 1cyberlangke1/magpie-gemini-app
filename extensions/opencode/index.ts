@@ -1,0 +1,43 @@
+import { PROVIDER_ID, mergeOpenCodeConfig, filterOpenCodeModels, type OpenCodeConfig } from './models.ts';
+import { createOpenCodeAuthHook, type OpenCodeAuthHookDeps, type OpenCodeAuthClient, type StoredAuthRecord } from './auth.ts';
+
+// 输入：插件宿主注入的 client；输出：插件工厂消费的输入视图；预期：缺失时按 undefined 处理。
+export interface OpenCodePluginInput {
+  client?: OpenCodeAuthClient | undefined;
+}
+
+// 输入：可选依赖覆盖（测试注入）；输出：Magpie/OpenCode 插件函数；预期：deps 可覆盖默认 auth 依赖。
+export function createGeminiAppOpenCodePlugin(deps: OpenCodeAuthHookDeps = {}) {
+  return async function GeminiAppOpenCodePlugin(
+    input: OpenCodePluginInput | null | undefined = {},
+  ) {
+    const { auth, getSubscriptionTier } = createOpenCodeAuthHook({
+      client: input?.client,
+      ...deps,
+    });
+
+    return {
+      async config(cfg: OpenCodeConfig) {
+        mergeOpenCodeConfig(cfg);
+      },
+      auth,
+      provider: {
+        id: PROVIDER_ID,
+        async models(
+          provider: { models?: Record<string, unknown> | undefined } | null | undefined,
+          { auth }: { auth?: StoredAuthRecord | undefined } = {},
+        ) {
+          // Magpie scopes provider.models per account, so prefer that account's stored
+          // subscriptionTier; OpenCode calls without auth and keeps the advisory tier.
+          const tier = typeof auth?.subscriptionTier === 'string' && auth.subscriptionTier
+            ? auth.subscriptionTier
+            : getSubscriptionTier();
+          return filterOpenCodeModels(provider?.models, tier);
+        },
+      },
+    };
+  };
+}
+
+export const GeminiAppOpenCodePlugin = createGeminiAppOpenCodePlugin();
+export default GeminiAppOpenCodePlugin;

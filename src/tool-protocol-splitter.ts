@@ -1,0 +1,672 @@
+import crypto from 'node:crypto';
+import { TOOL_LIMITS } from '../native-wire/consumer-tool-codec.ts';
+import { parseBoundedJson } from './tool-protocol-json.ts';
+import { compileToolPolicy, validateToolCall } from './tool-protocol-policy.ts';
+import type { ToolPolicy } from './tool-protocol-policy.ts';
+import { plainObject, protocolError, fail, ProtocolError } from './tool-protocol-errors.ts';
+
+const CALLER_RESULT_MARKER = '[Caller tool result]';
+
+// Single source of truth for classifying an unquoted buffer against the internal
+// `[Caller tool result]` + `{"tool_call_id":` wire format (supporting spaces, tabs, LF, and CRLF).
+// Returns:
+// - 'match'   : confirmed synthetic wire block prefix
+// - 'pending' : valid prefix that could still become a 'match' with more bytes
+// - 'none'    : definitely ordinary text (safe to stream immediately)
+type CallerResultWireState = 'match' | 'pending' | 'none';
+function classifyCallerResultWire(str: string, { jsonOnly = false }: { jsonOnly?: boolean } = {}): CallerResultWireState {
+  let i = 0;
+  const skipIndent = (): void => {
+    let spaces = 0;
+    while (i < str.length && spaces < 3 && str[i] === ' ') { i++; spaces++; }
+  };
+  const matchLiteral = (literal: string): 'pending' | 'none' | 'ok' => {
+    const rem = str.length - i;
+    if (rem <= 0) return 'pending';
+    if (rem < literal.length) return literal.startsWith(str.slice(i)) ? 'pending' : 'none';
+    if (!str.startsWith(literal, i)) return 'none';
+    i += literal.length;
+    return 'ok';
+  };
+  if (!jsonOnly) {
+    skipIndent();
+    if (i >= str.length) return 'pending';
+    const m = matchLiteral(CALLER_RESULT_MARKER);
+    if (m !== 'ok') return m;
+    let sawSep = false;
+    while (i < str.length && (str[i] === ' ' || str[i] === '\t')) { i++; sawSep = true; }
+    if (i < str.length && str[i] === '\r') {
+      i++;
+      if (i === str.length) return 'pending';
+      if (str[i] !== '\n') return 'none';
+      i++;
+      sawSep = true;
+      skipIndent();
+    } else if (i < str.length && str[i] === '\n') {
+      i++;
+      sawSep = true;
+      skipIndent();
+    }
+    if (i === str.length) return 'pending';
+    if (!sawSep) return 'none';
+  } else {
+    skipIndent();
+    if (i >= str.length) return 'pending';
+  }
+  const j = matchLiteral('{"tool_call_id"');
+  if (j !== 'ok') return j;
+  while (i < str.length && (str[i] === ' ' || str[i] === '\t')) i++;
+  if (i === str.length) return 'pending';
+  return str[i] === ':' ? 'match' : 'none';
+}
+
+// Returns the safe prefix length before a full or trailing partial CALLER_RESULT_MARKER.
+// Because CALLER_RESULT_MARKER contains '[' only at index 0, any partial prefix at the end
+// of `str` must start at the last '[' within the trailing slice.
+function callerResultPreviewCut(str: string): number {
+  const full = str.indexOf(CALLER_RESULT_MARKER);
+  if (full >= 0) return full;
+  const lastBracket = str.lastIndexOf('[');
+  if (lastBracket >= 0 && CALLER_RESULT_MARKER.startsWith(str.slice(lastBracket))) {
+    return lastBracket;
+  }
+  return -1;
+}
+
+/** Bounded tool-fence splitter. Only complete JSON/name/schema-checked calls
+ * become call events; preview exposes ordinary pending text, never a tool body.
+ * Once at least one real tool_call has been emitted, any unquoted hallucinated
+ * `[Caller tool result]` continuation and everything after it is suppressed so
+ * the caller receives only the real tool calls. Even before any tool_call, an
+ * unquoted wire-format `[Caller tool result]` + `{"tool_call_id":...}` block is
+ * rejected as recoverable MALFORMED_TOOL_CALL when leading (no prior visible
+ * text) or suppressed when trailing after real visible text. */
+const URL_PREVIEW_TRIGGERS = ['http://', 'https://', 'www.', '[http://', '[https://', '[www.'];
+const BLOCK_PREFIX_RE = /^(?: {4}|\t| {0,3}(?:>|[-+*][ \t]|\d+[.)][ \t]))/;
+const TILDE_FENCE_OPEN_RE = /^ {0,3}~{3,}/;
+const SPAN_OPEN_PREFIX = '[span_';
+const SPAN_START_SUFFIX = 'start_span)';
+const SPAN_END_SUFFIX = 'end_span)';
+const MAX_SPAN_ID_DIGITS = 6;
+function isAsciiAlnum(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+export interface SpanMarkerMatch {
+  kind: 'none' | 'partial' | 'full';
+  length: number;
+}
+export function matchGroundingSpanMarker(str: string, i: number): SpanMarkerMatch {
+  const len = str.length;
+  if (i >= len || str.charCodeAt(i) !== 91 /* '[' */) return { kind: 'none', length: 0 };
+  const rem = len - i;
+  const prefixCheck = rem < 6 ? rem : 6;
+  for (let k = 1; k < prefixCheck; k++) {
+    if (str.charCodeAt(i + k) !== SPAN_OPEN_PREFIX.charCodeAt(k)) return { kind: 'none', length: 0 };
+  }
+  if (rem <= 6) return { kind: 'partial', length: rem };
+  let pos = i + 6;
+  let digits = 0;
+  while (pos < len && digits < MAX_SPAN_ID_DIGITS) {
+    const c = str.charCodeAt(pos);
+    if (c < 48 || c > 57) break;
+    pos++;
+    digits++;
+  }
+  if (digits === 0) return { kind: 'none', length: 0 };
+  if (pos === len) return { kind: 'partial', length: len - i };
+  if (str.charCodeAt(pos) !== 93 /* ']' */) return { kind: 'none', length: 0 };
+  pos++;
+  if (pos === len) return { kind: 'partial', length: len - i };
+  if (str.charCodeAt(pos) !== 40 /* '(' */) return { kind: 'none', length: 0 };
+  pos++;
+  if (pos === len) return { kind: 'partial', length: len - i };
+  const first = str.charCodeAt(pos);
+  const suffix = first === 115 /* 's' */ ? SPAN_START_SUFFIX : first === 101 /* 'e' */ ? SPAN_END_SUFFIX : null;
+  if (suffix === null) return { kind: 'none', length: 0 };
+  const suffixRem = len - pos;
+  const suffixCheck = suffixRem < suffix.length ? suffixRem : suffix.length;
+  for (let k = 1; k < suffixCheck; k++) {
+    if (str.charCodeAt(pos + k) !== suffix.charCodeAt(k)) return { kind: 'none', length: 0 };
+  }
+  if (suffixRem < suffix.length) return { kind: 'partial', length: len - i };
+  return { kind: 'full', length: pos + suffix.length - i };
+}
+function matchUrlPreviewTrigger(str: string, i: number): 'none' | 'partial' | 'full' {
+  if (i > 0 && isAsciiAlnum(str.charCodeAt(i - 1))) return 'none';
+  const rem = str.length - i;
+  let partial = false;
+  for (let t = 0; t < URL_PREVIEW_TRIGGERS.length; t++) {
+    const trig = URL_PREVIEW_TRIGGERS[t] ?? '';
+    if (!trig) continue;
+    const len = rem < trig.length ? rem : trig.length;
+    let k = 0;
+    for (; k < len; k++) {
+      let c = str.charCodeAt(i + k);
+      if (c >= 65 && c <= 90) c += 32;
+      if (c !== trig.charCodeAt(k)) break;
+    }
+    if (k === trig.length) return 'full';
+    if (k === rem) partial = true;
+  }
+  return partial ? 'partial' : 'none';
+}
+
+export interface SplitterToolCall {
+  id: string;
+  type: string;
+  function: { name: string; arguments: string };
+}
+export type SplitterEvent = { type: 'content'; text: string } | { type: 'call'; call: SplitterToolCall };
+export interface ToolCallSplitter {
+  push(text: string): SplitterEvent[];
+  flush(options?: { interrupted?: boolean }): SplitterEvent[];
+  preview(): string;
+  readonly toolCallCount: number;
+  readonly suppressed: boolean;
+  readonly state: 'text' | 'tool_fence' | 'ordinary_fence' | 'suppressed';
+}
+export interface CreateToolCallSplitterOptions {
+  newId?: () => string;
+  policy?: ToolPolicy;
+  onStripSpan?: ((start: number, end: number) => void) | null;
+  stripGroundingSpans?: boolean;
+}
+
+export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBytes(12).toString('hex'), policy = compileToolPolicy([]), onStripSpan = null, stripGroundingSpans = true }: CreateToolCallSplitterOptions = {}): ToolCallSplitter {
+  let pending = '', scanned = 0, seen = 0, closed = false, suppressed = false, bytes = 0, consumedChars = 0;
+  let mode: 'text' | 'tool' | 'ordinary' = 'text', marker = '`', fenceLength = 3, toolBody = '', toolBytes = 0, headerBytes = 0, inlineTicks = 0;
+  let hasVisibleContent = false, leadingWhitespace = '', heldMarkerLine: string | null = null, heldMarkerOffset = 0;
+  const ids = new Set<string>();
+  const pushContent = (events: SplitterEvent[], chunk: string): void => {
+    if (!chunk) return;
+    if (!hasVisibleContent && seen === 0) {
+      if (!chunk.trim().length) {
+        leadingWhitespace += chunk;
+        return;
+      }
+      hasVisibleContent = true;
+      events.push({ type: 'content', text: leadingWhitespace + chunk });
+      leadingWhitespace = '';
+      return;
+    }
+    if (chunk.trim().length > 0) hasVisibleContent = true;
+    events.push({ type: 'content', text: chunk });
+  };
+  const malformed = (reason: string, offset: number | undefined = undefined): never => {
+    const error = protocolError('MALFORMED_TOOL_CALL', 502);
+    error.toolProtocolReason = reason;
+    if (offset !== undefined) error.postFenceOffset = offset;
+    throw error;
+  };
+  const handleZeroCallHallucination = (offset: number): void => {
+    heldMarkerLine = null;
+    heldMarkerOffset = 0;
+    if (!hasVisibleContent) {
+      leadingWhitespace = '';
+      malformed('hallucinated_caller_result', offset);
+    }
+    suppressed = true;
+  };
+  const emitCall = (events: SplitterEvent[]): void => {
+    const parsed = parseBoundedJson(toolBody.trim(), { status: 502 });
+    if (!plainObject(parsed) || Object.keys(parsed).some((k: string) => !['name', 'arguments'].includes(k)) || typeof parsed.name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(parsed.name) || !plainObject(parsed.arguments)) fail('INVALID_TOOL_CALL', 502);
+    const parsedRecord = parsed as Record<string, unknown>;
+    validateToolCall(parsedRecord.name, parsedRecord.arguments, policy);
+    if (++seen > TOOL_LIMITS.calls) fail('TOOL_SIZE_LIMIT', 502);
+    const id = newId();
+    if (typeof id !== 'string' || !/^call_[A-Za-z0-9_-]{1,200}$/.test(id) || ids.has(id)) fail('INVALID_TOOL_CALL_ID', 502);
+    ids.add(id);
+    if (leadingWhitespace) {
+      events.push({ type: 'content', text: leadingWhitespace });
+      leadingWhitespace = '';
+    }
+    events.push({ type: 'call', call: { id, type: 'function', function: { name: parsedRecord.name as string, arguments: JSON.stringify(parsedRecord.arguments) } } });
+  };
+  const scanInlineText = (text: string, raw: string, eol: string, events: SplitterEvent[], { interrupted = false, allowToolFence = true, persistTicks = true, rawOffset = 0 }: { interrupted?: boolean; allowToolFence?: boolean; persistTicks?: boolean; rawOffset?: number } = {}): void => {
+    let ticks = persistTicks ? inlineTicks : 0;
+    let lastBacktickRun: Map<number, number> | null = null;
+    let out: string | null = null;
+    let copyFrom = 0;
+    const sliceStripped = (endIdx: number): string => (out !== null ? out + text.slice(copyFrom, endIdx) : text.slice(0, endIdx));
+    for (let i = 0; i < text.length;) {
+      if (seen > 0 && !ticks) {
+        if (text.startsWith(CALLER_RESULT_MARKER, i)) {
+          const prefix = sliceStripped(i);
+          if (prefix) pushContent(events, prefix);
+          suppressed = true;
+          if (persistTicks) inlineTicks = 0;
+          return;
+        }
+        if (interrupted && text[i] === '[' && CALLER_RESULT_MARKER.startsWith(text.slice(i))) {
+          const prefix = sliceStripped(i);
+          if (prefix) pushContent(events, prefix);
+          if (persistTicks) inlineTicks = 0;
+          return;
+        }
+      }
+      if (text[i] === '\\' && !ticks) {
+        i += 2;
+        while (text[i] === '`' && text[i - 1] === '`') i++;
+        continue;
+      }
+      if (stripGroundingSpans && !ticks && text.charCodeAt(i) === 91 /* '[' */) {
+        const span = matchGroundingSpanMarker(text, i);
+        if (span.kind === 'full') {
+          out = (out ?? '') + text.slice(copyFrom, i);
+          if (typeof onStripSpan === 'function') onStripSpan(rawOffset + i, rawOffset + i + span.length);
+          i += span.length;
+          copyFrom = i;
+          continue;
+        }
+        if (interrupted && span.kind === 'partial') {
+          const prefix = sliceStripped(i);
+          if (prefix) pushContent(events, prefix);
+          if (persistTicks) inlineTicks = 0;
+          return;
+        }
+      }
+      if (interrupted && !ticks && matchUrlPreviewTrigger(text, i) !== 'none') {
+        const prefix = sliceStripped(i);
+        if (prefix) pushContent(events, prefix);
+        if (persistTicks) inlineTicks = 0;
+        return;
+      }
+      if (text[i] !== '`') { i++; continue; }
+      let end = i; while (text[end] === '`') end++;
+      const length = end - i;
+      // Historical successful responses may append an actual block after prose.
+      // It still needs an exact label/newline and cannot be inside inline code.
+      if (allowToolFence && !ticks && length >= 3 && eol && /^[ \t]*tool_call[ \t]*$/.test(text.slice(end))) {
+        const prefix = sliceStripped(i);
+        if (prefix) pushContent(events, prefix);
+        mode = 'tool'; fenceLength = length; headerBytes = Buffer.byteLength(text.slice(i) + eol);
+        if (persistTicks) inlineTicks = 0;
+        return;
+      }
+      if (!ticks) {
+        if (!persistTicks || interrupted) {
+          if (lastBacktickRun === null) {
+            lastBacktickRun = new Map();
+            for (let j = i; j < text.length;) {
+              if (text[j] !== '`') { j++; continue; }
+              let runEnd = j;
+              while (text[runEnd] === '`') runEnd++;
+              lastBacktickRun.set(runEnd - j, j);
+              j = runEnd;
+            }
+          }
+          if ((lastBacktickRun.get(length) ?? -1) >= end) ticks = length;
+        } else {
+          ticks = length;
+        }
+      } else if (ticks === length) ticks = 0;
+      i = end;
+    }
+    if (persistTicks) inlineTicks = ticks;
+    pushContent(events, out !== null ? (out + text.slice(copyFrom) + eol) : raw);
+  };
+  const inlineText = (text: string, raw: string, eol: string, events: SplitterEvent[], interrupted: boolean = false, lineStartOffset: number = 0): void => {
+    if (BLOCK_PREFIX_RE.test(text)) {
+      inlineTicks = 0;
+      scanInlineText(text, raw, eol, events, { interrupted, allowToolFence: false, persistTicks: false, rawOffset: lineStartOffset });
+      return;
+    }
+    if (!text.trim()) inlineTicks = 0;
+    scanInlineText(text, raw, eol, events, { interrupted, allowToolFence: true, persistTicks: true, rawOffset: lineStartOffset });
+  };
+  const line = (raw: string, final: boolean, events: SplitterEvent[], lineStartOffset: number = consumedChars, interrupted: boolean = false): void => {
+    if (suppressed) return;
+    const eol = /\r?\n$/.exec(raw)?.[0] ?? '';
+    const text = eol ? raw.slice(0, -eol.length) : raw;
+    if (heldMarkerLine !== null) {
+      if (mode === 'text' && !inlineTicks && seen === 0 && classifyCallerResultWire(text, { jsonOnly: true }) === 'match') {
+        handleZeroCallHallucination(heldMarkerOffset);
+        return;
+      }
+      pushContent(events, heldMarkerLine);
+      heldMarkerLine = null;
+      heldMarkerOffset = 0;
+    }
+    // Prefix-only matching avoids backtracking across long untrusted lines.
+    const opening = /^ {0,3}(`{3,}|~{3,})/.exec(text);
+    const openingMatchLength = opening?.[0].length ?? 0;
+    const run = opening?.[1], info = opening ? text.slice(openingMatchLength) : '';
+    if (mode === 'tool') {
+      if (run?.[0] === '`' && run.length >= fenceLength) {
+        // JSON/name/schema validation, not incidental Markdown suffix layout,
+        // authorizes the call. Never scan the suffix again as another request.
+        try {
+          emitCall(events);
+        } catch (err) {
+          if (err && typeof err === 'object') (err as ProtocolError).postFenceOffset = lineStartOffset + openingMatchLength;
+          throw err;
+        }
+        mode = 'text'; toolBody = ''; toolBytes = 0; inlineTicks = 0;
+        if (info.trim()) {
+          scanInlineText(info, info + eol, eol, events, { interrupted, allowToolFence: false, persistTicks: false, rawOffset: lineStartOffset + openingMatchLength });
+        } else if (eol) pushContent(events, eol);
+        return;
+      }
+      if (run?.[0] === '`' && info.trim()) malformed('closing_fence');
+      toolBody += raw; toolBytes += Buffer.byteLength(raw);
+      if (toolBytes > TOOL_LIMITS.bytes + 4) fail('TOOL_SIZE_LIMIT', 502);
+      return;
+    }
+    if (mode === 'ordinary') {
+      pushContent(events, raw);
+      if (run?.[0] === marker && run.length >= fenceLength && /^[ \t]*$/.test(info)) mode = 'text';
+      return;
+    }
+    if (!opening || (run?.[0] === '`' && info.includes('`'))) {
+      if (seen === 0 && !inlineTicks) {
+        const wireState = classifyCallerResultWire(raw);
+        if (wireState === 'match') {
+          handleZeroCallHallucination(lineStartOffset);
+          return;
+        }
+        if (!final && wireState === 'pending' && eol) {
+          heldMarkerLine = raw;
+          heldMarkerOffset = lineStartOffset;
+          return;
+        }
+      }
+      inlineText(text, raw, eol, events, interrupted, lineStartOffset); return;
+    }
+    const label = info.trim();
+    if (label === 'tool_call' && run?.[0] === '`') {
+      if (final && !eol) fail('TRUNCATED_TOOL_CALL', 502);
+      mode = 'tool'; inlineTicks = 0; fenceLength = (run ?? '').length; headerBytes = Buffer.byteLength(raw);
+      return;
+    }
+    if (label.startsWith('tool_call')) malformed('opening_fence');
+    if (final && !eol && label && 'tool_call'.startsWith(label)) fail('TRUNCATED_TOOL_CALL', 502);
+    mode = 'ordinary'; inlineTicks = 0; marker = run?.[0] ?? '`'; fenceLength = (run ?? '').length;
+    pushContent(events, raw);
+  };
+  const drain = (final: boolean, { interrupted = false }: { interrupted?: boolean } = {}): SplitterEvent[] => {
+    const events: SplitterEvent[] = []; let consumed = 0, from = scanned;
+    const runLine = (raw: string, isFinal: boolean, lineStartOffset: number, isInterrupted: boolean = false): void => {
+      try { line(raw, isFinal, events, lineStartOffset, isInterrupted); }
+      catch (err) {
+        if (err && typeof err === 'object' && (err as ProtocolError).postFenceOffset === undefined) {
+          (err as ProtocolError).postFenceOffset = lineStartOffset + raw.length;
+        }
+        throw err;
+      }
+    };
+    for (;;) {
+      const end = pending.indexOf('\n', from);
+      if (end < 0) break;
+      const lineStartOffset = consumedChars + consumed;
+      runLine(pending.slice(consumed, end + 1), false, lineStartOffset);
+      consumed = end + 1; from = consumed;
+      if (suppressed) { consumedChars += consumed; pending = ''; scanned = 0; return events; }
+    }
+    if (consumed) { consumedChars += consumed; pending = pending.slice(consumed); }
+    scanned = pending.length;
+    if (!final && !suppressed && mode === 'text' && !inlineTicks && seen === 0 && pending) {
+      if (heldMarkerLine !== null) {
+        if (classifyCallerResultWire(pending, { jsonOnly: true }) === 'match') {
+          handleZeroCallHallucination(heldMarkerOffset);
+          if (suppressed) { consumedChars += pending.length; pending = ''; scanned = 0; return events; }
+        } else if (classifyCallerResultWire(pending) === 'match') {
+          pushContent(events, heldMarkerLine);
+          heldMarkerLine = null;
+          heldMarkerOffset = 0;
+          handleZeroCallHallucination(consumedChars);
+          if (suppressed) { consumedChars += pending.length; pending = ''; scanned = 0; return events; }
+        }
+      } else if (classifyCallerResultWire(pending) === 'match') {
+        handleZeroCallHallucination(consumedChars);
+        if (suppressed) { consumedChars += pending.length; pending = ''; scanned = 0; return events; }
+      }
+    }
+    if (final && pending) {
+      // On transport interruption (not a normal completed EOF), never release an unresolved
+      // `[Caller tool result]` wire prefix or held marker line as visible content.
+      // (For `seen > 0`, `inlineText()` handles per-character backtick-aware partial-marker trimming.)
+      if (interrupted && mode === 'text' && !inlineTicks && seen === 0) {
+        if (heldMarkerLine !== null) {
+          if (classifyCallerResultWire(pending, { jsonOnly: true }) !== 'none') {
+            heldMarkerLine = null;
+            heldMarkerOffset = 0;
+            pending = ''; scanned = 0;
+            return events;
+          }
+          // heldMarkerLine is confirmed prose; still guard pending if it starts a new wire prefix.
+          if (classifyCallerResultWire(pending) !== 'none') {
+            pushContent(events, heldMarkerLine);
+            heldMarkerLine = null;
+            heldMarkerOffset = 0;
+            pending = ''; scanned = 0;
+            return events;
+          }
+        } else if (classifyCallerResultWire(pending) !== 'none') {
+          pending = ''; scanned = 0;
+          return events;
+        }
+      }
+      if (pending) {
+        const lineStartOffset = consumedChars;
+        runLine(pending, true, lineStartOffset, interrupted);
+        consumedChars += pending.length;
+        pending = ''; scanned = 0;
+        if (suppressed) return events;
+      }
+    }
+    if (final && heldMarkerLine !== null) {
+      if (!interrupted) pushContent(events, heldMarkerLine);
+      heldMarkerLine = null;
+      heldMarkerOffset = 0;
+    }
+    if (final && leadingWhitespace) {
+      if (!interrupted) events.push({ type: 'content', text: leadingWhitespace });
+      leadingWhitespace = '';
+    }
+    if (mode === 'tool') {
+      if (headerBytes + toolBytes + Buffer.byteLength(pending) > TOOL_LIMITS.bytes) fail('TOOL_SIZE_LIMIT', 502);
+      if (final) fail('TRUNCATED_TOOL_CALL', 502);
+    }
+    return events;
+  };
+  // Incremental O(n) preview scanner matching scanInlineText()'s backtick, escape,
+  // URL-hold, and grounding-span-stripping rules. Resets automatically whenever pending
+  // advances to a new line (consumedChars changes).
+  // `pTickHoldOut` conservatively holds URL triggers and grounding span markers inside
+  // an unclosed backtick span until a confirmed closing backtick run arrives so preview()
+  // agrees with both closed inline code and unclosed interrupted/list-line parsing.
+  let pLineOffset = -1, pIdx = 0, pTicks = 0, pHoldOut = -1, pTickHoldOut = -1, pRunStart = -1, pEscTicks = false, pOut = '', pBlockReset = false;
+  const resetPreview = (ticks: number): void => {
+    pLineOffset = consumedChars;
+    pIdx = 0;
+    pTicks = ticks;
+    pHoldOut = -1;
+    pTickHoldOut = -1;
+    pRunStart = -1;
+    pEscTicks = false;
+    pOut = '';
+  };
+  const safePendingPreview = (str: string): string => {
+    if (TILDE_FENCE_OPEN_RE.test(str)) return str;
+    if (pLineOffset !== consumedChars) {
+      pBlockReset = BLOCK_PREFIX_RE.test(str);
+      resetPreview(pBlockReset ? 0 : inlineTicks);
+    } else if (!pBlockReset && inlineTicks > 0 && BLOCK_PREFIX_RE.test(str)) {
+      pBlockReset = true;
+      resetPreview(0);
+    }
+    if (pHoldOut >= 0) return pOut.slice(0, pHoldOut);
+    if (pEscTicks) {
+      const start = pIdx;
+      while (pIdx < str.length && str[pIdx] === '`') pIdx++;
+      if (pIdx > start) pOut += str.slice(start, pIdx);
+      if (pIdx === str.length) return pOut;
+      pEscTicks = false;
+    }
+    if (pRunStart >= 0) {
+      while (pIdx < str.length && str[pIdx] === '`') pIdx++;
+      const length = pIdx - pRunStart;
+      const atLineOpen = pRunStart <= 3 && /^ *$/.test(str.slice(0, pRunStart));
+      if (length >= 3 && (atLineOpen || !pTicks)) {
+        pHoldOut = atLineOpen ? 0 : pOut.length;
+        pRunStart = -1;
+        return pOut.slice(0, pHoldOut);
+      }
+      if (pIdx === str.length) {
+        if (pTickHoldOut >= 0) return pOut.slice(0, pTickHoldOut);
+        if (atLineOpen) return '';
+        if (!pTicks) return pOut;
+        return pOut + str.slice(pRunStart, pIdx);
+      }
+      pOut += str.slice(pRunStart, pIdx);
+      if (!pTicks) pTicks = length;
+      else if (pTicks === length) { pTicks = 0; pTickHoldOut = -1; }
+      pRunStart = -1;
+    }
+    let i = pIdx;
+    while (i < str.length) {
+      if (str[i] === '\\' && !pTicks) {
+        if (i + 1 >= str.length) { pIdx = i; return pOut + '\\'; }
+        let next = i + 2;
+        if (str[i + 1] === '`') {
+          while (next < str.length && str[next] === '`') next++;
+          pOut += str.slice(i, next);
+          pIdx = next;
+          if (next === str.length) { pEscTicks = true; return pOut; }
+          i = next;
+          continue;
+        }
+        pOut += str.slice(i, next);
+        i = next;
+        pIdx = i;
+        continue;
+      }
+      if (str[i] !== '`') {
+        if (!pTicks) {
+          if (stripGroundingSpans && str.charCodeAt(i) === 91 /* '[' */) {
+            const span = matchGroundingSpanMarker(str, i);
+            if (span.kind === 'full') {
+              i += span.length;
+              pIdx = i;
+              continue;
+            }
+            if (span.kind === 'partial') {
+              pIdx = i;
+              return pOut;
+            }
+          }
+          const urlMatch = matchUrlPreviewTrigger(str, i);
+          if (urlMatch === 'full') { pHoldOut = pOut.length; pIdx = i; return pOut; }
+          if (urlMatch === 'partial') { pIdx = i; return pOut; }
+        } else {
+          if (stripGroundingSpans && str.charCodeAt(i) === 91 /* '[' */) {
+            const span = matchGroundingSpanMarker(str, i);
+            if (span.kind === 'partial') {
+              pIdx = i;
+              return pTickHoldOut >= 0 ? pOut.slice(0, pTickHoldOut) : pOut;
+            }
+            if (span.kind === 'full') {
+              if (pTickHoldOut < 0) pTickHoldOut = pOut.length;
+              pOut += str.slice(i, i + span.length);
+              i += span.length;
+              pIdx = i;
+              continue;
+            }
+          }
+          if (pTickHoldOut < 0) {
+            const urlMatch = matchUrlPreviewTrigger(str, i);
+            if (urlMatch === 'full') { pTickHoldOut = pOut.length; }
+            else if (urlMatch === 'partial') { pIdx = i; return pOut; }
+          }
+        }
+        pOut += str[i];
+        i++; pIdx = i; continue;
+      }
+      let end = i;
+      while (end < str.length && str[end] === '`') end++;
+      const length = end - i;
+      const atLineOpen = i <= 3 && /^ *$/.test(str.slice(0, i));
+      if (length >= 3 && (atLineOpen || !pTicks)) {
+        pHoldOut = atLineOpen ? 0 : pOut.length;
+        pIdx = end;
+        return pOut.slice(0, pHoldOut);
+      }
+      if (end === str.length) {
+        pRunStart = i;
+        pIdx = end;
+        if (pTickHoldOut >= 0) return pOut.slice(0, pTickHoldOut);
+        if (atLineOpen) return '';
+        if (!pTicks) return pOut;
+        return pOut + str.slice(i, end);
+      }
+      pOut += str.slice(i, end);
+      if (!pTicks) pTicks = length;
+      else if (pTicks === length) { pTicks = 0; pTickHoldOut = -1; }
+      i = end;
+      pIdx = i;
+    }
+    return pTickHoldOut >= 0 ? pOut.slice(0, pTickHoldOut) : pOut;
+  };
+  return {
+    push(text: string): SplitterEvent[] {
+      if (closed) fail('SPLITTER_CLOSED', 502);
+      if (typeof text !== 'string' || (bytes += Buffer.byteLength(text)) > 8 * 1024 * 1024) fail('RESPONSE_TOO_LARGE', 502);
+      if (suppressed) return [];
+      pending += text;
+      return drain(false);
+    },
+    flush({ interrupted = false }: { interrupted?: boolean } = {}): SplitterEvent[] {
+      if (closed) fail('SPLITTER_CLOSED', 502);
+      closed = true;
+      if (suppressed) return [];
+      return drain(true, { interrupted });
+    },
+    preview(): string {
+      if (suppressed || mode === 'tool') return '';
+      if (mode === 'ordinary') return pending;
+      if (heldMarkerLine !== null) {
+        if (classifyCallerResultWire(pending, { jsonOnly: true }) !== 'none') return '';
+        const safe = (!inlineTicks && classifyCallerResultWire(pending) !== 'none') ? '' : safePendingPreview(pending);
+        return (!hasVisibleContent && seen === 0) ? (leadingWhitespace + heldMarkerLine + safe) : (heldMarkerLine + safe);
+      }
+      if (!pending.trim() && pending.length <= 3) return '';
+      if (!hasVisibleContent && seen === 0 && !pending.trim()) return '';
+      let safe = safePendingPreview(pending);
+      if (seen > 0) {
+        const cut = callerResultPreviewCut(safe);
+        if (cut >= 0) safe = safe.slice(0, cut);
+      } else if (!inlineTicks && classifyCallerResultWire(pending) !== 'none') {
+        return '';
+      }
+      if (!hasVisibleContent && seen === 0) {
+        if (!safe.trim()) return '';
+        return leadingWhitespace + safe;
+      }
+      return safe;
+    },
+    get toolCallCount(): number { return seen; },
+    get suppressed(): boolean { return suppressed; },
+    get state(): 'text' | 'tool_fence' | 'ordinary_fence' | 'suppressed' { return suppressed ? 'suppressed' : mode === 'tool' ? 'tool_fence' : mode === 'ordinary' ? 'ordinary_fence' : 'text'; },
+  };
+}
+
+/** Strips upstream `[span_N](start_span|end_span)` markers using the exact same
+ * createToolCallSplitter grammar so stripped text and UTF-16 offset ranges can
+ * never diverge from live turn output. */
+export function stripGroundingSpanMarkers(source: unknown): { text: string; strippedRanges: Array<[number, number]> } {
+  if (typeof source !== 'string' || !source.includes(SPAN_OPEN_PREFIX)) {
+    return { text: typeof source === 'string' ? source : '', strippedRanges: [] };
+  }
+  const strippedRanges: Array<[number, number]> = [];
+  const splitter = createToolCallSplitter({
+    onStripSpan(start: number, end: number): void {
+      strippedRanges.push([start, end]);
+    },
+  });
+  const events = [...splitter.push(source), ...splitter.flush()];
+  let text = '';
+  for (const ev of events) {
+    if (ev.type === 'content') text += ev.text;
+  }
+  return { text, strippedRanges };
+}

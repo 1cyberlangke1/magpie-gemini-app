@@ -1,0 +1,917 @@
+import crypto from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion, errorCode } from './tool-protocol.ts';
+import type { SplitterEvent, SplitterToolCall, ToolCallSplitter } from './tool-protocol.ts';
+import { MODEL_MODES, PROMPT_MAX_BYTES, CANONICAL_BUILT, buildCanonicalPrompt } from './openai-contract.ts';
+import type { CanonicalBody } from './openai-contract.ts';
+import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.ts';
+import { safeNativeEvidence } from './gateway/native-evidence.ts';
+import { mergeQuotaObservation } from './gateway/quota.ts';
+import type { SafeQuota } from './gateway/quota.ts';
+import { quotaDowngradeCode } from './gateway/quota-failover.ts';
+import { TOOL_ERRORS, toolRecoveryInstruction } from './gateway/automatic-recovery.ts';
+import { validateStructuredOutputText } from './gateway/structured-output.ts';
+import { softErrorReason } from './gateway/soft-error.ts';
+import { observeNative } from './gateway/native-diagnostic.ts';
+import type { CollectedImage, DecodedCollectable, CollectInputMessage } from './image-input.ts';
+import type { ImageBlobCacheEntry } from './gateway/image-upload.ts';
+import type { NativeOutputInspection } from './gateway/output-recovery.ts';
+import { frameInfo, extractContinuationHandle } from './native-response-frame.ts';
+import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './gateway/native-response-limits.ts';
+import { selectIdleDeadline, validateIdleMs } from './native-idle-deadline.ts';
+import { safeFailure, failWithEvidence, commonPrefixBytes } from './native-error-recovery.ts';
+import { resolveProviderImageAttachments } from './native-image-attachments.ts';
+import type { NativeTurnContext, NativeDeltaHandler, NativeTurnResult, NativeTurnEvent, NativeTurnHandle } from './native-turn-types.ts';
+import type { NativeDirectProvider } from './native-provider.ts';
+
+const fail = (code: string, status: number = 502): never => { throw protocolError(code, status); };
+const HYDROGEN_ATTRIBUTION = /\bhydrogen\b/i;
+const NEON_ATTRIBUTION = /\bneon\b/i;
+const CARBON_ATTRIBUTION = /\bcarbon\b/i;
+const ASYNC_DEEP_THINK_PLACEHOLDER_RE = /^\s*I'm on it\.\s*Responses with Deep Think can take some time, so check back in a bit\.\s*https?:\/\/googleusercontent\.com\/agentic_processing_chip\/\d+\s*$/i;
+const CLOSING_FENCE_LINE_RE = /^ {0,3}`{3,}/;
+const PENDING_TOOL_OPEN_RE = /^ {0,3}`{3,}[ \t]*t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?[ \t]*$/;
+
+const IDLE_TIMEOUT_SENTINEL = Symbol('IDLE_TIMEOUT_SENTINEL');
+export interface ProbeSnapshot {
+  kind: string;
+  error?: ProtocolError | undefined;
+  hasCalls?: boolean | undefined;
+  suppressed?: boolean | undefined;
+  content?: string | undefined;
+  calls?: SplitterToolCall[] | undefined;
+  items?: SplitterEvent[] | undefined;
+}
+interface IdleTimeoutItem {
+  [IDLE_TIMEOUT_SENTINEL]: string;
+  verified: boolean;
+  probeError: ProtocolError | null;
+}
+// Input: unknown iterator item. Output: true iff idle-timeout sentinel present. Expected: type guard for nextEventWithIdle results.
+function isIdleTimeoutItem(value: unknown): value is IdleTimeoutItem {
+  return Boolean(value && typeof value === 'object' && (value as IdleTimeoutItem)[IDLE_TIMEOUT_SENTINEL]);
+}
+
+  /** Internal turn executor shared by ordinary turns and injected native tool runners without re-dispatching. */
+export async function executeNativeTurn(provider: NativeDirectProvider, accountId: string, body: CanonicalBody, onDelta: NativeDeltaHandler = (): void => {}, context: NativeTurnContext = {}): Promise<NativeTurnResult> {
+  const timeoutMs = context.timeoutMs ?? provider.timeoutMs;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
+  const postCompleteGraceMs = context.postCompleteGraceMs === undefined
+    ? provider.postCompleteGraceMs
+    : validateIdleMs(context.postCompleteGraceMs, 'postCompleteGraceMs');
+  const postToolIdleMs = context.postToolIdleMs === undefined
+    ? provider.postToolIdleMs
+    : validateIdleMs(context.postToolIdleMs, 'postToolIdleMs');
+  const postOutputIdleMs = context.postOutputIdleMs === undefined
+    ? provider.postOutputIdleMs
+    : validateIdleMs(context.postOutputIdleMs, 'postOutputIdleMs');
+  const configuredPostOutputToolIdleMs = context.postOutputToolIdleMs !== undefined
+    ? validateIdleMs(context.postOutputToolIdleMs, 'postOutputToolIdleMs')
+    : provider.postOutputToolIdleMs;
+  const postOutputToolIdleMs = configuredPostOutputToolIdleMs !== undefined
+    ? configuredPostOutputToolIdleMs
+    : (postOutputIdleMs === null ? null : Math.max(postOutputIdleMs, 45_000));
+  const maxPostOutputThoughtHoldMs = context.maxPostOutputThoughtHoldMs !== undefined
+    ? validateIdleMs(context.maxPostOutputThoughtHoldMs, 'maxPostOutputThoughtHoldMs')
+    : provider.maxPostOutputThoughtHoldMs !== undefined
+      ? provider.maxPostOutputThoughtHoldMs
+      : (postOutputToolIdleMs === null ? null : Math.min(600_000, postOutputToolIdleMs * 3));
+  const openTurn = typeof context.openTurn === 'function' ? context.openTurn : provider.openTurn;
+  const allowTextSnapshotReplacement = typeof context.allowTextSnapshotReplacement === 'boolean'
+    ? context.allowTextSnapshotReplacement
+    : provider.allowTextSnapshotReplacement;
+  const recoveryInstruction = toolRecoveryInstruction(context.recoveryCode as string, context.recoveryReason as string | null);
+  const appendRecovery = (promptMessages: CollectInputMessage[]): CollectInputMessage[] => {
+    if (!recoveryInstruction || !promptMessages?.length) return promptMessages;
+    const next = promptMessages.map((msg: CollectInputMessage) => ({ ...msg }));
+    const last = next[next.length - 1];
+    const suffix = `\n\n${recoveryInstruction}`;
+    const lastContent = last?.content;
+    if (last && typeof lastContent === 'string' && Buffer.byteLength(lastContent + suffix) <= PROMPT_MAX_BYTES) {
+      last.content = lastContent + suffix;
+    }
+    return next;
+  };
+  if (allowTextSnapshotReplacement && body.tools.length) fail('NATIVE_TEXT_SNAPSHOT_TOOLS_FORBIDDEN', 400);
+  const built = body[CANONICAL_BUILT];
+  const policy = isCompiledToolPolicy(built?.policy) ? built.policy : compileToolPolicy(body.tools, body.tool_choice);
+  let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy);
+  const continuationRequest = context.continuation && Buffer.isBuffer(context.continuation.bytes) && typeof context.continuation.expectedConvId === 'string' && context.continuation.expectedConvId.length > 0
+    ? context.continuation
+    : null;
+  // Never seed/capture continuation when a retry appended toolRecoveryInstruction,
+  // because the upstream prompt diverges from the client's canonical history.
+  const captureContinuation = Boolean((context.captureContinuation === true && !recoveryInstruction) || continuationRequest);
+  if (
+    continuationRequest &&
+    Array.isArray(context.wireMessages) &&
+    context.wireMessages.length === 1 &&
+    !recoveryInstruction &&
+    images.length === 0
+  ) {
+    messages = context.wireMessages;
+  } else {
+    messages = appendRecovery(messages);
+  }
+  const isAutoModel = provider.allowAutoModel && body.model === 'gemini-auto';
+  const modeCategory: number | undefined | null = isAutoModel ? null : MODEL_MODES[body.model as string];
+  const modeMatches = (mode: number | bigint | null | undefined): boolean => isAutoModel
+    ? (mode === null || (Number.isSafeInteger(mode) && (mode as number) >= 0 && (mode as number) <= 64))
+    : mode === modeCategory;
+  if (context.signal?.aborted) fail('NATIVE_TURN_ABORTED', 499);
+  const controller = new AbortController();
+  const note = (name: string, values?: Record<string, unknown>): void => { if (values === undefined) observeNative(context.nativeDiagnostic, 'event', name); else observeNative(context.nativeDiagnostic, 'event', name, values); };
+  let turn: NativeTurnHandle | undefined, iterator: AsyncIterator<NativeTurnEvent> | undefined, timer: ReturnType<typeof setTimeout> | undefined, rejectDeadline: ((reason?: unknown) => void) | undefined;
+  const deadline = new Promise<never>((_: unknown, reject: (reason?: unknown) => void) => { rejectDeadline = reject; });
+  const stop = (error: ProtocolError): void => {
+    note('provider_stop', { code: error?.code });
+    rejectDeadline?.(error);
+    controller.abort();
+    try { turn?.cancel?.(); } catch {}
+  };
+  const abort = (): void => stop(errorCode(context.signal?.reason as { code?: unknown }) === 'REQUEST_DEADLINE'
+    ? protocolError('NATIVE_TURN_TIMEOUT', 504) : protocolError('NATIVE_TURN_ABORTED', 499));
+  context.signal?.addEventListener('abort', abort, { once: true });
+  timer = setTimeout(() => stop(protocolError('NATIVE_TURN_TIMEOUT', 504)), timeoutMs);
+  const bounded = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, deadline]);
+  const requiresHydrogen = body.model === 'gemini-hydrogen';
+  const requiresNeon = body.model === 'gemini-neon';
+  const requiresCarbon = body.model === 'gemini-carbon';
+  let rawText = '', frames = 0, received = 0;
+  let observedMode: number | bigint | null = null, observedThinking: number | null = null;
+  let modelComplete = false, modelCompleteAt: number | null = null, lastTextProgressAt: number | null = null, lastGenerationProgressAt: number | null = null, ended = false, grpc: number | null = null, httpStatus: number | null = null, downgrade = false, phase = 'auth';
+  let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
+  let observedFallback: number | bigint | null = null, downgradeReason: number | bigint | null = null, observedAttribution: string | null = null;
+  const attributionMatches = (value: string | null | undefined): boolean => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));
+  const attributionVerified = (): boolean => attributionMatches(observedAttribution);
+  let snapshotId: string | null = null, revisionCount = 0, quotaObservation: SafeQuota | null = null, quotaFrames = 0;
+  let capturedContinuation: { conversationId: string; bytes: Buffer } | null = null, observed1003ConvId: string | null = null, convIdConflict = false;
+  let continuationVerified = !continuationRequest;
+  let emptyResponseReason: string | null = null, outputObserved = false, responseLimitReason: string | null = null, outputFailureReason: string | null = null;
+  let firstVerifiedTextMarked = false;
+  const outputShape: NativeOutputInspection = { nativeShareableTextBytes: 0, nativeThoughtsPresent: false, nativeThoughtBytes: 0, nativeStructuredOutputPresent: false, nativeRefusalPresent: false };
+  const incremental = context.incrementalOutput === true && !body.response_format;
+  const identity: { id: string; created: number; model: string; requestedThinkingLevel: number | undefined; ignoredTokenParameters: string[]; requestedReasoningEffort?: string | undefined; [RESPONSE_TOOL_IDENTITIES]?: Map<string, { namespace: string; name: string }> | undefined; [key: string]: unknown } = { id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now() / 1000), model: body.model as string,
+    [RESPONSE_TOOL_IDENTITIES]: body[RESPONSE_TOOL_IDENTITIES],
+    requestedThinkingLevel: body.thinking_level, ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter((key: string) => body[key] !== undefined),
+    ...((body.reasoning_effort ?? body.reasoning?.effort) === undefined ? {} : { requestedReasoningEffort: (body.reasoning_effort ?? body.reasoning?.effort) as string }) };
+  const makeSplitter = (): ToolCallSplitter => createToolCallSplitter({ policy, stripGroundingSpans: !body.response_format });
+  let liveSplitter: ToolCallSplitter | null = incremental ? makeSplitter() : null;
+  const requireSplitter = (): ToolCallSplitter => liveSplitter as ToolCallSplitter;
+  let liveItems: SplitterEvent[] = [], liveContent = '', livePreCallContent = '', liveCalls: SplitterToolCall[] = [], publishedContent = '', publishedCalls = 0, liveSyncedLength = 0;
+  let liveToolError: ProtocolError | null = null, liveToolErrorTailStart = 0, liveToolErrorDeadline: number | null = null;
+  let validatedIdleOutput: ProbeSnapshot | null = null, readExit = 'none', sinkFailed = false;
+  const deliver = async (event: Record<string, unknown>): Promise<void> => {
+    try { await onDelta(event); }
+    catch (error) { sinkFailed = true; throw error; }
+  };
+  const deliverNonIncremental = async (items: SplitterEvent[], content: string, calls: SplitterToolCall[], { includeMeta = false }: { includeMeta?: boolean } = {}): Promise<void> => {
+    const extra = includeMeta ? { response: { ...identity, thinkingLevel: observedThinking } } : {};
+    if (body.response_format && !calls.length) {
+      if (content) await deliver({ content, ...extra });
+    } else {
+      for (const item of items) {
+        await deliver(item.type === 'call' ? { call: item.call, ...extra } : { content: item.text, ...extra });
+      }
+    }
+  };
+  // The sink owns the commit boundary: provider-published text may still be held.
+  // Missing/invalid feedback is conservative for streaming callers.
+  const committedOutput = (): { publishedBytes: number; toolCallCount: number } => {
+    if (typeof context.getOutputCommitState === 'function') try {
+      const state = context.getOutputCommitState();
+      if (Number.isSafeInteger(state?.publishedBytes) && (state as { publishedBytes: number }).publishedBytes >= 0 &&
+          Number.isSafeInteger(state?.toolCallCount) && (state as { toolCallCount: number }).toolCallCount >= 0) return state;
+    } catch { /* Fall back to the stricter provider-published boundary. */ }
+    return context.outputMode === 'buffered' ? { publishedBytes: 0, toolCallCount: 0 }
+      : { publishedBytes: Buffer.byteLength(publishedContent), toolCallCount: publishedCalls };
+  };
+  // Gemini App may revise a same-id snapshot mid-stream, including inside tool_call
+  // bodies. With deferToolCalls, calls (and any text after the first call) are held
+  // until the turn is final so callers never receive draft calls that upstream rewrites.
+  const deferCalls = incremental && context.deferToolCalls === true;
+  const visibleText = (hasCalls: boolean, preCallContent: string, content: string, splitter: ToolCallSplitter, final: boolean): string => {
+    if (!deferCalls || final) return content + splitter.preview();
+    if (hasCalls) return preCallContent;
+    return preCallContent + splitter.preview();
+  };
+  // Same-id revision after output was committed: accept it only if replaying the new
+  // snapshot reproduces everything already delivered (visible text prefix + identical calls).
+  // A recoverable TOOL_ERRORS failure in an unpublished tail is deferred so a subsequent
+  // same-id revision can still repair the draft without leaking old held calls.
+  const tryRebaseLive = (nextText: string): boolean => {
+    let splitter = makeSplitter();
+    let items: SplitterEvent[];
+    let rebaseToolError: ProtocolError | null = null;
+    try {
+      items = splitter.push(nextText);
+    } catch (splitError) {
+      if (!TOOL_ERRORS.has(errorCode(splitError) ?? '')) return false;
+      const replay = makeSplitter();
+      items = [];
+      for (let pos = 0; pos < nextText.length;) {
+        const nl = nextText.indexOf('\n', pos);
+        const end = nl < 0 ? nextText.length : nl + 1;
+        try {
+          items.push(...replay.push(nextText.slice(pos, end)));
+        } catch (lineErr) {
+          if (!TOOL_ERRORS.has(errorCode(lineErr) ?? '')) return false;
+          rebaseToolError = lineErr as ProtocolError;
+          break;
+        }
+        pos = end;
+      }
+      if (!rebaseToolError) return false;
+      splitter = replay;
+    }
+    let content = '';
+    let preCallContent = '';
+    const calls: SplitterToolCall[] = [];
+    for (const item of items) {
+      if (item.type === 'content') {
+        content += item.text;
+        if (calls.length === 0) preCallContent += item.text;
+      } else calls.push(item.call);
+    }
+    if (calls.length < publishedCalls) return false;
+    for (let i = 0; i < publishedCalls; i++) {
+      if (calls[i]?.function.name !== liveCalls[i]?.function.name || calls[i]?.function.arguments !== liveCalls[i]?.function.arguments) return false;
+    }
+    if (!visibleText(calls.length > 0, preCallContent, content, splitter, false).startsWith(publishedContent)) return false;
+    // Preserve IDs of calls that were already delivered.
+    let callIndex = 0;
+    for (const item of items) {
+      if (item.type === 'call') {
+        if (callIndex < publishedCalls) item.call = liveCalls[callIndex] as SplitterToolCall;
+        calls[callIndex] = item.call;
+        callIndex++;
+      }
+    }
+    liveSplitter = splitter;
+    liveItems = items;
+    liveContent = content;
+    livePreCallContent = preCallContent;
+    liveCalls = calls;
+    liveSyncedLength = nextText.length;
+    if (rebaseToolError) {
+      liveToolError = rebaseToolError;
+      liveToolErrorTailStart = Number.isInteger(rebaseToolError.postFenceOffset) ? rebaseToolError.postFenceOffset as number : nextText.length;
+      liveToolErrorDeadline = postToolIdleMs === null ? null : Date.now() + postToolIdleMs;
+    } else {
+      liveToolError = null;
+      liveToolErrorTailStart = 0;
+      liveToolErrorDeadline = null;
+    }
+    return true;
+  };
+  const publish = async (items: SplitterEvent[], { final = false }: { final?: boolean } = {}): Promise<void> => {
+    for (const item of items) {
+      liveItems.push(item);
+      if (item.type === 'content') {
+        liveContent += item.text;
+        if (liveCalls.length === 0) livePreCallContent += item.text;
+      } else {
+        liveCalls.push(item.call);
+      }
+    }
+    const text = visibleText(liveCalls.length > 0, livePreCallContent, liveContent, requireSplitter(), final);
+    if (!text.startsWith(publishedContent)) {
+      const committed = committedOutput();
+      if (snapshotId === null || committed.publishedBytes || committed.toolCallCount) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
+        phase: 'output', nonMonotonicSite: 'provider_publish', sameResponseIdentity: snapshotId !== null,
+        snapshotPriorBytes: Buffer.byteLength(publishedContent), snapshotNextBytes: Buffer.byteLength(text),
+        snapshotCommonPrefixBytes: commonPrefixBytes(publishedContent, text), ...committed });
+      await deliver({ reset: true, sameResponseIdentity: true, response: identity });
+      publishedContent = ''; publishedCalls = 0;
+    }
+    if (text.length > publishedContent.length) {
+      const content = text.slice(publishedContent.length);
+      await deliver({ content, response: { ...identity, thinkingLevel: observedThinking } });
+      publishedContent = text;
+    }
+    while ((!deferCalls || final) && publishedCalls < liveCalls.length) {
+      if (body.parallel_tool_calls === false && publishedCalls >= 1) fail('PARALLEL_TOOL_CALLS_DISABLED');
+      const call = liveCalls[publishedCalls];
+      await deliver({ call, response: { ...identity, thinkingLevel: observedThinking } });
+      publishedCalls++;
+    }
+  };
+  try {
+    if (images.some(image => image.url)) {
+      phase = 'upload';
+      const downloadStart = performance.now();
+      try {
+        images = await bounded(provider.downloadImages(images, { signal: controller.signal, timeoutMs: Math.min(timeoutMs, 30000) })) as CollectedImage[];
+      } finally {
+        observeNative(context.timing, 'imageDownload', performance.now() - downloadStart);
+      }
+      ({ messages, images } = buildCanonicalPrompt(body, images, undefined, policy));
+      messages = appendRecovery(messages);
+    }
+    phase = 'auth';
+    let token = '';
+    try { token = await bounded(provider.authManager.getValidAccessToken(accountId, { accountTest: context.accountTest === true })); }
+    catch (error) { if (error instanceof ProtocolError || ['NATIVE_PERMISSION_OR_AUTH','NATIVE_CREDENTIAL_REQUIRED','OAUTH_REFRESH_FAILED','ACCOUNT_LOGIN_REQUIRED'].includes(errorCode(error) as string)) throw safeFailure(error); fail('NATIVE_AUTH_FAILED', 503); }
+    if (controller.signal.aborted) await deadline;
+    phase = 'upload';
+    let attachments: ImageBlobCacheEntry[] = [], usedCachedKeys: string[] = [];
+    if (images.length) {
+      const uploadStart = performance.now();
+      try {
+        ({ attachments, usedCachedKeys } = await bounded(resolveProviderImageAttachments(provider, accountId, token, images, { signal: controller.signal, timeoutMs })));
+      } finally {
+        observeNative(context.timing, 'imageUpload', performance.now() - uploadStart);
+      }
+    }
+    if (controller.signal.aborted) await deadline;
+    // The product injects its independent transport; historical research ledgers are untouched.
+    const STALE_BLOB_CODES = new Set(['NATIVE_HTTP_REJECTED', 'NATIVE_INVALID_STATUS', 'NATIVE_PRECONDITION_REQUIRED', 'NATIVE_TURN_FAILED']);
+    for (let blobAttempt = 0; ; blobAttempt++) {
+      phase = 'open';
+      let markOpenHeaders: (() => void) | null = null;
+      try { const opened: unknown = context.timing?.openStart?.(); markOpenHeaders = typeof opened === 'function' ? opened as () => void : null; } catch {}
+      turn = openTurn(token, { messages, images: attachments, temporaryChat: true,
+        ...(continuationRequest ? { continuation: continuationRequest.bytes } : {}),
+        modeCategory: isAutoModel ? null : modeCategory,
+        thinkingLevel: isAutoModel ? null : body.thinking_level,
+        ...(isAutoModel ? { smartModelSelection: true } : {}),
+        timeoutMs, signal: controller.signal,
+        emitHeaders: incremental,
+        ...(typeof markOpenHeaders === 'function' ? { onHeaders: () => { try { (markOpenHeaders as () => void)(); } catch {} } } : {}),
+        ...(context.nativeDiagnostic ? { diagnostic: context.nativeDiagnostic } : {}) });
+      iterator = (turn as NativeTurnHandle).events[Symbol.asyncIterator]();
+      try {
+    let cachedFallbackText: string | null = null, cachedFallbackRevision = -1, cachedFallbackComplete: boolean | null = null, cachedFallbackResult: ProbeSnapshot = { kind: 'none' };
+    const probeFullRawText = (): ProbeSnapshot => {
+      if (cachedFallbackText === rawText && cachedFallbackRevision === revisionCount && cachedFallbackComplete === modelComplete) return cachedFallbackResult;
+      cachedFallbackText = rawText;
+      cachedFallbackRevision = revisionCount;
+      cachedFallbackComplete = modelComplete;
+      if (!rawText.trim() || ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText)) {
+        return (cachedFallbackResult = { kind: 'none' });
+      }
+      let probeItems: SplitterEvent[];
+      let probeSuppressed = false;
+      try {
+        const probe = makeSplitter();
+        probeItems = [...probe.push(rawText), ...probe.flush({ interrupted: !modelComplete })];
+        probeSuppressed = probe.suppressed;
+      } catch (probeError) {
+        if (errorCode(probeError) === 'TRUNCATED_TOOL_CALL') return (cachedFallbackResult = { kind: 'streaming_tool' });
+        if (TOOL_ERRORS.has(errorCode(probeError) ?? '')) return (cachedFallbackResult = { kind: 'closed_tool_error', error: probeError as ProtocolError });
+        return (cachedFallbackResult = { kind: 'none' });
+      }
+      if (liveCalls.length > 0) return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
+      try {
+        const probeCalls: SplitterToolCall[] = probeItems.filter((it: SplitterEvent) => it.type === 'call').map((it: SplitterEvent) => (it as { call: SplitterToolCall }).call);
+        let probeContent = probeItems.filter((it: SplitterEvent) => it.type === 'content').map((it: SplitterEvent) => (it as { text: string }).text).join('');
+        if (!outputShape.nativeStructuredOutputPresent && softErrorReason(probeContent, body, probeCalls.length)) return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
+        if (body.parallel_tool_calls === false && probeCalls.length > 1) return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
+        validateToolCompletion(probeCalls, policy);
+        if (!probeCalls.length && !probeContent.trim()) return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
+        if (body.response_format && !probeCalls.length) probeContent = validateStructuredOutputText(probeContent, body.response_format) as string;
+        return (cachedFallbackResult = { kind: 'clean_output', hasCalls: probeCalls.length > 0, suppressed: probeSuppressed, content: probeContent, calls: probeCalls, items: probeItems });
+      } catch {
+        return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
+      }
+    };
+    // O(1) incremental idle classification for streaming turns via liveSplitter.state;
+    // only falls back to full probe when a pending closing fence lacks trailing LF or !incremental.
+    const classifyIdleSnapshot = (): ProbeSnapshot => {
+      if (!rawText.trim() || ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText)) return { kind: 'none' };
+      if (!liveSplitter) return probeFullRawText();
+      const state = liveSplitter.state;
+      const lastLf = rawText.lastIndexOf('\n');
+      const trailingLine = lastLf < 0 ? rawText : rawText.slice(lastLf + 1);
+      if (state === 'tool_fence') {
+        if (trailingLine && CLOSING_FENCE_LINE_RE.test(trailingLine)) return probeFullRawText();
+        return { kind: 'streaming_tool' };
+      }
+      if (state === 'text' && trailingLine && PENDING_TOOL_OPEN_RE.test(trailingLine)) {
+        return { kind: 'streaming_tool' };
+      }
+      if (liveCalls.length > 0) return { kind: 'none' };
+      if (policy.choice === 'required' || policy.forced) return { kind: 'none' };
+      const candidateText = liveContent + liveSplitter.preview();
+      if (!candidateText.trim()) return { kind: 'none' };
+      if (!outputShape.nativeStructuredOutputPresent && softErrorReason(candidateText, body, 0)) return { kind: 'none' };
+      return { kind: 'clean_output', hasCalls: false };
+    };
+    const nextEventWithIdle = async (): Promise<IteratorResult<NativeTurnEvent, undefined> | IdleTimeoutItem> => {
+      const verified = !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
+      const snap: ProbeSnapshot = (verified && !liveToolError) ? classifyIdleSnapshot() : { kind: 'none' };
+      const hasParsedCalls = liveCalls.length > 0 || snap.hasCalls === true;
+      const awaitingOptionalTool = policy.enabled && policy.choice === 'auto' && !hasParsedCalls;
+      const { kind: idleKind, ms: idleMs } = selectIdleDeadline({
+        verified,
+        hasText: rawText.trim().length > 0,
+        hasLiveToolError: Boolean(liveToolError),
+        hasClosedToolError: snap.kind === 'closed_tool_error',
+        modelComplete,
+        hasLiveCalls: hasParsedCalls,
+        streamingTool: snap.kind === 'streaming_tool',
+        cleanOutput: snap.kind === 'clean_output' && !hasParsedCalls,
+        awaitingOptionalTool,
+        liveToolErrorDeadline,
+        lastTextProgressAt,
+        lastGenerationProgressAt,
+        modelCompleteAt,
+        postCompleteGraceMs,
+        postToolIdleMs,
+        postOutputIdleMs,
+        postOutputToolIdleMs,
+        maxPostOutputThoughtHoldMs,
+      });
+      const nextPromise = (iterator as AsyncIterator<NativeTurnEvent>).next();
+      if (idleMs === null) return bounded(nextPromise);
+      nextPromise.catch(() => {});
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          bounded(nextPromise),
+          new Promise<IdleTimeoutItem>(resolve => {
+            idleTimer = setTimeout(() => resolve({ [IDLE_TIMEOUT_SENTINEL]: idleKind as string, verified, probeError: snap.error ?? null }), idleMs);
+            idleTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (idleTimer !== undefined) clearTimeout(idleTimer);
+      }
+    };
+    for (;;) {
+      phase = 'read';
+      const item = await nextEventWithIdle();
+      if (isIdleTimeoutItem(item)) {
+        const idleKind = item[IDLE_TIMEOUT_SENTINEL];
+        if (idleKind === 'post_complete' && item.verified && rawText.trim().length > 0) {
+          note('post_complete_idle_finish', { bytes: Buffer.byteLength(rawText) });
+          try { turn?.cancel?.(); } catch {}
+          readExit = 'complete_grace';
+          ended = true;
+          httpStatus = httpStatus ?? 200;
+          grpc = grpc ?? 0;
+          break;
+        }
+        if (idleKind === 'post_tool_error' && item.verified && (liveToolError || item.probeError)) {
+          if (!liveToolError) liveToolError = item.probeError;
+          note('post_tool_error_idle_finish', { code: liveToolError?.code, bytes: Buffer.byteLength(rawText) });
+          try { turn?.cancel?.(); } catch {}
+          readExit = 'deferred_tool_error';
+          break;
+        }
+        const finalSnap: ProbeSnapshot = item.verified ? classifyIdleSnapshot() : { kind: 'none' };
+        note(`${idleKind}_idle_timeout`, {
+          frames,
+          calls: liveCalls.length || (finalSnap.calls?.length ?? 0),
+          textBytes: Buffer.byteLength(rawText),
+        });
+        try { turn?.cancel?.(); } catch {}
+        const idleError = protocolError('NATIVE_TURN_TIMEOUT', 504);
+        if (idleKind === 'post_tool' && item.verified && (liveCalls.length > 0 || finalSnap.hasCalls === true)) {
+          idleError.postToolIdleStall = true;
+          if (!incremental && finalSnap.kind === 'clean_output') validatedIdleOutput = finalSnap;
+        }
+        if (idleKind === 'post_output' && item.verified && finalSnap.kind === 'clean_output' && !finalSnap.hasCalls && liveCalls.length === 0) {
+          idleError.postOutputIdleStall = true;
+          if (!incremental) validatedIdleOutput = finalSnap;
+        }
+        throw idleError;
+      }
+      if (item.done) break;
+      const event = item.value;
+      if (incremental && event.type === 'headers') {
+        observeNative(context.timing, 'headers');
+        await deliver({ start: true, response: identity });
+        continue;
+      }
+      if (event.type === 'frame') {
+        frames++;
+        received += event.bytes?.length ?? RESPONSE_LIMITS.wireBytes + 1;
+        if (frames > RESPONSE_LIMITS.frames || received > RESPONSE_LIMITS.wireBytes) {
+          responseLimitReason = frames > RESPONSE_LIMITS.frames ? 'frame_count' : 'wire_bytes';
+          fail('NATIVE_RESPONSE_LIMIT');
+        }
+        phase = 'decode';
+        if (captureContinuation) {
+          const ext1014 = extractContinuationHandle(event.bytes);
+          if (ext1014) {
+            if (continuationRequest) {
+              if (ext1014.conversationId !== continuationRequest.expectedConvId) {
+                try { turn?.cancel?.(); } catch {}
+                fail('CONTINUATION_STALE_HANDLE', 502);
+              }
+              continuationVerified = true;
+            }
+            if (capturedContinuation && capturedContinuation.conversationId !== ext1014.conversationId) {
+              convIdConflict = true;
+            }
+            capturedContinuation = ext1014;
+          }
+        }
+        const info = frameInfo(event.bytes);
+        if (captureContinuation && info?.conversationId) {
+          if (continuationRequest) {
+            if (info.conversationId !== continuationRequest.expectedConvId) {
+              try { turn?.cancel?.(); } catch {}
+              fail('CONTINUATION_STALE_HANDLE', 502);
+            }
+            continuationVerified = true;
+          }
+          if (observed1003ConvId && observed1003ConvId !== info.conversationId) {
+            convIdConflict = true;
+          }
+          observed1003ConvId = info.conversationId;
+        }
+        if (continuationRequest && !continuationVerified && info && ((info.text !== null && info.text.length > 0) || info.completed === true)) {
+          try { turn?.cancel?.(); } catch {}
+          fail('CONTINUATION_STALE_HANDLE', 502);
+        }
+        if (info?.outputShape) {
+          outputObserved = true;
+          outputShape.nativeShareableTextBytes = Math.max(outputShape.nativeShareableTextBytes, info.outputShape.nativeShareableTextBytes);
+          outputShape.nativeThoughtBytes = Math.max(outputShape.nativeThoughtBytes, info.outputShape.nativeThoughtBytes ?? 0);
+          for (const key of ['nativeThoughtsPresent', 'nativeStructuredOutputPresent', 'nativeRefusalPresent'] as const) outputShape[key] ||= info.outputShape[key];
+          if (info.outputShape.nativeCompletenessState !== undefined) outputShape.nativeCompletenessState = info.outputShape.nativeCompletenessState;
+        }
+        if (!info) continue;
+        observedFallback = info.fallback ?? observedFallback;
+        downgradeReason = info.downgradeReason ?? downgradeReason;
+        const frameMode = info.resolvedModeCategory;
+        const hasContentOrComplete = (info.text !== null && info.text.length > 0) || info.completed === true;
+        const frameResolved = (frameMode !== null && frameMode !== undefined && frameMode !== 0) || hasContentOrComplete;
+        if (frameMode !== null && frameMode !== undefined && (frameMode !== 0 || hasContentOrComplete || observedMode === null)) {
+          observedMode = frameMode;
+        }
+        if (frameResolved && info.attribution !== null && info.attribution.length > 0) {
+          observedAttribution = info.attribution;
+          if (!attributionMatches(info.attribution)) downgrade = true;
+        }
+        // Final generate evidence must name the requested mode unless auto selection is enabled.
+        // Prior proven rejection is sticky; an unresolved zero is not a proven downgrade.
+        if (!isAutoModel) {
+          if (observedMode !== null && observedMode !== 0 && observedMode !== modeCategory) downgrade = true;
+          if (info.fallback === 1 || (info.downgradeReason !== null && info.downgradeReason !== undefined && info.downgradeReason !== 0)) downgrade = true;
+        }
+        if (info.thinkingLevel !== null && info.thinkingLevel !== undefined) {
+          if (!Number.isSafeInteger(info.thinkingLevel) || (info.thinkingLevel as number) < 0 || (info.thinkingLevel as number) > 4) fail('INVALID_NATIVE_THINKING_LEVEL');
+          observedThinking = info.thinkingLevel as number;
+        }
+        // Stop as soon as a wrong model is proven; do not pay for a full
+        // downgraded answer that this gateway can never return as success.
+        if (downgrade) {
+          const quotaCode = quotaDowngradeCode(downgradeReason);
+          if (quotaCode) fail(quotaCode, 429);
+          fail('MODEL_DOWNGRADE_REJECTED');
+        }
+        if (outputShape.nativeRefusalPresent) fail('NATIVE_RESPONSE_REFUSED', 422);
+        let textProgressed = false;
+        let rebased = false;
+        if (info.text !== null) {
+          const id = info.responseId || null;
+          if (allowTextSnapshotReplacement && !id) fail('INVALID_NATIVE_RESPONSE');
+          if (snapshotId !== null && id !== snapshotId) fail('INVALID_NATIVE_RESPONSE');
+          const extendsPrior = info.text.startsWith(rawText);
+          if (!extendsPrior) {
+            const committed = committedOutput();
+            // Validate identity BEFORE asking the sink to discard any buffered data.
+            if (!id || snapshotId !== id) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
+              phase: 'decode', nonMonotonicSite: 'snapshot_identity', sameResponseIdentity: false,
+              snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(info.text),
+              snapshotCommonPrefixBytes: commonPrefixBytes(rawText, info.text), ...committed });
+            if (incremental && (committed.publishedBytes || committed.toolCallCount)) {
+              if (!tryRebaseLive(info.text)) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
+                phase: 'decode', nonMonotonicSite: 'snapshot_stream', sameResponseIdentity: true,
+                snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(info.text),
+                snapshotCommonPrefixBytes: commonPrefixBytes(rawText, info.text), ...committed });
+              note('snapshot_rebase', { priorBytes: Buffer.byteLength(rawText), nextBytes: Buffer.byteLength(info.text) });
+              rebased = true;
+            } else if (incremental) {
+              if (liveSyncedLength > 0) await deliver({ reset: true, sameResponseIdentity: true, response: identity });
+              liveSplitter = makeSplitter(); liveItems = []; liveContent = ''; livePreCallContent = ''; liveCalls = []; publishedContent = ''; publishedCalls = 0; liveSyncedLength = 0; liveToolError = null; liveToolErrorTailStart = 0; liveToolErrorDeadline = null;
+            }
+          }
+          if (id) snapshotId = id;
+          if (!extendsPrior) {
+            revisionCount++;
+            thoughtHighWaterBytes = 0;
+            allowThoughtRebase = false;
+          }
+          if (info.text !== rawText) {
+            const progressAt = Date.now();
+            modelComplete = info.completed;
+            modelCompleteAt = modelComplete ? progressAt : null;
+            lastTextProgressAt = progressAt;
+            lastGenerationProgressAt = progressAt;
+            allowThoughtRebase = true;
+            textProgressed = true;
+          }
+          rawText = info.text;
+        } else if (snapshotId !== null && info.responseId && info.responseId !== snapshotId) {
+          fail('INVALID_NATIVE_RESPONSE');
+        }
+        // Completion evidence applies ONLY after frame identity and monotonicity checks succeed.
+        if (!textProgressed) {
+          const wasComplete = modelComplete;
+          modelComplete ||= info.completed;
+          if (!wasComplete && modelComplete) modelCompleteAt = Date.now();
+        }
+        const frameThoughtBytes = info.outputShape?.nativeThoughtBytes ?? 0;
+        if (textProgressed) {
+          // Keep allowThoughtRebase armed if this text-progress frame also carried the tail
+          // of pre-text thoughts; if a smaller post-text block already started here, rebase now.
+          if (frameThoughtBytes > thoughtHighWaterBytes) thoughtHighWaterBytes = frameThoughtBytes;
+          else if (frameThoughtBytes > 0 && frameThoughtBytes < thoughtHighWaterBytes) {
+            thoughtHighWaterBytes = frameThoughtBytes;
+            allowThoughtRebase = false;
+          }
+        } else if (frameThoughtBytes > 0) {
+          if (frameThoughtBytes > thoughtHighWaterBytes) {
+            thoughtHighWaterBytes = frameThoughtBytes;
+            allowThoughtRebase = false;
+            if (lastTextProgressAt !== null) lastGenerationProgressAt = Date.now();
+          } else if (frameThoughtBytes < thoughtHighWaterBytes && allowThoughtRebase) {
+            // Post-text new thought block restarted at a smaller byte count: rebase once
+            // without advancing the clock; a subsequent strictly larger frame must prove progress.
+            thoughtHighWaterBytes = frameThoughtBytes;
+            allowThoughtRebase = false;
+          }
+        }
+        if (!firstVerifiedTextMarked && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified() && rawText.trim().length > 0) {
+          firstVerifiedTextMarked = true;
+          observeNative(context.timing, 'firstVerifiedText');
+        }
+        if (incremental && !liveToolError && modeMatches(observedMode) && attributionVerified() && (rebased || liveSyncedLength < rawText.length)) {
+          if (rebased) {
+            await publish([]);
+          } else {
+            const delta = rawText.slice(liveSyncedLength);
+            liveSyncedLength = rawText.length;
+            try {
+              await publish(requireSplitter().push(delta));
+            } catch (splitError) {
+              // Defer recoverable tool-protocol errors briefly until stream completion so
+              // upstream completion/downgrade/refusal evidence is fully verified and
+              // automatic tool_protocol recovery (or same-ID revision) can run cleanly.
+              if (!sinkFailed && TOOL_ERRORS.has(errorCode(splitError) ?? '')) {
+                liveToolError = splitError as ProtocolError;
+                liveToolErrorTailStart = Number.isInteger((splitError as ProtocolError).postFenceOffset) ? (splitError as ProtocolError).postFenceOffset as number : rawText.length;
+                liveToolErrorDeadline = postToolIdleMs === null ? null : Date.now() + postToolIdleMs;
+              } else {
+                throw splitError;
+              }
+            }
+          }
+          // Once valid output or tool_call(s) have been parsed and the model begins hallucinating
+          // a fake [Caller tool result], stop upstream immediately instead of waiting
+          // minutes for the model to finish generating discarded text.
+          if (!liveToolError && requireSplitter().suppressed && (liveCalls.length > 0 || liveContent.trim().length > 0) && !downgrade && !outputShape.nativeRefusalPresent) {
+            note('early_stop_post_tool_hallucination', { calls: liveCalls.length });
+            try { turn?.cancel?.(); } catch {}
+            readExit = liveCalls.length > 0 ? 'suppressed_after_valid_call' : 'suppressed_after_valid_text';
+            ended = true;
+            modelComplete = true;
+            httpStatus = httpStatus ?? 200;
+            grpc = grpc ?? 0;
+            break;
+          }
+        }
+        if (!incremental && !allowTextSnapshotReplacement && rawText.length > 0 && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
+          const snap = probeFullRawText();
+          if (snap.kind === 'closed_tool_error' && snap.error?.toolProtocolReason === 'hallucinated_caller_result') {
+            liveToolError = snap.error as ProtocolError;
+            note('early_stop_post_tool_error', { code: liveToolError?.code, bytes: Buffer.byteLength(rawText) });
+            try { turn?.cancel?.(); } catch {}
+            readExit = 'deferred_tool_error';
+            break;
+          }
+          if (snap.suppressed) {
+            note('early_stop_post_tool_hallucination', { calls: snap.calls?.length ?? 0 });
+            try { turn?.cancel?.(); } catch {}
+            readExit = snap.hasCalls ? 'suppressed_after_valid_call' : 'suppressed_after_valid_text';
+            ended = true;
+            modelComplete = true;
+            httpStatus = httpStatus ?? 200;
+            grpc = grpc ?? 0;
+            break;
+          }
+        }
+        if (incremental && liveToolError && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
+          const postErrorTail = rawText.slice(liveToolErrorTailStart);
+          const postErrorTailBytes = Buffer.byteLength(postErrorTail);
+          const graceExpired = liveToolErrorDeadline !== null && Date.now() >= liveToolErrorDeadline;
+          if (postErrorTail.includes('[Caller tool result]') || postErrorTailBytes > 4096 || graceExpired) {
+            note('early_stop_post_tool_error', { code: liveToolError?.code, bytes: postErrorTailBytes });
+            try { turn?.cancel?.(); } catch {}
+            readExit = 'deferred_tool_error';
+            break;
+          }
+        }
+        if (info.quotaObservation) {
+          quotaFrames++;
+          if (quotaFrames > 16) quotaObservation = null;
+          else if (info.quotaObservation.source === 'official') quotaObservation = mergeQuotaObservation(quotaObservation, info.quotaObservation);
+        }
+      } else if (event.type === 'end') {
+        phase = 'end'; readExit = 'wire_end'; ended = true; grpc = event.grpcStatus ?? null; httpStatus = event.httpStatus ?? null;
+        if (event.httpStatus === 429 || grpc === 8) fail('NATIVE_RATE_LIMITED', 429);
+        if (event.httpStatus === 401 || grpc === 16) fail('NATIVE_AUTH_REJECTED');
+        if (event.httpStatus === 403 || grpc === 7) fail('NATIVE_PERMISSION_REJECTED');
+        if (event.httpStatus === 200 && grpc === 9) fail('NATIVE_PRECONDITION_REQUIRED');
+        if (event.httpStatus === 503 || grpc === 14) fail('NATIVE_UPSTREAM_UNAVAILABLE', 503);
+        if (event.httpStatus !== 200 || (grpc !== null && grpc !== undefined && grpc !== 0)) fail('NATIVE_TURN_FAILED');
+        if (continuationRequest && !continuationVerified) fail('CONTINUATION_STALE_HANDLE', 502);
+        break;
+      } else fail('INVALID_NATIVE_EVENT');
+    }
+        break;
+      } catch (turnErr) {
+        const safeErr = safeFailure(turnErr);
+        const canRetryFreshBlobs =
+          blobAttempt === 0 &&
+          usedCachedKeys.length > 0 &&
+          frames === 0 &&
+          !outputObserved &&
+          !controller.signal.aborted &&
+          STALE_BLOB_CODES.has(safeErr.code);
+        if (!canRetryFreshBlobs) throw turnErr;
+        for (const key of usedCachedKeys) provider.blobCache?.delete(key);
+        try { turn?.cancel?.(); } catch {}
+        turn = undefined; iterator = undefined; ended = false; grpc = null; httpStatus = null;
+        phase = 'upload';
+        observeNative(context.timing, 'blobRetry');
+        const retryUploadStart = performance.now();
+        try {
+          ({ attachments, usedCachedKeys } = await bounded(resolveProviderImageAttachments(provider, accountId, token, images, { signal: controller.signal, timeoutMs, bypassCache: true })));
+        } finally {
+          observeNative(context.timing, 'imageUpload', performance.now() - retryUploadStart);
+        }
+        if (controller.signal.aborted) await deadline;
+      }
+    }
+    phase = 'validate';
+    if (downgrade) fail('MODEL_DOWNGRADE_REJECTED');
+    if (outputShape.nativeRefusalPresent) fail('NATIVE_RESPONSE_REFUSED', 422);
+    if (readExit === 'deferred_tool_error' && liveToolError) {
+      if (!modeMatches(observedMode)) fail('MISSING_NATIVE_MODE_EVIDENCE');
+      if (!attributionVerified()) fail('MODEL_DOWNGRADE_REJECTED');
+      throw liveToolError;
+    }
+    if (!ended) fail('INCOMPLETE_NATIVE_RESPONSE');
+    // An ordinary RPC close is not model completion. Async UI placeholders
+    // must be non-retryable or PI will repeatedly submit fresh generations.
+    if (ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText)) fail('NATIVE_ASYNC_RESPONSE_UNSUPPORTED', 422);
+    if (!modelComplete) fail('INCOMPLETE_NATIVE_RESPONSE');
+    if (!modeMatches(observedMode)) fail('MISSING_NATIVE_MODE_EVIDENCE');
+    if (!attributionVerified()) fail('MODEL_DOWNGRADE_REJECTED');
+    if (!rawText.trim()) {
+      if (outputShape.nativeShareableTextBytes || outputShape.nativeStructuredOutputPresent) fail('NATIVE_OUTPUT_NOT_TEXT', 422);
+      emptyResponseReason = rawText.length ? 'whitespace_only' : outputShape.nativeThoughtsPresent ? 'thoughts_only' : 'no_text';
+      fail('EMPTY_NATIVE_RESPONSE');
+    }
+    let items: SplitterEvent[];
+    let outputSuppressed = false;
+    if (incremental) {
+      if (liveToolError) throw liveToolError;
+      if (liveSyncedLength < rawText.length) {
+        const delta = rawText.slice(liveSyncedLength);
+        liveSyncedLength = rawText.length;
+        await publish(requireSplitter().push(delta));
+      }
+      await publish(requireSplitter().flush(), { final: true });
+      outputSuppressed = Boolean(requireSplitter().suppressed);
+      items = liveItems;
+    }
+    else {
+      const splitter = makeSplitter();
+      items = [...splitter.push(rawText), ...splitter.flush()];
+      outputSuppressed = Boolean(splitter.suppressed);
+    }
+    const calls: SplitterToolCall[] = items.filter((item: SplitterEvent) => item.type === 'call').map((item: SplitterEvent) => (item as { call: SplitterToolCall }).call);
+    let content = items.filter((item: SplitterEvent) => item.type === 'content').map((item: SplitterEvent) => (item as { text: string }).text).join('');
+    if (!outputShape.nativeStructuredOutputPresent) {
+      outputFailureReason = softErrorReason(content, body, calls.length);
+      if (outputFailureReason) fail('NATIVE_SOFT_ERROR_RESPONSE');
+    }
+    if (body.parallel_tool_calls === false && calls.length > 1) fail('PARALLEL_TOOL_CALLS_DISABLED');
+    validateToolCompletion(calls, policy);
+    if (!calls.length && !content.trim()) { emptyResponseReason = 'post_parse_empty'; fail('EMPTY_NATIVE_RESPONSE'); }
+    if (body.response_format && !calls.length) {
+      content = validateStructuredOutputText(content, body.response_format) as string;
+    }
+    const cleanWireComplete =
+      captureContinuation &&
+      readExit === 'wire_end' &&
+      !outputSuppressed &&
+      ended === true &&
+      modelComplete === true &&
+      httpStatus === 200 &&
+      (grpc === 0 || grpc === null || grpc === undefined) &&
+      !convIdConflict &&
+      capturedContinuation !== null &&
+      (!observed1003ConvId || observed1003ConvId === capturedContinuation.conversationId) &&
+      (!continuationRequest || (continuationVerified && continuationRequest.expectedConvId === capturedContinuation.conversationId));
+    const result: NativeTurnResult = {
+      ...identity,
+      resolvedModeCategory: observedMode,
+      ...(observedAttribution !== null ? { attribution: observedAttribution } : {}),
+      content,
+      calls,
+      frames,
+      thinkingLevel: observedThinking,
+      continued: Boolean(continuationRequest),
+      ...(cleanWireComplete ? { continuationHandle: { conversationId: (capturedContinuation as { conversationId: string }).conversationId, bytes: Buffer.from((capturedContinuation as { bytes: Buffer }).bytes) } } : {}),
+    };
+    const effort = (body.reasoning_effort ?? body.reasoning?.effort) as string | undefined;
+    if (effort !== undefined) result.requestedReasoningEffort = effort;
+    result.ignoredTokenParameters = ['max_tokens', 'max_completion_tokens'].filter((key: string) => body[key] !== undefined);
+    if (quotaObservation) result.quotaObservation = { ...quotaObservation, observedModel: body.model as string };
+    if (snapshotId !== null) { result.revisionCount = revisionCount; result.textSnapshotPolicy = 'same-id-whole-text-replacement'; }
+    result.nativeEvidence = safeNativeEvidence({ phase: 'validate', upstreamHttpStatus: httpStatus, grpcStatus: grpc,
+      wireEnded: ended, modelCompleted: modelComplete, frameCount: frames, receivedBytes: received,
+      observedMode, observedThinking, fallback: observedFallback, downgradeReason,
+      nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,
+      nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
+    phase = 'output';
+    if (!incremental) await deliverNonIncremental(items, content, calls, { includeMeta: context.incrementalOutput === true || calls.length > 0 });
+    note('provider_success');
+    return result;
+  } catch (error) {
+    const modeVerified = !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
+    // Only an accepted snapshot may authorize releasing held tool calls; a rejected
+    // frame (wrong identity or failed rebase) must never promote old draft calls.
+    const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(errorCode(error) as string);
+    const releaseHeld = snapshotAccepted && ((error as ProtocolError)?.postToolIdleStall === true || modelComplete || errorCode(error) === 'NATIVE_TURN_TIMEOUT');
+    if (incremental && !liveToolError && modeVerified && !sinkFailed) {
+      try { await publish(requireSplitter().flush({ interrupted: true }), { final: releaseHeld }); }
+      catch (flushError) {
+        if (sinkFailed) error = flushError;
+        else if (releaseHeld && deferCalls) {
+          try { await publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
+        }
+        /* Otherwise (e.g. TRUNCATED_TOOL_CALL / parse error): retain already-published text without releasing an invalid/incomplete tool body. */
+      }
+    }
+    // Deferred tool-protocol errors (or transport reset/timeout after a bad tail) leave
+    // earlier validated calls from the same accepted snapshot eligible for salvage.
+    if (deferCalls && modeVerified && !sinkFailed && snapshotAccepted && publishedCalls < liveCalls.length &&
+        (TOOL_ERRORS.has(errorCode(error) ?? '') || releaseHeld)) {
+      try { await publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
+    }
+    if (incremental && (error as ProtocolError)?.postToolIdleStall && publishedCalls === 0) delete (error as ProtocolError).postToolIdleStall;
+    if (incremental && (error as ProtocolError)?.postOutputIdleStall && !publishedContent.trim().length) delete (error as ProtocolError).postOutputIdleStall;
+    let nonIncrementalDelivered: ProbeSnapshot | null = null;
+    if (!incremental && !liveToolError && modeVerified && !sinkFailed &&
+        ((error as ProtocolError)?.postOutputIdleStall || (error as ProtocolError)?.postToolIdleStall) &&
+        validatedIdleOutput && ((validatedIdleOutput.content as string).length || (validatedIdleOutput.calls as SplitterToolCall[]).length)) {
+      try {
+        await deliverNonIncremental(validatedIdleOutput.items as SplitterEvent[], validatedIdleOutput.content as string, validatedIdleOutput.calls as SplitterToolCall[], { includeMeta: true });
+        nonIncrementalDelivered = validatedIdleOutput;
+      } catch (sinkError) {
+        error = sinkError;
+      }
+    }
+    const safe = safeFailure(error);
+    if (!modeVerified) safe.unverifiedOutput = true;
+    note('provider_failure', { code: safe.code });
+    let transport: Record<string, unknown> = {};
+    try { transport = turn?.getSafeStatus?.() ?? {}; } catch {}
+    const committedOnFailure = committedOutput();
+    safe.nativeEvidence = safeNativeEvidence({
+      // Keep guard-site diagnostics raised deeper in this turn; they are byte counts only.
+      ...((committedOnFailure.publishedBytes > 0 || committedOnFailure.toolCallCount > 0 || TOOL_ERRORS.has(safe.code)) ? committedOnFailure : {}),
+      ...(((error as ProtocolError | null)?.nativeEvidence as Record<string, unknown> | undefined) ?? {}),
+      phase, upstreamHttpStatus: transport.httpStatus ?? httpStatus,
+      grpcStatus: transport.grpcStatus ?? grpc,
+      http2ResetCode: transport.http2ResetCode,
+      connectionEndObserved: transport.connectionEndObserved,
+      streamCloseCode: transport.streamCloseCode,
+      upstreamMessage: transport.grpcMessage,
+      wireEnded: transport.ended ?? ended, modelCompleted: modelComplete,
+      frameCount: frames, receivedBytes: transport.receivedBytes ?? received,
+      observedMode, observedThinking,
+      fallback: observedFallback, downgradeReason,
+      toolProtocolReason: safe.toolProtocolReason,
+      ...((readExit === 'deferred_tool_error' || (readExit === 'complete_grace' && phase === 'validate' && TOOL_ERRORS.has(safe.code))) ? { toolErrorEarlyStop: true } : {}),
+      ...(outputObserved ? { nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,
+        nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null } : {}),
+      ...(responseLimitReason ? { nativeResponseLimitReason: responseLimitReason } : {}),
+      ...(outputFailureReason ? { outputFailureReason, outputFailureSource: 'exact_text_signature', outputToolCalls: 0 } : {}),
+      ...(emptyResponseReason ? { emptyResponseReason } : {}),
+    });
+    if (incremental && modeVerified && (publishedContent.length || publishedCalls)) safe.partialResult = { ...identity, content: publishedContent, calls: liveCalls.slice(0, publishedCalls),
+      thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };
+    else if (nonIncrementalDelivered) safe.partialResult = { ...identity, content: nonIncrementalDelivered.content, calls: nonIncrementalDelivered.calls,
+      thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };
+    throw safe;
+  }
+  finally {
+    note('provider_cleanup');
+    clearTimeout(timer);
+    context.signal?.removeEventListener('abort', abort);
+    try { turn?.cancel?.(); } catch {}
+    controller.abort();
+    // Do not wait for a stuck async generator on timeout/cancellation.
+    try { Promise.resolve(iterator?.return?.()).catch(() => {}); } catch {}
+  }
+}
+

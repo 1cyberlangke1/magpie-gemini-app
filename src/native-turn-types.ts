@@ -1,0 +1,58 @@
+import type { CanonicalBody, ProviderResult } from './openai-contract.ts';
+import type { CollectInputMessage, ValidatedImageCache } from './image-input.ts';
+import type { NativeDirectProvider } from './native-provider.ts';
+
+export interface NativeTurnEvent {
+  type: string;
+  bytes?: Buffer | undefined;
+  grpcStatus?: number | null | undefined;
+  httpStatus?: number | undefined;
+  [key: string]: unknown;
+}
+export interface NativeTurnHandle {
+  events: AsyncIterable<NativeTurnEvent>;
+  cancel?: (() => void) | undefined;
+  getSafeStatus?: (() => Record<string, unknown>) | undefined;
+}
+export type OpenTurnFunction = (token: string, request: Record<string, unknown>) => NativeTurnHandle;
+export interface AuthManagerLike {
+  getValidAccessToken(accountId: string, options?: { accountTest?: boolean | undefined }): Promise<string>;
+}
+export interface NativeTurnContext {
+  timeoutMs?: number | undefined;
+  preNormalized?: boolean | undefined;
+  imageCache?: ValidatedImageCache | undefined;
+  signal?: AbortSignal | null | undefined;
+  postCompleteGraceMs?: number | null | undefined;
+  postToolIdleMs?: number | null | undefined;
+  postOutputIdleMs?: number | null | undefined;
+  postOutputToolIdleMs?: number | null | undefined;
+  maxPostOutputThoughtHoldMs?: number | null | undefined;
+  openTurn?: OpenTurnFunction | undefined;
+  allowTextSnapshotReplacement?: boolean | undefined;
+  recoveryCode?: string | null | undefined;
+  recoveryReason?: string | null | undefined;
+  continuation?: { bytes: Buffer; expectedConvId: string } | null | undefined;
+  captureContinuation?: boolean | undefined;
+  wireMessages?: CollectInputMessage[] | undefined;
+  incrementalOutput?: boolean | undefined;
+  deferToolCalls?: boolean | undefined;
+  getOutputCommitState?: (() => { publishedBytes: number; toolCallCount: number }) | undefined;
+  outputMode?: string | undefined;
+  accountTest?: boolean | undefined;
+  nativeDiagnostic?: unknown;
+  timing?: { openStart?: (() => unknown) | undefined; [key: string]: unknown } | undefined;
+  [key: string]: unknown;
+}
+export type NativeDeltaHandler = (event: Record<string, unknown>) => Promise<unknown> | unknown;
+export interface NativeToolRunnerRequest {
+  provider: NativeDirectProvider;
+  accountId: string;
+  body: CanonicalBody;
+  onDelta: NativeDeltaHandler;
+  context: NativeTurnContext;
+}
+export type NativeToolRunner = (request: NativeToolRunnerRequest) => Promise<NativeTurnResult>;
+export type NativeDeleteConversation = (...args: never[]) => Promise<unknown> | unknown;
+export type NativeTurnResult = ProviderResult & { [key: string]: unknown };
+

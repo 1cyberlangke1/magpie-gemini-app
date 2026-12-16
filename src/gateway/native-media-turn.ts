@@ -1,0 +1,271 @@
+/** Shared native Robin ProcessQuery stream lifecycle & phase diagnostics
+ * for direct media generation turns (Nano Banana images & Lyria music).
+ *
+ * Mirrors NativeDirectProvider's completion/idle discipline without coupling
+ * to text-splitter/tool-call logic or Veo's async GetConversationTurn polling:
+ * - Single pending iterator.next() (never polls concurrently)
+ * - Short post-complete grace after model `completed=true` (field 9 == 1)
+ *   once downloadable asset(s) or cleaned non-placeholder refusal text exist
+ * - Conservative post-asset idle watchdog reset ONLY by meaningful asset changes
+ *   (repeated/duplicate/heartbeat frames never extend idle indefinitely)
+ * - Records explicit exitReason ('wire_end' | 'complete_grace' | 'asset_idle')
+ *   instead of forging grpcStatus=0
+ * - Emits safe numeric/enum phase diagnostics (zero prompt/image/URL/account data)
+ */
+import { fault } from './oauth-client-defaults.ts';
+import type { FaultError } from './oauth-client-defaults.ts';
+
+import { DEFAULT_MEDIA_POST_ASSET_IDLE_MS, DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS, formatMediaTimeoutMessage, selectMediaIdleDeadline } from './native-media-diagnostics.ts';
+import type { MediaDiagnostics, MediaDiagnosticsSnapshot } from './native-media-diagnostics.ts';
+export { DEFAULT_MEDIA_POST_ASSET_IDLE_MS, DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS, createMediaDiagnostics, formatMediaTimeoutMessage, selectMediaIdleDeadline } from './native-media-diagnostics.ts';
+export type { MediaDiagnostics, MediaDiagnosticsSnapshot, MediaIdleDeadline, MediaIdleDeadlineState } from './native-media-diagnostics.ts';
+
+const IDLE_TIMEOUT_SENTINEL = Symbol('MEDIA_IDLE_TIMEOUT');
+
+/** 输入：窗口值/回退/名称；输出：校验后毫秒或 null；行为：undefined 回退、null 禁用。 */
+function validateIdleWindow(value: unknown, fallback: number, name: string): number | null {
+  if (value === undefined) return fallback;
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 600_000) {
+    throw new TypeError(`Invalid ${name}`);
+  }
+  return value;
+}
+
+/** Consume a direct ProcessQuery media turn with bounded post-complete grace and
+ * conservative post-asset idle recovery.
+ */
+export interface NativeMediaTurnEvent {
+  type: string;
+  bytes?: Buffer | undefined;
+  httpStatus?: number | null | undefined;
+  grpcStatus?: number | null | undefined;
+  [key: string]: unknown;
+}
+export interface NativeMediaTurn {
+  events: AsyncIterable<NativeMediaTurnEvent>;
+  cancel?: (() => void) | undefined;
+  [key: string]: unknown;
+}
+export interface MediaFrameState {
+  hasEvidence?: boolean | undefined;
+  hasAsset?: boolean | undefined;
+  assetSignature?: string | null | undefined;
+  hasTerminalText?: boolean | undefined;
+  modelCompleted?: boolean | undefined;
+  [key: string]: unknown;
+}
+export interface ConsumeNativeMediaTurnOptions {
+  signal?: AbortSignal | null | undefined;
+  deadlineAt?: number | null | undefined;
+  now?: (() => number) | undefined;
+  mediaLabel?: string | undefined;
+  postCompleteGraceMs?: number | null | undefined;
+  postAssetIdleMs?: number | null | undefined;
+  onFrame?: ((bytes: Buffer) => MediaFrameState) | undefined;
+  onCommit?: (() => void) | undefined;
+  diagnostics?: MediaDiagnostics | null | undefined;
+}
+export interface ConsumeNativeMediaTurnResult {
+  endEvent: NativeMediaTurnEvent | null;
+  wireEnded: boolean;
+  exitReason: string;
+  committed: boolean;
+  modelCompleted: boolean;
+}
+interface MediaTurnTimeoutError extends FaultError {
+  publicMessage?: string;
+  mediaDiagnostics?: MediaDiagnosticsSnapshot | null;
+  generationCommitted?: boolean;
+}
+type IdleTimeoutItem = { [IDLE_TIMEOUT_SENTINEL]: string };
+export async function consumeNativeMediaTurn(
+  turn: NativeMediaTurn,
+  {
+    signal,
+    deadlineAt,
+    now = Date.now,
+    mediaLabel = 'media',
+    postCompleteGraceMs = DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
+    postAssetIdleMs = DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
+    onFrame,
+    onCommit,
+    diagnostics,
+  }: ConsumeNativeMediaTurnOptions = {},
+): Promise<ConsumeNativeMediaTurnResult> {
+  if (!turn || !turn.events || typeof turn.events[Symbol.asyncIterator] !== 'function') {
+    throw new TypeError('turn.events async iterator is required');
+  }
+  if (typeof onFrame !== 'function') {
+    throw new TypeError('onFrame callback is required');
+  }
+  const graceMs = validateIdleWindow(postCompleteGraceMs, DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS, 'postCompleteGraceMs');
+  const assetIdleMs = validateIdleWindow(postAssetIdleMs, DEFAULT_MEDIA_POST_ASSET_IDLE_MS, 'postAssetIdleMs');
+
+  const iterator: AsyncIterator<NativeMediaTurnEvent> = turn.events[Symbol.asyncIterator]();
+  let committed = false;
+  let hasAsset = false;
+  let hasTerminalText = false;
+  let lastAssetSignature: string | null = null;
+  let lastAssetProgressAt: number | null = null;
+  let modelCompleted = false;
+  let modelCompletedAt: number | null = null;
+  let endEvent: NativeMediaTurnEvent | null = null;
+  let wireEnded = false;
+  let exitReason = 'wire_end';
+
+  const triggerCommit = (): void => {
+    if (committed) return;
+    committed = true;
+    diagnostics?.markCommitted?.();
+    if (typeof onCommit === 'function') {
+      try { onCommit(); } catch {}
+    }
+  };
+
+  const raceNext = async (): Promise<IteratorResult<NativeMediaTurnEvent> | IdleTimeoutItem> => {
+    const nowMs = now();
+    const { kind: idleKind, ms: idleMs } = selectMediaIdleDeadline(
+      {
+        modelCompleted,
+        modelCompletedAt,
+        hasAsset,
+        hasTerminalText,
+        lastAssetProgressAt,
+        postCompleteGraceMs: graceMs,
+        postAssetIdleMs: assetIdleMs,
+      },
+      nowMs,
+    );
+    const remainingHardMs = typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) ? Math.max(0, Math.floor(deadlineAt - nowMs)) : null;
+
+    let waitKind: string | null = null;
+    let waitMs: number | null = null;
+    if (idleKind !== null && idleMs !== null) {
+      if (remainingHardMs === null || idleMs <= remainingHardMs) {
+        waitKind = idleKind;
+        waitMs = idleMs;
+      } else {
+        waitKind = 'hard_deadline';
+        waitMs = remainingHardMs;
+      }
+    } else if (remainingHardMs !== null) {
+      waitKind = 'hard_deadline';
+      waitMs = remainingHardMs;
+    }
+
+    const nextPromise = iterator.next();
+    if (waitKind === null && !signal) {
+      return await nextPromise;
+    }
+    // Suppress unhandled rejection if a timer or abort wins before turn.cancel() settles nextPromise.
+    nextPromise.catch(() => {});
+
+    let timer: NodeJS.Timeout | null = null;
+    let onAbort: (() => void) | null = null;
+    try {
+      return await Promise.race<IteratorResult<NativeMediaTurnEvent> | IdleTimeoutItem>([
+        nextPromise,
+        new Promise<IteratorResult<NativeMediaTurnEvent> | IdleTimeoutItem>((resolve, reject) => {
+          if (signal) {
+            if (signal.aborted) {
+              reject(fault('REQUEST_CANCELLED', 499));
+              return;
+            }
+            onAbort = () => reject(fault('REQUEST_CANCELLED', 499));
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+          if (waitKind !== null && waitMs !== null) {
+            timer = setTimeout(() => {
+              resolve({ [IDLE_TIMEOUT_SENTINEL]: waitKind });
+            }, waitMs);
+          }
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    }
+  };
+
+  try {
+    for (;;) {
+      const item = await raceNext();
+      if (item && IDLE_TIMEOUT_SENTINEL in item) {
+        const kind = item[IDLE_TIMEOUT_SENTINEL];
+        if (kind === 'hard_deadline') {
+          const diagSnap = diagnostics?.snapshot?.() ?? null;
+          if (diagSnap && committed) diagSnap.generationCommitted = true;
+          const err = fault('NATIVE_TURN_TIMEOUT', 504) as MediaTurnTimeoutError;
+          err.publicMessage = formatMediaTimeoutMessage(mediaLabel, diagSnap);
+          if (diagSnap) err.mediaDiagnostics = diagSnap;
+          if (committed) err.generationCommitted = true;
+          throw err;
+        }
+        exitReason = kind;
+        wireEnded = false;
+        diagnostics?.recordExitReason?.(exitReason);
+        try { turn.cancel?.(); } catch {}
+        break;
+      }
+      if (item.done) break;
+      const ev = item.value;
+      if (ev.type === 'headers') {
+        diagnostics?.recordHeaders?.();
+        continue;
+      }
+      if (ev.type === 'frame') {
+        diagnostics?.recordFrame?.();
+        const state = onFrame(ev.bytes as Buffer) || {};
+        if (state.hasEvidence || state.hasAsset) {
+          triggerCommit();
+        }
+        if (state.hasAsset) {
+          const sig = typeof state.assetSignature === 'string' && state.assetSignature.length
+            ? state.assetSignature
+            : '__asset__';
+          if (!hasAsset || sig !== lastAssetSignature) {
+            const becameReady = !hasAsset && !hasTerminalText;
+            hasAsset = true;
+            lastAssetSignature = sig;
+            lastAssetProgressAt = now();
+            if (modelCompleted && becameReady) {
+              modelCompletedAt = lastAssetProgressAt;
+            }
+            diagnostics?.recordAsset?.();
+          }
+        }
+        if (typeof state.hasTerminalText === 'boolean') {
+          const wasReady = hasAsset || hasTerminalText;
+          hasTerminalText = state.hasTerminalText;
+          if (modelCompleted && !wasReady && hasTerminalText) {
+            modelCompletedAt = now();
+          }
+        }
+        if (state.modelCompleted && !modelCompleted) {
+          modelCompleted = true;
+          modelCompletedAt = now();
+          diagnostics?.recordModelCompleted?.();
+        }
+      } else if (ev.type === 'end') {
+        endEvent = ev;
+        wireEnded = true;
+        diagnostics?.recordWireEnd?.();
+      }
+    }
+  } finally {
+    try { turn.cancel?.(); } catch {}
+  }
+
+  if (exitReason === 'wire_end') {
+    diagnostics?.recordExitReason?.('wire_end');
+  }
+
+  return {
+    endEvent,
+    wireEnded,
+    exitReason,
+    committed,
+    modelCompleted,
+  };
+}

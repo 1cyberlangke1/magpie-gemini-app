@@ -1,0 +1,29 @@
+# 通用忽略
+node_modules/
+dist/
+out/
+build/
+*.log
+*.tgz
+.cache/
+.vscode/
+.idea/
+tmp/
+.venv/
+# CI 本地复现用的 opencode 安装目录
+.ci/
+
+# 本地 AI 文档 + opencode 配置（不污染仓库）
+AGENTS.md
+CLAUDE.md
+HANDOFF.md
+PLAN*.md
+findings.md
+progress.md
+task_plan.md
+.claude/
+.opencode/
+.opencode-toolkit/
+
+# vitest coverage
+coverage/

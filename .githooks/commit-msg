@@ -1,0 +1,92 @@
+#!/bin/sh
+msg_file="$1"
+
+title=$(head -n1 "$msg_file")
+
+# 标准化中文符号
+title=$(echo "$title" | sed -E 's/[（(]/\(/g; s/[）)]/\)/g; s/[：:]/: /g')
+
+# 归一化混合前缀（fix/修复 → 修复），避免被误判成英文前缀产生双前缀
+title=$(echo "$title" | sed -E 's|^[a-zA-Z]+/([一-龥][^:]*):|\1:|')
+
+# 已知英文 prefix 无冒号时补冒号
+prefix=$(echo "$title" | sed -E 's/^([a-zA-Z]+).*/\1/')
+case "$prefix" in
+    feat|fix|docs|refactor|chore|style|perf|test|ci|build|revert|merge|update|optimize|cleanup)
+        echo "$title" | grep -qE '^[a-zA-Z]+(\([^)]+\))?:' || {
+            body=$(echo "$title" | sed -E 's/^[a-zA-Z]+[[:space:]]*//')
+            title="$prefix: $body"
+        }
+        ;;
+esac
+
+# 解析 prefix
+prefix=$(echo "$title" | sed -E 's/^([^( :]+).*/\1/')
+
+# 如果没冒号（无 prefix），直接过
+echo "$title" | grep -qE '^[^( :]+(\([^)]+\))?:' || {
+    body_rest=$(tail -n +2 "$msg_file" | grep -v '^Co-authored-by:' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')
+    coauthors=$(grep '^Co-authored-by:' "$msg_file" || true)
+    echo "$title" > "$msg_file"
+    if [ -n "$body_rest" ]; then
+        printf '\n%s\n' "$body_rest" >> "$msg_file"
+    fi
+    if [ -n "$coauthors" ]; then
+        printf '\n%s\n' "$coauthors" >> "$msg_file"
+    fi
+    exit 0
+}
+
+# 去掉前缀后的正文
+body=$(echo "$title" | sed -E 's/^[^( :]+(\([^)]+\))?:[ ]*//')
+
+# 英→中 + 合法中文类型
+case "$prefix" in
+    feat) type="新增" ;;
+    fix) type="修复" ;;
+    docs) type="文档" ;;
+    refactor) type="重构" ;;
+    chore) type="杂项" ;;
+    style) type="样式" ;;
+    perf) type="性能" ;;
+    test) type="测试" ;;
+    ci) type="集成" ;;
+    build) type="构建" ;;
+    revert) type="回退" ;;
+    merge) type="合并" ;;
+    update) type="更新" ;;
+    optimize) type="优化" ;;
+    cleanup) type="清理" ;;
+    新增|修复|文档|重构|杂项|样式|性能|测试|集成|构建|回退|合并|更新|优化|清理)
+        type="$prefix" ;;
+    简化|进游戏支持) type="优化" ;;
+    构建/测试配置) type="构建" ;;
+    *)
+        echo "❌ 提交类型不合法（$prefix）"
+        echo "允许：feat/新增 fix/修复 docs/文档 refactor/重构 chore/杂项"
+        echo "      style/样式 perf/性能 test/测试 ci/集成 build/构建"
+        echo "      revert/回退 merge/合并 update/更新 optimize/优化 cleanup/清理"
+        exit 1
+        ;;
+esac
+
+new_title="$type: $body"
+
+# 检查正文是否包含中文字符
+body_part=$(echo "$new_title" | sed -E 's/^[^:]+:[ \t]*//')
+if ! echo "$body_part" | grep -qE '[一-龥]'; then
+    echo "❌ 提交正文必须包含中文字符"
+    echo "  当前正文: $body_part"
+    exit 1
+fi
+
+body_rest=$(tail -n +2 "$msg_file" | grep -v '^Co-authored-by:' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')
+coauthors=$(grep '^Co-authored-by:' "$msg_file" || true)
+echo "$new_title" > "$msg_file"
+if [ -n "$body_rest" ]; then
+    printf '\n%s\n' "$body_rest" >> "$msg_file"
+fi
+if [ -n "$coauthors" ]; then
+    printf '\n%s\n' "$coauthors" >> "$msg_file"
+fi
+exit 0

@@ -1,0 +1,632 @@
+import {
+  startLoopbackLogin as defaultStartLoopbackLogin,
+  refreshNativeCredential as defaultRefreshNativeCredential,
+} from '../../native-wire/oauth-loopback.ts';
+import { acceptGoogleMainTerms as defaultAcceptGoogleMainTerms } from '../../src/gateway/terms.ts';
+import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.ts';
+import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.ts';
+import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.ts';
+import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.ts';
+import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.ts';
+import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quota.ts';
+import { PROVIDER_ID, VIRTUAL_BASE_URL } from './models.ts';
+import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
+
+// 输入：OAuth 客户端默认配置；输出：解析配置时读取的字段视图；预期：未知字段忽略。
+export interface OAuthProfile {
+  clientId?: string | undefined;
+  clientSecret?: string | undefined;
+  scopes?: string[] | undefined;
+  [key: string]: unknown;
+}
+
+// 输入：resolveOAuthConfig 结果；输出：token 端点调用配置；预期：clientSecret 仅在非空时出现。
+export interface OAuthConfig {
+  clientId: string;
+  clientSecret?: string;
+  scopes: string[];
+  refreshScopes: string[];
+  port: number;
+  listenHost: string;
+  redirectHost: string;
+  nativeLoopback: boolean;
+  forceConsent: boolean;
+}
+
+// 输入：token 端点原始响应；输出：本模块消费的令牌视图；预期：缺失字段为 null/undefined。
+export interface OAuthTokenResult {
+  accessToken?: string | null | undefined;
+  refreshToken?: string | null | undefined;
+  expiresInSeconds?: number | null | undefined;
+  scope?: string | null | undefined;
+}
+
+// 输入：loopback 登录会话；输出：授权 URL 与回调完成接口；预期：done 在回调后解析为令牌。
+export interface LoopbackLoginSession {
+  authorizationUrl: string;
+  redirectUri: unknown;
+  done: Promise<OAuthTokenResult>;
+  close: (code?: string) => void;
+  completeCallbackUrl: (rawInput: string) => Promise<unknown>;
+}
+
+// 输入：已存储的 OAuth 认证记录；输出：loader/refresh/usage 消费视图；预期：额外字段在写回时保留。
+export interface StoredAuthRecord {
+  type: string;
+  refresh?: string | undefined;
+  access?: string | undefined;
+  expires?: number | undefined;
+  subscriptionTier?: string | undefined;
+  accountId?: string | undefined;
+  [key: string]: unknown;
+}
+export type GetAuthFunction = () => Promise<StoredAuthRecord | null | undefined>;
+
+// 输入：认证依赖函数集合；输出：各外部调用的本地类型视图；预期：运行时实现不变。
+export type StartLoopbackLoginFunction = (config: OAuthConfig) => Promise<LoopbackLoginSession>;
+export type RefreshNativeCredentialFunction = (
+  config: OAuthConfig,
+  refreshToken: string,
+  dependencies?: { signal?: AbortSignal | undefined },
+) => Promise<OAuthTokenResult | null | undefined>;
+export type AcceptGoogleMainTermsFunction = (
+  accessToken: string,
+  options: { timeoutMs: number; signal?: AbortSignal | undefined },
+) => Promise<unknown>;
+export type FetchPayloadFunction = (
+  accessToken: string,
+  options: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined },
+) => Promise<{ payload: Uint8Array }>;
+export type DecodeSubscriptionFunction = (payload: Uint8Array) => { tier?: string | undefined };
+export type IdentifyGoogleAccountFunction = (
+  tokens: { accessToken: string },
+  options: { timeoutMs: number; signal?: AbortSignal | undefined },
+) => Promise<{ email?: string | null | undefined } | null | undefined>;
+export type DecodeUsageInfoFunction = (payload: Uint8Array) => {
+  usageRows?: Array<{
+    label?: string | null | undefined;
+    providerPercent?: number | undefined;
+    providerTimestamp?: string | null | undefined;
+  }> | null | undefined;
+};
+
+// 输入：OpenCode 客户端持久化接口；输出：auth.set 调用视图；预期：未提供时静默跳过。
+export interface OpenCodeAuthClient {
+  auth?: {
+    set?: (request: {
+      path: { id: string };
+      body: StoredAuthRecord;
+    }) => Promise<unknown>;
+  } | undefined;
+}
+
+// 输入：createOpenCodeAuthHook 依赖；输出：hook 工厂参数视图；预期：所有依赖可注入以便测试。
+export interface OpenCodeAuthHookDeps {
+  client?: OpenCodeAuthClient | undefined;
+  env?: NodeJS.ProcessEnv | undefined;
+  acceptTerms?: boolean | undefined;
+  startLoopbackLogin?: StartLoopbackLoginFunction | undefined;
+  refreshNativeCredential?: RefreshNativeCredentialFunction | undefined;
+  acceptGoogleMainTerms?: AcceptGoogleMainTermsFunction | undefined;
+  fetchGoogleSubscription?: FetchPayloadFunction | undefined;
+  fetchGoogleUsageInfo?: FetchPayloadFunction | undefined;
+  fetchUsageInfo?: FetchPayloadFunction | undefined;
+  decodeUsageInfo?: DecodeUsageInfoFunction | undefined;
+  decodeSubscription?: DecodeSubscriptionFunction | undefined;
+  identifyGoogleAccount?: IdentifyGoogleAccountFunction | undefined;
+  defaultProfile?: OAuthProfile | undefined;
+  openTurn?: OpenTurnFunction | undefined;
+  uploadImages?: UploadImagesFunction | undefined;
+  now?: (() => number) | undefined;
+}
+
+// 输入：上游默认实现；输出：本地类型视图；预期：运行时函数不变，仅收紧调用签名。
+const defaultStartLoopbackLoginTyped =
+  defaultStartLoopbackLogin as StartLoopbackLoginFunction;
+const defaultRefreshNativeCredentialTyped =
+  defaultRefreshNativeCredential as RefreshNativeCredentialFunction;
+const defaultAcceptGoogleMainTermsTyped =
+  defaultAcceptGoogleMainTerms as AcceptGoogleMainTermsFunction;
+const defaultFetchGoogleSubscriptionTyped =
+  defaultFetchGoogleSubscription as FetchPayloadFunction;
+const defaultDecodeSubscriptionTyped =
+  defaultDecodeSubscription as DecodeSubscriptionFunction;
+const defaultIdentifyGoogleAccountTyped =
+  defaultIdentifyGoogleAccount as IdentifyGoogleAccountFunction;
+const defaultFetchGoogleUsageInfoTyped =
+  defaultFetchGoogleUsageInfo as FetchPayloadFunction;
+const defaultDecodeUsageInfoTyped =
+  defaultDecodeUsageInfo as DecodeUsageInfoFunction;
+const defaultOAuthProfile: OAuthProfile = { ...DEFAULT_OAUTH_PROFILE, scopes: [...DEFAULT_OAUTH_PROFILE.scopes] };
+
+const FLEXIBLE_API_SCOPE = 'https://www.googleapis.com/auth/flexible-api';
+const FALLBACK_REFRESH_SCOPES = [
+  'https://www.googleapis.com/auth/assistant',
+  'https://www.googleapis.com/auth/gemini',
+];
+
+// 输入：默认 profile 与环境变量；输出：loopback 登录配置；预期：未配置 client ID 时抛错。
+export function resolveOAuthConfig(
+  { defaultProfile = defaultOAuthProfile, env = process.env }: {
+    defaultProfile?: OAuthProfile | undefined;
+    env?: NodeJS.ProcessEnv | undefined;
+  } = {},
+): OAuthConfig {
+  const envClientId = typeof env?.GEMINI_OAUTH_CLIENT_ID === 'string' ? env.GEMINI_OAUTH_CLIENT_ID.trim() : '';
+  const hasEnvClientId = envClientId.length > 0;
+  const clientId = hasEnvClientId
+    ? envClientId
+    : (typeof defaultProfile?.clientId === 'string' ? defaultProfile.clientId.trim() : '');
+  if (!clientId) {
+    throw new Error('OAuth client ID is not configured; set GEMINI_OAUTH_CLIENT_ID.');
+  }
+  const envClientSecret = typeof env?.GEMINI_OAUTH_CLIENT_SECRET === 'string' ? env.GEMINI_OAUTH_CLIENT_SECRET.trim() : '';
+  const clientSecret = hasEnvClientId
+    ? envClientSecret
+    : (envClientSecret || (typeof defaultProfile?.clientSecret === 'string' ? defaultProfile.clientSecret.trim() : ''));
+  const refreshScopes = Array.isArray(defaultProfile?.scopes) && defaultProfile.scopes.length > 0
+    ? [...(defaultProfile.scopes as string[])]
+    : [...FALLBACK_REFRESH_SCOPES];
+  return {
+    clientId,
+    ...(clientSecret ? { clientSecret } : {}),
+    scopes: [FLEXIBLE_API_SCOPE],
+    refreshScopes,
+    port: 0,
+    listenHost: '127.0.0.1',
+    redirectHost: 'localhost',
+    nativeLoopback: true,
+    forceConsent: true,
+  };
+}
+
+// 输入：令牌有效期秒数（可缺失）；输出：过期时间毫秒戳；预期：无效值回落 3600 秒并保留 5 分钟缓冲。
+export function computeExpiresAtMs(expiresInSeconds: number | null | undefined): number {
+  const ttlSeconds = Number.isFinite(expiresInSeconds) && (expiresInSeconds as number) > 0 ? (expiresInSeconds as number) : 3600;
+  return Date.now() + Math.max(60, ttlSeconds - 300) * 1000;
+}
+
+// 输入：环境变量；输出：是否自动接受条款；预期：仅显式 0/false 关闭。
+export function resolveOpenCodeAcceptTerms(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
+  const raw = typeof env?.GEMINI_OPENCODE_ACCEPT_TERMS === 'string'
+    ? env.GEMINI_OPENCODE_ACCEPT_TERMS.trim().toLowerCase()
+    : '';
+  return raw !== '0' && raw !== 'false';
+}
+
+// 输入：hook 依赖；输出：auth hook 与展示层级 getter；预期：依赖均可注入测试替身。
+export function createOpenCodeAuthHook({
+  client,
+  env = process.env,
+  acceptTerms = resolveOpenCodeAcceptTerms(env),
+  startLoopbackLogin = defaultStartLoopbackLoginTyped,
+  refreshNativeCredential = defaultRefreshNativeCredentialTyped,
+  acceptGoogleMainTerms = defaultAcceptGoogleMainTermsTyped,
+  fetchGoogleSubscription,
+  fetchGoogleUsageInfo,
+  fetchUsageInfo = defaultFetchGoogleUsageInfoTyped,
+  decodeUsageInfo = defaultDecodeUsageInfoTyped,
+  decodeSubscription = defaultDecodeSubscriptionTyped,
+  identifyGoogleAccount = defaultIdentifyGoogleAccountTyped,
+  defaultProfile = defaultOAuthProfile,
+  openTurn,
+  uploadImages,
+  now = Date.now,
+}: OpenCodeAuthHookDeps = {}) {
+  const subscriptionFetch: FetchPayloadFunction =
+    fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscriptionTyped;
+  // Advisory display-only tier for provider.models(); each loader maintains its own isolated { identity, tier }.
+  let displayTierState: { identity: string | null; tier: string } = { identity: null, tier: 'unknown' };
+
+  async function detectSubscriptionTier(accessToken: string, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<string> {
+    try {
+      const { payload } = await subscriptionFetch(accessToken, { signal, timeoutMs: 8000 });
+      const sub = decodeSubscription(payload);
+      return typeof sub?.tier === 'string' && sub.tier ? sub.tier : 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  async function detectAccountId(accessToken: string): Promise<string | undefined> {
+    try {
+      const identity = await identifyGoogleAccount({ accessToken }, { timeoutMs: 8000 });
+      return typeof identity?.email === 'string' && identity.email ? identity.email : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function finalizeLoginTokens(
+    config: OAuthConfig,
+    tokens: OAuthTokenResult | null | undefined,
+  ): Promise<
+    | { type: 'failed' }
+    | {
+        type: 'success';
+        refresh: string;
+        access: string;
+        expires: number;
+        accountId?: string;
+        subscriptionTier?: string;
+        subscriptionRpc?: string;
+      }
+  > {
+    if (!tokens || typeof tokens.refreshToken !== 'string' || !tokens.refreshToken) {
+      return { type: 'failed' };
+    }
+    const scoped = await refreshNativeCredential(config, tokens.refreshToken);
+    if (!scoped?.accessToken) {
+      return { type: 'failed' };
+    }
+    if (acceptTerms === true) {
+      try {
+        await acceptGoogleMainTerms(scoped.accessToken, { timeoutMs: 15_000 });
+      } catch {
+        // Non-fatal: accounts with already-accepted terms proceed cleanly.
+      }
+    }
+    const [tier, accountId] = await Promise.all([
+      detectSubscriptionTier(scoped.accessToken),
+      detectAccountId(scoped.accessToken),
+    ]);
+    const refresh = scoped.refreshToken || tokens.refreshToken;
+    displayTierState = { identity: refresh, tier };
+    return {
+      type: 'success',
+      refresh,
+      access: scoped.accessToken,
+      expires: computeExpiresAtMs(scoped.expiresInSeconds ?? tokens.expiresInSeconds),
+      ...(accountId ? { accountId } : {}),
+      ...(tier !== 'unknown' ? { subscriptionTier: tier, subscriptionRpc: 'GetUserStatus' } : {}),
+    };
+  }
+
+  async function beginLoopbackAuthorize({ remote = false }: { remote?: boolean | undefined } = {}) {
+    const config = resolveOAuthConfig({ defaultProfile, env });
+    const session = await startLoopbackLogin(config);
+    const authUrl = typeof session?.authorizationUrl === 'string' && session.authorizationUrl.trim()
+      ? session.authorizationUrl.trim()
+      : '';
+    if (!authUrl) {
+      try { session?.close?.('NO_AUTH_URL'); } catch {}
+      throw new Error('OAuth loopback login did not return an authorization URL');
+    }
+
+    if (remote) {
+      return {
+        url: authUrl,
+        instructions: acceptTerms
+          ? 'Open the URL in your browser, complete Google sign-in, then paste the full localhost redirect URL (containing code=...) below. Completing sign-in also accepts native Gemini Terms of Service on your behalf (set GEMINI_OPENCODE_ACCEPT_TERMS=0 to opt out).'
+          : 'Open the URL in your browser, complete Google sign-in, then paste the full localhost redirect URL (containing code=...) below. Native Gemini Terms of Service acceptance is disabled (GEMINI_OPENCODE_ACCEPT_TERMS=0).',
+        method: 'code',
+        async callback(pastedUrl: string) {
+          try {
+            if (typeof pastedUrl !== 'string' || !pastedUrl.includes('code=')) {
+              return { type: 'failed' };
+            }
+            await session.completeCallbackUrl(pastedUrl.trim());
+            const tokens = await session.done;
+            return await finalizeLoginTokens(config, tokens);
+          } catch {
+            return { type: 'failed' };
+          } finally {
+            try { session.close('LOGIN_CLEANUP'); } catch {}
+          }
+        },
+      };
+    }
+
+    return {
+      url: authUrl,
+      instructions: acceptTerms
+        ? 'Complete Google sign-in in your browser. OpenCode will detect the localhost callback automatically and accept native Gemini Terms of Service on your behalf (set GEMINI_OPENCODE_ACCEPT_TERMS=0 to opt out).'
+        : 'Complete Google sign-in in your browser. OpenCode will detect the localhost callback automatically. Native Gemini Terms of Service acceptance is disabled (GEMINI_OPENCODE_ACCEPT_TERMS=0).',
+      method: 'auto',
+      async callback() {
+        try {
+          const tokens = await session.done;
+          return await finalizeLoginTokens(config, tokens);
+        } catch {
+          return { type: 'failed' };
+        } finally {
+          try { session.close('LOGIN_CLEANUP'); } catch {}
+        }
+      },
+    };
+  }
+
+  async function loader(getAuth: GetAuthFunction) {
+    const initial = await getAuth();
+    if (!initial || initial.type !== 'oauth' || !initial.refresh) {
+      return {};
+    }
+
+    // Track in-memory credential, tier, and accountEpoch strictly per-loader so concurrent loaders
+    // or account switches/logouts never cross-contaminate tiers, reuse stale tokens, or write back old accounts.
+    let liveCred: { refresh: string; access: string; expires: number } | null = {
+      refresh: initial.refresh,
+      access: initial.access || '',
+      expires: typeof initial.expires === 'number' && Number.isFinite(initial.expires) ? initial.expires : 0,
+    };
+    let tierState: { identity: string | null; tier: string } = { identity: null, tier: 'unknown' };
+    let accountEpoch = 0;
+    let inflightRefresh: Promise<ResolvedAccessToken> | null = null;
+    let inflightRefreshIdentity: string | null = null;
+    let inflightTierProbe: Promise<string> | null = null;
+    let inflightTierProbeIdentity: string | null = null;
+
+    const verifyIdentityMatches = async (expectedRefresh: string): Promise<StoredAuthRecord> => {
+      const current = await getAuth();
+      if (!current || current.type !== 'oauth' || typeof current.refresh !== 'string' || !current.refresh) {
+        liveCred = null;
+        tierState = { identity: null, tier: 'unknown' };
+        accountEpoch++;
+        throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
+          code: 'OAUTH_LOGGED_OUT',
+          status: 401,
+        });
+      }
+      if (current.refresh !== expectedRefresh) {
+        throw Object.assign(new Error('Google Gemini OAuth account changed during token refresh; retry request.'), {
+          code: 'OAUTH_ACCOUNT_CHANGED',
+          status: 401,
+        });
+      }
+      return current;
+    };
+
+    const resolveTierForIdentity = async (
+      accessToken: string,
+      identity: string,
+      { signal }: { signal?: AbortSignal | undefined } = {},
+    ): Promise<string> => {
+      if (tierState.identity === identity) return tierState.tier;
+      if (inflightTierProbe && inflightTierProbeIdentity === identity) {
+        return inflightTierProbe;
+      }
+      const probePromise = (async () => {
+        const tier = await detectSubscriptionTier(accessToken, { signal });
+        await verifyIdentityMatches(identity);
+        tierState = { identity, tier };
+        displayTierState = { identity, tier };
+        return tier;
+      })();
+      inflightTierProbe = probePromise;
+      inflightTierProbeIdentity = identity;
+      try {
+        return await probePromise;
+      } finally {
+        if (inflightTierProbe === probePromise) {
+          inflightTierProbe = null;
+          inflightTierProbeIdentity = null;
+        }
+      }
+    };
+
+    const resolveAccessToken = async (
+      { signal, forceRefresh = false }: { signal?: AbortSignal | undefined; forceRefresh?: boolean | undefined } = {},
+    ): Promise<ResolvedAccessToken> => {
+      const latest = await getAuth();
+      if (!latest || latest.type !== 'oauth' || typeof latest.refresh !== 'string' || !latest.refresh) {
+        liveCred = null;
+        tierState = { identity: null, tier: 'unknown' };
+        accountEpoch++;
+        throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
+          code: 'OAUTH_LOGGED_OUT',
+          status: 401,
+        });
+      }
+
+      // Account switch detected: replace in-memory state immediately and bump accountEpoch.
+      if (!liveCred || latest.refresh !== liveCred.refresh) {
+        liveCred = {
+          refresh: latest.refresh,
+          access: latest.access || '',
+          expires: typeof latest.expires === 'number' && Number.isFinite(latest.expires) ? latest.expires : 0,
+        };
+        tierState = { identity: null, tier: 'unknown' };
+        accountEpoch++;
+      } else if (latest.access && typeof latest.expires === 'number' && Number.isFinite(latest.expires) && latest.expires > liveCred.expires) {
+        liveCred = {
+          refresh: latest.refresh,
+          access: latest.access,
+          expires: latest.expires,
+        };
+      }
+
+      const activeEpoch = accountEpoch;
+      if (!forceRefresh && liveCred.access && liveCred.expires > now() + 60_000) {
+        const currentIdentity = liveCred.refresh;
+        const currentAccess = liveCred.access;
+        const subscriptionTier = await resolveTierForIdentity(currentAccess, currentIdentity, { signal });
+        return { accessToken: currentAccess, subscriptionTier, accountEpoch: activeEpoch };
+      }
+
+      const startRefreshIdentity = liveCred.refresh;
+      if (inflightRefresh && inflightRefreshIdentity === startRefreshIdentity) {
+        return inflightRefresh;
+      }
+
+      const refreshPromise = (async () => {
+        const config = resolveOAuthConfig({ defaultProfile, env });
+        const refreshed = await refreshNativeCredential(config, startRefreshIdentity, { signal });
+        if (!refreshed?.accessToken) {
+          throw Object.assign(new Error('OAuth refresh did not return an access token'), {
+            code: 'OAUTH_REFRESH_FAILED',
+            status: 401,
+          });
+        }
+        // Probe subscription tier BEFORE mutating live state or writing back, then re-verify
+        // auth identity AFTER all network awaits so account switch / logout during tier detection
+        // can never overwrite the new account or return a stale token.
+        const tier = await detectSubscriptionTier(refreshed.accessToken, { signal });
+        await verifyIdentityMatches(startRefreshIdentity);
+        const nextCred = {
+          refresh: refreshed.refreshToken || startRefreshIdentity,
+          access: refreshed.accessToken,
+          expires: computeExpiresAtMs(refreshed.expiresInSeconds),
+        };
+        liveCred = nextCred;
+        tierState = { identity: nextCred.refresh, tier };
+        displayTierState = { identity: nextCred.refresh, tier };
+        try {
+          await client?.auth?.set?.({
+            path: { id: PROVIDER_ID },
+            body: {
+              ...latest,
+              type: 'oauth',
+              refresh: nextCred.refresh,
+              access: nextCred.access,
+              expires: nextCred.expires,
+            },
+          });
+        } catch {
+          // Non-fatal: keep refreshed access token in memory even if client persistence fails.
+        }
+        return { accessToken: nextCred.access, subscriptionTier: tier, accountEpoch: activeEpoch };
+      })();
+
+      inflightRefresh = refreshPromise;
+      inflightRefreshIdentity = startRefreshIdentity;
+      try {
+        return await refreshPromise;
+      } finally {
+        if (inflightRefresh === refreshPromise) {
+          inflightRefresh = null;
+          inflightRefreshIdentity = null;
+        }
+      }
+    };
+
+    return {
+      apiKey: 'gemini-app-oauth',
+      baseURL: VIRTUAL_BASE_URL,
+      fetch: createOpenCodeFetch({
+        resolveAccessToken,
+        getSubscriptionTier: () => tierState.tier,
+        ...(openTurn ? { openTurn } : {}),
+        ...(uploadImages ? { uploadImages } : {}),
+      }),
+    };
+  }
+
+  async function refresh(auth: StoredAuthRecord | null | undefined): Promise<{ access: string; refresh: string; expires: number }> {
+    if (!auth || auth.type !== 'oauth' || typeof auth.refresh !== 'string' || !auth.refresh) {
+      throw Object.assign(new Error('Google Gemini OAuth session is signed out. Sign in again.'), {
+        code: 'OAUTH_LOGGED_OUT',
+        status: 401,
+        signIn: 'expired',
+      });
+    }
+    const config = resolveOAuthConfig({ defaultProfile, env });
+    const refreshed = await refreshNativeCredential(config, auth.refresh);
+    if (!refreshed?.accessToken) {
+      throw Object.assign(new Error('OAuth refresh did not return an access token'), {
+        code: 'OAUTH_REFRESH_FAILED',
+        status: 401,
+        signIn: 'expired',
+      });
+    }
+    return {
+      access: refreshed.accessToken,
+      refresh: refreshed.refreshToken || auth.refresh,
+      expires: computeExpiresAtMs(refreshed.expiresInSeconds),
+    };
+  }
+
+  async function usage(getAuth: GetAuthFunction) {
+    let auth: StoredAuthRecord | null | undefined;
+    try {
+      auth = await getAuth();
+    } catch (err) {
+      const message = (err as { message?: unknown } | null)?.message;
+      return { error: (typeof message === 'string' && message) || 'Unable to read the Google sign-in', windows: [], signIn: 'kept' as const };
+    }
+    if (!auth || auth.type !== 'oauth' || typeof auth.refresh !== 'string' || !auth.refresh) {
+      return { error: 'Google Gemini OAuth session is signed out. Sign in again.', windows: [], signIn: 'expired' };
+    }
+    let accessToken = typeof auth.access === 'string' ? auth.access : '';
+    if (!accessToken || typeof auth.expires !== 'number' || !Number.isFinite(auth.expires) || auth.expires <= now() + 5_000) {
+      try {
+        const config = resolveOAuthConfig({ defaultProfile, env });
+        const refreshed = await refreshNativeCredential(config, auth.refresh);
+        if (!refreshed?.accessToken) {
+          throw Object.assign(new Error('OAuth refresh did not return an access token'), {
+            code: 'OAUTH_REFRESH_FAILED',
+            status: 401,
+          });
+        }
+        accessToken = refreshed.accessToken;
+        try {
+          await client?.auth?.set?.({
+            path: { id: PROVIDER_ID },
+            body: {
+              ...auth,
+              type: 'oauth',
+              access: accessToken,
+              refresh: refreshed.refreshToken || auth.refresh,
+              expires: computeExpiresAtMs(refreshed.expiresInSeconds),
+            },
+          });
+        } catch {
+          // Non-fatal: usage can still read with the fresh in-memory access token.
+        }
+      } catch (err) {
+        const rawCode = (err as { code?: unknown } | null)?.code;
+        const code = (typeof rawCode === 'string' && rawCode) || 'OAUTH_REFRESH_FAILED';
+        return { error: code, windows: [], signIn: 'expired' as const };
+      }
+    }
+    try {
+      const response = await fetchUsageInfo(accessToken, { timeoutMs: 10_000 });
+      const decoded = decodeUsageInfo(response.payload);
+      const windows = (decoded.usageRows || []).map((row) => ({
+        name: row.label || 'Quota',
+        ...(Number.isFinite(row.providerPercent) ? { used: row.providerPercent } : {}),
+        ...(row.providerTimestamp ? { resetsAt: row.providerTimestamp } : {}),
+      }));
+      return {
+        ...(typeof auth.subscriptionTier === 'string' && auth.subscriptionTier && auth.subscriptionTier !== 'unknown'
+          ? { plan: auth.subscriptionTier }
+          : {}),
+        ...(typeof auth.accountId === 'string' && auth.accountId ? { user: auth.accountId } : {}),
+        windows,
+        signIn: 'kept',
+      };
+    } catch (err) {
+      const rawCode = (err as { code?: unknown } | null)?.code;
+      const code = (typeof rawCode === 'string' && rawCode) || 'QUOTA_REFRESH_FAILED';
+      const signIn = ['QUOTA_AUTH_REJECTED', 'OAUTH_REFRESH_FAILED', 'OAUTH_LOGGED_OUT'].includes(code)
+        ? 'expired' as const
+        : 'kept' as const;
+      return { error: code, windows: [], signIn };
+    }
+  }
+
+  return {
+    auth: {
+      provider: PROVIDER_ID,
+      loader,
+      refresh,
+      usage,
+      methods: [
+        {
+          type: 'oauth',
+          label: acceptTerms
+            ? 'Google Gemini OAuth (Browser — accepts native Gemini Terms)'
+            : 'Google Gemini OAuth (Browser — automatic localhost callback)',
+          authorize: () => beginLoopbackAuthorize({ remote: false }),
+        },
+        {
+          type: 'oauth',
+          label: acceptTerms
+            ? 'Google Gemini OAuth (Remote / Paste URL — accepts native Gemini Terms)'
+            : 'Google Gemini OAuth (Remote / Headless — paste redirect URL)',
+          authorize: () => beginLoopbackAuthorize({ remote: true }),
+        },
+      ],
+    },
+    getSubscriptionTier: () => displayTierState.tier,
+  };
+}
