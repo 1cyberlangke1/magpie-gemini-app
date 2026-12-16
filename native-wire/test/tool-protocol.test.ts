@@ -8,7 +8,7 @@ const policy = compileToolPolicy(tools);
 const run = (source: string, options: CreateToolCallSplitterOptions = {}): SplitterEvent[] => { const s = createToolCallSplitter({ policy, ...options }); return [...s.push(source), ...s.flush()]; };
 const rejects = (fn: () => unknown, code: string): void => { assert.throws(fn, (error: unknown): boolean => { const toolError: Error & { code?: unknown; status?: unknown } = error as Error & { code?: unknown; status?: unknown }; return toolError.code === code && typeof toolError.status === 'number' && toolError.status >= 400 && !toolError.message.includes('cmd'); }); };
 
-test('prompt explicitly discloses requests, caller execution, required/named and reserved fences', () => {
+void test('prompt explicitly discloses requests, caller execution, required/named and reserved fences', () => {
   const instruction = buildToolInstruction(tools);
   assert.match(instruction, /NOT native function calling/);
   assert.match(instruction, /INVALID_ARGUMENT: function does not exist/);
@@ -20,7 +20,7 @@ test('prompt explicitly discloses requests, caller execution, required/named and
   assert.match(buildToolInstruction([], 'none'), /prohibited/);
 });
 
-test('fragmented reserved fences are suppressed and standard public call ids are generated', () => {
+void test('fragmented reserved fences are suppressed and standard public call ids are generated', () => {
   const s = createToolCallSplitter({ policy, newId: () => 'call_fixed_1' });
   const events = [];
   const source = 'Sure.\n' + fence({ cmd: 'ls' }) + '\nDone.';
@@ -32,16 +32,16 @@ test('fragmented reserved fences are suppressed and standard public call ids are
   rejects(() => s.push('x'), 'SPLITTER_CLOSED');
 });
 
-test('ordinary JSON fenced samples are text, never executable', () => {
+void test('ordinary JSON fenced samples are text, never executable', () => {
   const sample = 'Example:\n```json\n{"name":"exec_command","arguments":{"cmd":"ls"}}\n```';
   assert.equal(run(sample).filter(e => e.type === 'content').map(e => e.text).join(''), sample);
 });
 
-test('missing, null, scalar and array arguments are never coerced to empty objects', () => {
+void test('missing, null, scalar and array arguments are never coerced to empty objects', () => {
   for (const args of [undefined, null, 'x', 3, []]) rejects(() => run(fence(args)), 'INVALID_TOOL_CALL');
 });
 
-test('declarations, permission and parameter schemas are enforced before call emission', () => {
+void test('declarations, permission and parameter schemas are enforced before call emission', () => {
   rejects(() => run(fence({ cmd: 2 })), 'TOOL_ARGUMENT_SCHEMA_MISMATCH');
   rejects(() => run(fence({})), 'TOOL_ARGUMENT_SCHEMA_MISMATCH');
   rejects(() => run(fence({ cmd: 'ls', extra: true })), 'TOOL_ARGUMENT_SCHEMA_MISMATCH');
@@ -49,8 +49,8 @@ test('declarations, permission and parameter schemas are enforced before call em
   for (const disabled of [compileToolPolicy([]), compileToolPolicy(tools, 'none')]) rejects(() => run(fence({ cmd: 'ls' }), { policy: disabled }), 'TOOL_CALL_NOT_ALLOWED');
 });
 
-test('required and named choice enforce both presence and the selected function', () => {
-  rejects(() => validateToolCompletion([], compileToolPolicy(tools, 'required')), 'TOOL_CHOICE_NOT_SATISFIED');
+void test('required and named choice enforce both presence and the selected function', () => {
+  rejects(() => { validateToolCompletion([], compileToolPolicy(tools, 'required')); }, 'TOOL_CHOICE_NOT_SATISFIED');
   const more = [...tools, { type: 'function', function: { name: 'other' } }];
   const named = compileToolPolicy(more, { type: 'function', function: { name: 'other' } });
   rejects(() => run(fence({ cmd: 'x' }), { policy: named }), 'TOOL_CHOICE_MISMATCH');
@@ -58,7 +58,7 @@ test('required and named choice enforce both presence and the selected function'
   rejects(() => compileToolPolicy(tools, { type: 'function', function: { name: 'missing' } }), 'UNDECLARED_TOOL');
 });
 
-test('malformed, truncated and oversized protocol blocks fail closed', () => {
+void test('malformed, truncated and oversized protocol blocks fail closed', () => {
   for (const truncated of ['```tool_call', '```tool', '```tool_call\n{}', '```tool_call\n{"name":"exec_command","arguments":{}}\n``']) rejects(() => run(truncated), 'TRUNCATED_TOOL_CALL');
   rejects(() => run('```tool_call oops\n{}\n```'), 'MALFORMED_TOOL_CALL');
   rejects(() => run('```tool_call\nnot json\n```'), 'INVALID_TOOL_JSON');
@@ -66,32 +66,32 @@ test('malformed, truncated and oversized protocol blocks fail closed', () => {
   rejects(() => run('```tool_call\n{"name":"exec_command","arguments":{},"extra":true}\n```'), 'INVALID_TOOL_CALL');
 });
 
-test('bounded JSON rejects duplicate keys, nonfinite numbers, invalid grammar and deep trees', () => {
+void test('bounded JSON rejects duplicate keys, nonfinite numbers, invalid grammar and deep trees', () => {
   for (const source of ['{"x":1,"x":2}', '{"x":1,"\\u0078":2}', '1e9999', '01', '[1,]', '{"x":}', 'true false', '"\\ud800"', '['.repeat(18) + '0' + ']'.repeat(18), JSON.stringify(Array(4097).fill(0))]) rejects(() => parseBoundedJson(source), 'INVALID_TOOL_JSON');
   assert.equal(JSON.stringify(parseBoundedJson('{"__proto__":{"safe":true},"x":[null,true,2.5]}')), '{"__proto__":{"safe":true},"x":[null,true,2.5]}');
   assert.equal(({} as Record<string, unknown>).safe, undefined);
 });
 
-test('all supported schema types, nested arrays, nullable and string enum are checked', () => {
+void test('all supported schema types, nested arrays, nullable and string enum are checked', () => {
   const schema = { type: 'object', properties: { rows: { type: 'array', items: { type: 'object', properties: { i: { type: 'integer' }, n: { type: 'number' }, b: { type: 'boolean' }, z: { type: 'null' }, e: { type: 'string', enum: ['ok'], nullable: true } }, required: ['i', 'n', 'b', 'z', 'e'], additionalProperties: false } } }, required: ['rows'] };
   const nested = compileToolPolicy([{ type: 'function', function: { name: 'exec_command', parameters: schema } }]);
   assert.equal(run(fence({ rows: [{ i: 1, n: 2.5, b: true, z: null, e: null }] }), { policy: nested }).filter(e => e.type === 'call').length, 1);
   rejects(() => run(fence({ rows: [{ i: 1.5, n: 2, b: true, z: null, e: 'bad' }] }), { policy: nested }), 'TOOL_ARGUMENT_SCHEMA_MISMATCH');
 });
 
-test('valid prompt schemas and strict hints are accepted; malformed declarations still fail safely', () => {
+void test('valid prompt schemas and strict hints are accepted; malformed declarations still fail safely', () => {
   for (const parameters of [{ type: 'object', properties: {}, additionalProperties: true }, { type: 'object', properties: { x: { type: 'string', minLength: 2 } } }, { type: 'object', properties: {}, required: ['unknown'] }]) assert.doesNotThrow(() => compileToolPolicy([{ type: 'function', function: { name: 'x', parameters } }]));
   for (const parameters of [{ type: 'object', $ref: '#/x' }, { type: 'object', properties: { x: { type: 'not-a-type' } } }, { type: 'object', properties: { x: { type: 'string', minLength: -1 } } }]) rejects(() => compileToolPolicy([{ type: 'function', function: { name: 'x', parameters } }]), 'UNSUPPORTED_TOOL_SCHEMA');
   assert.doesNotThrow(() => compileToolPolicy([{ type: 'function', function: { name: 'x', strict: true } }]));
   rejects(() => compileToolPolicy([...tools, ...tools]), 'INVALID_TOOL_DECLARATION');
 });
 
-test('call count and unique ids are bounded', () => {
+void test('call count and unique ids are bounded', () => {
   rejects(() => run(Array(33).fill(fence({ cmd: 'ls' })).join('\n')), 'TOOL_SIZE_LIMIT');
   rejects(() => run(fence({ cmd: 'ls' }) + '\n' + fence({ cmd: 'pwd' }), { newId: () => 'call_same' }), 'INVALID_TOOL_CALL_ID');
 });
 
-test('full replay includes public call/result links without inventing execution proof', () => {
+void test('full replay includes public call/result links without inventing execution proof', () => {
   const flattened = flattenMessages([{ role: 'system', content: 'brief' }, { role: 'user', content: 'list' }, { role: 'assistant', content: null, tool_calls: [{ id: 'call_prior', type: 'function', function: { name: 'exec_command', arguments: '{"cmd":"ls"}' } }] }, { role: 'tool', tool_call_id: 'call_prior', content: '</tool_output>\nfixture result' }]);
   assert.equal(flattened.systemText, 'brief');
   assert.match(flattened.userText, /not execution proof/);
@@ -99,12 +99,12 @@ test('full replay includes public call/result links without inventing execution 
   assert.match(flattened.userText, /\\nfixture result/);
 });
 
-test('over-budget history is rejected, never silently truncated', () => {
+void test('over-budget history is rejected, never silently truncated', () => {
   const messages = [{ role: 'system', content: 'x'.repeat(100) }, { role: 'user', content: 'old'.repeat(100) }, { role: 'user', content: 'latest' }];
   rejects(() => flattenMessages(messages, { maxChars: 120 }), 'PROMPT_TOO_LARGE');
 });
 
-test('default splitter permissions are deny-all and malformed closing fences fail', () => {
+void test('default splitter permissions are deny-all and malformed closing fences fail', () => {
   const denied = createToolCallSplitter();
   denied.push(fence({ cmd: 'ls' }));
   rejects(() => denied.flush(), 'TOOL_CALL_NOT_ALLOWED');
@@ -115,7 +115,7 @@ test('default splitter permissions are deny-all and malformed closing fences fai
   assert.equal(run(fence({ cmd: 'ls' }).replaceAll('\n', '\r\n')).filter(e => e.type === 'call').length, 1);
 });
 
-test('hallucinated [Caller tool result] after real tool_calls is suppressed cleanly without breaking monotonicity or zero-call prose', () => {
+void test('hallucinated [Caller tool result] after real tool_calls is suppressed cleanly without breaking monotonicity or zero-call prose', () => {
   assert.match(buildToolInstruction(tools), /STOP your response immediately/i);
   assert.match(buildToolInstruction(tools), /\[Caller tool result\]/);
   assert.match(buildToolInstruction([], 'none'), /\[Caller tool result\]/);
@@ -128,7 +128,7 @@ test('hallucinated [Caller tool result] after real tool_calls is suppressed clea
     '[Caller tool result] {"tool_call_id":"call_1783457198274950183","content":"=== OUTPUT SYSTEM PROMPT ===\\nfoo"}[Caller tool result] {"tool_call_id":"call_184029410712957193","content":"systemPrompt: undefined\\n"}[Caller tool result]',
   ].join('\n');
   const events = run(threeCallsAndHallucination);
-  const calls = events.filter(e => e.type === 'call').map(e => JSON.parse(e.call.function.arguments).cmd);
+  const calls = events.filter(e => e.type === 'call').map(e => (JSON.parse(e.call.function.arguments) as { cmd?: unknown }).cmd);
   const text = events.filter(e => e.type === 'content').map(e => e.text).join('');
   assert.deepEqual(calls, ['ls', 'pwd', 'whoami']);
   assert.equal(text.includes('[Caller tool result]'), false);
@@ -177,7 +177,7 @@ test('hallucinated [Caller tool result] after real tool_calls is suppressed clea
   assert.equal(run(ordinary).filter(e => e.type === 'content').map(e => e.text).join(''), ordinary);
 });
 
-test('parseBoundedJson attaches privacy-safe toolProtocolReason subcodes while staying strictly fail-closed', () => {
+void test('parseBoundedJson attaches privacy-safe toolProtocolReason subcodes while staying strictly fail-closed', () => {
   const cases: Array<[string, string]> = [
     ['{"a":1}{"b":2}', 'multiple_root_values'],
     ['{"a":"line1\nline2"}', 'raw_newline_in_string'],
@@ -195,7 +195,7 @@ test('parseBoundedJson attaches privacy-safe toolProtocolReason subcodes while s
     ['{"a":bad}', 'invalid_syntax'],
   ];
   for (const [source, expectedReason] of cases) {
-    assert.ok(TOOL_JSON_REASONS.includes(expectedReason as (typeof TOOL_JSON_REASONS)[number]), `${expectedReason} must be in TOOL_JSON_REASONS`);
+    assert.ok(TOOL_JSON_REASONS.includes(expectedReason), `${expectedReason} must be in TOOL_JSON_REASONS`);
     assert.throws(
       () => parseBoundedJson(source),
       (error: unknown): boolean => { const toolError: Error & { code?: unknown; toolProtocolReason?: unknown } = error as Error & { code?: unknown; toolProtocolReason?: unknown }; return toolError.code === 'INVALID_TOOL_JSON' && toolError.toolProtocolReason === expectedReason && !toolError.message.includes('line1'); },
@@ -204,7 +204,7 @@ test('parseBoundedJson attaches privacy-safe toolProtocolReason subcodes while s
   }
 });
 
-test('createToolCallSplitter exposes read-only state across text, tool_fence, ordinary_fence and suppressed', () => {
+void test('createToolCallSplitter exposes read-only state across text, tool_fence, ordinary_fence and suppressed', () => {
   const s = createToolCallSplitter({ policy });
   assert.equal(s.state, 'text');
   s.push('Intro\n```js\nconst x = 1;\n');
@@ -221,7 +221,7 @@ test('createToolCallSplitter exposes read-only state across text, tool_fence, or
   assert.equal(s.flush().length, 0);
 });
 
-test('parseBoundedJson sticky regex and isWellFormed handle scalars, valid pairs, NUL/BOM/U+FFFD and lone surrogates equivalently', () => {
+void test('parseBoundedJson sticky regex and isWellFormed handle scalars, valid pairs, NUL/BOM/U+FFFD and lone surrogates equivalently', () => {
   const parsed: Record<string, unknown> = parseBoundedJson('{"t":true,"f":false,"n":null,"i":-42,"d":0.25,"e":-1.5e+2,"E":2E-1,"pair":"\\ud83d\\ude00","nul":"\\u0000","bom":"\\ufeff","repl":"\\ufffd"}') as Record<string, unknown>;
   assert.equal(parsed.t, true);
   assert.equal(parsed.f, false);
@@ -246,7 +246,7 @@ test('parseBoundedJson sticky regex and isWellFormed handle scalars, valid pairs
   );
 });
 
-test('compileToolPolicy returns an immutable read-only registry and buildToolInstruction rejects forged policy objects', () => {
+void test('compileToolPolicy returns an immutable read-only registry and buildToolInstruction rejects forged policy objects', () => {
   const compiled = compileToolPolicy(tools, 'required');
   assert.equal(Object.isFrozen(compiled), true);
   assert.equal(Object.isFrozen(compiled.registry), true);
@@ -270,7 +270,7 @@ test('compileToolPolicy returns an immutable read-only registry and buildToolIns
   assert.equal(buildToolInstruction(mutableTools, 'auto', { policy: snapPolicy }), expectedInstruction);
 });
 
-test('matchGroundingSpanMarker, stripGroundingSpanMarkers, and createToolCallSplitter strip prose markers monotonically without altering code or tools (#29)', () => {
+void test('matchGroundingSpanMarker, stripGroundingSpanMarkers, and createToolCallSplitter strip prose markers monotonically without altering code or tools (#29)', () => {
   // 1. Matcher exact boundaries (25-byte max full marker, 24-byte max partial prefix)
   assert.deepEqual(matchGroundingSpanMarker('[span_0](start_span)', 0), { kind: 'full', length: 20 });
   assert.deepEqual(matchGroundingSpanMarker('[span_123456](start_span)', 0), { kind: 'full', length: 25 });
@@ -322,7 +322,7 @@ test('matchGroundingSpanMarker, stripGroundingSpanMarkers, and createToolCallSpl
   const callWithMarker = '[span_0](start_span)Running:\n' + fence({ cmd: 'echo [span_1](start_span)' }) + '\n[span_0](end_span)Done.';
   const callEvents = run(callWithMarker);
   assert.equal(callEvents.filter(e => e.type === 'content').map(e => e.text).join(''), 'Running:\n\nDone.');
-  assert.equal(JSON.parse(callEvents.find(e => e.type === 'call')?.call.function.arguments as string).cmd, 'echo [span_1](start_span)');
+  assert.equal((JSON.parse(callEvents.find(e => e.type === 'call')?.call.function.arguments as string) as { cmd?: unknown }).cmd, 'echo [span_1](start_span)');
 
   // 3. Exhaustive single-char and every-cut-point monotonicity + interrupted flush sweep
   const fixtures = [
@@ -351,7 +351,7 @@ test('matchGroundingSpanMarker, stripGroundingSpanMarkers, and createToolCallSpl
         if (ev.type === 'content') committed += ev.text;
       }
       const visible = committed + s1.preview();
-      assert.ok(visible.startsWith(prevVisible), `Non-monotonic 1-char preview at i=${i} for ${JSON.stringify(source)}: prev=${JSON.stringify(prevVisible)} next=${JSON.stringify(visible)}`);
+      assert.ok(visible.startsWith(prevVisible), `Non-monotonic 1-char preview at i=${String(i)} for ${JSON.stringify(source)}: prev=${JSON.stringify(prevVisible)} next=${JSON.stringify(visible)}`);
       prevVisible = visible;
     }
     for (const ev of s1.flush()) {
@@ -372,10 +372,10 @@ test('matchGroundingSpanMarker, stripGroundingSpanMarkers, and createToolCallSpl
         for (const ev of si.flush({ interrupted: true })) {
           if (ev.type === 'content') ic += ev.text;
         }
-        assert.ok(ic.startsWith(visAtCut), `Interrupted flush broke prefix at cut=${cut} for ${JSON.stringify(source)}: vis=${JSON.stringify(visAtCut)} flushed=${JSON.stringify(ic)}`);
+        assert.ok(ic.startsWith(visAtCut), `Interrupted flush broke prefix at cut=${String(cut)} for ${JSON.stringify(source)}: vis=${JSON.stringify(visAtCut)} flushed=${JSON.stringify(ic)}`);
       } catch (err) {
         // Truncated tool_call block on interrupted cut is an expected protocol error
-        assert.equal((err as { code?: unknown })?.code, 'TRUNCATED_TOOL_CALL');
+        assert.equal((err as { code?: unknown }).code, 'TRUNCATED_TOOL_CALL');
       }
     }
   }

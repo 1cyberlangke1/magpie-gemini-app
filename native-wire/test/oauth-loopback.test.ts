@@ -14,11 +14,11 @@ interface TokenCallRecord {
   redirect: string | undefined;
 }
 
-test('native FST loopback is root path with PKCE; callback exchanges once then scoped refresh', async () => {
+void test('native FST loopback is root path with PKCE; callback exchanges once then scoped refresh', async () => {
   const calls: TokenCallRecord[] = [];
-  const deps = { fetchImpl: async (url: string | URL, init: RequestInit): Promise<Response> => {
+  const deps = { fetchImpl: (url: string | URL, init: RequestInit): Promise<Response> => {
     calls.push({ url, body: init.body as URLSearchParams | undefined, redirect: init.redirect });
-    return reply({ access_token: 'fixture-access', refresh_token: 'fixture-refresh', expires_in: 3600 });
+    return Promise.resolve(reply({ access_token: 'fixture-access', refresh_token: 'fixture-refresh', expires_in: 3600 }));
   } };
   const session = await startLoopbackLogin(config, deps);
   try {
@@ -37,42 +37,45 @@ test('native FST loopback is root path with PKCE; callback exchanges once then s
     const tokens = await session.done;
     assert.equal(tokens.accessToken, 'fixture-access');
     assert.equal(calls[0]?.url, 'https://www.googleapis.com/oauth2/v4/token');
-    assert.equal(calls[0]?.body?.get('client_secret'), config.clientSecret);
-    assert.equal(calls[0]?.body?.get('redirect_uri'), session.redirectUri);
-    assert.equal(calls[0]?.redirect, 'error');
-    const challenge: string = crypto.createHash('sha256').update(calls[0]?.body?.get('code_verifier') as string).digest('base64url');
+    assert.equal(calls[0].body?.get('client_secret'), config.clientSecret);
+    assert.equal(calls[0].body?.get('redirect_uri'), session.redirectUri);
+    assert.equal(calls[0].redirect, 'error');
+    const challenge: string = crypto.createHash('sha256').update(calls[0].body.get('code_verifier') as string).digest('base64url');
     assert.equal(challenge, auth.searchParams.get('code_challenge'));
     await refreshNativeCredential(config, tokens.refreshToken, deps);
-    assert.equal(calls[1]?.body?.get('grant_type'), 'refresh_token');
-    assert.equal(calls[1]?.body?.get('scope'), (config.refreshScopes as string[]).join(' '));
-    assert.equal(calls[1]?.body?.get('client_id'), calls[0]?.body?.get('client_id'));
+    const secondCall = calls[1];
+    assert.ok(secondCall);
+    assert.ok(secondCall.body);
+    assert.equal(secondCall.body.get('grant_type'), 'refresh_token');
+    assert.equal(secondCall.body.get('scope'), (config.refreshScopes as string[]).join(' '));
+    assert.equal(secondCall.body.get('client_id'), calls[0].body.get('client_id'));
   } finally { session.close(); }
 });
 
-test('denied login never exchanges credentials', async () => {
+void test('denied login never exchanges credentials', async () => {
   let calls = 0;
-  const session: LoopbackLoginSession = await startLoopbackLogin(config, { fetchImpl: async (): Promise<Response> => { calls++; return reply({ access_token: 'fixture-access' }); } });
+  const session: LoopbackLoginSession = await startLoopbackLogin(config, { fetchImpl: (): Promise<Response> => { calls++; return Promise.resolve(reply({ access_token: 'fixture-access' })); } });
   const url: URL = callback(session);
   url.search = new URLSearchParams({ state: new URL(session.authorizationUrl).searchParams.get('state') as string, error: 'access_denied' }).toString();
   const rejected = assert.rejects(session.done, { code: 'LOGIN_DECLINED' });
   assert.equal((await fetch(url)).status, 400); await rejected; assert.equal(calls, 0);
 });
 
-test('exchange errors are redacted and cannot masquerade as login success', async () => {
-  const session = await startLoopbackLogin(config, { fetchImpl: async () => reply({ error: 'unauthorized_client', error_description: 'PRIVATE_OAUTH_SECRET' }, 401) });
+void test('exchange errors are redacted and cannot masquerade as login success', async () => {
+  const session = await startLoopbackLogin(config, { fetchImpl: () => Promise.resolve(reply({ error: 'unauthorized_client', error_description: 'PRIVATE_OAUTH_SECRET' }, 401)) });
   const url: URL = callback(session); url.search = new URLSearchParams({ state: new URL(session.authorizationUrl).searchParams.get('state') as string, code: 'fixture-code' }).toString();
   const rejected = assert.rejects(session.done, (error: unknown): boolean => { const oauthError: Error & { code?: unknown } = error as Error & { code?: unknown }; return oauthError.code === 'unauthorized_client' && !oauthError.message.includes('PRIVATE'); });
   const response = await fetch(url); assert.equal(response.status, 400); assert.equal((await response.text()).includes('PRIVATE'), false); await rejected;
 });
 
-test('login timeout and explicit close terminate independently of App', async () => {
+void test('login timeout and explicit close terminate independently of App', async () => {
   const session = await startLoopbackLogin({ ...config, loginTimeoutMs: 5 });
   await assert.rejects(session.done, { code: 'LOGIN_TIMEOUT' });
   const other = await startLoopbackLogin(config); other.close();
   await assert.rejects(other.done, { code: 'LOGIN_CLOSED' });
 });
 
-test('generic endpoint remains separate and secrets are never added to authorization URL', async () => {
+void test('generic endpoint remains separate and secrets are never added to authorization URL', async () => {
   const session = await startLoopbackLogin({ ...config, nativeLoopback: false, forceConsent: true });
   try {
     assert.equal(new URL(session.redirectUri).pathname, '/oauth/callback');
@@ -81,20 +84,20 @@ test('generic endpoint remains separate and secrets are never added to authoriza
   } finally { session.close(); }
 });
 
-test('unconfigured clients, invalid scopes and non-loopback redirects rejected', async () => {
+void test('unconfigured clients, invalid scopes and non-loopback redirects rejected', async () => {
   await assert.rejects(startLoopbackLogin({ scopes: ['openid'] }), /client ID/);
   await assert.rejects(startLoopbackLogin({ ...config, scopes: ['a b'] }), /scopes/);
   await assert.rejects(startLoopbackLogin({ ...config, redirectHost: 'remote.invalid' }), /loopback/);
   await assert.rejects(refreshNativeCredential(config, ''), /refresh credential/);
 });
 
-test('closing during code exchange aborts token fetch and cannot resolve login later', async () => {
+void test('closing during code exchange aborts token fetch and cannot resolve login later', async () => {
   let started!: (value: unknown) => void;
   let tokenSignal: AbortSignal | undefined;
   const began: Promise<unknown> = new Promise<unknown>(resolve => { started = resolve; });
   const session: LoopbackLoginSession = await startLoopbackLogin(config, { fetchImpl: async (_url: string | URL, init: RequestInit): Promise<Response> => {
     tokenSignal = init.signal as AbortSignal | undefined; started(undefined);
-    return new Promise<Response>((_resolve: (value: Response) => void, reject: (reason?: unknown) => void) => (init.signal as AbortSignal).addEventListener('abort', () => reject(new DOMException('Fixture aborted', 'AbortError')), { once: true }));
+    return new Promise<Response>((_resolve: (value: Response) => void, reject: (reason?: unknown) => void) => { (init.signal as AbortSignal).addEventListener('abort', () => { reject(new DOMException('Fixture aborted', 'AbortError')); }, { once: true }); });
   } });
   const url: URL = callback(session); url.search = new URLSearchParams({ state: new URL(session.authorizationUrl).searchParams.get('state') as string, code: 'fixture-code' }).toString();
   const rejected = assert.rejects(session.done, { code: 'LOGIN_CLOSED' });
@@ -103,26 +106,26 @@ test('closing during code exchange aborts token fetch and cannot resolve login l
   assert.equal(tokenSignal?.aborted, true);
 });
 
-test('native refresh propagates lifecycle cancellation to the bounded token request', async () => {
+void test('native refresh propagates lifecycle cancellation to the bounded token request', async () => {
   const controller: AbortController = new AbortController();
   let observed: AbortSignal | undefined;
   const pending = refreshNativeCredential(config, 'fixture-refresh', { signal: controller.signal, fetchImpl: async (_url: string | URL, init: RequestInit): Promise<Response> => {
     observed = init.signal as AbortSignal | undefined;
-    return new Promise<Response>((_resolve: (value: Response) => void, reject: (reason?: unknown) => void) => (init.signal as AbortSignal).addEventListener('abort', () => reject(new DOMException('Fixture aborted', 'AbortError')), { once: true }));
+    return new Promise<Response>((_resolve: (value: Response) => void, reject: (reason?: unknown) => void) => { (init.signal as AbortSignal).addEventListener('abort', () => { reject(new DOMException('Fixture aborted', 'AbortError')); }, { once: true }); });
   } });
   const rejected = assert.rejects(pending, { name: 'AbortError' }); controller.abort(); await rejected;
   assert.equal(observed?.aborted, true);
 });
 
-test('consumed callbacks flush their reply and drain idle browser preconnects without explicit close', async () => {
+void test('consumed callbacks flush their reply and drain idle browser preconnects without explicit close', async () => {
   for (const outcome of ['success', 'declined', 'exchange-error']) {
-    const session = await startLoopbackLogin(config, { fetchImpl: async () => outcome === 'exchange-error' ? reply({ error: 'access_denied' }, 400) : reply({ access_token: 'fixture-access', refresh_token: 'fixture-refresh', expires_in: 3600 }) });
+    const session = await startLoopbackLogin(config, { fetchImpl: () => Promise.resolve(outcome === 'exchange-error' ? reply({ error: 'access_denied' }, 400) : reply({ access_token: 'fixture-access', refresh_token: 'fixture-refresh', expires_in: 3600 })) });
     const url = callback(session);
     const idle = net.createConnection({ host: '127.0.0.1', port: Number(url.port) });
     idle.on('error', () => {});
     try {
       await once(idle, 'connect');
-      const drained = new Promise(resolve => idle.once('close', () => resolve(true)));
+      const drained = new Promise(resolve => { idle.once('close', () => { resolve(true); }); });
       url.search = new URLSearchParams({ state: new URL(session.authorizationUrl).searchParams.get('state') as string, ...(outcome === 'declined' ? { error: 'access_denied' } : { code: 'fixture-code' }) }).toString();
       const done = outcome === 'success' ? session.done : assert.rejects(session.done);
       const response = await fetch(url);
@@ -145,7 +148,7 @@ test('consumed callbacks flush their reply and drain idle browser preconnects wi
   }
 });
 
-for (const nativeLoopback of [true, false]) test(`malformed callback URLs cannot crash the process or consume the login (native=${nativeLoopback})`, () => {
+for (const nativeLoopback of [true, false]) void test(`malformed callback URLs cannot crash the process or consume the login (native=${String(nativeLoopback)})`, () => {
   const script = String.raw`
     import assert from 'node:assert/strict';
     import net from 'node:net';

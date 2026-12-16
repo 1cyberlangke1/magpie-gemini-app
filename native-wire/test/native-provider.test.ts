@@ -19,7 +19,7 @@ interface FrameOptions {
 }
 const frame = (text: string | null = 'ok', { id, mode = 3, complete = true, thinking = 2, attribution = mode === 1 ? 'Used 4 Hydrogen High model' : mode === 3 ? 'Used 4 Neon High model' : mode === 8 ? 'Used 4 Carbon High model' : undefined, fallback, downgrade, nativeTools = false }: FrameOptions = {}): Buffer => m(1003, m(1, Buffer.concat([
   ...(text === null ? [] : [m(1, Buffer.concat([...(id === undefined ? [] : [m(1, Buffer.from(id))]), m(2, m(1, Buffer.from(text)))]))]),
-  ...(mode === null ? [] : [v(41, mode as number)]), ...(thinking === null ? [] : [v(42, thinking)]),
+  ...(mode === null ? [] : [v(41, mode)]), ...(thinking === null ? [] : [v(42, thinking)]),
   v(9, Number(complete)), ...(fallback === undefined ? [] : [v(11, fallback)]), ...(attribution === undefined || attribution === null ? [] : [m(30, Buffer.from(attribution))]), ...(downgrade === undefined ? [] : [v(31, downgrade)]), ...(nativeTools ? [m(7, Buffer.alloc(0))] : []),
 ])));
 const event = (bytes: Buffer): NativeTurnEvent => ({ type: 'frame', bytes });
@@ -61,9 +61,9 @@ function fixture(events: readonly NativeTurnEvent[] = [event(frame()), end()], o
   const defaultOpenTurn: NativeDirectProviderOptions['openTurn'] = (token: string, config: Record<string, unknown>) => {
     state.opened++; state.options.push(config);
     assert.equal(token, 'fixture-token');
-    return { events: { async *[Symbol.asyncIterator]() { for (const e of events) yield e; } }, cancel(): void { state.cancelled++; } };
+    return { events: asyncFromSync({ *[Symbol.iterator]() { for (const e of events) yield e; } }), cancel(): void { state.cancelled++; } };
   };
-  const provider = new NativeDirectProvider({ getValidAccessToken: auth ?? (async (): Promise<string> => { state.auth++; return 'fixture-token'; }) }, {
+  const provider = new NativeDirectProvider({ getValidAccessToken: auth ?? (() => { state.auth++; return Promise.resolve('fixture-token'); }) }, {
     ...providerOptions,
     timeoutMs: 'timeoutMs' in providerOptions ? providerOptions.timeoutMs : 200,
     openTurn: providerOptions.openTurn ?? defaultOpenTurn,
@@ -76,19 +76,33 @@ interface FakeResponse {
   chunks: string[];
   writeHead: (status: number, headers: Record<string, string>) => void;
   write: (text: string) => void;
-  end: (text?: string | undefined) => void;
+  end: (text?: string) => void;
   text: () => string;
 }
 function response(): FakeResponse {
   return { status: null, headers: null, chunks: [],
     writeHead(status: number, headers: Record<string, string>): void { this.status = status; this.headers = headers; },
-    write(text: string): void { this.chunks.push(text); }, end(text?: string | undefined): void { if (text !== undefined) this.chunks.push(text); },
+    write(text: string): void { this.chunks.push(text); }, end(text?: string): void { if (text !== undefined) this.chunks.push(text); },
     text(): string { return this.chunks.join(''); },
   };
 }
 const rejects = (promise: Promise<unknown>, code: string, status: number = 502): Promise<void> => assert.rejects(promise, (error: unknown): boolean => { const toolError: Error & { code?: unknown; status?: unknown } = error as Error & { code?: unknown; status?: unknown }; return toolError.code === code && toolError.status === status && !toolError.message.includes('fixture'); });
+function asyncFromSync(events: Iterable<NativeTurnEvent>): AsyncIterable<NativeTurnEvent> {
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<NativeTurnEvent> {
+      const iterator = events[Symbol.iterator]();
+      return {
+        next(): Promise<IteratorResult<NativeTurnEvent>> {
+          const next = iterator.next();
+          if (next.done) return Promise.resolve({ done: true, value: undefined });
+          return Promise.resolve({ done: false, value: next.value });
+        },
+      };
+    },
+  };
+}
 
-test('advertised models are exact modes 3/8/1/6, selected model labels, gemini-argon alias, and unique result ids', async () => {
+void test('advertised models are exact modes 3/8/1/6, selected model labels, gemini-argon alias, and unique result ids', async () => {
   assert.deepEqual(NATIVE_MODELS, ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
   const ids = new Set();
   for (const [model, mode] of [['gemini-neon', 3], ['gemini-carbon', 8], ['gemini-hydrogen', 1], ['gemini-flash-lite', 6]] as Array<[string, number]>) {
@@ -121,7 +135,7 @@ test('advertised models are exact modes 3/8/1/6, selected model labels, gemini-a
   }
 });
 
-test('gemini-carbon requires resolved mode 8 plus Carbon attribution, and Carbon/Neon/Hydrogen/argon never accept each other\'s evidence', async () => {
+void test('gemini-carbon requires resolved mode 8 plus Carbon attribution, and Carbon/Neon/Hydrogen/argon never accept each other\'s evidence', async () => {
   for (const model of ['gemini-carbon', 'models/gemini-carbon']) {
     const { p, state } = fixture([event(frame('ok', { mode: 8, attribution: 'Used 4 Carbon High model' })), end()]);
     const result = await p.runTurn('a', request({ model }));
@@ -164,7 +178,7 @@ test('gemini-carbon requires resolved mode 8 plus Carbon attribution, and Carbon
   assert.equal(state.auth, 0); assert.equal(state.opened, 0);
 });
 
-test('synchronous thinking values are forwarded; returned thinking is resolved evidence or null', async () => {
+void test('synchronous thinking values are forwarded; returned thinking is resolved evidence or null', async () => {
   for (const thinking of [0, 1, 2, 4]) {
     const { p, state } = fixture([event(frame('ok', { thinking })), end()]);
     assert.equal((await p.runTurn('a', request({ thinking_level: thinking }))).thinkingLevel, thinking);
@@ -174,13 +188,13 @@ test('synchronous thinking values are forwarded; returned thinking is resolved e
   assert.equal((await p.runTurn('a', request())).thinkingLevel, null);
 });
 
-test('invalid requests are rejected before token access or inference', async () => {
+void test('invalid requests are rejected before token access or inference', async () => {
   const { p, state } = fixture();
   for (const [extra, code] of [[{ model: 'gpt-4' }, 'UNSUPPORTED_MODEL'], [{ model: 'gemini-flash' }, 'UNSUPPORTED_MODEL'], [{ model: 'models/gemini-flash' }, 'UNSUPPORTED_MODEL'], [{ reasoning_effort: 'unknown' }, 'INVALID_REASONING_EFFORT'], [{ thinking_level: 5 }, 'INVALID_THINKING_LEVEL'], [{ tools, tool_choice: 'required', messages: [{ role: 'tool', tool_call_id: 'x', content: 'fake' }] }, 'INVALID_TOOL_RESULT']] as Array<[Record<string, unknown>, string]>) await rejects(p.runTurn('a', request(extra)), code, 400);
   assert.equal(state.auth, 0); assert.equal(state.opened, 0);
 });
 
-test('tool requests are schema-verified, public ids only, and no execution is claimed', async () => {
+void test('tool requests are schema-verified, public ids only, and no execution is claimed', async () => {
   const { p } = fixture([event(frame(fence)), end()]);
   const result = await p.runTurn('a', request({ tools, tool_choice: 'required' }));
   assert.equal(result.calls.length, 1); assert.match(result.calls[0]?.id as string, /^call_/);
@@ -188,11 +202,13 @@ test('tool requests are schema-verified, public ids only, and no execution is cl
   assert.equal(result.content, ''); assert.equal(result.continued, false);
   const res = response();
   await p.executeChatCompletion('a', request({ tools }), res);
-  const body = JSON.parse(res.text());
-  assert.equal(body.choices[0].finish_reason, 'tool_calls'); assert.equal(body.choices[0].message.content, null);
+  const body = JSON.parse(res.text()) as { choices: Array<{ finish_reason?: unknown; message: { content?: unknown } }> };
+  const firstChoice = body.choices[0];
+  assert.ok(firstChoice);
+  assert.equal(firstChoice.finish_reason, 'tool_calls'); assert.equal(firstChoice.message.content, null);
 });
 
-test('none/absent/undeclared/schema-invalid/truncated tools and unsatisfied forced choices all fail', async () => {
+void test('none/absent/undeclared/schema-invalid/truncated tools and unsatisfied forced choices all fail', async () => {
   for (const [output, extra, code] of [[fence, {}, 'TOOL_CALL_NOT_ALLOWED'], [fence, { tools, tool_choice: 'none' }, 'TOOL_CALL_NOT_ALLOWED'], [fence.replace('exec_command', 'unknown'), { tools }, 'UNDECLARED_TOOL'], [fence.replace('"ls"', 'null'), { tools }, 'TOOL_ARGUMENT_SCHEMA_MISMATCH'], [fence.slice(0, -2), { tools }, 'TRUNCATED_TOOL_CALL'], ['plain', { tools, tool_choice: 'required' }, 'TOOL_CHOICE_NOT_SATISFIED'], ['plain', { tools, tool_choice: { type: 'function', function: { name: 'exec_command' } } }, 'TOOL_CHOICE_NOT_SATISFIED']] as Array<[string, Record<string, unknown>, string]>) {
     const { p } = fixture([event(frame(output)), end()]); const deltas: Array<Record<string, unknown>> = [];
     await rejects(p.runTurn('a', request(extra), item => deltas.push(item)), code);
@@ -200,7 +216,7 @@ test('none/absent/undeclared/schema-invalid/truncated tools and unsatisfied forc
   }
 });
 
-test('positive matching end evidence is mandatory, including with missing trailers', async () => {
+void test('positive matching end evidence is mandatory, including with missing trailers', async () => {
   for (const [events, code] of [
     [[event(frame('ok', { mode: null })), end()], 'MISSING_NATIVE_MODE_EVIDENCE'],
     [[event(frame('ok', { complete: true }))], 'INCOMPLETE_NATIVE_RESPONSE'],
@@ -215,7 +231,7 @@ test('positive matching end evidence is mandatory, including with missing traile
   assert.equal((await fixture([event(frame()), end(null)]).p.runTurn('a', request())).content, 'ok');
 });
 
-test('downgrade evidence is sticky, not suppressed by later matching frames', async () => {
+void test('downgrade evidence is sticky, not suppressed by later matching frames', async () => {
   for (const info of [{ mode: 6 }, { fallback: 1 }, { downgrade: 2 }] as FrameOptions[]) {
     const { p } = fixture([event(frame('o', info)), event(frame('ok', { mode: 8, fallback: 0, downgrade: 0 })), end()]);
     const deltas: Array<Record<string, unknown>> = []; await rejects(p.runTurn('a', request(), item => deltas.push(item)), info.downgrade === 2 ? 'NATIVE_QUOTA_EXHAUSTED' : 'MODEL_DOWNGRADE_REJECTED', info.downgrade === 2 ? 429 : 502);
@@ -224,12 +240,12 @@ test('downgrade evidence is sticky, not suppressed by later matching frames', as
   assert.equal((await fixture([event(frame('', { mode: 0, complete: false })), event(frame()), end()]).p.runTurn('a', request())).content, 'ok');
 });
 
-test('SSE does not start or release calls/text before the successful end is verified', async () => {
+void test('SSE does not start or release calls/text before the successful end is verified', async () => {
   const res = response(); const deltas: Array<Record<string, unknown>> = [];
-  const { p } = fixture([], { openTurn: () => ({ events: { async *[Symbol.asyncIterator]() {
+  const { p } = fixture([], { openTurn: () => ({ events: asyncFromSync({ *[Symbol.iterator]() {
     yield event(frame(fence)); assert.equal(res.status, null); assert.deepEqual(res.chunks, []); assert.deepEqual(deltas, []);
     yield end();
-  } }, cancel() {} }) });
+  } }), cancel() {} }) });
   await p.executeChatCompletion('a', request({ stream: true, tools }), res);
   assert.equal(res.status, 200); assert.equal((res.headers as Record<string, string>)['Content-Type'], 'text/event-stream');
   assert.ok(res.text().endsWith('data: [DONE]\n\n'));
@@ -240,7 +256,7 @@ test('SSE does not start or release calls/text before the successful end is veri
   assert.equal(failed.text().includes('tool_calls'), false); assert.equal(failed.text().includes('cmd'), false);
 });
 
-test('nonmonotonic, malformed, native-tool, duplicate evidence and frame budgets fail safely', async () => {
+void test('nonmonotonic, malformed, native-tool, duplicate evidence and frame budgets fail safely', async () => {
   await rejects(fixture([event(frame('hello')), event(frame('changed')), end()]).p.runTurn('a', request()), 'NON_MONOTONIC_NATIVE_RESPONSE');
   await rejects(fixture([event(Buffer.from([0xff])), end()]).p.runTurn('a', request()), 'NATIVE_TURN_FAILED');
   await rejects(fixture([event(frame('ok', { nativeTools: true })), end()]).p.runTurn('a', request()), 'UNSUPPORTED_NATIVE_TOOL_EVENT');
@@ -249,32 +265,32 @@ test('nonmonotonic, malformed, native-tool, duplicate evidence and frame budgets
   await rejects(fixture(Array.from({ length: 4097 }, () => event(Buffer.alloc(0)))).p.runTurn('a', request()), 'NATIVE_RESPONSE_LIMIT');
 });
 
-test('safe error classifications and no retry for auth, rate-limit or permission failure', async () => {
+void test('safe error classifications and no retry for auth, rate-limit or permission failure', async () => {
   for (const [grpc, code, status] of [[8, 'NATIVE_RATE_LIMITED', 429], [16, 'NATIVE_AUTH_REJECTED', 502], [7, 'NATIVE_PERMISSION_REJECTED', 502], [14, 'NATIVE_UPSTREAM_UNAVAILABLE', 503]] as Array<[number, string, number]>) {
     const { p, state } = fixture([event(frame()), end(grpc)]);
     await rejects(p.runTurn('a', request()), code, status); assert.equal(state.opened, 1); assert.equal(state.cancelled, 1);
   }
   await rejects(fixture([end(14)]).p.runTurn('a', request()), 'NATIVE_UPSTREAM_UNAVAILABLE', 503);
   await rejects(fixture([end(0, 503)]).p.runTurn('a', request()), 'NATIVE_UPSTREAM_UNAVAILABLE', 503);
-  const { p, state } = fixture([], { auth: async () => { throw new Error('fixture-token raw secrets'); } });
+  const { p, state } = fixture([], { auth: () => Promise.reject(new Error('fixture-token raw secrets')) });
   await rejects(p.runTurn('a', request()), 'NATIVE_AUTH_FAILED', 503); assert.equal(state.opened, 0);
 });
 
-test('abort and timeout terminate stalled streams and release listener/transport resources', async () => {
+void test('abort and timeout terminate stalled streams and release listener/transport resources', async () => {
   for (const abort of [true, false]) {
     const controller: AbortController = new AbortController();
     let cancelled = 0;
     let signal: AbortSignal | undefined;
-    const { p } = fixture([], { timeoutMs: 20, openTurn: (_token: string, options: Record<string, unknown>) => { signal = options.signal as AbortSignal | undefined; return { events: { [Symbol.asyncIterator]() { return { next: (): Promise<IteratorResult<NativeTurnEvent>> => new Promise<IteratorResult<NativeTurnEvent>>(() => {}), return: async (): Promise<IteratorResult<NativeTurnEvent>> => ({ done: true, value: undefined } as IteratorResult<NativeTurnEvent>) }; } }, cancel(): void { cancelled++; } }; } });
+    const { p } = fixture([], { timeoutMs: 20, openTurn: (_token: string, options: Record<string, unknown>) => { signal = options.signal as AbortSignal | undefined; return { events: { [Symbol.asyncIterator]() { return { next: (): Promise<IteratorResult<NativeTurnEvent>> => new Promise<IteratorResult<NativeTurnEvent>>(() => {}), return: (): Promise<IteratorResult<NativeTurnEvent>> => Promise.resolve({ done: true, value: undefined }) }; } }, cancel(): void { cancelled++; } }; } });
     const promise = p.runTurn('a', request(), () => {}, { owner: 'owner', sessionId: 'session', signal: controller.signal });
-    if (abort) setTimeout(() => controller.abort(), 5);
+    if (abort) setTimeout(() => { controller.abort(); }, 5);
     await rejects(promise, abort ? 'NATIVE_TURN_ABORTED' : 'NATIVE_TURN_TIMEOUT', abort ? 499 : 504);
     assert.ok(cancelled >= 1); assert.equal(signal?.aborted, true);
     assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
   }
 });
 
-test('abort before auth and timeout during auth never open a turn', async () => {
+void test('abort before auth and timeout during auth never open a turn', async () => {
   const controller = new AbortController(); controller.abort();
   const { p, state } = fixture();
   await rejects(p.runTurn('a', request(), () => {}, { signal: controller.signal }), 'NATIVE_TURN_ABORTED', 499);
@@ -284,17 +300,17 @@ test('abort before auth and timeout during auth never open a turn', async () => 
   assert.equal(stalled.state.opened, 0);
 });
 
-test('continuation is explicitly unsupported; all accounts/owners/sessions replay full actual history', async () => {
+void test('continuation is explicitly unsupported; all accounts/owners/sessions replay full actual history', async () => {
   assert.throws(() => fixture([], { continuation: true }), (error: unknown): boolean => (error as { code?: unknown }).code === 'UNSUPPORTED_CONTINUATION');
   const handleFrame = m(1014, m(1, m(1, Buffer.from('private-fixture-handle'))));
   const { p, state } = fixture([event(frame()), event(handleFrame), end()]);
   const history = request({ messages: [{ role: 'user', content: 'same first text' }, { role: 'assistant', content: 'edited actual reply' }, { role: 'user', content: 'next' }] });
   const results = await Promise.all(([['a', 'o1', 's1'], ['a', 'o2', 's1'], ['b', 'o1', 's2'], ['a', 'o1', 's1']] as Array<[string, string, string]>).map(([account, owner, sessionId]) => p.runTurn(account, normalizeChatRequest(history), () => {}, { owner, sessionId })));
   for (const options of state.options) { assert.equal(options.continuation, undefined); const messages: Array<{ content: string }> = options.messages as Array<{ content: string }>; assert.match(messages[0]?.content as string, /edited actual reply/); assert.match(messages[0]?.content as string, /same first text/); }
-  assert.ok(results.every(result => result.continued === false && !JSON.stringify(result).includes('private-fixture-handle')));
+  assert.ok(results.every(result => !result.continued && !JSON.stringify(result).includes('private-fixture-handle')));
 });
 
-test('final mode, boolean completion evidence, resolved thinking and setup errors fail closed', async () => {
+void test('final mode, boolean completion evidence, resolved thinking and setup errors fail closed', async () => {
   // Absence on a later metadata/text frame is not an explicit mode change.
   const retained = await fixture([event(frame('o')), event(frame('ok', { mode: null })), end()]).p.runTurn('a', request());
   assert.equal(retained.model, 'gemini-neon');
@@ -309,11 +325,11 @@ test('final mode, boolean completion evidence, resolved thinking and setup error
   assert.equal(cancelled, 1);
 });
 
-test('empty initialization with no completion or gRPC terminal status is incomplete, not a successful empty turn', async () => {
+void test('empty initialization with no completion or gRPC terminal status is incomplete, not a successful empty turn', async () => {
   await rejects(fixture([event(m(1003,Buffer.alloc(0))),end(null)]).p.runTurn('a',request()),'INCOMPLETE_NATIVE_RESPONSE');
 });
 
-test('gemini-carbon enforces mode 8 plus Carbon attribution across incremental and error paths', async () => {
+void test('gemini-carbon enforces mode 8 plus Carbon attribution across incremental and error paths', async () => {
   for (const attribution of ['Used 4 Carbon High model', 'Used 4 Carbon Medium model', 'Used 4 Carbon model']) {
     const deltas: Array<Record<string, unknown>> = [];
     const { p } = fixture([event(frame('ok', { mode: 8, attribution })), end()]);
@@ -327,10 +343,10 @@ test('gemini-carbon enforces mode 8 plus Carbon attribution across incremental a
     for (const incrementalOutput of [false, true]) {
       const { p, state } = fixture([], {
         openTurn: () => ({
-          events: { async *[Symbol.asyncIterator]() {
+          events: asyncFromSync({ *[Symbol.iterator]() {
             yield event(frame('LEAKED_TEXT\n' + fence, { ...info, complete: true }));
             yield end();
-          } },
+          } }),
           cancel() { state.cancelled++; },
         }),
       });
@@ -347,12 +363,12 @@ test('gemini-carbon enforces mode 8 plus Carbon attribution across incremental a
   const deltas: Array<Record<string, unknown>> = [];
   const delayed = fixture([], {
     openTurn: () => ({
-      events: { async *[Symbol.asyncIterator]() {
+      events: asyncFromSync({ *[Symbol.iterator]() {
         yield event(frame('hello ', { mode: 8, attribution: null, complete: false }));
         stages.push(deltas.filter(d => d.content).map(d => d.content).join(''));
         yield event(frame('hello world', { mode: 8, attribution: 'Used 4 Carbon Medium model', thinking: 4, complete: true }));
         yield end();
-      } },
+      } }),
       cancel() {},
     }),
   });
@@ -362,7 +378,7 @@ test('gemini-carbon enforces mode 8 plus Carbon attribution across incremental a
   assert.equal(deltas.filter(d => d.content).map(d => d.content).join(''), 'hello world');
 });
 
-test('gemini-hydrogen enforces field 30 Hydrogen attribution across buffered, incremental and error paths', async () => {
+void test('gemini-hydrogen enforces field 30 Hydrogen attribution across buffered, incremental and error paths', async () => {
   for (const attribution of ['Used 4 Hydrogen High model', 'Used 4 Hydrogen model']) {
     const deltas: Array<Record<string, unknown>> = [];
     const { p } = fixture([event(frame('ok', { mode: 1, attribution })), end()]);
@@ -376,11 +392,11 @@ test('gemini-hydrogen enforces field 30 Hydrogen attribution across buffered, in
       let secondFrameRead = false;
       const { p, state } = fixture([], {
         openTurn: () => ({
-          events: { async *[Symbol.asyncIterator]() {
+          events: asyncFromSync({ *[Symbol.iterator]() {
             yield event(frame('LEAKED_TEXT\n' + fence, { mode: 1, attribution, complete: true }));
             if (attribution && !/\bhydrogen\b/i.test(attribution)) secondFrameRead = true;
             yield end();
-          } },
+          } }),
           cancel() { state.cancelled++; },
         }),
       });
@@ -397,12 +413,12 @@ test('gemini-hydrogen enforces field 30 Hydrogen attribution across buffered, in
   const stages: string[] = [];
   const delayed = fixture([], {
     openTurn: () => ({
-      events: { async *[Symbol.asyncIterator]() {
+      events: asyncFromSync({ *[Symbol.iterator]() {
         yield event(frame('hello ', { mode: 1, attribution: null, complete: false }));
         stages.push(deltas.filter(d => d.content).map(d => d.content).join(''));
         yield event(frame('hello world', { mode: 1, attribution: 'Used 4 Hydrogen High model', complete: true }));
         yield end();
-      } },
+      } }),
       cancel() {},
     }),
   });
@@ -416,10 +432,10 @@ test('gemini-hydrogen enforces field 30 Hydrogen attribution across buffered, in
   const resetDeltas: Array<Record<string, unknown>> = [];
   const resetFixture = fixture([], {
     openTurn: () => ({
-      events: { async *[Symbol.asyncIterator]() {
+      events: asyncFromSync({ *[Symbol.iterator]() {
         yield event(frame('unverified partial', { mode: 1, attribution: null, complete: false }));
         throw Object.assign(new Error('reset'), { code: 'NATIVE_STREAM_RESET' });
-      } },
+      } }),
       cancel() {},
     }),
   });
@@ -436,7 +452,7 @@ test('gemini-hydrogen enforces field 30 Hydrogen attribution across buffered, in
   await rejects(fixture([event(badAttrWire), end()]).p.runTurn('a', request({ model: 'gemini-hydrogen' })), 'INVALID_NATIVE_RESPONSE');
 });
 
-test('gemini-hydrogen ignores unresolved legacy thinking heartbeats while failing closed on resolved/text/completed non-Hydrogen frames', async () => {
+void test('gemini-hydrogen ignores unresolved legacy thinking heartbeats while failing closed on resolved/text/completed non-Hydrogen frames', async () => {
   const interleavedEvents = () => [
     event(frame(null, { mode: null, attribution: 'Used Legacy model', complete: false })),
     event(frame('', { mode: 0, attribution: 'Used Legacy model', complete: false })),
@@ -541,7 +557,7 @@ test('gemini-hydrogen ignores unresolved legacy thinking heartbeats while failin
   }
 });
 
-test('F7: GrpcMessageReader assembles fragmented, zero-length, and 1 MiB frames in linear O(n) time without quadratic copies', async () => {
+void test('F7: GrpcMessageReader assembles fragmented, zero-length, and 1 MiB frames in linear O(n) time without quadratic copies', async () => {
   const { GrpcMessageReader, frameGrpcMessage } = await import('../robin-current.ts');
   const reader = new GrpcMessageReader();
   const emptyFrame = frameGrpcMessage(Buffer.alloc(0));
@@ -583,7 +599,7 @@ test('F7: GrpcMessageReader assembles fragmented, zero-length, and 1 MiB frames 
   assert.throws(() => smallBudget.push(frameGrpcMessage(Buffer.alloc(9))), RangeError);
   const trunc = new GrpcMessageReader();
   trunc.push(bigFramed.subarray(0, 12));
-  assert.throws(() => trunc.finish(), /Truncated/);
+  assert.throws(() => { trunc.finish(); }, /Truncated/);
 
   // Buffer ownership: caller mutating/reusing the same scratch buffer between push() calls
   // must never corrupt buffered fragments or returned frames (AB must not become BB).
@@ -613,10 +629,10 @@ test('F7: GrpcMessageReader assembles fragmented, zero-length, and 1 MiB frames 
       const messages: Array<{ content: string }> = opts.messages as Array<{ content: string }>;
       seenPrompts.push(messages.map((msg: { content: string }): string => msg.content).join('\n'));
       return {
-        events: { async *[Symbol.asyncIterator]() {
+        events: asyncFromSync({ *[Symbol.iterator]() {
           yield event(frame('ok', { mode: 3, attribution: 'Used 4 Neon High model', complete: true }));
           yield end();
-        } },
+        } }),
         cancel() {},
       };
     },
@@ -635,7 +651,7 @@ test('F7: GrpcMessageReader assembles fragmented, zero-length, and 1 MiB frames 
   assert.doesNotMatch(seenPrompts[0] as string, /original-marker/);
 });
 
-test('Batch 3A: incremental preCallContent scales linearly across 800 deferred frames, isolates bad quota metadata, and flat protobuf encoding is byte-identical', async () => {
+void test('Batch 3A: incremental preCallContent scales linearly across 800 deferred frames, isolates bad quota metadata, and flat protobuf encoding is byte-identical', async () => {
   // 1. 800 incremental frames with deferToolCalls: true + trailing tool call + post-call text.
   const toolDef = [{
     type: 'function',
@@ -644,7 +660,7 @@ test('Batch 3A: incremental preCallContent scales linearly across 800 deferred f
   let acc = '';
   const frames800: NativeTurnEvent[] = [];
   for (let i = 0; i < 800; i++) {
-    acc += `line ${i} content\n`;
+    acc += `line ${String(i)} content\n`;
     frames800.push(event(frame(acc, { id: 'resp-800', mode: 3, attribution: 'Used 4 Neon High model', complete: false })));
   }
   const preCallExpected = acc;
@@ -667,14 +683,14 @@ test('Batch 3A: incremental preCallContent scales linearly across 800 deferred f
   const f800 = fixture([], {
     openTurn: () => ({
       cancel() {},
-      events: (async function* () {
+      events: asyncFromSync((function* () {
         for (const ev of frames800) {
           if (ev.type === 'end') {
-            textDuringStreamBeforeEnd = deltas.map(d => d.content || '').join('');
+            textDuringStreamBeforeEnd = deltas.map(d => typeof d.content === 'string' ? d.content : '').join('');
           }
           yield ev;
         }
-      })(),
+      })()),
     }),
   });
   const res = await f800.p.runTurn(
@@ -712,7 +728,7 @@ test('Batch 3A: incremental preCallContent scales linearly across 800 deferred f
     { incrementalOutput: true, deferToolCalls: true, getOutputCommitState: () => ({ publishedBytes: committedBytes, toolCallCount: 0 }) },
   );
   assert.equal(rebaseRes.calls.length, 1);
-  assert.equal(JSON.parse(rebaseRes.calls[0]?.function.arguments as string).n, 2);
+  assert.equal((JSON.parse(rebaseRes.calls[0]?.function.arguments as string) as { n?: unknown }).n, 2);
   assert.equal(rebaseRes.content, 'Committed intro.\n\nFinal tail');
 
   // 2. Byte-for-byte golden check for flat buildConsumerToolInitial vs parse(base)-rewrite reference.
@@ -754,6 +770,6 @@ test('Batch 3A: incremental preCallContent scales linearly across 800 deferred f
     const outer1000: Buffer = (parse(flatWire).find(f => f.number === 1000) as ProtoField).payload;
     const inner1001: Buffer = (parse(outer1000).find(f => f.number === 1001) as ProtoField).payload;
     const actualTemplate: Buffer = (parse(inner1001).find(f => f.number === 1) as ProtoField).payload;
-    assert.deepEqual(actualTemplate, expectedTemplate, `flat protobuf wire mismatch for allowNativeTools=${allowNativeTools}`);
+    assert.deepEqual(actualTemplate, expectedTemplate, `flat protobuf wire mismatch for allowNativeTools=${String(allowNativeTools)}`);
   }
 });

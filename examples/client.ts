@@ -123,7 +123,7 @@ if (mode === "text") {
     await client.chat.completions.create(lastParams);
   if (last.status === "incomplete" || last.choices[0]?.finish_reason !== "stop")
     throw Error("Incomplete final Chat turn");
-  console.log(last.choices[0]?.message.content);
+  console.log(last.choices[0].message.content);
 } else {
   const input: OpenAI.Responses.ResponseInputItem[] = [
     {
