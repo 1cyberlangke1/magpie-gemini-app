@@ -764,3 +764,94 @@ void test('Magpie plugin loader caches video, audio, and PDF deltas without bypa
   assert.match(fourthDelta, /magpie media follow up/);
   assert.doesNotMatch(fourthDelta, /magpie media start/);
 });
+
+void test('prefix cache survives multi-turn tool loops and isolates client sessions', async () => {
+  const seen: TurnOpts[] = [];
+  let turn = 0;
+  const convId = 'conv-tool-loop-1';
+  const fetchFn = makeFetch((_token, opts) => {
+    seen.push(opts);
+    turn++;
+    const reply = turn === 1
+      ? '```tool_call\n{"name":"lookup","arguments":{"key":"a"}}\n```'
+      : turn === 2 ? 'Tool says A' : turn === 3 ? 'Follow up reply' : 'Other session reply';
+    return {
+      cancel() {},
+      events: asyncFromSync((function* () {
+        yield { type: 'frame', bytes: contFrame(convId) };
+        yield { type: 'frame', bytes: makeFrame(reply, { convId }) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })()),
+    };
+  });
+  const tools = [{
+    type: 'function',
+    function: {
+      name: 'lookup',
+      description: 'Lookup key',
+      parameters: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'], additionalProperties: false },
+    },
+  }];
+  const system = { role: 'system', content: 'You are a coding agent.' };
+  const user1 = { role: 'user', content: 'find key a' };
+  const first = await request(fetchFn, { model: 'gemini-neon', stream: false, tools, messages: [system, user1] }, 'sess-tool');
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-gemini-prefix-cache'), 'seed');
+  const firstBody = parseJson<{
+    choices?: Array<{ message?: { content?: string | null; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> } }>;
+  }>(await first.text());
+  const call = must(must(must(firstBody.choices)[0]).message?.tool_calls?.[0]);
+  const callId = must(call.id);
+  assert.equal(must(call.function).name, 'lookup');
+
+  const assistantTool = {
+    role: 'assistant',
+    content: null,
+    tool_calls: [{ id: callId, type: 'function', function: { name: 'lookup', arguments: '{"key":"a"}' } }],
+  };
+  const toolResult = { role: 'tool', tool_call_id: callId, content: 'value A' };
+  const second = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    tools,
+    messages: [system, user1, assistantTool, toolResult],
+  }, 'sess-tool');
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-gemini-prefix-cache'), 'hit');
+  const secondBody = parseJson<ChatBody>(await second.text());
+  assert.ok((secondBody.usage?.prompt_tokens_details?.cached_tokens ?? 0) > 0);
+  assert.equal(must(must(secondBody.choices)[0]).message?.content, 'Tool says A');
+
+  const third = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: true,
+    stream_options: { include_usage: true },
+    tools,
+    messages: [
+      system,
+      user1,
+      assistantTool,
+      toolResult,
+      { role: 'assistant', content: 'Tool says A' },
+      { role: 'user', content: 'continue' },
+    ],
+  }, 'sess-tool');
+  assert.equal(third.status, 200);
+  assert.equal(third.headers.get('x-gemini-prefix-cache'), 'hit');
+  const thirdRaw = await third.text();
+  const thirdEvents = parseSseJson<{ usage?: { prompt_tokens_details?: { cached_tokens?: number } } | null }>(thirdRaw);
+  const thirdUsage = thirdEvents.find((event) => event.usage !== undefined && event.usage !== null);
+  assert.ok((thirdUsage?.usage?.prompt_tokens_details?.cached_tokens ?? 0) > 0);
+  assert.match(thirdRaw, /Follow up reply/);
+
+  const otherSession = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    tools,
+    messages: [system, user1, assistantTool, toolResult],
+  }, 'sess-other');
+  assert.equal(otherSession.status, 200);
+  assert.equal(otherSession.headers.get('x-gemini-prefix-cache'), 'miss');
+  const otherBody = parseJson<ChatBody>(await otherSession.text());
+  assert.equal(must(must(otherBody.choices)[0]).message?.content, 'Other session reply');
+});
