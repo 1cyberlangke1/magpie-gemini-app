@@ -65,7 +65,10 @@ void test('exchange errors are redacted and cannot masquerade as login success',
   const session = await startLoopbackLogin(config, { fetchImpl: () => Promise.resolve(reply({ error: 'unauthorized_client', error_description: 'PRIVATE_OAUTH_SECRET' }, 401)) });
   const url: URL = callback(session); url.search = new URLSearchParams({ state: new URL(session.authorizationUrl).searchParams.get('state') as string, code: 'fixture-code' }).toString();
   const rejected = assert.rejects(session.done, (error: unknown): boolean => { const oauthError: Error & { code?: unknown } = error as Error & { code?: unknown }; return oauthError.code === 'unauthorized_client' && !oauthError.message.includes('PRIVATE'); });
-  const response = await fetch(url); assert.equal(response.status, 400); assert.equal((await response.text()).includes('PRIVATE'), false); await rejected;
+  const response = await fetch(url); assert.equal(response.status, 400);
+  const page = await response.text();
+  assert.match(page, /unauthorized_client HTTP 401/);
+  assert.equal(page.includes('PRIVATE'), false); await rejected;
 });
 
 void test('login timeout and explicit close terminate independently of App', async () => {

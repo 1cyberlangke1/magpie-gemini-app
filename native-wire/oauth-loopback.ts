@@ -55,6 +55,17 @@ function codedError(message: string, code: string): CodedError {
   return Object.assign(new Error(message), { code });
 }
 
+// 输入：token 交换异常；输出：可安全展示的短错误码；预期：只暴露白名单/标准错误码，不带响应体或凭证。
+function oauthFailureDetail(error: unknown): string {
+  const record = typeof error === 'object' && error !== null ? error as { code?: unknown; status?: unknown; name?: unknown } : {};
+  const code = typeof record.code === 'string' && /^[a-z0-9_]{1,64}$/i.test(record.code) ? record.code : '';
+  const status = typeof record.status === 'number' && Number.isInteger(record.status) ? ` HTTP ${String(record.status)}` : '';
+  if (code) return code + status;
+  if (record.name === 'TimeoutError') return 'TIMEOUT';
+  if (record.name === 'AbortError') return 'ABORTED';
+  return 'NETWORK_ERROR';
+}
+
 function safeEqual(a: string | null | undefined, b: string | null | undefined): boolean {
   const left = Buffer.from(a || ''), right = Buffer.from(b || '');
   return left.length === right.length && crypto.timingSafeEqual(left, right);
@@ -79,7 +90,9 @@ async function tokenRequest(body: URLSearchParams, config: LoopbackLoginConfig, 
     // Never echo token endpoint bodies: they can contain credentials or account data.
     const allowed = new Set(['invalid_grant','invalid_client','unauthorized_client','invalid_scope','access_denied']);
     const errorCode: unknown = dataRecord.error;
-    throw codedError(`OAuth exchange rejected (HTTP ${String(response.status)})`, typeof errorCode === 'string' && allowed.has(errorCode) ? errorCode : 'OAUTH_REJECTED');
+    const failure = codedError(`OAuth exchange rejected (HTTP ${String(response.status)})`, typeof errorCode === 'string' && allowed.has(errorCode) ? errorCode : 'OAUTH_REJECTED') as CodedError & { status?: number };
+    failure.status = response.status;
+    throw failure;
   }
   return { accessToken, refreshToken: typeof dataRecord.refresh_token === 'string' ? dataRecord.refresh_token : null,
     expiresInSeconds: Number.isFinite(Number(dataRecord.expires_in)) ? Number(dataRecord.expires_in) : null,
@@ -127,7 +140,9 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
         res.end('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Google sign-in complete</title><h1>Google sign-in completed</h1><p>Return to the application to finish the remaining setup. You can keep this tab open or close it manually.</p><p lang="zh-HK">Google 登入已完成。請返回管理台查看其餘設定結果；你可以保留或手動關閉此分頁。</p></html>');
         resolveDone(tokens);
       } catch (error) {
-        if (!res.destroyed) { res.writeHead(400); res.end('Token exchange was rejected; no credentials were saved.'); } rejectDone(error);
+        const detail = oauthFailureDetail(error);
+        console.error(`[gemini-app] OAuth token exchange failed: ${detail}`);
+        if (!res.destroyed) { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(`Token exchange was rejected (${detail}); no credentials were saved.`); } rejectDone(error);
       } finally { clearTimeout(timer); server.close(); }
     } catch {
       // Invalid requests must neither escape this async listener nor cancel
