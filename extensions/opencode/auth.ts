@@ -195,6 +195,21 @@ export function computeExpiresAtMs(expiresInSeconds: number | null | undefined):
   return Date.now() + Math.max(60, ttlSeconds - 300) * 1000;
 }
 
+// 输入：内部订阅档位（free/pro/ultra/plus/ultra_neon）；输出：Magpie 卡片展示的套餐名。
+// 预期：已知档位首字母大写，未知值原样返回，空值返回空串。
+export function formatSubscriptionPlan(tier: string | null | undefined): string {
+  const raw = typeof tier === 'string' ? tier.trim() : '';
+  if (!raw || raw === 'unknown') return '';
+  const labels: Readonly<Record<string, string>> = {
+    free: 'Free',
+    pro: 'Pro',
+    ultra: 'Ultra',
+    plus: 'Plus',
+    ultra_neon: 'Ultra Neon',
+  };
+  return labels[raw.toLowerCase()] ?? raw;
+}
+
 // 输入：Google GetUsageInfo 行的英文标签；输出：Magpie i18n 可翻译的窗口名。
 // 预期：5 小时/每周/每日/每月映射到 Magpie 已有窗口词，其他标签原样保留。
 export function localizeUsageWindowName(label: string | null | undefined): string {
@@ -598,10 +613,9 @@ export function createOpenCodeAuthHook({
         ...(Number.isFinite(row.providerPercent) ? { used: row.providerPercent } : {}),
         ...(row.providerTimestamp ? { resetsAt: row.providerTimestamp } : {}),
       }));
+      const plan = formatSubscriptionPlan(auth.subscriptionTier);
       return {
-        ...(typeof auth.subscriptionTier === 'string' && auth.subscriptionTier && auth.subscriptionTier !== 'unknown'
-          ? { plan: auth.subscriptionTier }
-          : {}),
+        ...(plan ? { plan } : {}),
         ...(typeof auth.accountId === 'string' && auth.accountId ? { user: auth.accountId } : {}),
         windows,
         signIn: 'kept',

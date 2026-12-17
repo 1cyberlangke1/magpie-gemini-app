@@ -87,6 +87,7 @@ void test('package options parse defaults, env fallback, tools and validation', 
     magpie?: {
       options?: Record<string, unknown>;
       page?: { title?: unknown; file?: unknown; icon?: unknown; titles?: Record<string, unknown> };
+      providers?: Record<string, { risk?: unknown }>;
     };
   }>(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const magpie = manifest.magpie;
@@ -108,6 +109,11 @@ void test('package options parse defaults, env fallback, tools and validation', 
   const files = manifest.files;
   assert.ok(files, 'package.json must declare files');
   assert.equal(files.includes('page/'), true);
+  const risk = magpie.providers?.['gemini-app']?.risk;
+  assert.ok(typeof risk === 'string', 'package.json must declare magpie.providers.gemini-app.risk');
+  assert.ok(risk.trim().length > 0, 'risk note must not be empty');
+  assert.ok(Array.from(risk).length <= 300, 'risk note must fit in 300 characters');
+  assert.equal(risk.includes('\n') || risk.includes('\r'), false, 'risk note must be one line');
 });
 
 void test('root plugin is a mixed provider and tool plugin without provider-editor switches', async () => {

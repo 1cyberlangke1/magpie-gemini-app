@@ -52,6 +52,11 @@
   },
   "magpie": {
     "maxConcurrency": 2,
+    "providers": {
+      "gemini-app": {
+        "risk": "Google 可能封禁在 Gemini 之外使用的 Gemini App 账号。本插件通过 Gemini App 的非公开接口转发请求，可能被 Google 视为第三方使用并停用账号，请使用丢了也不心疼的账号。"
+      }
+    },
     "page": {
       "title": "Gemini App",
       "titles": {
