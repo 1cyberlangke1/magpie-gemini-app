@@ -4,6 +4,9 @@ A trimmed and adapted **Magpie** mixed plugin based on [ShawTim/gemini-app2api](
 
 > This is a derivative work. The protocol implementation, tool-call parser, quota queries and media code come from the original project: <https://github.com/ShawTim/gemini-app2api>.
 
+> [!WARNING]
+> This project is mainly developed with AI assistance (vibe coding). It is not necessarily maintained regularly, and stability or availability is not guaranteed. Google may change the Gemini App API or trigger risk controls at any time; evaluate the risks yourself and do not rely on it for important or critical use.
+
 ## Features
 
 - `gemini-app` provider with native Gemini App HTTP/2 OAuth (single browser login flow, automatic browser open with callback URL fallback).

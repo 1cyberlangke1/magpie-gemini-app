@@ -4,6 +4,9 @@
 
 > 本项目是原项目的二开衍生版本，核心协议实现、工具调用解析、额度查询等代码来自原项目。原项目地址：<https://github.com/ShawTim/gemini-app2api>。
 
+> [!WARNING]
+> 本项目主要是通过 AI 辅助（vibe coding）开发的，不一定经常维护，也不保证稳定性与可用性。Google 随时可能调整 Gemini App 的接口或触发风控，请自行评估风险，不要用于重要或关键场景。
+
 ## 功能
 
 - `gemini-app` provider：Google Gemini App 原生 HTTP/2 OAuth 接入（单浏览器登录方式，自动打开浏览器并支持回调地址兜底）。
