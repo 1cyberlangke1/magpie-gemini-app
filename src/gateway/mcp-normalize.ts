@@ -12,6 +12,8 @@ export function normalizeMcpThinkingLevel(raw: unknown): number {
   if (typeof raw === 'string') {
     const key = raw.trim().toLowerCase();
     if (Object.hasOwn(MCP_THINKING_LEVEL_MAP, key)) return MCP_THINKING_LEVELS[key] as number;
+    // Magpie CLI 把命令行数字参数作为字符串传入，这里兼容 "0"/"1"/"2"。
+    if (key === '0' || key === '1' || key === '2') return Number(key);
   }
   throw Object.assign(
     new Error('Invalid `thinking_level`: expected 0..2 or one of off, none, minimal, low, medium, high, xhigh'),

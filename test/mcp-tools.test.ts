@@ -10,6 +10,7 @@ import path from 'node:path';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 
 import { createMcpToolHandlers, MCP_TOOL_DEFINITIONS } from '../extensions/mcp/tools.ts';
+import { normalizeMcpThinkingLevel } from '../src/gateway/mcp-normalize.ts';
 
 
 
@@ -28,6 +29,23 @@ interface McpHandlersLike {
   callTool: (name: string, args: Record<string, unknown>) => Promise<McpToolResult>;
   tools: Array<{ name: string; inputSchema: { properties: { model: { enum: string[] } } } }>;
 }
+
+void test('MCP thinking_level accepts CLI numeric strings and enum words', () => {
+  assert.equal(normalizeMcpThinkingLevel('0'), 0);
+  assert.equal(normalizeMcpThinkingLevel(' 1 '), 1);
+  assert.equal(normalizeMcpThinkingLevel('2'), 2);
+  assert.equal(normalizeMcpThinkingLevel(1), 1);
+  assert.equal(normalizeMcpThinkingLevel('low'), 1);
+  assert.equal(normalizeMcpThinkingLevel(undefined), 2);
+  assert.throws(() => normalizeMcpThinkingLevel('3'), { code: 'INVALID_THINKING_LEVEL' });
+  assert.throws(() => normalizeMcpThinkingLevel('1.5'), { code: 'INVALID_THINKING_LEVEL' });
+  const askSchema = asParam<{ properties: { thinking_level: { oneOf: Array<{ enum?: string[] }> } } }>(
+    must(MCP_TOOL_DEFINITIONS.find((tool) => tool.name === 'ask_gemini')).inputSchema,
+  );
+  assert.deepEqual(askSchema.properties.thinking_level.oneOf[1]?.enum, [
+    '0', '1', '2', 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh',
+  ]);
+});
 
 void test('ask_gemini and gemini_search work in direct mode and free-tier auto mode', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-tools-test-'));

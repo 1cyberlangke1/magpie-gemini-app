@@ -98,7 +98,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
           thinking_level: {
             oneOf: [
               { type: 'integer', minimum: 0, maximum: 2 },
-              { type: 'string', enum: ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] },
+              { type: 'string', enum: ['0', '1', '2', 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] },
             ],
             description: 'Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2).',
           },
@@ -178,7 +178,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
                 thinking_level: {
                   oneOf: [
                     { type: 'integer', minimum: 0, maximum: 2 },
-                    { type: 'string', enum: ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] },
+                    { type: 'string', enum: ['0', '1', '2', 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] },
                   ],
                   description: '0..2 on gemini-hydrogen (default: 1), or 2 on gemini-neon.',
                 },
