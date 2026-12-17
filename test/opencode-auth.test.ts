@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { startLoopbackLogin as realStartLoopbackLogin, refreshNativeCredential as realRefreshNativeCredential } from '../native-wire/oauth-loopback.ts';
 
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
+import { localizeUsageWindowName } from '../extensions/opencode/auth.ts';
 
 
 import { VIRTUAL_BASE_URL } from '../extensions/opencode/models.ts';
@@ -21,6 +22,17 @@ interface OAuthSuccess { type: 'success'; refresh: string; access: string; expir
 interface ChatCompletionBody { choices: Array<{ message: { content: string }; finish_reason: string }>; usage: { prompt_tokens: number }; model?: string; error?: { code?: string }; [key: string]: unknown }
 interface ErrorJsonBody { error: { code?: string } }
 type TurnOpts = { messages?: Array<{ content?: string }>; signal?: AbortSignal; modeCategory?: number | null; thinkingLevel?: number | null; [key: string]: unknown };
+
+void test('usage window names map to Magpie i18n window keys', () => {
+  assert.equal(localizeUsageWindowName('Current usage'), '5 hours');
+  assert.equal(localizeUsageWindowName('Weekly limit'), 'Weekly');
+  assert.equal(localizeUsageWindowName('Daily limit'), 'Daily');
+  assert.equal(localizeUsageWindowName('Monthly limit'), 'Monthly');
+  assert.equal(localizeUsageWindowName('  current   usage '), '5 hours');
+  assert.equal(localizeUsageWindowName('Custom window'), 'Custom window');
+  assert.equal(localizeUsageWindowName(null), 'Quota');
+  assert.equal(localizeUsageWindowName(''), 'Quota');
+});
 
 void test('OpenCode auth exposes one GUI browser OAuth flow with automatic loopback and paste fallback', async () => {
   const fetchCalls: Array<{ url: string; bodyText: string }> = [];

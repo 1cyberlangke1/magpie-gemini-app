@@ -194,6 +194,18 @@ export function computeExpiresAtMs(expiresInSeconds: number | null | undefined):
   return Date.now() + Math.max(60, ttlSeconds - 300) * 1000;
 }
 
+// 输入：Google GetUsageInfo 行的英文标签；输出：Magpie i18n 可翻译的窗口名。
+// 预期：5 小时/每周/每日/每月映射到 Magpie 已有窗口词，其他标签原样保留。
+export function localizeUsageWindowName(label: string | null | undefined): string {
+  const raw = typeof label === 'string' ? label.trim() : '';
+  const key = raw.toLowerCase().replace(/[\s_-]+/g, ' ');
+  if (key === 'current usage' || key === '5 hours' || key === '5 hour limit' || key === '5-hour limit') return '5 hours';
+  if (key === 'weekly limit' || key === 'weekly') return 'Weekly';
+  if (key === 'daily limit' || key === 'daily') return 'Daily';
+  if (key === 'monthly limit' || key === 'monthly') return 'Monthly';
+  return raw || 'Quota';
+}
+
 // 输入：hook 依赖；输出：auth hook 与展示层级 getter；预期：依赖均可注入测试替身。
 export function createOpenCodeAuthHook({
   client,
@@ -579,7 +591,7 @@ export function createOpenCodeAuthHook({
       const response = await fetchUsageInfo(accessToken, { timeoutMs: 10_000 });
       const decoded = decodeUsageInfo(response.payload);
       const windows = (decoded.usageRows || []).map((row) => ({
-        name: row.label || 'Quota',
+        name: localizeUsageWindowName(row.label),
         ...(Number.isFinite(row.providerPercent) ? { used: row.providerPercent } : {}),
         ...(row.providerTimestamp ? { resetsAt: row.providerTimestamp } : {}),
       }));
