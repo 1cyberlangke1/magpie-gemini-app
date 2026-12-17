@@ -35,3 +35,41 @@ jobs:
       - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
       - run: npm run check
       - run: npm pack --dry-run
+
+  # 验证 npm 打包后的实际产物能被 Bun（Magpie 插件宿主运行时）加载并返回插件 hooks。
+  package:
+    name: package smoke (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+      - name: Smoke test packed npm package
+        run: |
+          set -euo pipefail
+          npm pack --pack-destination "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/pkg"
+          tar -xzf "$RUNNER_TEMP"/magpie-gemini-app-*.tgz -C "$RUNNER_TEMP/pkg"
+          cat > "$RUNNER_TEMP/smoke.mjs" <<'JS'
+          import assert from 'node:assert/strict';
+          const entry = process.env.PKG_ENTRY;
+          if (!entry) throw new Error('PKG_ENTRY is not set');
+          const mod = await import(entry);
+          assert.equal(typeof mod.GeminiAppPlugin, 'function');
+          assert.equal(typeof mod._internal?.createGeminiAppOpenCodePlugin, 'function');
+          const hooks = await mod.GeminiAppPlugin({}, {});
+          assert.equal(typeof hooks.config, 'function');
+          assert.equal(typeof hooks.auth?.loader, 'function');
+          assert.equal(typeof hooks.auth?.usage, 'function');
+          assert.equal(typeof hooks.provider?.models, 'function');
+          assert.equal(Object.keys(hooks.tool).length, 6);
+          console.log('packed hooks:', Object.keys(hooks).join(','), 'tools:', Object.keys(hooks.tool).join(','));
+          JS
+          PKG_ENTRY="file://$RUNNER_TEMP/pkg/package/index.ts" bun "$RUNNER_TEMP/smoke.mjs"
