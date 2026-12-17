@@ -76,6 +76,6 @@ The package automatically exposes OpenCode V2's server plugin on `./server` and 
   If an already-connected account still hits a terms error, run `/connect` again (or accept terms once in the official Gemini mobile app).
 - **Mode / tier checks**: If an explicit model (`gemini-neon`, `gemini-hydrogen`, `gemini-flash-lite`) fails with `NATIVE_PRECONDITION_REQUIRED`, try `gemini-app/gemini-auto` to distinguish an explicit-mode/subscription restriction from an account-wide precondition. The error response includes Google's sanitized `grpc-message` (when supplied).
 
-## Disclaimer & License
+## License
 
-Independent open-source community project, not affiliated with Google. See [DISCLAIMER.md](DISCLAIMER.md) and [LICENSE](LICENSE).
+Independent open-source community project, not affiliated with Google. See [LICENSE](LICENSE).

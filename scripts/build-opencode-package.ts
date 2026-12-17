@@ -122,7 +122,6 @@ export const ALLOWED_OPENCODE_RUNTIME_FILES = Object.freeze([
 export const OPENCODE_DOC_FILES = Object.freeze([
   { source: 'extensions/opencode/README.md', target: 'README.md' },
   { source: 'LICENSE', target: 'LICENSE' },
-  { source: 'DISCLAIMER.md', target: 'DISCLAIMER.md' },
 ]);
 
 const MANAGED_BUILD_DIR = '.opencode-package-build';

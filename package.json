@@ -17,6 +17,7 @@
     "native-wire/",
     "docs/",
     "examples/",
+    "LICENSE",
     "tsconfig.json",
     "eslint.config.ts"
   ],
