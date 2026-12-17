@@ -194,9 +194,9 @@ export function resolveOAuthConfig(
 }
 
 // 输入：令牌有效期秒数（可缺失）；输出：过期时间毫秒戳；预期：无效值回落 3600 秒并保留 5 分钟缓冲。
-export function computeExpiresAtMs(expiresInSeconds: number | null | undefined): number {
+export function computeExpiresAtMs(expiresInSeconds: number | null | undefined, now: () => number = Date.now): number {
   const ttlSeconds = Number.isFinite(expiresInSeconds) && (expiresInSeconds as number) > 0 ? (expiresInSeconds as number) : 3600;
-  return Date.now() + Math.max(60, ttlSeconds - 300) * 1000;
+  return now() + Math.max(60, ttlSeconds - 300) * 1000;
 }
 
 // 输入：内部订阅档位（free/pro/ultra/plus/ultra_neon）；输出：Magpie 卡片展示的套餐名。
@@ -249,9 +249,8 @@ export function createOpenCodeAuthHook({
   postCompleteGraceMs,
   now = Date.now,
 }: OpenCodeAuthHookDeps = {}) {
+  // 设置页保存后宿主重载插件，本次加载内是否接受条款的值固定。
   const defaultAcceptTerms = acceptTerms ?? resolveOpenCodeAcceptTerms(env);
-  // 输入：无；输出：当前是否接受条款；行为：设置页保存后宿主重载插件，本次加载内值固定。
-  const readAcceptTerms = (): boolean => defaultAcceptTerms;
   const subscriptionFetch: FetchPayloadFunction =
     fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscriptionTyped;
   // Advisory display-only tier for provider.models(); each loader maintains its own isolated { identity, tier }.
@@ -298,7 +297,7 @@ export function createOpenCodeAuthHook({
     if (!scoped?.accessToken) {
       return { type: 'failed' };
     }
-    if (readAcceptTerms()) {
+    if (defaultAcceptTerms) {
       // 条款 RPC 首次可能因网络抖动超时（实测 Google 首次 15s 超时、重试即成功）；
       // 仅重试一次，两次都失败仍保留登录（已接受条款的账号可正常使用），并输出安全错误码便于排查。
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -324,7 +323,7 @@ export function createOpenCodeAuthHook({
       type: 'success',
       refresh,
       access: scoped.accessToken,
-      expires: computeExpiresAtMs(scoped.expiresInSeconds ?? tokens.expiresInSeconds),
+      expires: computeExpiresAtMs(scoped.expiresInSeconds ?? tokens.expiresInSeconds, now),
       ...(accountId ? { accountId } : {}),
       ...(tier !== 'unknown' ? { subscriptionTier: tier, subscriptionRpc: 'GetUserStatus' } : {}),
     };
@@ -531,7 +530,7 @@ export function createOpenCodeAuthHook({
         const nextCred = {
           refresh: refreshed.refreshToken || startRefreshIdentity,
           access: refreshed.accessToken,
-          expires: computeExpiresAtMs(refreshed.expiresInSeconds),
+          expires: computeExpiresAtMs(refreshed.expiresInSeconds, now),
         };
         liveCred = nextCred;
         if (tier !== 'unknown') {
@@ -602,7 +601,7 @@ export function createOpenCodeAuthHook({
     return {
       access: refreshed.accessToken,
       refresh: refreshed.refreshToken || auth.refresh,
-      expires: computeExpiresAtMs(refreshed.expiresInSeconds),
+      expires: computeExpiresAtMs(refreshed.expiresInSeconds, now),
     };
   }
 
@@ -630,7 +629,7 @@ export function createOpenCodeAuthHook({
       }
       const nextAccess = refreshed.accessToken;
       const nextRefresh = refreshed.refreshToken || expectedRefresh;
-      const nextExpires = computeExpiresAtMs(refreshed.expiresInSeconds);
+      const nextExpires = computeExpiresAtMs(refreshed.expiresInSeconds, now);
       try {
         const current = await getAuth();
         if (current && current.type === 'oauth' && current.refresh === expectedRefresh) {

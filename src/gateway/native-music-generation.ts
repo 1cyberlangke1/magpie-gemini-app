@@ -6,35 +6,28 @@
  * OAuth Bearer token), separated generation vs download retry boundaries
  * (`generationCommitted`), and bounded media-container magic-byte validation.
  */
-import { parse } from '../../native-wire/protobuf.ts';
-import {
-  decodeClientGenerateResponseFields,
-  decodeGeneratedMusicDetailed,
-} from '../../native-wire/robin-current.ts';
-import { fault } from './oauth-client-defaults.ts';
+import { decodeGeneratedMusicDetailed } from '../../native-wire/robin-current.ts';
+import type { GeneratedMusicTrack } from '../../native-wire/robin-current.ts';
 import { openDirectTurn as defaultOpenDirectTurn } from './native-transport.ts';
-import { sanitizeUpstreamMessage } from './native-evidence.ts';
+import { downloadGeneratedImage } from './native-image-download.ts';
 import {
-  classifyNativeTurnEnd,
-  downloadGeneratedImage,
-  extractClientGeneratePayload,
-  extractModelDisplayName,
-} from './native-image-generation.ts';
-import {
-  consumeNativeMediaTurn,
   DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
   DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
 } from './native-media-turn.ts';
 import type { MediaDiagnostics } from './native-media-turn.ts';
-import type { GeneratedMusicTrack } from '../../native-wire/robin-current.ts';
 import { downloadGeneratedMusic, DEFAULT_GENERATED_MUSIC_DOWNLOAD_TIMEOUT_MS, MAX_SUPPLEMENTAL_COVER_TIMEOUT_MS } from './native-music-download.ts';
-import type { DownloadedGeneratedMusic } from './native-music-download.ts';
-import { ensureCommittedError, errorField, reject } from './native-music-errors.ts';
-import type { MusicGenerationError } from './native-music-errors.ts';
+import { ensureCommittedError, reject } from './native-music-errors.ts';
 import { DEFAULT_MUSIC_GEN_TIMEOUT_MS, sanitizeMusicFilename } from './native-music-request.ts';
 import type { NormalizedMusicGenerationRequest } from './native-music-request.ts';
-import { bestEffort } from '../best-effort.ts';
-type ProtoFieldList = ReturnType<typeof parse>;
+import {
+  createSameAccountTokenRefresher,
+  downloadCommittedMediaWithAuthRetry,
+  downloadSupplementalImageBestEffort,
+  initMediaGenerationBudget,
+  resolveMediaDeadlineAt,
+  runDirectNativeMediaTurn,
+} from './native-media-common.ts';
+
 export { MAX_MUSIC_GEN_PROMPT_BYTES, MAX_HTTP_MCP_INLINE_MUSIC_BYTES, MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES, DEFAULT_MUSIC_GEN_TIMEOUT_MS, MUSIC_GEN_FORMATS, MUSIC_GEN_FORMAT_TO_MIME, MUSIC_GEN_MODEL_SPECS, SUPPORTED_MUSIC_GEN_MODELS, resolveMusicGenModelSpec, normalizeMusicGenFormat, sanitizeMusicFilename, normalizeMusicGenerationRequest } from './native-music-request.ts';
 export type { MusicGenModelSpec, NormalizedMusicGenerationRequest, NormalizeMusicGenerationRequestOptions } from './native-music-request.ts';
 export { MAX_GENERATED_MUSIC_AUDIO_BYTES, MAX_GENERATED_MUSIC_VIDEO_BYTES, DEFAULT_GENERATED_MUSIC_DOWNLOAD_TIMEOUT_MS, MAX_SUPPLEMENTAL_COVER_TIMEOUT_MS, validateGeneratedMusicUrl, downloadGeneratedMusic } from './native-music-download.ts';
@@ -81,169 +74,64 @@ export async function generateNativeMusicAsset(
     now = Date.now,
   }: GenerateNativeMusicAssetOptions = {},
 ): Promise<GeneratedNativeMusicAsset> {
-  if (typeof accessToken !== 'string' || !accessToken || /\s/.test(accessToken)) {
-    reject('NATIVE_CREDENTIAL_REQUIRED', 'Missing OAuth access token.', 503);
-  }
-  if (signal?.aborted) {
-    reject('REQUEST_CANCELLED', 'Music generation was cancelled.', 499);
-  }
-  const effectiveDeadlineAt = typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
-  const remainingMs = () => Math.floor(effectiveDeadlineAt - now());
-  if (remainingMs() <= 0) {
-    reject('NATIVE_TURN_TIMEOUT', 'Music generation deadline expired before starting.', 504);
-  }
-
-  diagnostics?.setPhase('open');
-  const { modeCategory, thinkingLevel, smartModelSelection } = normalizedRequest.modelSpec;
-  const turn = openTurn(accessToken, {
-    messages: [{ role: 'user', content: normalizedRequest.prompt }],
-    modeCategory,
-    thinkingLevel,
-    smartModelSelection,
-    temporaryChat: true,
-    allowNativeTools: true,
-    nativeToolMode: 'music_generation',
-    timeoutMs: Math.max(1, Math.min(remainingMs(), 600_000)),
+  const budget = initMediaGenerationBudget(accessToken, {
     signal,
-    onHeaders: () => diagnostics?.recordHeaders(),
+    deadlineAt,
+    timeoutMs,
+    now,
+    mediaLabel: 'music',
+  });
+  const requestedFormat = normalizedRequest.format;
+
+  const result = await runDirectNativeMediaTurn<GeneratedMusicTrack>({
+    accessToken: budget.accessToken,
+    effectiveDeadlineAt: budget.effectiveDeadlineAt,
+    turnTimeoutMs: budget.remainingMs(),
+    prompt: normalizedRequest.prompt,
+    model: normalizedRequest.model,
+    modelSpec: normalizedRequest.modelSpec,
+    nativeToolMode: 'music_generation',
+    mediaLabel: 'music',
+    signal,
+    postCompleteGraceMs,
+    postAssetIdleMs,
+    openTurn,
+    onGenerationCommitted,
+    diagnostics,
+    now,
+    placeholderRe: MUSIC_PLACEHOLDER_RE,
+    decodeAssets: (fields, previousTracks) => {
+      const detailed = decodeGeneratedMusicDetailed(fields);
+      const nextTracks = detailed.tracks.length > 0 ? detailed.tracks : previousTracks;
+      const hasRequestedTrack = nextTracks.some((t) =>
+        requestedFormat === 'mp4' ? Boolean(t.videoUrl) : Boolean(t.audioUrl),
+      );
+      const assetSignature = hasRequestedTrack
+        ? nextTracks.map((t) => `${t.audioUrl || ''}|${t.videoUrl || ''}|${t.coverUrl || ''}`).join('\n')
+        : null;
+      return {
+        assets: nextTracks,
+        hasAsset: hasRequestedTrack,
+        assetSignature,
+        hasEvidence: detailed.hasGeneratedTrackEvidence || detailed.tracks.length > 0,
+        malformed: detailed.malformed,
+      };
+    },
+    ensureCommittedError,
+    malformedErrorCode: 'NATIVE_MUSIC_RESPONSE_INVALID',
+    noAssetErrorCode: 'MUSIC_GENERATION_NO_TRACK',
+    noAssetRefusalPrefix: 'Gemini did not produce music',
+    noAssetEmptyMessage: 'Gemini completed the turn without producing a generated music track.',
   });
 
-  let latestTracks: GeneratedMusicTrack[] = [];
-  let latestText = '';
-  let attribution: string | null = null;
-  let modelDisplayName: string | null = null;
-  let hadMalformedFrame = false;
-  let committed = false;
-  const isCommitted = (): boolean => committed;
-  const hasMalformed = (): boolean => hadMalformedFrame;
-  const getDisplayName = (): string | null => modelDisplayName;
-  const getAttribution = (): string | null => attribution;
-  const markCommitted = (): void => {
-    if (committed) return;
-    committed = true;
-    if (typeof onGenerationCommitted === 'function') {
-      bestEffort(() => { onGenerationCommitted(); });
-    }
-  };
-
-  let turnResult!: Awaited<ReturnType<typeof consumeNativeMediaTurn>>;
-  try {
-    turnResult = await consumeNativeMediaTurn(turn, {
-      signal,
-      deadlineAt: effectiveDeadlineAt,
-      now,
-      mediaLabel: 'music',
-      postCompleteGraceMs,
-      postAssetIdleMs,
-      diagnostics,
-      onCommit: markCommitted,
-      onFrame: (frameBytes) => {
-        const extracted = extractClientGeneratePayload(frameBytes);
-        if (extracted.status === 'malformed') {
-          hadMalformedFrame = true;
-          return { malformed: true };
-        }
-        if (extracted.status !== 'present') return {};
-        let fields!: ProtoFieldList;
-        try {
-          fields = parse(extracted.payload as Buffer);
-        } catch {
-          hadMalformedFrame = true;
-          return { malformed: true };
-        }
-        let modelCompleted = false;
-        let sawTextField = false;
-        try {
-          const decoded = decodeClientGenerateResponseFields(fields);
-          if (decoded.attribution) attribution = decoded.attribution;
-          const text = decoded.models[0]?.text;
-          if (typeof text === 'string') {
-            latestText = text;
-            sawTextField = true;
-          }
-          if (decoded.completed) modelCompleted = true;
-        } catch {
-          hadMalformedFrame = true;
-        }
-        const displayName = extractModelDisplayName(fields);
-        if (displayName) modelDisplayName = displayName;
-        const detailed = decodeGeneratedMusicDetailed(fields);
-        if (detailed.malformed) hadMalformedFrame = true;
-        if (detailed.tracks.length > 0) {
-          latestTracks = detailed.tracks;
-        }
-        const requestedFormat = normalizedRequest.format;
-        const hasRequestedTrack = latestTracks.some((t) =>
-          requestedFormat === 'mp4' ? Boolean(t.videoUrl) : Boolean(t.audioUrl),
-        );
-        const cleanedText = latestText.replace(MUSIC_PLACEHOLDER_RE, '').trim();
-        const assetSignature = hasRequestedTrack
-          ? latestTracks.map((t) => `${t.audioUrl || ''}|${t.videoUrl || ''}|${t.coverUrl || ''}`).join('\n')
-          : null;
-        return {
-          hasAsset: hasRequestedTrack,
-          assetSignature,
-          ...(sawTextField ? { hasTerminalText: cleanedText.length > 0 } : {}),
-          hasEvidence: detailed.hasGeneratedTrackEvidence || detailed.tracks.length > 0,
-          modelCompleted,
-          malformed: hadMalformedFrame,
-        };
-      },
-    });
-  } catch (err) {
-    if (isCommitted()) {
-      throw ensureCommittedError(err);
-    }
-    throw err;
-  }
-
-  if (turnResult.exitReason === 'wire_end') {
-    const terminalError = classifyNativeTurnEnd(turnResult.endEvent, { signal, mediaLabel: 'music' });
-    if (terminalError) {
-      if (isCommitted()) {
-        terminalError.generationCommitted = true;
-      }
-      throw terminalError;
-    }
-  } else if (signal?.aborted) {
-    const cancelErr = fault('REQUEST_CANCELLED', 499) as MusicGenerationError;
-    cancelErr.publicMessage = 'Music generation request was cancelled.';
-    throw isCommitted() ? ensureCommittedError(cancelErr) : cancelErr;
-  }
-
-  if (!latestTracks.length) {
-    if (hasMalformed()) {
-      reject(
-        'NATIVE_MUSIC_RESPONSE_INVALID',
-        'Upstream Gemini response contained a malformed music-generation protobuf payload.',
-        502,
-        isCommitted() ? { generationCommitted: true } : null,
-      );
-    }
-    const cleanedText = sanitizeUpstreamMessage(
-      latestText.replace(MUSIC_PLACEHOLDER_RE, '').trim(),
-    );
-    const reason = cleanedText
-      ? `Gemini did not produce music: ${cleanedText}`
-      : 'Gemini completed the turn without producing a generated music track.';
-    reject(
-      'MUSIC_GENERATION_NO_TRACK',
-      reason,
-      cleanedText ? 422 : 502,
-      isCommitted() ? { generationCommitted: true } : null,
-    );
-  }
-
-  const displayName = getDisplayName();
-  const attributionValue = getAttribution();
   return {
-    created: Math.floor(now() / 1000),
-    model: normalizedRequest.model,
-    attribution: attributionValue || (displayName ? `Used ${displayName} model` : null),
-    modelDisplayName: displayName || null,
-    tracks: latestTracks,
-    exitReason: turnResult.exitReason,
-    wireEnded: turnResult.wireEnded,
+    created: result.created,
+    model: result.model,
+    attribution: result.attribution,
+    modelDisplayName: result.modelDisplayName,
+    tracks: result.assets,
+    exitReason: result.exitReason,
+    wireEnded: result.wireEnded,
   };
 }
 
@@ -303,7 +191,7 @@ export async function runNativeMusicGeneration(
     now = Date.now,
   }: RunNativeMusicGenerationOptions = {},
 ): Promise<RunNativeMusicGenerationResult> {
-  const effectiveDeadlineAt = typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
+  const effectiveDeadlineAt = resolveMediaDeadlineAt(deadlineAt, timeoutMs, now);
   const generated = await generateNativeMusicAsset(accessToken, normalizedRequest, {
     signal,
     deadlineAt: effectiveDeadlineAt,
@@ -332,137 +220,43 @@ export async function runNativeMusicGeneration(
     const mediaUrl = format === 'mp4' ? selected.videoUrl : selected.audioUrl;
     const rawFilename = format === 'mp4' ? selected.videoFilename : selected.audioFilename;
 
-    const computeDownloadBudget = (): number => {
-      const left = Math.floor(effectiveDeadlineAt - now());
-      if (left <= 0) {
-        reject('GENERATED_MUSIC_DOWNLOAD_TIMEOUT', 'Music generation deadline expired before download completed.', 504, {
-          generationCommitted: true,
-        });
-      }
-      return Math.max(1, Math.min(left, downloadTimeoutMs));
-    };
+    const tokenRefresher = createSameAccountTokenRefresher({
+      initialToken: accessToken,
+      refreshAccessToken,
+      signal,
+      diagnostics,
+      ensureCommittedError,
+    });
 
-    let activeToken = accessToken;
-    let refreshedOnce = false;
-    const refreshDownloadTokenOnce = async (): Promise<string | null> => {
-      if (refreshedOnce || typeof refreshAccessToken !== 'function' || signal?.aborted) {
-        return null;
-      }
-      refreshedOnce = true;
-      diagnostics?.setPhase('download_auth_refresh');
-      try {
-        const fresh = await refreshAccessToken();
-        if (typeof fresh === 'string' && fresh && !/\s/.test(fresh)) {
-          activeToken = fresh;
-          return fresh;
-        }
-        return null;
-      } catch (refreshErr) {
-        if (signal?.aborted || errorField(refreshErr, 'code') === 'NATIVE_TURN_TIMEOUT' || errorField(refreshErr, 'code') === 'REQUEST_CANCELLED') {
-          throw ensureCommittedError(refreshErr);
-        }
-        return null;
-      }
-    };
-
-    diagnostics?.setPhase('download');
-    let downloaded!: DownloadedGeneratedMusic;
-    try {
-      downloaded = await downloadMusic(mediaUrl, activeToken, {
-        format,
-        signal,
-        timeoutMs: computeDownloadBudget(),
-        ...(maxBytes !== undefined ? { maxBytes } : {}),
-      });
-    } catch (err) {
-      const isDownloadAuth =
-        errorField(err, 'code') === 'GENERATED_MUSIC_DOWNLOAD_AUTH' ||
-        (errorField(err, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && errorField(err, 'generationCommitted') === true);
-      if (isDownloadAuth) {
-        const freshToken = await refreshDownloadTokenOnce();
-        if (!freshToken) {
-          reject(
-            'GENERATED_MUSIC_DOWNLOAD_FAILED',
-            'Music was generated, but OAuth authorization for download failed.',
-            502,
-            { generationCommitted: true },
-          );
-        }
-        diagnostics?.setPhase('download');
-        try {
-          downloaded = await downloadMusic(mediaUrl, freshToken, {
-            format,
-            signal,
-            timeoutMs: computeDownloadBudget(),
-            ...(maxBytes !== undefined ? { maxBytes } : {}),
-          });
-        } catch (retryErr) {
-          if (errorField(retryErr, 'code') === 'GENERATED_MUSIC_DOWNLOAD_AUTH') {
-            reject(
-              'GENERATED_MUSIC_DOWNLOAD_FAILED',
-              'Music was generated, but Google rejected OAuth authorization on download retry.',
-              502,
-              { generationCommitted: true },
-            );
-          }
-          throw ensureCommittedError(retryErr);
-        }
-      } else {
-        throw ensureCommittedError(err);
-      }
-    }
+    const downloaded = await downloadCommittedMediaWithAuthRetry({
+      mediaLabel: 'music',
+      effectiveDeadlineAt,
+      downloadTimeoutMs,
+      now,
+      signal,
+      diagnostics,
+      tokenRefresher,
+      download: (token, budgetMs) =>
+        downloadMusic(mediaUrl, token, { format, signal, timeoutMs: budgetMs, ...(maxBytes !== undefined ? { maxBytes } : {}) }),
+      authErrorCode: 'GENERATED_MUSIC_DOWNLOAD_AUTH',
+      acceptCommittedPermissionAuth: true,
+      timeoutErrorCode: 'GENERATED_MUSIC_DOWNLOAD_TIMEOUT',
+      failedErrorCode: 'GENERATED_MUSIC_DOWNLOAD_FAILED',
+      authUnavailableMessage: 'Music was generated, but OAuth authorization for download failed.',
+      ensureCommittedError,
+    });
 
     // Optional cover art uses a strictly bounded supplemental budget recomputed from remaining deadline
     // so slow cover downloads never consume the full deadline or discard an already-downloaded music track.
-    let cover: Awaited<ReturnType<typeof downloadGeneratedImage>> | null = null;
-    const coverRemainingMs = (): number => Math.floor(effectiveDeadlineAt - now());
-    if (normalizedRequest.includeCover && selected.coverUrl && !signal?.aborted && coverRemainingMs() > 500) {
-      const attemptCover = async (token: unknown): Promise<Awaited<ReturnType<typeof downloadGeneratedImage>> | null> => {
-        const rem = coverRemainingMs();
-        if (rem <= 500) return null;
-        const supplementalBudget = Math.max(500, Math.min(coverTimeoutMs, Math.floor(rem / 2)));
-        const coverAbort = new AbortController();
-        const coverTimer = setTimeout(() => { coverAbort.abort(); }, supplementalBudget);
-        coverTimer.unref();
-        const onParentAbort = (): void => { coverAbort.abort(); };
-        if (signal) {
-          if (signal.aborted) coverAbort.abort();
-          else signal.addEventListener('abort', onParentAbort, { once: true });
-        }
-        try {
-          return await downloadCover(selected.coverUrl, token, {
-            signal: coverAbort.signal,
-            timeoutMs: supplementalBudget,
-          });
-        } finally {
-          clearTimeout(coverTimer);
-          signal?.removeEventListener('abort', onParentAbort);
-        }
-      };
-      try {
-        cover = await attemptCover(activeToken);
-      } catch (coverErr) {
-        const isCoverAuth =
-          errorField(coverErr, 'code') === 'GENERATED_IMAGE_DOWNLOAD_AUTH' ||
-          (errorField(coverErr, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && errorField(coverErr, 'generationCommitted') === true);
-        if (isCoverAuth && !signal?.aborted && coverRemainingMs() > 500) {
-          let freshToken: string | null = null;
-          try {
-            freshToken = await refreshDownloadTokenOnce();
-          } catch {
-            freshToken = null;
-          }
-          if (freshToken && !signal?.aborted && coverRemainingMs() > 500) {
-            try {
-              cover = await attemptCover(freshToken);
-            } catch {
-              cover = null;
-            }
-          }
-        }
-        // Best-effort cover download: never discard a committed music track if cover art fails.
-      }
-    }
+    const cover = await downloadSupplementalImageBestEffort({
+      url: selected.coverUrl,
+      enabled: normalizedRequest.includeCover,
+      maxTimeoutMs: coverTimeoutMs,
+      remainingMs: () => Math.floor(effectiveDeadlineAt - now()),
+      signal,
+      tokenRefresher,
+      downloadImage: downloadCover,
+    });
 
     return {
       created: generated.created,

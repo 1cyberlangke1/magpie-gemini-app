@@ -39,11 +39,26 @@ export interface McpContentPart {
   [key: string]: unknown;
 }
 
+interface AttachmentLoadOptions {
+  imageCache?: ValidatedImageCache | null | undefined;
+  byteBudget?: AttachmentByteBudget | null | undefined;
+}
+
+interface MediaPartAdapter {
+  validateList: (entries: unknown) => unknown[] | null;
+  parseEntry: (item: unknown) => MediaEntryKind;
+  buildInlinePart: (urlValue: string, budget: AttachmentByteBudget, imageCache?: ValidatedImageCache | null) => McpContentPart;
+  buildLocalPart: (bytes: Buffer, filePath: string, budget: AttachmentByteBudget, imageCache?: ValidatedImageCache | null) => McpContentPart;
+}
+
 // 输入：上游实现；输出：本地类型视图；预期：运行时函数不变，仅收紧签名并隔离 src 类型演进。
 const decodeImageDataUrl = decodeImageDataUrlImpl as (url: string) => { data: Buffer; url: string };
 const decodeDocumentDataUrl = decodeDocumentDataUrlImpl as (url: string, cache?: unknown) => { data: Buffer; url: string };
 const decodeImageBytes = decodeImageBytesImpl as (bytes: Buffer, mimeType: string) => unknown;
 const decodeMediaBytes = decodeMediaBytesImpl as (bytes: Buffer, mimeType: string) => unknown;
+
+// Use O_NONBLOCK alongside O_NOFOLLOW so a FIFO path cannot stall the event loop before fstat rejects it.
+const LOCAL_READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
 
 // 输入：字节与可选路径；输出：MIME 类型；预期：魔数优先、扩展名兜底，否则抛错。
 export function detectImageMime(bytes: Buffer, filePath: string | null | undefined): string {
@@ -92,64 +107,85 @@ function rejectSymlinkPath(filePath: string, resolved: string): void {
   }
 }
 
-// 输入：本地路径与字节预算；输出：文件字节；预期：拒绝符号链接/非普通文件并有界读取。
-export function readLocalImageBounded(filePath: string, byteBudget: AttachmentByteBudget | null = null): Buffer {
+function prepareLocalImageRead(filePath: string): string {
   const resolved = path.resolve(filePath);
   rejectSymlinkPath(filePath, resolved);
-  // Use O_NONBLOCK alongside O_NOFOLLOW so a FIFO path cannot stall the event loop before fstatSync rejects it.
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
-  let fd: number;
-  try {
-    fd = fs.openSync(resolved, flags);
-  } catch (err) {
-    throw Object.assign(new Error(`Image file not found or symlink refused: ${filePath}`), {
+  return resolved;
+}
+
+function openLocalImageError(filePath: string, cause: unknown): Error {
+  return Object.assign(new Error(`Image file not found or symlink refused: ${filePath}`), {
+    code: 'INVALID_IMAGE_PATH',
+    cause,
+  });
+}
+
+function assertWithinAttachmentBudget(byteBudget: AttachmentByteBudget | null, extraBytes: number): void {
+  if (byteBudget && byteBudget.usedBytes + extraBytes > byteBudget.maxTotalBytes) {
+    throw Object.assign(
+      new Error(`Total attachments size exceeds maximum budget (${String(byteBudget.maxTotalBytes)} bytes)`),
+      { code: 'IMAGES_TOO_LARGE', status: 413 },
+    );
+  }
+}
+
+function assertLocalImageStat(stat: fs.Stats, filePath: string, byteBudget: AttachmentByteBudget | null): void {
+  if (!stat.isFile()) {
+    throw Object.assign(new Error(`Image path is not a regular file: ${filePath}`), {
       code: 'INVALID_IMAGE_PATH',
-      cause: err,
     });
   }
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) {
-      throw Object.assign(new Error(`Image path is not a regular file: ${filePath}`), {
-        code: 'INVALID_IMAGE_PATH',
-      });
-    }
-    if (stat.size <= 0 || stat.size > MAX_IMAGE_BYTES) {
-      throw Object.assign(new Error(`Image file size must be between 1 byte and ${String(MAX_IMAGE_BYTES)} bytes`), {
-        code: 'IMAGE_TOO_LARGE',
-      });
-    }
-    if (byteBudget && byteBudget.usedBytes + stat.size > byteBudget.maxTotalBytes) {
-      throw Object.assign(
-        new Error(`Total attachments size exceeds maximum budget (${String(byteBudget.maxTotalBytes)} bytes)`),
-        { code: 'IMAGES_TOO_LARGE', status: 413 },
-      );
-    }
-    // Bounded read directly from the validated fd to prevent TOCTOU swaps/growth.
-    const chunks: Buffer[] = [];
-    let total = 0;
-    const buf = Buffer.allocUnsafe(64 * 1024);
-    for (;;) {
-      const n = fs.readSync(fd, buf, 0, buf.length, null);
-      if (n === 0) break;
-      total += n;
+  if (stat.size <= 0 || stat.size > MAX_IMAGE_BYTES) {
+    throw Object.assign(new Error(`Image file size must be between 1 byte and ${String(MAX_IMAGE_BYTES)} bytes`), {
+      code: 'IMAGE_TOO_LARGE',
+    });
+  }
+  assertWithinAttachmentBudget(byteBudget, stat.size);
+}
+
+function createBoundedChunkCollector(byteBudget: AttachmentByteBudget | null) {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  return {
+    push(buf: Buffer, bytesRead: number): void {
+      total += bytesRead;
       if (total > MAX_IMAGE_BYTES) {
         throw Object.assign(new Error(`Image file exceeds maximum size (${String(MAX_IMAGE_BYTES)} bytes)`), {
           code: 'IMAGE_TOO_LARGE',
         });
       }
-      if (byteBudget && byteBudget.usedBytes + total > byteBudget.maxTotalBytes) {
-        throw Object.assign(
-          new Error(`Total attachments size exceeds maximum budget (${String(byteBudget.maxTotalBytes)} bytes)`),
-          { code: 'IMAGES_TOO_LARGE', status: 413 },
-        );
+      assertWithinAttachmentBudget(byteBudget, total);
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    },
+    finish(): Buffer {
+      if (total === 0) {
+        throw Object.assign(new Error('Image file is empty'), { code: 'INVALID_IMAGE_BYTES' });
       }
-      chunks.push(Buffer.from(buf.subarray(0, n)));
+      return Buffer.concat(chunks, total);
+    },
+  };
+}
+
+// 输入：本地路径与字节预算；输出：文件字节；预期：拒绝符号链接/非普通文件并有界读取。
+export function readLocalImageBounded(filePath: string, byteBudget: AttachmentByteBudget | null = null): Buffer {
+  const resolved = prepareLocalImageRead(filePath);
+  let fd: number;
+  try {
+    fd = fs.openSync(resolved, LOCAL_READ_FLAGS);
+  } catch (err) {
+    throw openLocalImageError(filePath, err);
+  }
+  try {
+    assertLocalImageStat(fs.fstatSync(fd), filePath, byteBudget);
+    // Bounded read directly from the validated fd to prevent TOCTOU swaps/growth.
+    const collector = createBoundedChunkCollector(byteBudget);
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      collector.push(buf, n);
     }
-    if (total === 0) {
-      throw Object.assign(new Error('Image file is empty'), { code: 'INVALID_IMAGE_BYTES' });
-    }
-    return Buffer.concat(chunks, total);
+    return collector.finish();
   } finally {
     bestEffort(() => { fs.closeSync(fd); });
   }
@@ -157,86 +193,47 @@ export function readLocalImageBounded(filePath: string, byteBudget: AttachmentBy
 
 // 输入：本地路径与字节预算；输出：文件字节；预期：异步版本语义与同步版一致。
 export async function readLocalImageBoundedAsync(filePath: string, byteBudget: AttachmentByteBudget | null = null): Promise<Buffer> {
-  const resolved = path.resolve(filePath);
-  rejectSymlinkPath(filePath, resolved);
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+  const resolved = prepareLocalImageRead(filePath);
   let handle: fs.promises.FileHandle;
   try {
-    handle = await fs.promises.open(resolved, flags);
+    handle = await fs.promises.open(resolved, LOCAL_READ_FLAGS);
   } catch (err) {
-    throw Object.assign(new Error(`Image file not found or symlink refused: ${filePath}`), {
-      code: 'INVALID_IMAGE_PATH',
-      cause: err,
-    });
+    throw openLocalImageError(filePath, err);
   }
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) {
-      throw Object.assign(new Error(`Image path is not a regular file: ${filePath}`), {
-        code: 'INVALID_IMAGE_PATH',
-      });
-    }
-    if (stat.size <= 0 || stat.size > MAX_IMAGE_BYTES) {
-      throw Object.assign(new Error(`Image file size must be between 1 byte and ${String(MAX_IMAGE_BYTES)} bytes`), {
-        code: 'IMAGE_TOO_LARGE',
-      });
-    }
-    if (byteBudget && byteBudget.usedBytes + stat.size > byteBudget.maxTotalBytes) {
-      throw Object.assign(
-        new Error(`Total attachments size exceeds maximum budget (${String(byteBudget.maxTotalBytes)} bytes)`),
-        { code: 'IMAGES_TOO_LARGE', status: 413 },
-      );
-    }
+    assertLocalImageStat(await handle.stat(), filePath, byteBudget);
     // Bounded read directly from the validated FileHandle to prevent TOCTOU swaps/growth.
-    const chunks: Buffer[] = [];
-    let total = 0;
+    const collector = createBoundedChunkCollector(byteBudget);
     const buf = Buffer.allocUnsafe(64 * 1024);
     for (;;) {
       const { bytesRead } = await handle.read(buf, 0, buf.length, null);
       if (bytesRead === 0) break;
-      total += bytesRead;
-      if (total > MAX_IMAGE_BYTES) {
-        throw Object.assign(new Error(`Image file exceeds maximum size (${String(MAX_IMAGE_BYTES)} bytes)`), {
-          code: 'IMAGE_TOO_LARGE',
-        });
-      }
-      if (byteBudget && byteBudget.usedBytes + total > byteBudget.maxTotalBytes) {
-        throw Object.assign(
-          new Error(`Total attachments size exceeds maximum budget (${String(byteBudget.maxTotalBytes)} bytes)`),
-          { code: 'IMAGES_TOO_LARGE', status: 413 },
-        );
-      }
-      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+      collector.push(buf, bytesRead);
     }
-    if (total === 0) {
-      throw Object.assign(new Error('Image file is empty'), { code: 'INVALID_IMAGE_BYTES' });
-    }
-    return Buffer.concat(chunks, total);
+    return collector.finish();
   } finally {
     await handle.close().catch(() => undefined);
   }
 }
 
-// 输入：未知 images 值；输出：条目数组或 null；预期：undefined 返回 null、超量抛错。
 function isUnknownArray(value: unknown): value is unknown[] {
   return Array.isArray(value);
 }
 
-export function validateImageEntryList(images: unknown, { maxImages = MAX_MCP_TOOL_IMAGES }: { maxImages?: number | undefined } = {}): unknown[] | null {
-  if (images === undefined) return null;
-  if (!isUnknownArray(images)) {
-    throw Object.assign(new Error('`images` must be an array'), { code: 'INVALID_ARGUMENTS' });
+function validateMediaEntryList(entries: unknown, kindPlural: 'images' | 'documents', maxCount: number): unknown[] | null {
+  if (entries === undefined) return null;
+  if (!isUnknownArray(entries)) {
+    throw Object.assign(new Error(`\`${kindPlural}\` must be an array`), { code: 'INVALID_ARGUMENTS' });
   }
-  if (images.length > maxImages) {
-    throw Object.assign(new Error(`Too many images (max ${String(maxImages)})`), { code: 'IMAGE_COUNT_EXCEEDED' });
+  if (entries.length > maxCount) {
+    throw Object.assign(new Error(`Too many ${kindPlural} (max ${String(maxCount)})`), { code: 'IMAGE_COUNT_EXCEEDED' });
   }
-  return images;
+  return entries;
 }
 
-// 输入：单个图片条目；输出：kind 与trim 后的值；预期：path/url 恰有其一。
-export function parseImageEntry(item: unknown): MediaEntryKind {
+function parseMediaEntry(item: unknown, kindSingular: 'image' | 'document'): MediaEntryKind {
   if (!item || typeof item !== 'object' || Array.isArray(item)) {
-    throw Object.assign(new Error('Each image entry must be an object with `path` or `url`'), {
+    throw Object.assign(new Error(`Each ${kindSingular} entry must be an object with \`path\` or \`url\``), {
       code: 'INVALID_ARGUMENTS',
     });
   }
@@ -246,12 +243,22 @@ export function parseImageEntry(item: unknown): MediaEntryKind {
   const hasPath = typeof pathVal === 'string' && pathVal.trim().length > 0;
   const hasUrl = typeof urlVal === 'string' && urlVal.trim().length > 0;
   if (hasPath === hasUrl) {
-    throw Object.assign(new Error('Each image entry must specify exactly one of `path` or `url`'), {
+    throw Object.assign(new Error(`Each ${kindSingular} entry must specify exactly one of \`path\` or \`url\``), {
       code: 'INVALID_ARGUMENTS',
     });
   }
   if (hasUrl) return { kind: 'url', value: typeof urlVal === 'string' ? urlVal.trim() : '' };
   return { kind: 'path', value: typeof pathVal === 'string' ? pathVal.trim() : '' };
+}
+
+// 输入：未知 images 值；输出：条目数组或 null；预期：undefined 返回 null、超量抛错。
+export function validateImageEntryList(images: unknown, { maxImages = MAX_MCP_TOOL_IMAGES }: { maxImages?: number | undefined } = {}): unknown[] | null {
+  return validateMediaEntryList(images, 'images', maxImages);
+}
+
+// 输入：单个图片条目；输出：kind 与 trim 后的值；预期：path/url 恰有其一。
+export function parseImageEntry(item: unknown): MediaEntryKind {
+  return parseMediaEntry(item, 'image');
 }
 
 // 输入：总额上限；输出：预算对象；预期：初始已用 0。
@@ -271,155 +278,104 @@ export function consumeAttachmentBytes(budget: AttachmentByteBudget | null | und
   }
 }
 
-// 输入：图片条目与缓存/预算；输出：Chat 图片部件；预期：内联与本地路径统一转 data URL/缓存 URL。
-export function loadLocalOrInlineImageParts(
-  images: unknown,
-  { imageCache, byteBudget }: { imageCache?: ValidatedImageCache | null | undefined; byteBudget?: AttachmentByteBudget | null | undefined } = {},
-): McpContentPart[] {
-  const list = validateImageEntryList(images);
+function loadMediaPartsSync(entries: unknown, { imageCache, byteBudget }: AttachmentLoadOptions, adapter: MediaPartAdapter): McpContentPart[] {
+  const list = adapter.validateList(entries);
   if (!list) return [];
   const budget = byteBudget ?? createAttachmentByteBudget();
   const parts: McpContentPart[] = [];
   for (const item of list) {
-    const entry = parseImageEntry(item);
+    const entry = adapter.parseEntry(item);
     if (entry.kind === 'url') {
-      const decoded = decodeImageDataUrl(entry.value);
-      consumeAttachmentBytes(budget, decoded.data.length);
-      const url = imageCache ? imageCache.decodeDataUrl(decoded.url).url : decoded.url;
-      parts.push({ type: 'image_url', image_url: { url, detail: 'auto' } });
+      parts.push(adapter.buildInlinePart(entry.value, budget, imageCache));
       continue;
     }
     const bytes = readLocalImageBounded(entry.value, budget);
-    consumeAttachmentBytes(budget, bytes.length);
-    const mimeType = detectImageMime(bytes, entry.value);
-    const url = imageCache
-      ? imageCache.encodeBytes(bytes, mimeType).url
-      : (decodeImageBytes(bytes, mimeType), `data:${mimeType};base64,${bytes.toString('base64')}`);
-    parts.push({
-      type: 'image_url',
-      image_url: { url, detail: 'auto' },
-    });
+    parts.push(adapter.buildLocalPart(bytes, entry.value, budget, imageCache));
   }
   return parts;
 }
 
-// 输入：图片条目与缓存/预算；输出：Chat 图片部件；预期：异步版本语义与同步版一致。
-export async function loadLocalOrInlineImagePartsAsync(
-  images: unknown,
-  { imageCache, byteBudget }: { imageCache?: ValidatedImageCache | null | undefined; byteBudget?: AttachmentByteBudget | null | undefined } = {},
-): Promise<McpContentPart[]> {
-  const list = validateImageEntryList(images);
+async function loadMediaPartsAsync(entries: unknown, { imageCache, byteBudget }: AttachmentLoadOptions, adapter: MediaPartAdapter): Promise<McpContentPart[]> {
+  const list = adapter.validateList(entries);
   if (!list) return [];
   const budget = byteBudget ?? createAttachmentByteBudget();
   const parts: McpContentPart[] = [];
   for (const item of list) {
-    const entry = parseImageEntry(item);
+    const entry = adapter.parseEntry(item);
     if (entry.kind === 'url') {
-      const decoded = decodeImageDataUrl(entry.value);
-      consumeAttachmentBytes(budget, decoded.data.length);
-      const url = imageCache ? imageCache.decodeDataUrl(decoded.url).url : decoded.url;
-      parts.push({ type: 'image_url', image_url: { url, detail: 'auto' } });
+      parts.push(adapter.buildInlinePart(entry.value, budget, imageCache));
       continue;
     }
     const bytes = await readLocalImageBoundedAsync(entry.value, budget);
+    parts.push(adapter.buildLocalPart(bytes, entry.value, budget, imageCache));
+  }
+  return parts;
+}
+
+const IMAGE_PART_ADAPTER: MediaPartAdapter = {
+  validateList: (entries) => validateImageEntryList(entries),
+  parseEntry: parseImageEntry,
+  buildInlinePart(urlValue, budget, imageCache) {
+    const decoded = decodeImageDataUrl(urlValue);
+    consumeAttachmentBytes(budget, decoded.data.length);
+    const url = imageCache ? imageCache.decodeDataUrl(decoded.url).url : decoded.url;
+    return { type: 'image_url', image_url: { url, detail: 'auto' } };
+  },
+  buildLocalPart(bytes, filePath, budget, imageCache) {
     consumeAttachmentBytes(budget, bytes.length);
-    const mimeType = detectImageMime(bytes, entry.value);
+    const mimeType = detectImageMime(bytes, filePath);
     const url = imageCache
       ? imageCache.encodeBytes(bytes, mimeType).url
       : (decodeImageBytes(bytes, mimeType), `data:${mimeType};base64,${bytes.toString('base64')}`);
-    parts.push({
-      type: 'image_url',
-      image_url: { url, detail: 'auto' },
-    });
-  }
-  return parts;
+    return { type: 'image_url', image_url: { url, detail: 'auto' } };
+  },
+};
+
+const DOCUMENT_PART_ADAPTER: MediaPartAdapter = {
+  validateList: (entries) => validateDocumentEntryList(entries),
+  parseEntry: parseDocumentEntry,
+  buildInlinePart(urlValue, budget, imageCache) {
+    const decoded = decodeDocumentDataUrl(urlValue, imageCache);
+    consumeAttachmentBytes(budget, decoded.data.length);
+    return { type: 'file', file: { file_data: decoded.url } };
+  },
+  buildLocalPart(bytes, _filePath, budget, imageCache) {
+    consumeAttachmentBytes(budget, bytes.length);
+    const url = imageCache
+      ? imageCache.encodeDocumentBytes(bytes, 'application/pdf').url
+      : (decodeMediaBytes(bytes, 'application/pdf'), `data:application/pdf;base64,${bytes.toString('base64')}`);
+    return { type: 'file', file: { file_data: url } };
+  },
+};
+
+// 输入：图片条目与缓存/预算；输出：Chat 图片部件；预期：内联与本地路径统一转 data URL/缓存 URL。
+export function loadLocalOrInlineImageParts(images: unknown, options: AttachmentLoadOptions = {}): McpContentPart[] {
+  return loadMediaPartsSync(images, options, IMAGE_PART_ADAPTER);
+}
+
+// 输入：图片条目与缓存/预算；输出：Chat 图片部件；预期：异步版本语义与同步版一致。
+export async function loadLocalOrInlineImagePartsAsync(images: unknown, options: AttachmentLoadOptions = {}): Promise<McpContentPart[]> {
+  return loadMediaPartsAsync(images, options, IMAGE_PART_ADAPTER);
 }
 
 // 输入：未知 documents 值；输出：条目数组或 null；预期：undefined 返回 null、超量抛错。
 export function validateDocumentEntryList(documents: unknown, { maxDocuments = MAX_MCP_TOOL_IMAGES }: { maxDocuments?: number | undefined } = {}): unknown[] | null {
-  if (documents === undefined) return null;
-  if (!isUnknownArray(documents)) {
-    throw Object.assign(new Error('`documents` must be an array'), { code: 'INVALID_ARGUMENTS' });
-  }
-  if (documents.length > maxDocuments) {
-    throw Object.assign(new Error(`Too many documents (max ${String(maxDocuments)})`), { code: 'IMAGE_COUNT_EXCEEDED' });
-  }
-  return documents;
+  return validateMediaEntryList(documents, 'documents', maxDocuments);
 }
 
 // 输入：单个文档条目；输出：kind 与 trim 后的值；预期：path/url 恰有其一。
 export function parseDocumentEntry(item: unknown): MediaEntryKind {
-  if (!item || typeof item !== 'object' || Array.isArray(item)) {
-    throw Object.assign(new Error('Each document entry must be an object with `path` or `url`'), {
-      code: 'INVALID_ARGUMENTS',
-    });
-  }
-  const rec = item as Record<string, unknown>;
-  const pathVal: unknown = rec.path;
-  const urlVal: unknown = rec.url;
-  const hasPath = typeof pathVal === 'string' && pathVal.trim().length > 0;
-  const hasUrl = typeof urlVal === 'string' && urlVal.trim().length > 0;
-  if (hasPath === hasUrl) {
-    throw Object.assign(new Error('Each document entry must specify exactly one of `path` or `url`'), {
-      code: 'INVALID_ARGUMENTS',
-    });
-  }
-  if (hasUrl) return { kind: 'url', value: typeof urlVal === 'string' ? urlVal.trim() : '' };
-  return { kind: 'path', value: typeof pathVal === 'string' ? pathVal.trim() : '' };
+  return parseMediaEntry(item, 'document');
 }
 
 // 输入：文档条目与缓存/预算；输出：Chat 文件部件；预期：PDF 内联与本地路径统一处理。
-export function loadLocalOrInlineDocumentParts(
-  documents: unknown,
-  { imageCache, byteBudget }: { imageCache?: ValidatedImageCache | null | undefined; byteBudget?: AttachmentByteBudget | null | undefined } = {},
-): McpContentPart[] {
-  const list = validateDocumentEntryList(documents);
-  if (!list) return [];
-  const budget = byteBudget ?? createAttachmentByteBudget();
-  const parts: McpContentPart[] = [];
-  for (const item of list) {
-    const entry = parseDocumentEntry(item);
-    if (entry.kind === 'url') {
-      const decoded = decodeDocumentDataUrl(entry.value, imageCache);
-      consumeAttachmentBytes(budget, decoded.data.length);
-      parts.push({ type: 'file', file: { file_data: decoded.url } });
-      continue;
-    }
-    const bytes = readLocalImageBounded(entry.value, budget);
-    consumeAttachmentBytes(budget, bytes.length);
-    const url = imageCache
-      ? imageCache.encodeDocumentBytes(bytes, 'application/pdf').url
-      : (decodeMediaBytes(bytes, 'application/pdf'), `data:application/pdf;base64,${bytes.toString('base64')}`);
-    parts.push({ type: 'file', file: { file_data: url } });
-  }
-  return parts;
+export function loadLocalOrInlineDocumentParts(documents: unknown, options: AttachmentLoadOptions = {}): McpContentPart[] {
+  return loadMediaPartsSync(documents, options, DOCUMENT_PART_ADAPTER);
 }
 
 // 输入：文档条目与缓存/预算；输出：Chat 文件部件；预期：异步版本语义与同步版一致。
-export async function loadLocalOrInlineDocumentPartsAsync(
-  documents: unknown,
-  { imageCache, byteBudget }: { imageCache?: ValidatedImageCache | null | undefined; byteBudget?: AttachmentByteBudget | null | undefined } = {},
-): Promise<McpContentPart[]> {
-  const list = validateDocumentEntryList(documents);
-  if (!list) return [];
-  const budget = byteBudget ?? createAttachmentByteBudget();
-  const parts: McpContentPart[] = [];
-  for (const item of list) {
-    const entry = parseDocumentEntry(item);
-    if (entry.kind === 'url') {
-      const decoded = decodeDocumentDataUrl(entry.value, imageCache);
-      consumeAttachmentBytes(budget, decoded.data.length);
-      parts.push({ type: 'file', file: { file_data: decoded.url } });
-      continue;
-    }
-    const bytes = await readLocalImageBoundedAsync(entry.value, budget);
-    consumeAttachmentBytes(budget, bytes.length);
-    const url = imageCache
-      ? imageCache.encodeDocumentBytes(bytes, 'application/pdf').url
-      : (decodeMediaBytes(bytes, 'application/pdf'), `data:application/pdf;base64,${bytes.toString('base64')}`);
-    parts.push({ type: 'file', file: { file_data: url } });
-  }
-  return parts;
+export async function loadLocalOrInlineDocumentPartsAsync(documents: unknown, options: AttachmentLoadOptions = {}): Promise<McpContentPart[]> {
+  return loadMediaPartsAsync(documents, options, DOCUMENT_PART_ADAPTER);
 }
 
 // 输入：原始图片条目与上限；输出：URL 字符串或字节对象数组；预期：undefined 原样返回 undefined。

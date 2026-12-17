@@ -28,12 +28,17 @@ import {
   deleteNativeConversation as defaultDeleteNativeConversation,
   isValidConversationId,
 } from './native-conversation-cleanup.ts';
+import { downloadGeneratedImage } from './native-image-download.ts';
 import {
   classifyNativeTurnEnd,
-  downloadGeneratedImage,
+  createSameAccountTokenRefresher,
+  downloadCommittedMediaWithAuthRetry,
+  downloadSupplementalImageBestEffort,
   extractClientGeneratePayload,
   extractModelDisplayName,
-} from './native-image-generation.ts';
+  initMediaGenerationBudget,
+  resolveMediaDeadlineAt,
+} from './native-media-common.ts';
 import { ensureCommittedError, errorField, reject } from './native-video-errors.ts';
 import type { VideoGenerationError } from './native-video-errors.ts';
 import { DEFAULT_VIDEO_GEN_TIMEOUT_MS } from './native-video-request.ts';
@@ -338,35 +343,31 @@ export async function startNativeVideoGeneration(
     now = Date.now,
   }: StartNativeVideoGenerationOptions = {},
 ): Promise<StartedNativeVideoGeneration> {
-  if (typeof accessToken !== 'string' || !accessToken || /\s/.test(accessToken)) {
-    reject('NATIVE_CREDENTIAL_REQUIRED', 'Missing OAuth access token.', 503);
-  }
-  if (signal?.aborted) {
-    reject('REQUEST_CANCELLED', 'Video generation was cancelled.', 499);
-  }
+  const budget = initMediaGenerationBudget(accessToken, {
+    signal,
+    deadlineAt,
+    timeoutMs,
+    now,
+    mediaLabel: 'video',
+  });
   const targetFormat = normalizedRequest.format === 'gif' ? 'gif' : 'mp4';
-  const effectiveDeadlineAt = typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
-  const remainingMs = (): number => Math.floor(effectiveDeadlineAt - now());
-  if (remainingMs() <= 0) {
-    reject('NATIVE_TURN_TIMEOUT', 'Video generation deadline expired before starting.', 504);
-  }
 
   let uploadedImages: ImageBlobCacheEntry[] = [];
   if (Array.isArray(normalizedRequest.images) && normalizedRequest.images.length > 0) {
-    const uploadTimeoutMs = Math.max(1, Math.min(remainingMs(), 60_000));
-    uploadedImages = await uploadImages(accessToken, normalizedRequest.images, {
+    const uploadTimeoutMs = Math.max(1, Math.min(budget.remainingMs(), 60_000));
+    uploadedImages = await uploadImages(budget.accessToken, normalizedRequest.images, {
       ...(signal ? { signal } : {}),
       timeoutMs: uploadTimeoutMs,
     });
   }
 
-  const turnRemaining = remainingMs();
+  const turnRemaining = budget.remainingMs();
   if (turnRemaining <= 0) {
     reject('NATIVE_TURN_TIMEOUT', 'Video generation deadline expired after uploading reference images.', 504);
   }
 
   const { modeCategory, thinkingLevel, smartModelSelection } = normalizedRequest.modelSpec;
-  const turn = openTurn(accessToken, {
+  const turn = openTurn(budget.accessToken, {
     messages: [{ role: 'user', content: normalizedRequest.effectivePrompt }],
     images: uploadedImages,
     modeCategory,
@@ -634,14 +635,20 @@ export async function runNativeVideoGeneration(
   }: RunNativeVideoGenerationOptions = {},
 ): Promise<RunNativeVideoGenerationResult> {
   const targetFormat = normalizedRequest.format === 'gif' ? 'gif' : 'mp4';
-  const effectiveDeadlineAt = typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
+  const effectiveDeadlineAt = resolveMediaDeadlineAt(deadlineAt, timeoutMs, now);
   const remainingMs = (): number => Math.floor(effectiveDeadlineAt - now());
-  let activeToken: unknown = accessToken;
+  const tokenRefresher = createSameAccountTokenRefresher({
+    initialToken: accessToken,
+    refreshAccessToken,
+    signal,
+    remainingMs,
+    ensureCommittedError,
+  });
   let createdConversationId: string | null = null;
 
   let started!: StartedNativeVideoGeneration;
   try {
-    started = await startNativeVideoGeneration(activeToken, normalizedRequest, {
+    started = await startNativeVideoGeneration(tokenRefresher.getToken(), normalizedRequest, {
       signal,
       deadlineAt: effectiveDeadlineAt,
       timeoutMs,
@@ -653,30 +660,11 @@ export async function runNativeVideoGeneration(
     createdConversationId = started.conversationId || null;
   } catch (err) {
     if (errorField(err, 'conversationId') && typeof deleteConversation === 'function') {
-      const cleanupOutcome = bestEffortValue(() => deleteConversation(activeToken, errorField(err, 'conversationId'), { timeoutMs: 10_000 }));
+      const cleanupOutcome = bestEffortValue(() => deleteConversation(tokenRefresher.getToken(), errorField(err, 'conversationId'), { timeoutMs: 10_000 }));
       await (cleanupOutcome ?? Promise.resolve()).catch(() => undefined);
     }
     throw err;
   }
-
-  let refreshedOnce = false;
-  const isRefreshed = (): boolean => refreshedOnce;
-  const refreshSameAccountTokenOnce = async (): Promise<string | null> => {
-    if (isRefreshed() || typeof refreshAccessToken !== 'function' || signal?.aborted || remainingMs() <= 0) {
-      return null;
-    }
-    refreshedOnce = true;
-    try {
-      const fresh = await refreshAccessToken();
-      if (typeof fresh === 'string' && fresh && !/\s/.test(fresh)) {
-        activeToken = fresh;
-        return fresh;
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  };
 
   let conversationCleanedUp: boolean | null;
   const runCleanupOnce = async (): Promise<boolean | null> => {
@@ -684,7 +672,7 @@ export async function runNativeVideoGeneration(
     const targetId = createdConversationId;
     createdConversationId = null;
     try {
-      const res = await deleteConversation(activeToken, targetId, { timeoutMs: 10_000 });
+      const res = await deleteConversation(tokenRefresher.getToken(), targetId, { timeoutMs: 10_000 });
       return res.ok;
     } catch {
       return false;
@@ -743,7 +731,7 @@ export async function runNativeVideoGeneration(
         let polled!: Awaited<ReturnType<typeof pollNativeVideoTurn>>;
         try {
           polled = await pollTurn(
-            activeToken,
+            tokenRefresher.getToken(),
             {
               conversationId: started.conversationId,
               requestId: started.requestId,
@@ -762,8 +750,8 @@ export async function runNativeVideoGeneration(
           }
           // Auth expiry during a long Veo render: refresh once and re-enter the main bounded
           // poll loop so deadline & transient retry rules apply uniformly.
-          if (errorField(pollErr, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && !isRefreshed()) {
-            const freshToken = await refreshSameAccountTokenOnce();
+          if (errorField(pollErr, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && !tokenRefresher.isRefreshed()) {
+            const freshToken = await tokenRefresher.refreshOnce();
             if (freshToken) {
               if (remainingMs() <= 0) {
                 reject('NATIVE_TURN_TIMEOUT', 'Timed out waiting for Google Veo video generation to finish.', 504, {
@@ -825,112 +813,44 @@ export async function runNativeVideoGeneration(
       validateGeneratedVideoUrl(selected.url);
     }
 
-    const computeDownloadBudget = (): number => {
-      const rem = remainingMs();
-      if (rem <= 0) {
-        reject('GENERATED_VIDEO_DOWNLOAD_TIMEOUT', `Video generation deadline expired before downloading ${targetFormat.toUpperCase()}.`, 504, {
-          generationCommitted: true,
-        });
-      }
-      return Math.max(1, Math.min(downloadTimeoutMs, rem));
-    };
-
-    const runPrimaryDownload = (token: unknown): Promise<DownloadedGeneratedGif> => {
-      const opts = {
-        signal,
-        timeoutMs: computeDownloadBudget(),
-        ...(maxBytes !== undefined ? { maxBytes } : {}),
-      };
-      if (targetFormat === 'gif') {
-        if (typeof downloadGif === 'function') {
-          return downloadGif(selected.url, token, { ...opts, filename: selected.filename });
-        }
-        return downloadGeneratedGif(selected.url, token, {
-          ...opts,
-          filename: selected.filename,
-          downloadImage: downloadThumbnail,
-        });
-      }
-      return downloadVideo(selected.url, token, opts);
-    };
-
-    let downloaded!: DownloadedGeneratedGif;
-    try {
-      downloaded = await runPrimaryDownload(activeToken);
-    } catch (err) {
-      if (errorField(err, 'code') === 'GENERATED_VIDEO_DOWNLOAD_AUTH' && !signal?.aborted) {
-        const freshToken = await refreshSameAccountTokenOnce();
-        if (!freshToken) {
-          reject(
-            'GENERATED_VIDEO_DOWNLOAD_FAILED',
-            `Video was generated, but OAuth authorization failed while downloading the ${targetFormat.toUpperCase()}.`,
-            502,
-            { generationCommitted: true },
-          );
-        }
-        try {
-          downloaded = await runPrimaryDownload(freshToken);
-        } catch (retryErr) {
-          if (errorField(retryErr, 'code') === 'GENERATED_VIDEO_DOWNLOAD_AUTH') {
-            reject(
-              'GENERATED_VIDEO_DOWNLOAD_FAILED',
-              'Video was generated, but Google rejected OAuth authorization on download retry.',
-              502,
-              { generationCommitted: true },
-            );
+    const downloaded = await downloadCommittedMediaWithAuthRetry<DownloadedGeneratedGif>({
+      mediaLabel: 'video',
+      effectiveDeadlineAt,
+      downloadTimeoutMs,
+      now,
+      signal,
+      tokenRefresher,
+      download: (token, budgetMs) => {
+        const opts = { signal, timeoutMs: budgetMs, ...(maxBytes !== undefined ? { maxBytes } : {}) };
+        if (targetFormat === 'gif') {
+          if (typeof downloadGif === 'function') {
+            return downloadGif(selected.url, token, { ...opts, filename: selected.filename });
           }
-          throw ensureCommittedError(retryErr);
+          return downloadGeneratedGif(selected.url, token, { ...opts, filename: selected.filename, downloadImage: downloadThumbnail });
         }
-      } else {
-        throw ensureCommittedError(err);
-      }
-    }
+        return downloadVideo(selected.url, token, opts);
+      },
+      authErrorCode: 'GENERATED_VIDEO_DOWNLOAD_AUTH',
+      rethrowAuthWhenAborted: true,
+      timeoutErrorCode: 'GENERATED_VIDEO_DOWNLOAD_TIMEOUT',
+      timeoutMessage: `Video generation deadline expired before downloading ${targetFormat.toUpperCase()}.`,
+      failedErrorCode: 'GENERATED_VIDEO_DOWNLOAD_FAILED',
+      authUnavailableMessage: `Video was generated, but OAuth authorization failed while downloading the ${targetFormat.toUpperCase()}.`,
+      ensureCommittedError,
+    });
 
     // Optional thumbnail uses a strictly bounded supplemental budget recomputed from remainingMs()
     // so slow thumbnail downloads never exceed the deadline or discard an already-downloaded video.
-    let thumbnail: Awaited<ReturnType<typeof downloadGeneratedImage>> | null = null;
-    if (normalizedRequest.includeThumbnail && selected.thumbnailUrl && !signal?.aborted && remainingMs() > 500) {
-      const attemptThumb = async (token: unknown): Promise<Awaited<ReturnType<typeof downloadGeneratedImage>> | null> => {
-        const rem = remainingMs();
-        if (rem <= 500) return null;
-        const supplementalBudget = Math.max(500, Math.min(thumbnailTimeoutMs, Math.floor(rem / 2)));
-        const thumbAbort = new AbortController();
-        const thumbTimer = setTimeout(() => { thumbAbort.abort(); }, supplementalBudget);
-        thumbTimer.unref();
-        const onParentAbort = (): void => { thumbAbort.abort(); };
-        if (signal) {
-          if (signal.aborted) thumbAbort.abort();
-          else signal.addEventListener('abort', onParentAbort, { once: true });
-        }
-        try {
-          return await downloadThumbnail(selected.thumbnailUrl, token, {
-            signal: thumbAbort.signal,
-            timeoutMs: supplementalBudget,
-            allowGgPath: true,
-          });
-        } finally {
-          clearTimeout(thumbTimer);
-          signal?.removeEventListener('abort', onParentAbort);
-        }
-      };
-      try {
-        thumbnail = await attemptThumb(activeToken);
-      } catch (thumbErr) {
-        const isThumbAuth =
-          errorField(thumbErr, 'code') === 'GENERATED_IMAGE_DOWNLOAD_AUTH' ||
-          (errorField(thumbErr, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && errorField(thumbErr, 'generationCommitted') === true);
-        if (isThumbAuth && !signal?.aborted && remainingMs() > 500) {
-          const freshToken = await refreshSameAccountTokenOnce();
-          if (freshToken && !signal?.aborted && remainingMs() > 500) {
-            try {
-              thumbnail = await attemptThumb(freshToken);
-            } catch {
-              thumbnail = null;
-            }
-          }
-        }
-      }
-    }
+    const thumbnail = await downloadSupplementalImageBestEffort({
+      url: selected.thumbnailUrl,
+      enabled: normalizedRequest.includeThumbnail,
+      maxTimeoutMs: thumbnailTimeoutMs,
+      remainingMs,
+      signal,
+      tokenRefresher,
+      downloadImage: downloadThumbnail,
+      allowGgPath: true,
+    });
 
     // Run cleanup before returning so callers can observe `conversationCleanedUp: true | false | null`
     // without ever discarding a successfully downloaded MP4.
