@@ -6,25 +6,116 @@
  * and binary container magic-byte verification.
  */
 import { validateMediaContainer } from '../image-input.ts';
-import { fault } from './oauth-client-defaults.ts';
 import { fetchWithProxy } from './outbound-proxy.ts';
 import type { ProxyFetchImpl } from './outbound-proxy.ts';
+import { errorField, rejectMediaError } from './native-media-errors.ts';
+import type { MediaGenerationError } from './native-media-errors.ts';
 import { bestEffort } from '../best-effort.ts';
 import { hasControlChars } from '../text-guards.ts';
 
 /** 输入：错误码/消息/状态/附加字段；输出：永不返回；行为：附加安全公开字段后抛错。 */
-export interface ContributionDownloadError extends ReturnType<typeof fault> {
-  publicMessage?: string;
-  generationCommitted?: boolean;
-  downloadAuthStatus?: number;
-  [key: string]: unknown;
-}
+export type ContributionDownloadError = MediaGenerationError;
 function rejectDownload(code: string, message: string, status: number = 502, extra: Record<string, unknown> = {}): never {
-  const err = fault(code, status) as ContributionDownloadError;
-  err.publicMessage = message;
-  err.generationCommitted = true;
-  Object.assign(err, extra);
-  throw err;
+  rejectMediaError(code, message, status, { generationCommitted: true, ...extra });
+}
+
+interface BoundedMediaDownloadParams {
+  targetUrl: string;
+  accessToken: string;
+  accept: string;
+  maxBytes: number;
+  timeoutMs: number;
+  timeoutMessage: string;
+  signal?: AbortSignal | null | undefined;
+  fetchImpl: ProxyFetchImpl;
+  validateResponse: (response: Response) => void;
+  onNoStream: () => never;
+  onTooLarge: () => never;
+  onError: (err: unknown, state: { timedOut: boolean }) => never;
+}
+
+/** 输入：已校验 URL 与回调；输出：限长响应字节；行为：统一超时/中止与流式读限。 */
+export async function fetchBoundedMediaBytes({
+  targetUrl,
+  accessToken,
+  accept,
+  maxBytes,
+  timeoutMs,
+  timeoutMessage,
+  signal,
+  fetchImpl,
+  validateResponse,
+  onNoStream,
+  onTooLarge,
+  onError,
+}: BoundedMediaDownloadParams): Promise<{ bytes: Buffer; response: Response }> {
+  const controller = new AbortController();
+  const onAbort = (): void => { controller.abort(signal?.reason || new Error('Aborted')); };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(timeoutMessage));
+  }, timeoutMs);
+  timer.unref();
+
+  let response: Response | null = null;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let completed = false;
+  try {
+    response = await fetchWithProxy(
+      targetUrl,
+      {
+        method: 'GET',
+        redirect: 'error',
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          accept,
+        },
+        signal: controller.signal,
+      },
+      { fetchImpl },
+    );
+    validateResponse(response);
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      return onNoStream();
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    reader = response.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value.byteLength) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        onTooLarge();
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    const bytes = chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks, total);
+    completed = true;
+    return { bytes, response };
+  } catch (err) {
+    return onError(err, { timedOut });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+    if (!completed) {
+      bestEffort(() => {
+        if (reader) {
+          void reader.cancel().catch(() => undefined);
+        } else if (response?.body && !response.bodyUsed && !response.body.locked && typeof response.body.cancel === 'function') {
+          void response.body.cancel().catch(() => undefined);
+        }
+      });
+      if (!controller.signal.aborted) {
+        bestEffort(() => { controller.abort(); });
+      }
+    }
+    bestEffort(() => { reader?.releaseLock(); });
+  }
 }
 
 /** 输入：原始 URL 与错误标签；输出：规范化 URL 字符串；行为：严格白名单校验。 */
@@ -129,138 +220,87 @@ export async function downloadContributionMedia(
   }
   const boundedTimeoutMs = Math.max(1, typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : 60_000);
 
-  const controller = new AbortController();
-  const onAbort = (): void => { controller.abort(signal?.reason || new Error('Aborted')); };
-  signal?.addEventListener('abort', onAbort, { once: true });
-  let timedOut = false;
-  const isTimedOut = (): boolean => timedOut;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error(`Generated ${mediaLabel} download timed out`));
-  }, boundedTimeoutMs);
-  timer.unref();
-
-  let response: Response | null = null;
-  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-  let completed = false;
-  try {
-    response = await fetchWithProxy(
-      targetUrl,
-      {
-        method: 'GET',
-        redirect: 'error',
-        headers: {
-          authorization: `Bearer ${accessToken}`,
-          accept: expectedMime,
-        },
-        signal: controller.signal,
-      },
-      { fetchImpl },
-    );
-
-    if (response.status === 401 || response.status === 403) {
-      rejectDownload(
-        c.auth,
-        `Google rejected OAuth authorization while downloading the generated ${itemLabel}.`,
-        502,
-        { downloadAuthStatus: response.status },
-      );
-    }
-    // Strictly require HTTP 200: never treat 206 Partial Content or other 2xx codes as a complete media asset.
-    if (response.status !== 200) {
-      rejectDownload(
-        c.failed,
-        `Failed to download generated ${itemLabel} (upstream HTTP ${String(response.status)}).`,
-        502,
-      );
-    }
-    if (response.headers.get('content-range')) {
-      rejectDownload(
-        c.failed,
-        `Upstream returned an unexpected Content-Range header for generated ${itemLabel}.`,
-        502,
-      );
-    }
-
-    const rawCt = ((response.headers.get('content-type') || '').split(';')[0] ?? '').trim().toLowerCase();
-    if (rawCt && rawCt !== expectedMime && rawCt !== 'application/octet-stream') {
-      rejectDownload(
-        c.badMime,
-        `Upstream returned unexpected MIME type (${rawCt}) for generated ${itemLabel}.`,
-        502,
-      );
-    }
-
-    const declaredLen = response.headers.get('content-length');
-    if (declaredLen !== null) {
-      const trimmedLen = declaredLen.trim();
-      if (!/^\d+$/.test(trimmedLen)) {
-        rejectDownload(c.failed, `Upstream returned an invalid Content-Length header for generated ${itemLabel}.`, 502);
+  const { bytes } = await fetchBoundedMediaBytes({
+    targetUrl,
+    accessToken,
+    accept: expectedMime,
+    maxBytes: maxBytesLimit,
+    timeoutMs: boundedTimeoutMs,
+    timeoutMessage: `Generated ${mediaLabel} download timed out`,
+    signal,
+    fetchImpl,
+    validateResponse: response => {
+      if (response.status === 401 || response.status === 403) {
+        rejectDownload(
+          c.auth,
+          `Google rejected OAuth authorization while downloading the generated ${itemLabel}.`,
+          502,
+          { downloadAuthStatus: response.status },
+        );
       }
-      if (Number(trimmedLen) > maxBytesLimit) {
-        rejectDownload(c.tooLarge, `Generated ${itemLabel} exceeds the ${String(maxBytesLimit)}-byte safety limit.`, 502);
+      // Strictly require HTTP 200: never treat 206 Partial Content or other 2xx codes as a complete media asset.
+      if (response.status !== 200) {
+        rejectDownload(
+          c.failed,
+          `Failed to download generated ${itemLabel} (upstream HTTP ${String(response.status)}).`,
+          502,
+        );
       }
-    }
-
-    if (!response.body || typeof response.body.getReader !== 'function') {
-      rejectDownload(c.failed, `Upstream generated ${mediaLabel} response did not expose a readable stream.`, 502);
-    }
-    const chunks: Buffer[] = [];
-    let total = 0;
-    reader = response.body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
-      total += chunk.length;
-      if (total > maxBytesLimit) {
-        rejectDownload(c.tooLarge, `Generated ${itemLabel} exceeds the ${String(maxBytesLimit)}-byte safety limit.`, 502);
+      if (response.headers.get('content-range')) {
+        rejectDownload(
+          c.failed,
+          `Upstream returned an unexpected Content-Range header for generated ${itemLabel}.`,
+          502,
+        );
       }
-      chunks.push(chunk);
-    }
-    const bytes = Buffer.concat(chunks, total);
-    if (!bytes.length) {
-      rejectDownload(c.failed, `Upstream returned an empty generated ${itemLabel}.`, 502);
-    }
-    try {
-      validateMediaContainer(bytes, expectedMime);
-    } catch {
-      rejectDownload(
-        c.invalidBytes,
-        `Downloaded generated ${itemLabel} bytes failed ${expectedMime} container validation.`,
-        502,
-      );
-    }
-    completed = true;
-    return {
-      data: bytes,
-      mimeType: expectedMime,
-      targetUrl,
-    };
-  } catch (err) {
-    if (typeof err === 'object' && err !== null && (err as { generationCommitted?: unknown }).generationCommitted === true) throw err;
-    if (isTimedOut()) {
-      rejectDownload(c.timeout, `Timed out while downloading generated ${itemLabel}.`, 504);
-    }
-    if (signal?.aborted) {
-      rejectDownload('REQUEST_CANCELLED', `${(mediaLabel[0] as string).toUpperCase()}${mediaLabel.slice(1)} download was cancelled.`, 499);
-    }
-    return rejectDownload(c.failed, `Failed to download generated ${itemLabel} from Google.`, 502);
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
-    if (!completed) {
-      bestEffort(() => {
-        if (reader) {
-          void reader.cancel().catch(() => undefined);
-        } else if (response?.body && !response.body.locked) {
-          void response.body.cancel().catch(() => undefined);
+      const rawCt = ((response.headers.get('content-type') || '').split(';')[0] ?? '').trim().toLowerCase();
+      if (rawCt && rawCt !== expectedMime && rawCt !== 'application/octet-stream') {
+        rejectDownload(
+          c.badMime,
+          `Upstream returned unexpected MIME type (${rawCt}) for generated ${itemLabel}.`,
+          502,
+        );
+      }
+      const declaredLen = response.headers.get('content-length');
+      if (declaredLen !== null) {
+        const trimmedLen = declaredLen.trim();
+        if (!/^\d+$/.test(trimmedLen)) {
+          rejectDownload(c.failed, `Upstream returned an invalid Content-Length header for generated ${itemLabel}.`, 502);
         }
-      });
-      if (!controller.signal.aborted) {
-        bestEffort(() => { controller.abort(); });
+        if (Number(trimmedLen) > maxBytesLimit) {
+          rejectDownload(c.tooLarge, `Generated ${itemLabel} exceeds the ${String(maxBytesLimit)}-byte safety limit.`, 502);
+        }
       }
-    }
-    bestEffort(() => { reader?.releaseLock(); });
+    },
+    onNoStream: () => rejectDownload(c.failed, `Upstream generated ${mediaLabel} response did not expose a readable stream.`, 502),
+    onTooLarge: () => rejectDownload(c.tooLarge, `Generated ${itemLabel} exceeds the ${String(maxBytesLimit)}-byte safety limit.`, 502),
+    onError: (err, { timedOut }) => {
+      if (errorField(err, 'generationCommitted') === true) throw err;
+      if (timedOut) {
+        rejectDownload(c.timeout, `Timed out while downloading generated ${itemLabel}.`, 504);
+      }
+      if (signal?.aborted) {
+        rejectDownload('REQUEST_CANCELLED', `${(mediaLabel[0] as string).toUpperCase()}${mediaLabel.slice(1)} download was cancelled.`, 499);
+      }
+      return rejectDownload(c.failed, `Failed to download generated ${itemLabel} from Google.`, 502);
+    },
+  });
+
+  if (!bytes.length) {
+    rejectDownload(c.failed, `Upstream returned an empty generated ${itemLabel}.`, 502);
   }
+  try {
+    validateMediaContainer(bytes, expectedMime);
+  } catch {
+    rejectDownload(
+      c.invalidBytes,
+      `Downloaded generated ${itemLabel} bytes failed ${expectedMime} container validation.`,
+      502,
+    );
+  }
+  return {
+    data: bytes,
+    mimeType: expectedMime,
+    targetUrl,
+  };
 }

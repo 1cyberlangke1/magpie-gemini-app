@@ -6,6 +6,103 @@ import { normalizeMusicGenerationRequest } from './native-music-generation.ts';
 import { MAX_VIDEO_GEN_REFERENCE_IMAGES, normalizeVideoGenerationRequest } from './native-video-generation.ts';
 import { MAX_MCP_TOOL_IMAGES, MCP_THINKING_LEVEL_MAP, MCP_THINKING_LEVELS } from './mcp-tool-definitions.ts';
 
+function codedError(message: string, code: string, extra?: Record<string, unknown>): Error & { code: string } {
+  return Object.assign(new Error(message), { code, ...extra });
+}
+
+function assertArgsObject(args: unknown): void {
+  if (typeof args !== 'object' || Array.isArray(args)) {
+    throw codedError('Invalid arguments object', 'INVALID_ARGUMENTS');
+  }
+}
+
+function parseRequiredString(raw: unknown, fieldName: string): string {
+  const value = typeof raw === 'string' ? raw : '';
+  if (!value.trim()) {
+    throw codedError(`\`${fieldName}\` must be a non-empty string`, 'INVALID_ARGUMENTS');
+  }
+  return value;
+}
+
+function parseOptionalString(raw: unknown, fieldName: string): string {
+  if (raw === undefined) return '';
+  if (typeof raw === 'string') return raw;
+  throw codedError(`\`${fieldName}\` must be a string`, 'INVALID_ARGUMENTS');
+}
+
+function parseModelArg(raw: unknown, defaultModel: string): { rawModel: string; model: string } {
+  const rawModel = raw === undefined ? defaultModel : raw;
+  if (typeof rawModel !== 'string') {
+    throw codedError('`model` must be a string', 'UNSUPPORTED_MODEL');
+  }
+  return { rawModel, model: canonicalModel(rawModel.trim()) };
+}
+
+function buildUserMessages(system: string, userContent: McpMessage['content']): McpMessage[] {
+  const messages: McpMessage[] = [];
+  if (system.trim()) messages.push({ role: 'system', content: system });
+  messages.push({ role: 'user', content: userContent });
+  return messages;
+}
+
+function parseOptionalOutputPath(raw: unknown, fieldName: string): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  throw codedError(`\`${fieldName}\` must be a non-empty string`, 'INVALID_ARGUMENTS');
+}
+
+function assertOutputPathsAllowed(allowOutputPath: boolean, hasAnyPath: boolean, fieldNames: readonly string[]): void {
+  if (!hasAnyPath || allowOutputPath) return;
+  const formatted = fieldNames.map((name) => `\`${name}\``);
+  const subject = formatted.length === 1
+    ? `${formatted[0] as string} is`
+    : `${formatted.join(' and ')} are`;
+  throw codedError(`${subject} only supported in local stdio MCP mode, not on HTTP /mcp.`, 'OUTPUT_PATH_DISABLED');
+}
+
+function assertModelArgAllowed(body: Record<string, unknown>, allowModel: boolean): void {
+  if (!allowModel && Object.hasOwn(body, 'model')) {
+    throw codedError('Unsupported argument "model"', 'INVALID_ARGUMENTS');
+  }
+}
+
+function resolveEffectiveMaxRefs(requested: number | undefined, hardMax: number): number {
+  return Number.isSafeInteger(requested) && (requested as number) > 0
+    ? Math.min(requested as number, hardMax)
+    : hardMax;
+}
+
+function normalizeReferenceImageList(
+  raw: unknown,
+  maxRefs: number,
+  loadReferenceImages?: ((images: unknown) => string[]),
+): string[] {
+  if (!Array.isArray(raw)) {
+    throw codedError('`images` must be an array', 'INVALID_ARGUMENTS');
+  }
+  if (raw.length > maxRefs) {
+    throw codedError(`Too many reference images (max ${String(maxRefs)})`, 'IMAGE_COUNT_EXCEEDED');
+  }
+  return loadReferenceImages
+    ? loadReferenceImages(raw)
+    : loadInlineOnlyImageParts(raw, { validate: false }).map((part) => part.image_url.url);
+}
+
+function reconcileSupplementalOutputFlag(
+  body: Record<string, unknown>,
+  outputPath: string | null,
+  pathField: string,
+  includeField: string,
+): void {
+  if (!outputPath) return;
+  if (body[includeField] === false) {
+    throw codedError(`Cannot specify \`${pathField}\` when \`${includeField}\` is false.`, 'INVALID_ARGUMENTS');
+  }
+  if (body[includeField] === undefined || body[includeField] === null) {
+    body[includeField] = true;
+  }
+}
+
 export function normalizeMcpThinkingLevel(raw: unknown): number {
   if (raw === undefined || raw === null) return 2;
   if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 2) return raw;
@@ -15,10 +112,10 @@ export function normalizeMcpThinkingLevel(raw: unknown): number {
     // Magpie CLI 把命令行数字参数作为字符串传入，这里兼容 "0"/"1"/"2"。
     if (key === '0' || key === '1' || key === '2') return Number(key);
   }
-  throw Object.assign(
-    new Error('Invalid `thinking_level`: expected 0..2 or one of off, none, minimal, low, medium, high, xhigh'),
-    { code: 'INVALID_THINKING_LEVEL' },
-  );
+  throw codedError(
+    'Invalid `thinking_level`: expected 0..2 or one of off, none, minimal, low, medium, high, xhigh',
+    'INVALID_THINKING_LEVEL',
+);
 }
 
 export interface McpMessage {
@@ -43,53 +140,37 @@ export function normalizeAskGeminiArgs(
     deferInlineDecode?: boolean | undefined;
   } = {},
 ): AskGeminiArgsResult {
-  if (typeof args !== 'object' || Array.isArray(args)) {
-    throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
-  }
-  const prompt = typeof args.prompt === 'string' ? args.prompt : '';
-  if (!prompt.trim()) {
-    throw Object.assign(new Error('`prompt` must be a non-empty string'), { code: 'INVALID_ARGUMENTS' });
-  }
-  const system = args.system === undefined ? '' : typeof args.system === 'string' ? args.system : null;
-  if (system === null) {
-    throw Object.assign(new Error('`system` must be a string'), { code: 'INVALID_ARGUMENTS' });
-  }
-  const rawModel = args.model === undefined ? 'gemini-neon' : args.model;
-  if (typeof rawModel !== 'string') {
-    throw Object.assign(new Error('`model` must be a string'), { code: 'UNSUPPORTED_MODEL' });
-  }
-  const model = canonicalModel(rawModel.trim());
+  assertArgsObject(args);
+  const prompt = parseRequiredString(args.prompt, 'prompt');
+  const system = parseOptionalString(args.system, 'system');
+  const { rawModel, model } = parseModelArg(args.model, 'gemini-neon');
   if (!allowedModels.includes(model)) {
-    throw Object.assign(new Error(`Unsupported model "${rawModel}". Supported: ${allowedModels.join(', ')}`), {
-      code: 'UNSUPPORTED_MODEL',
-    });
+    throw codedError(`Unsupported model "${rawModel}". Supported: ${allowedModels.join(', ')}`, 'UNSUPPORTED_MODEL');
   }
   const thinkingLevel = normalizeMcpThinkingLevel(args.thinking_level);
   if (
     Array.isArray(args.images) &&
     Array.isArray(args.documents) &&
     args.images.length + args.documents.length > MAX_MCP_TOOL_IMAGES
-  ) {
-    throw Object.assign(
-      new Error(`Too many attachments (max ${String(MAX_MCP_TOOL_IMAGES)} combined images and PDF documents)`),
-      { code: 'IMAGE_COUNT_EXCEEDED' },
-    );
+) {
+    throw codedError(
+      `Too many attachments (max ${String(MAX_MCP_TOOL_IMAGES)} combined images and PDF documents)`,
+      'IMAGE_COUNT_EXCEEDED',
+  );
   }
   const imageParts = loadImages ? loadImages(args.images) : loadInlineOnlyImageParts(args.images, { validate: !deferInlineDecode });
   const documentParts = loadDocuments ? loadDocuments(args.documents) : loadInlineOnlyDocumentParts(args.documents, { validate: !deferInlineDecode });
   const attachments = [...imageParts, ...documentParts];
   if (attachments.length > MAX_MCP_TOOL_IMAGES) {
-    throw Object.assign(
-      new Error(`Too many attachments (max ${String(MAX_MCP_TOOL_IMAGES)} combined images and PDF documents)`),
-      { code: 'IMAGE_COUNT_EXCEEDED' },
-    );
+    throw codedError(
+      `Too many attachments (max ${String(MAX_MCP_TOOL_IMAGES)} combined images and PDF documents)`,
+      'IMAGE_COUNT_EXCEEDED',
+  );
   }
-  const messages: McpMessage[] = [];
-  if (system.trim()) messages.push({ role: 'system', content: system });
-  messages.push({
-    role: 'user',
-    content: attachments.length ? [{ type: 'text', text: prompt }, ...attachments] : prompt,
-  });
+  const messages = buildUserMessages(
+    system,
+    attachments.length ? [{ type: 'text', text: prompt }, ...attachments] : prompt,
+);
   return {
     model,
     messages,
@@ -105,25 +186,14 @@ export type GeminiSearchArgsResult = {
 }
 
 export function normalizeGeminiSearchArgs(args: Record<string, unknown>): GeminiSearchArgsResult {
-  if (typeof args !== 'object' || Array.isArray(args)) {
-    throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
-  }
-  const query = typeof args.query === 'string' ? args.query : '';
-  if (!query.trim()) {
-    throw Object.assign(new Error('`query` must be a non-empty string'), { code: 'INVALID_ARGUMENTS' });
-  }
-  const system = args.system === undefined ? '' : typeof args.system === 'string' ? args.system : null;
-  if (system === null) {
-    throw Object.assign(new Error('`system` must be a string'), { code: 'INVALID_ARGUMENTS' });
-  }
-  const messages: McpMessage[] = [];
-  if (system.trim()) messages.push({ role: 'system', content: system });
-  messages.push({ role: 'user', content: query });
+  assertArgsObject(args);
+  const query = parseRequiredString(args.query, 'query');
+  const system = parseOptionalString(args.system, 'system');
   return {
     model: 'gemini-hydrogen',
     thinking_level: 1,
     native_search: true,
-    messages,
+    messages: buildUserMessages(system, query),
   };
 }
 
@@ -135,51 +205,37 @@ export type GeminiYoutubeArgsResult = {
 }
 
 export function normalizeGeminiYoutubeArgs(args: Record<string, unknown>): GeminiYoutubeArgsResult {
-  if (typeof args !== 'object' || Array.isArray(args)) {
-    throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
-  }
+  assertArgsObject(args);
   const videoId = extractPublicYouTubeVideoId(args.url);
   if (!videoId) {
-    throw Object.assign(
-      new Error('Invalid `url` (INVALID_YOUTUBE_URL): expected a public YouTube video URL (youtube.com/watch?v=..., youtu.be/..., youtube.com/shorts/..., or youtube.com/live/...).'),
-      { code: 'INVALID_YOUTUBE_URL', status: 400 },
-    );
+    throw codedError(
+      'Invalid `url` (INVALID_YOUTUBE_URL): expected a public YouTube video URL (youtube.com/watch?v=..., youtu.be/..., youtube.com/shorts/..., or youtube.com/live/...).',
+      'INVALID_YOUTUBE_URL',
+      { status: 400 },
+  );
   }
   const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const rawPrompt = args.prompt === undefined ? '' : typeof args.prompt === 'string' ? args.prompt.trim() : null;
-  if (rawPrompt === null) {
-    throw Object.assign(new Error('`prompt` must be a string'), { code: 'INVALID_ARGUMENTS' });
-  }
-  const system = args.system === undefined ? '' : typeof args.system === 'string' ? args.system : null;
-  if (system === null) {
-    throw Object.assign(new Error('`system` must be a string'), { code: 'INVALID_ARGUMENTS' });
-  }
-  const rawModel = args.model === undefined ? 'gemini-hydrogen' : args.model;
-  if (typeof rawModel !== 'string') {
-    throw Object.assign(new Error('`model` must be a string'), { code: 'UNSUPPORTED_MODEL' });
-  }
-  const model = canonicalModel(rawModel.trim());
+  const rawPrompt = parseOptionalString(args.prompt, 'prompt').trim();
+  const system = parseOptionalString(args.system, 'system');
+  const { model } = parseModelArg(args.model, 'gemini-hydrogen');
   const defaultThinking = model === 'gemini-hydrogen' ? 1 : 2;
   const thinkingLevel = args.thinking_level === undefined || args.thinking_level === null
     ? defaultThinking
     : normalizeMcpThinkingLevel(args.thinking_level);
   if (!isNativeYoutubeModeAllowed(model, thinkingLevel)) {
-    throw Object.assign(
-      new Error(`Unsupported model/thinking_level for gemini_youtube (${model}, level ${String(thinkingLevel)}). Supported: gemini-hydrogen (0..2) or gemini-neon (2).`),
-      { code: 'UNSUPPORTED_NATIVE_YOUTUBE_MODE' },
-    );
+    throw codedError(
+      `Unsupported model/thinking_level for gemini_youtube (${model}, level ${String(thinkingLevel)}). Supported: gemini-hydrogen (0..2) or gemini-neon (2).`,
+      'UNSUPPORTED_NATIVE_YOUTUBE_MODE',
+  );
   }
   const userText = rawPrompt
     ? `Analyze this YouTube video (${canonicalUrl}): ${rawPrompt}`
     : `Watch and summarize this YouTube video (${canonicalUrl}) with key takeaways and timestamps.`;
-  const messages: McpMessage[] = [];
-  if (system.trim()) messages.push({ role: 'system', content: system });
-  messages.push({ role: 'user', content: userText });
   return {
     model,
     thinking_level: thinkingLevel,
     native_youtube: true,
-    messages,
+    messages: buildUserMessages(system, userText),
   };
 }
 
@@ -201,41 +257,13 @@ export function normalizeGeminiGenerateImageArgs(
     loadReferenceImages?: ((images: unknown) => string[]) | undefined;
   } = {},
 ): Record<string, unknown> & { outputPath: string | null; model: string; modelSpec: { routingModel: string }; images?: unknown[] | undefined } {
-  if (typeof args !== 'object' || Array.isArray(args)) {
-    throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
-  }
-  const outputPath = args.output_path === undefined || args.output_path === null
-    ? null
-    : typeof args.output_path === 'string' && args.output_path.trim()
-      ? args.output_path.trim()
-      : (() => {
-          throw Object.assign(new Error('`output_path` must be a non-empty string'), { code: 'INVALID_ARGUMENTS' });
-        })();
-  if (outputPath && !allowOutputPath) {
-    throw Object.assign(
-      new Error('`output_path` is only supported in local stdio MCP mode, not on HTTP /mcp.'),
-      { code: 'OUTPUT_PATH_DISABLED' },
-    );
-  }
-  const effectiveMaxRefs =
-    Number.isSafeInteger(maxReferenceImages) && maxReferenceImages > 0
-      ? Math.min(maxReferenceImages, MAX_IMAGE_GEN_REFERENCE_IMAGES)
-      : MAX_IMAGE_GEN_REFERENCE_IMAGES;
-  let rawImages;
-  if (args.images !== undefined) {
-    if (!Array.isArray(args.images)) {
-      throw Object.assign(new Error('`images` must be an array'), { code: 'INVALID_ARGUMENTS' });
-    }
-    if (args.images.length > effectiveMaxRefs) {
-      throw Object.assign(
-        new Error(`Too many reference images (max ${String(effectiveMaxRefs)})`),
-        { code: 'IMAGE_COUNT_EXCEEDED' },
-      );
-    }
-    rawImages = loadReferenceImages
-      ? loadReferenceImages(args.images)
-      : loadInlineOnlyImageParts(args.images, { validate: false }).map((part) => part.image_url.url);
-  }
+  assertArgsObject(args);
+  const outputPath = parseOptionalOutputPath(args.output_path, 'output_path');
+  assertOutputPathsAllowed(allowOutputPath, Boolean(outputPath), ['output_path']);
+  const effectiveMaxRefs = resolveEffectiveMaxRefs(maxReferenceImages, MAX_IMAGE_GEN_REFERENCE_IMAGES);
+  const rawImages = args.images !== undefined
+    ? normalizeReferenceImageList(args.images, effectiveMaxRefs, loadReferenceImages)
+    : undefined;
   const normalized = normalizeImageGenerationRequest(
     {
       prompt: args.prompt,
@@ -249,7 +277,7 @@ export function normalizeGeminiGenerateImageArgs(
       allowAutoModel,
       ...(maxPromptBytes !== undefined ? { maxPromptBytes } : {}),
     },
-  );
+);
   return { ...normalized, outputPath };
 }
 
@@ -269,39 +297,15 @@ export function normalizeGeminiGenerateMusicArgs(
     defaultModel?: string | undefined;
   } = {},
 ): Record<string, unknown> & { outputPath: string | null; coverOutputPath: string | null; model: string; modelSpec: { routingModel: string }; images?: unknown[] | undefined } {
-  if (typeof args !== 'object' || Array.isArray(args)) {
-    throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
-  }
-  const parseOptionalPath = (raw: unknown, fieldName: string): string | null => {
-    if (raw === undefined || raw === null) return null;
-    if (typeof raw === 'string' && raw.trim()) return raw.trim();
-    throw Object.assign(new Error(`\`${fieldName}\` must be a non-empty string`), { code: 'INVALID_ARGUMENTS' });
-  };
-  const outputPath = parseOptionalPath(args.output_path, 'output_path');
-  const coverOutputPath = parseOptionalPath(args.cover_output_path, 'cover_output_path');
-  if ((outputPath || coverOutputPath) && !allowOutputPath) {
-    throw Object.assign(
-      new Error('`output_path` and `cover_output_path` are only supported in local stdio MCP mode, not on HTTP /mcp.'),
-      { code: 'OUTPUT_PATH_DISABLED' },
-    );
-  }
+  assertArgsObject(args);
+  const outputPath = parseOptionalOutputPath(args.output_path, 'output_path');
+  const coverOutputPath = parseOptionalOutputPath(args.cover_output_path, 'cover_output_path');
+  assertOutputPathsAllowed(allowOutputPath, Boolean(outputPath || coverOutputPath), ['output_path', 'cover_output_path']);
   const nativeBody = { ...args };
   delete nativeBody.output_path;
   delete nativeBody.cover_output_path;
-  if (!allowModel && Object.hasOwn(nativeBody, 'model')) {
-    throw Object.assign(new Error('Unsupported argument "model"'), { code: 'INVALID_ARGUMENTS' });
-  }
-  if (coverOutputPath) {
-    if (nativeBody.include_cover === false) {
-      throw Object.assign(
-        new Error('Cannot specify `cover_output_path` when `include_cover` is false.'),
-        { code: 'INVALID_ARGUMENTS' },
-      );
-    }
-    if (nativeBody.include_cover === undefined || nativeBody.include_cover === null) {
-      nativeBody.include_cover = true;
-    }
-  }
+  assertModelArgAllowed(nativeBody, allowModel);
+  reconcileSupplementalOutputFlag(nativeBody, coverOutputPath, 'cover_output_path', 'include_cover');
   const normalized = normalizeMusicGenerationRequest(nativeBody, {
     defaultModel,
     allowAutoModel,
@@ -328,57 +332,19 @@ export function normalizeGeminiGenerateVideoArgs(
     loadReferenceImages?: ((images: unknown) => string[]) | undefined;
   } = {},
 ): Record<string, unknown> & { outputPath: string | null; thumbnailOutputPath: string | null; model: string; modelSpec: { routingModel: string }; images?: unknown[] | undefined } {
-  if (typeof args !== 'object' || Array.isArray(args)) {
-    throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
-  }
-  const parseOptionalPath = (raw: unknown, fieldName: string): string | null => {
-    if (raw === undefined || raw === null) return null;
-    if (typeof raw === 'string' && raw.trim()) return raw.trim();
-    throw Object.assign(new Error(`\`${fieldName}\` must be a non-empty string`), { code: 'INVALID_ARGUMENTS' });
-  };
-  const outputPath = parseOptionalPath(args.output_path, 'output_path');
-  const thumbnailOutputPath = parseOptionalPath(args.thumbnail_output_path, 'thumbnail_output_path');
-  if ((outputPath || thumbnailOutputPath) && !allowOutputPath) {
-    throw Object.assign(
-      new Error('`output_path` and `thumbnail_output_path` are only supported in local stdio MCP mode, not on HTTP /mcp.'),
-      { code: 'OUTPUT_PATH_DISABLED' },
-    );
-  }
-  const effectiveMaxRefs =
-    Number.isSafeInteger(maxReferenceImages) && maxReferenceImages > 0
-      ? Math.min(maxReferenceImages, MAX_VIDEO_GEN_REFERENCE_IMAGES)
-      : MAX_VIDEO_GEN_REFERENCE_IMAGES;
+  assertArgsObject(args);
+  const outputPath = parseOptionalOutputPath(args.output_path, 'output_path');
+  const thumbnailOutputPath = parseOptionalOutputPath(args.thumbnail_output_path, 'thumbnail_output_path');
+  assertOutputPathsAllowed(allowOutputPath, Boolean(outputPath || thumbnailOutputPath), ['output_path', 'thumbnail_output_path']);
+  const effectiveMaxRefs = resolveEffectiveMaxRefs(maxReferenceImages, MAX_VIDEO_GEN_REFERENCE_IMAGES);
   const nativeBody = { ...args };
   delete nativeBody.output_path;
   delete nativeBody.thumbnail_output_path;
-  if (!allowModel && Object.hasOwn(nativeBody, 'model')) {
-    throw Object.assign(new Error('Unsupported argument "model"'), { code: 'INVALID_ARGUMENTS' });
-  }
+  assertModelArgAllowed(nativeBody, allowModel);
   if (nativeBody.images !== undefined) {
-    if (!Array.isArray(nativeBody.images)) {
-      throw Object.assign(new Error('`images` must be an array'), { code: 'INVALID_ARGUMENTS' });
-    }
-    if (nativeBody.images.length > effectiveMaxRefs) {
-      throw Object.assign(
-        new Error(`Too many reference images (max ${String(effectiveMaxRefs)})`),
-        { code: 'IMAGE_COUNT_EXCEEDED' },
-      );
-    }
-    nativeBody.images = loadReferenceImages
-      ? loadReferenceImages(nativeBody.images)
-      : loadInlineOnlyImageParts(nativeBody.images, { validate: false }).map((part) => part.image_url.url);
+    nativeBody.images = normalizeReferenceImageList(nativeBody.images, effectiveMaxRefs, loadReferenceImages);
   }
-  if (thumbnailOutputPath) {
-    if (nativeBody.include_thumbnail === false) {
-      throw Object.assign(
-        new Error('Cannot specify `thumbnail_output_path` when `include_thumbnail` is false.'),
-        { code: 'INVALID_ARGUMENTS' },
-      );
-    }
-    if (nativeBody.include_thumbnail === undefined || nativeBody.include_thumbnail === null) {
-      nativeBody.include_thumbnail = true;
-    }
-  }
+  reconcileSupplementalOutputFlag(nativeBody, thumbnailOutputPath, 'thumbnail_output_path', 'include_thumbnail');
   const normalized = normalizeVideoGenerationRequest(nativeBody, {
     defaultModel,
     maxReferenceImages: effectiveMaxRefs,
@@ -392,79 +358,84 @@ export type InlineImagePart = {
   image_url: { url: string; detail: string };
 };
 
-export function loadInlineOnlyImageParts(images: unknown, { validate = true }: { validate?: boolean | undefined } = {}): InlineImagePart[] {
-  if (images === undefined) return [];
-  if (!Array.isArray(images)) {
-    throw Object.assign(new Error('`images` must be an array'), { code: 'INVALID_ARGUMENTS' });
-  }
-  if (images.length > MAX_MCP_TOOL_IMAGES) {
-    throw Object.assign(new Error(`Too many images (max ${String(MAX_MCP_TOOL_IMAGES)})`), { code: 'IMAGE_COUNT_EXCEEDED' });
-  }
-  const parts: InlineImagePart[] = [];
-  for (const item of images as Array<Record<string, unknown> | null>) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      throw Object.assign(new Error('Each image entry must be an object with `url`'), { code: 'INVALID_ARGUMENTS' });
-    }
-    if (item.path !== undefined) {
-      throw Object.assign(
-        new Error('Local filesystem `images[].path` is disabled on HTTP /mcp; pass inline `data:image/...` in `url` instead.'),
-        { code: 'LOCAL_IMAGE_PATH_DISABLED' },
-      );
-    }
-    if (typeof item.url !== 'string' || !item.url.trim()) {
-      throw Object.assign(new Error('Each image entry must specify an inline `data:image/...` `url`'), {
-        code: 'INVALID_ARGUMENTS',
-      });
-    }
-    const rawUrl = item.url.trim();
-    if (!validate && !rawUrl.startsWith('data:')) {
-      throw Object.assign(new Error('Each image entry must specify an inline `data:image/...` `url`'), {
-        code: 'UNSUPPORTED_IMAGE_URL',
-      });
-    }
-    const url = validate ? decodeImageDataUrl(rawUrl).url : rawUrl;
-    parts.push({ type: 'image_url', image_url: { url, detail: 'auto' } });
-  }
-  return parts;
-}
-
 export type InlineDocumentPart = {
   type: string;
   file: { file_data: string };
 };
 
-export function loadInlineOnlyDocumentParts(documents: unknown, { validate = true }: { validate?: boolean | undefined } = {}): InlineDocumentPart[] {
-  if (documents === undefined) return [];
-  if (!Array.isArray(documents)) {
-    throw Object.assign(new Error('`documents` must be an array'), { code: 'INVALID_ARGUMENTS' });
+interface InlineAttachmentSpec<T> {
+  fieldName: string;
+  singular: string;
+  dataUrlHint: string;
+  localPathDisabledCode: string;
+  unsupportedUrlCode: string;
+  decode: (rawUrl: string) => { url: string };
+  buildPart: (url: string) => T;
+}
+
+function loadInlineOnlyAttachmentParts<T>(
+  raw: unknown,
+  { validate = true }: { validate?: boolean | undefined },
+  spec: InlineAttachmentSpec<T>,
+): T[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw codedError(`\`${spec.fieldName}\` must be an array`, 'INVALID_ARGUMENTS');
   }
-  if (documents.length > MAX_MCP_TOOL_IMAGES) {
-    throw Object.assign(new Error(`Too many documents (max ${String(MAX_MCP_TOOL_IMAGES)})`), { code: 'IMAGE_COUNT_EXCEEDED' });
+  if (raw.length > MAX_MCP_TOOL_IMAGES) {
+    throw codedError(`Too many ${spec.fieldName} (max ${String(MAX_MCP_TOOL_IMAGES)})`, 'IMAGE_COUNT_EXCEEDED');
   }
-  const parts: InlineDocumentPart[] = [];
-  for (const item of documents as Array<Record<string, unknown> | null>) {
+  const parts: T[] = [];
+  for (const item of raw as Array<Record<string, unknown> | null>) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      throw Object.assign(new Error('Each document entry must be an object with `url`'), { code: 'INVALID_ARGUMENTS' });
+      throw codedError(`Each ${spec.singular} entry must be an object with \`url\``, 'INVALID_ARGUMENTS');
     }
     if (item.path !== undefined) {
-      throw Object.assign(
-        new Error('Local filesystem `documents[].path` is disabled on HTTP /mcp; pass inline `data:application/pdf;base64,...` in `url` instead.'),
-        { code: 'LOCAL_DOCUMENT_PATH_DISABLED' },
-      );
+      throw codedError(
+        `Local filesystem \`${spec.fieldName}[].path\` is disabled on HTTP /mcp; pass inline \`${spec.dataUrlHint}\` in \`url\` instead.`,
+        spec.localPathDisabledCode,
+    );
     }
     if (typeof item.url !== 'string' || !item.url.trim()) {
-      throw Object.assign(new Error('Each document entry must specify an inline `data:application/pdf;base64,...` `url`'), {
-        code: 'INVALID_ARGUMENTS',
-      });
+      throw codedError(`Each ${spec.singular} entry must specify an inline \`${spec.dataUrlHint}\` \`url\``, 'INVALID_ARGUMENTS');
     }
     const rawUrl = item.url.trim();
     if (!validate && !rawUrl.startsWith('data:')) {
-      throw Object.assign(new Error('Each document entry must specify an inline `data:application/pdf;base64,...` `url`'), {
-        code: 'UNSUPPORTED_DOCUMENT_URL',
-      });
+      throw codedError(
+        `Each ${spec.singular} entry must specify an inline \`${spec.dataUrlHint}\` \`url\``,
+        spec.unsupportedUrlCode,
+    );
     }
-    const url = validate ? decodeDocumentDataUrl(rawUrl).url : rawUrl;
-    parts.push({ type: 'file', file: { file_data: url } });
+    const url = validate ? spec.decode(rawUrl).url : rawUrl;
+    parts.push(spec.buildPart(url));
   }
   return parts;
+}
+
+const INLINE_IMAGE_SPEC: InlineAttachmentSpec<InlineImagePart> = {
+  fieldName: 'images',
+  singular: 'image',
+  dataUrlHint: 'data:image/...',
+  localPathDisabledCode: 'LOCAL_IMAGE_PATH_DISABLED',
+  unsupportedUrlCode: 'UNSUPPORTED_IMAGE_URL',
+  decode: decodeImageDataUrl,
+  buildPart: (url) => ({ type: 'image_url', image_url: { url, detail: 'auto' } }),
+};
+
+const INLINE_DOCUMENT_SPEC: InlineAttachmentSpec<InlineDocumentPart> = {
+  fieldName: 'documents',
+  singular: 'document',
+  dataUrlHint: 'data:application/pdf;base64,...',
+  localPathDisabledCode: 'LOCAL_DOCUMENT_PATH_DISABLED',
+  unsupportedUrlCode: 'UNSUPPORTED_DOCUMENT_URL',
+  decode: decodeDocumentDataUrl,
+  buildPart: (url) => ({ type: 'file', file: { file_data: url } }),
+};
+
+export function loadInlineOnlyImageParts(images: unknown, options: { validate?: boolean | undefined } = {}): InlineImagePart[] {
+  return loadInlineOnlyAttachmentParts(images, options, INLINE_IMAGE_SPEC);
+}
+
+export function loadInlineOnlyDocumentParts(documents: unknown, options: { validate?: boolean | undefined } = {}): InlineDocumentPart[] {
+  return loadInlineOnlyAttachmentParts(documents, options, INLINE_DOCUMENT_SPEC);
 }
