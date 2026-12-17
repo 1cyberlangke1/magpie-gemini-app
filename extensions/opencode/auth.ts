@@ -14,8 +14,10 @@ import { bestEffort } from '../../src/best-effort.ts';
 import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
 import {
   AUTH_OPTION_ACCEPT_TERMS,
+  AUTH_OPTION_PREFIX_CACHE,
   buildOpenCodeAuthOptions,
   readPluginOption,
+  resolvePrefixCacheEnabled,
   type PluginOptionValue,
 } from './options.ts';
 
@@ -510,6 +512,8 @@ export function createOpenCodeAuthHook({
       fetch: createOpenCodeFetch({
         resolveAccessToken,
         getSubscriptionTier: () => tierState.tier,
+        prefixCacheEnabled: () =>
+          readPluginOption(optionValue, AUTH_OPTION_PREFIX_CACHE, resolvePrefixCacheEnabled(env), PROVIDER_ID),
         ...(openTurn ? { openTurn } : {}),
         ...(uploadImages ? { uploadImages } : {}),
       }),

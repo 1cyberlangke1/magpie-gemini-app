@@ -12,7 +12,7 @@
 - 模型工具调用协议（tool_calls）：严格 JSON 校验、流式发布与恢复逻辑（属于 provider 能力，不是插件工具）。
 - 图片输入与多模态请求。
 - Prefix cache（RAM-only）：对完全匹配的多轮对话前缀复用临时对话 continuation 句柄，只发送新增 delta（默认开启，`GATEWAY_PREFIX_CACHE=0` 可关闭；`store:false`、图片、结构化输出、原生搜索/YouTube、`gemini-auto` 自动 bypass，失效句柄在首字输出前自动回退完整重播，响应头 `X-Gemini-Prefix-Cache: seed|hit|miss|bypass|fallback`）。
-- Magpie GUI 设置：Provider 编辑器 → Plugin options 提供 `accept_terms` 开关（登录后自动接受 Gemini 原生服务条款）。
+- Magpie GUI 设置：Provider 编辑器 → Plugin options 提供 `accept_terms`（登录后自动接受 Gemini 原生服务条款，默认开启）与 `prefix_cache`（启用 prefix cache 续接缓存，默认开启，实时生效）。
 
 ## 目录结构
 
@@ -40,12 +40,12 @@ OAuth 登录通过 Magpie 的 provider 认证流程完成；如需自定义 OAut
 
 在 Magpie GUI 中设置：
 
-- **服务条款开关**：打开 `gemini-app` 的 Provider 编辑器 → **Plugin options**，切换 `accept_terms`（默认开启），保存后实时生效。
+- **服务条款与缓存开关**：打开 `gemini-app` 的 Provider 编辑器 → **Plugin options**，切换 `accept_terms`（默认开启）和 `prefix_cache`（默认开启），保存后实时生效。
 
 也支持命令行查看/修改：
 
 ```bash
-magpie plugin options . '{"accept_terms": true}'
+magpie plugin options . '{"accept_terms": true, "prefix_cache": true}'
 ```
 
 ## 测试

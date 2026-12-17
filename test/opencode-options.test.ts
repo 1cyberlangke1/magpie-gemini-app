@@ -3,17 +3,19 @@ import assert from 'node:assert/strict';
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 import {
   AUTH_OPTION_ACCEPT_TERMS,
+  AUTH_OPTION_PREFIX_CACHE,
   buildOpenCodeAuthOptions,
   readPluginOption,
+  resolvePrefixCacheEnabled,
   type PluginOptionValue,
 } from '../extensions/opencode/options.ts';
 import { asParam } from './gateway-fixture-types.ts';
 import { must, runAsync } from './strict-helpers.ts';
 
-void test('provider auth.options keeps only the localized accept_terms switch', () => {
+void test('provider auth.options keeps localized accept_terms and default-on prefix_cache switches', () => {
   const allOptions = buildOpenCodeAuthOptions({ acceptTermsDefault: true });
   const withDefault = must(allOptions[0]);
-  assert.equal(allOptions.length, 1);
+  assert.equal(allOptions.length, 2);
   assert.equal(withDefault.key, AUTH_OPTION_ACCEPT_TERMS);
   assert.equal(withDefault.default, true);
   assert.equal(withDefault.placement, 'top');
@@ -26,8 +28,24 @@ void test('provider auth.options keeps only the localized accept_terms switch', 
   }
   assert.match(must(withDefault.descriptions?.zh), /服务条款/);
 
+  const prefixCache = must(allOptions[1]);
+  assert.equal(prefixCache.key, AUTH_OPTION_PREFIX_CACHE);
+  assert.equal(prefixCache.default, true);
+  assert.equal(prefixCache.placement, 'top');
+  assert.equal(prefixCache.labels.zh, '启用 prefix cache 续接缓存');
+  for (const locale of ['zh', 'zh-TW', 'ja', 'de']) {
+    assert.ok(prefixCache.labels[locale], `prefix_cache is missing labels.${locale}`);
+    assert.ok(prefixCache.descriptions?.[locale], `prefix_cache is missing descriptions.${locale}`);
+  }
+  assert.match(must(prefixCache.descriptions?.zh), /delta/);
+
   const withoutDefault = must(buildOpenCodeAuthOptions({ acceptTermsDefault: false })[0]);
   assert.equal(Object.hasOwn(withoutDefault, 'default'), false);
+  assert.equal(must(buildOpenCodeAuthOptions({ acceptTermsDefault: false })[1]).default, true);
+  assert.equal(resolvePrefixCacheEnabled({}), true);
+  assert.equal(resolvePrefixCacheEnabled({ GATEWAY_PREFIX_CACHE: '1' }), true);
+  assert.equal(resolvePrefixCacheEnabled({ GATEWAY_PREFIX_CACHE: '0' }), false);
+  assert.equal(resolvePrefixCacheEnabled({ GATEWAY_PREFIX_CACHE: 'false' }), false);
 
   const calls: Array<[string, string]> = [];
   const optionValue: PluginOptionValue = (provider, key) => {

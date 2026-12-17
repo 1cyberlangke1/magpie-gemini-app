@@ -31,7 +31,7 @@ export interface OpenCodeConfig {
 }
 
 export const PROVIDER_ID = 'gemini-app';
-export const PROVIDER_NAME = 'Gemini App (Direct HTTP/2)';
+export const PROVIDER_NAME = 'Gemini App';
 export const VIRTUAL_BASE_URL = 'https://gemini-app.local/v1';
 
 export const OPENCODE_MODELS = Object.freeze(

@@ -10,8 +10,10 @@ import { ContinuationCache, buildContinuationPlan } from '../../src/gateway/cont
 import type { ContinuationBodyView, ContinuationGuard, ContinuationPlan } from '../../src/gateway/continuation-cache.ts';
 import { PrefixCacheAttempt } from '../../src/gateway/app-prefix-cache.ts';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts';
+import { runNativeToolTurn } from '../../src/gateway/native-search-diagnostic.ts';
 import { bestEffort } from '../../src/best-effort.ts';
 import { normalizeOpenCodeModelId } from './models.ts';
+import { resolvePrefixCacheEnabled } from './options.ts';
 import { codedErrorView, getRequestHeader, getRequestSignal, getRequestUrl, jsonErrorResponse, measurePromptChars, readRequestJson } from './fetch-request.ts';
 import type { ChatBodyRecord } from './fetch-request.ts';
 export type { ChatBodyRecord } from './fetch-request.ts';
@@ -93,6 +95,7 @@ type NativeDirectProviderCtor = new (
     openTurn?: OpenTurnFunction | undefined;
     uploadImages?: UploadImagesFunction | undefined;
     blobCache?: unknown;
+    nativeToolRunner?: unknown;
     modelAlias: string;
     allowAutoModel: boolean;
     timeoutMs: number;
@@ -148,7 +151,7 @@ export interface OpenCodeFetchDeps {
   keepaliveMs?: number | undefined;
   sseHighWaterBytes?: number | undefined;
   sseMaxBufferedBytes?: number | undefined;
-  prefixCacheEnabled?: boolean | undefined;
+  prefixCacheEnabled?: boolean | (() => boolean) | undefined;
 }
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
@@ -164,13 +167,6 @@ const PRE_OUTPUT_CONTINUATION_FALLBACK_CODES = new Set([
   'NATIVE_HTTP_REJECTED',
   'NATIVE_INVALID_STATUS',
 ]);
-
-// 输入：无；输出：prefix cache 默认开关。行为：插件默认开启（GATEWAY_PREFIX_CACHE=0/false 可关闭）。
-function defaultPrefixCacheEnabled(): boolean {
-  const raw = typeof process.env.GATEWAY_PREFIX_CACHE === 'string' ? process.env.GATEWAY_PREFIX_CACHE.trim().toLowerCase() : '';
-  return raw !== '0' && raw !== 'false';
-}
-
 
 // 输入：fetch 桥接依赖；输出：供 OpenCode 调用的 fetch 函数；预期：非聊天路径回落全局 fetch。
 export function createOpenCodeFetch({
@@ -190,11 +186,14 @@ export function createOpenCodeFetch({
     throw new TypeError('resolveAccessToken is required');
   }
   const blobCache = createImageBlobCache();
-  const prefixCacheEnabled = prefixCacheEnabledOption ?? defaultPrefixCacheEnabled();
   const continuationCache = new ContinuationCache();
+  const resolvePrefixCache = (): boolean => {
+    const option = prefixCacheEnabledOption;
+    return typeof option === 'function' ? option() : (option ?? resolvePrefixCacheEnabled());
+  };
 
   // 输入：原始请求体与增量回调；输出：直接轮次结果；预期：账号 epoch 固定后才允许重试，prefix cache 在首字输出前可回退完整重播。
-  async function runWithRetry({ rawBody, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved, cachePartition, onPrefixCacheHeader, onCachedPromptChars }: {
+  async function runWithRetry({ rawBody, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved, cachePartition, prefixCacheEnabled, onPrefixCacheHeader, onCachedPromptChars }: {
     rawBody: ChatBodyRecord;
     requestedModel: string;
     signal?: AbortSignal | undefined;
@@ -202,6 +201,7 @@ export function createOpenCodeFetch({
     getOutputCommitState: () => { publishedBytes: number; toolCallCount: number };
     onModelResolved?: ((model: string) => void) | undefined;
     cachePartition: string;
+    prefixCacheEnabled: boolean;
     onPrefixCacheHeader?: ((value: string) => void) | undefined;
     onCachedPromptChars?: ((chars: number) => void) | undefined;
   }): Promise<DirectTurnResult> {
@@ -269,6 +269,7 @@ export function createOpenCodeFetch({
         { getValidAccessToken: () => Promise.resolve(currentToken) },
         {
           openTurn,
+          nativeToolRunner: runNativeToolTurn,
           ...(uploadImages ? { uploadImages } : {}),
           blobCache,
           modelAlias: payload.model as string,
@@ -419,6 +420,8 @@ export function createOpenCodeFetch({
     const requestedModel = normalizeOpenCodeModelId(rawBody.model);
     let effectiveModel = requestedModel;
     const cachePartition = getRequestHeader(input, init, 'x-magpie-session');
+    const prefixCacheEnabledNow = resolvePrefixCache();
+    if (!prefixCacheEnabledNow) continuationCache.clear();
     let prefixCacheHeader: string | null = null;
     let cachedPromptChars = 0;
     const onPrefixCacheHeader = (value: string): void => { prefixCacheHeader = value; };
@@ -444,6 +447,7 @@ export function createOpenCodeFetch({
           getOutputCommitState: () => ({ publishedBytes: 0, toolCallCount: 0 }),
           onModelResolved: (m) => { effectiveModel = m; },
           cachePartition,
+          prefixCacheEnabled: prefixCacheEnabledNow,
           onPrefixCacheHeader,
           onCachedPromptChars,
         });
@@ -745,6 +749,7 @@ export function createOpenCodeFetch({
           getOutputCommitState: () => ({ publishedBytes, toolCallCount }),
           onModelResolved: (m) => { effectiveModel = m; },
           cachePartition,
+          prefixCacheEnabled: prefixCacheEnabledNow,
           onPrefixCacheHeader,
           onCachedPromptChars,
           onDelta: async (ev) => {
