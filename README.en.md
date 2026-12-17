@@ -33,12 +33,12 @@ magpie plugin options . '{"native_youtube": true}'
 ## Tests
 
 ```bash
-node --test test/*.test.ts
+npm test
 npm run typecheck
 npm run lint
 ```
 
-Requires Node.js >= 22. Run `npm install` before running tests.
+Requires Node.js >= 22. Run `npm install` first; `npm test` runs the suites under `test/` and `native-wire/test/`.
 
 ## Credits & License
 

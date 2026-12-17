@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 
 
-import { PROVIDER_ID, VIRTUAL_BASE_URL, OPENCODE_MODELS, buildOpenCodeV2Models, mergeOpenCodeConfig, filterOpenCodeModels } from '../extensions/opencode/models.ts';
+import { PROVIDER_ID, VIRTUAL_BASE_URL, OPENCODE_MODELS, mergeOpenCodeConfig, filterOpenCodeModels } from '../extensions/opencode/models.ts';
 import { MODEL_SPECS } from '../src/openai-contract.ts';
 import { MODEL_IDS_FOR_PLUS, makeFrame } from './opencode-fixture.ts';
 import { asParam } from "./gateway-fixture-types.ts";
@@ -58,13 +58,6 @@ void test('OpenCode registers gemini-carbon with Neon-equivalent metadata and li
   assert.equal(must(carbon).limit.context, 512000);
   assert.equal(must(carbon).limit.output, 16384);
   assert.deepEqual(must(carbon).modalities.input, ['text', 'image']);
-
-  const v2Carbon = buildOpenCodeV2Models().find((m) => m.id === 'gemini-carbon');
-  assert.equal(must(v2Carbon).modelID, 'gemini-carbon');
-  assert.equal(must(v2Carbon).name, 'Gemini Carbon');
-  assert.equal(must(v2Carbon).limit.context, 512000);
-  assert.equal(must(v2Carbon).limit.output, 16384);
-  assert.equal(must(v2Carbon).enabled, true);
 
   const cfg: { provider: Record<string, { models: Record<string, unknown> }> } = { provider: {} };
   mergeOpenCodeConfig(asParam<Parameters<typeof mergeOpenCodeConfig>[0]>(cfg));

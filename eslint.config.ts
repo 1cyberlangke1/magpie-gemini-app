@@ -4,7 +4,7 @@ import tseslint from 'typescript-eslint';
 
 export default defineConfig(
   {
-    ignores: ['node_modules/**', 'tmp/**', 'dist/**', '.opencode-package-build/**', '.mcp-package-build/**'],
+    ignores: ['node_modules/**', 'tmp/**', 'dist/**'],
   },
   js.configs.recommended,
   tseslint.configs.strictTypeChecked,

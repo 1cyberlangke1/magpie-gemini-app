@@ -24,8 +24,7 @@ extensions/
   mcp/                   插件工具运行时
 src/                     协议、模型、工具解析与媒体能力实现
 native-wire/             线协议与 OAuth 底层
-scripts/                 插件打包与校验脚本
-test/                    自动化测试
+test/                    自动化测试（含 native-wire/test）
 LICENSE                  MIT 开源协议（原项目版权）
 ```
 
@@ -50,12 +49,12 @@ magpie plugin options . '{"native_youtube": true}'
 ## 测试
 
 ```bash
-node --test test/*.test.ts
+npm test
 npm run typecheck
 npm run lint
 ```
 
-需要 Node.js >= 22。运行测试前请先执行 `npm install`。
+需要 Node.js >= 22。运行测试前请先执行 `npm install`；`npm test` 会运行 `test/` 与 `native-wire/test/` 下的测试。
 
 ## 致谢与协议
 

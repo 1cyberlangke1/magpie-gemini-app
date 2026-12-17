@@ -110,37 +110,6 @@ export function normalizeOpenCodeModelId(raw: unknown): string {
   return canonicalModel(trimmed);
 }
 
-// 输入：可选 providerID；输出：V2 模型列表；预期：每个模型带能力、限额与零成本信息。
-export function buildOpenCodeV2Models({ providerID = PROVIDER_ID }: { providerID?: string } = {}) {
-  return Object.entries(MODEL_SPECS).map(([id, spec]) => ({
-    id,
-    modelID: id,
-    providerID,
-    name: spec.name,
-    capabilities: {
-      tools: true,
-      input: ['text', 'image'],
-      output: ['text'],
-      temperature: false,
-    },
-    variants: [],
-    time: { released: 0 },
-    cost: [
-      {
-        input: 0,
-        output: 0,
-        cache: { read: 0, write: 0 },
-      },
-    ],
-    status: 'active',
-    enabled: true,
-    limit: {
-      context: spec.contextWindow,
-      output: spec.maxTokens,
-    },
-  }));
-}
-
 // 输入：模型映射与订阅层级；输出：该层级可用模型子集；预期：Free 仅保留 auto，其余按层级排除规则过滤。
 export function filterOpenCodeModels<T>(
   models: Record<string, T> | null | undefined,

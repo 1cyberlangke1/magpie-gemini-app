@@ -19,18 +19,13 @@
     "eslint.config.ts"
   ],
   "scripts": {
-    "test": "node --test test/*.test.ts",
+    "test": "node --test test/*.test.ts native-wire/test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint . --max-warnings 0",
-    "build:opencode-package": "node scripts/build-opencode-package.ts",
-    "test:opencode-package": "node scripts/check-opencode-package.ts",
-    "publish:opencode": "node scripts/build-opencode-package.ts --clean --out .opencode-package-build/package && npm publish .opencode-package-build/package --access public"
+    "lint": "eslint . --max-warnings 0"
   },
   "keywords": [
     "magpie-plugin",
-    "opencode-plugin",
     "magpie",
-    "opencode",
     "gemini",
     "gemini-app",
     "neon",
