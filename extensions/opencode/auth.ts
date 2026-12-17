@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   startLoopbackLogin as defaultStartLoopbackLogin,
   refreshNativeCredential as defaultRefreshNativeCredential,
@@ -12,6 +13,7 @@ import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quo
 import { GEMINI_APP_ICON, PROVIDER_ID, VIRTUAL_BASE_URL } from './models.ts';
 import { bestEffort } from '../../src/best-effort.ts';
 import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
+import type { ContinuationStore } from '../../src/gateway/continuation-store.ts';
 import {
   resolveOpenCodeAcceptTerms,
   resolvePrefixCacheEnabled,
@@ -113,6 +115,8 @@ export interface OpenCodeAuthHookDeps {
   env?: NodeJS.ProcessEnv | undefined;
   acceptTerms?: boolean | undefined;
   prefixCache?: boolean | undefined;
+  prefixCacheStore?: ContinuationStore | null | undefined;
+  prefixCachePersist?: boolean | string | null | undefined;
   startLoopbackLogin?: StartLoopbackLoginFunction | undefined;
   refreshNativeCredential?: RefreshNativeCredentialFunction | undefined;
   acceptGoogleMainTerms?: AcceptGoogleMainTermsFunction | undefined;
@@ -228,6 +232,8 @@ export function createOpenCodeAuthHook({
   env = process.env,
   acceptTerms,
   prefixCache,
+  prefixCacheStore,
+  prefixCachePersist,
   startLoopbackLogin = defaultStartLoopbackLoginTyped,
   refreshNativeCredential = defaultRefreshNativeCredentialTyped,
   acceptGoogleMainTerms = defaultAcceptGoogleMainTermsTyped,
@@ -460,12 +466,20 @@ export function createOpenCodeAuthHook({
         };
       }
 
+      const computeAccountKey = (record: StoredAuthRecord, fallbackRefresh: string): string => {
+        const identityKey = typeof record.accountId === 'string' && record.accountId.trim()
+          ? `acct:${record.accountId.trim().toLowerCase()}`
+          : `ref:${record.refresh || fallbackRefresh}`;
+        return crypto.createHash('sha256').update(identityKey).digest('hex').slice(0, 24);
+      };
+
       const activeEpoch = accountEpoch;
       if (!forceRefresh && liveCred.access && liveCred.expires > now() + 60_000) {
         const currentIdentity = liveCred.refresh;
         const currentAccess = liveCred.access;
         const subscriptionTier = await resolveTierForIdentity(currentAccess, currentIdentity, { signal });
-        return { accessToken: currentAccess, subscriptionTier, accountEpoch: activeEpoch };
+        const accountKey = computeAccountKey(latest, currentIdentity);
+        return { accessToken: currentAccess, subscriptionTier, accountEpoch: activeEpoch, accountKey };
       }
 
       const startRefreshIdentity = liveCred.refresh;
@@ -486,7 +500,7 @@ export function createOpenCodeAuthHook({
         // auth identity AFTER all network awaits so account switch / logout during tier detection
         // can never overwrite the new account or return a stale token.
         const tier = await detectSubscriptionTier(refreshed.accessToken, { signal });
-        await verifyIdentityMatches(startRefreshIdentity);
+        const current = await verifyIdentityMatches(startRefreshIdentity);
         const nextCred = {
           refresh: refreshed.refreshToken || startRefreshIdentity,
           access: refreshed.accessToken,
@@ -499,7 +513,7 @@ export function createOpenCodeAuthHook({
           await client?.auth?.set?.({
             path: { id: PROVIDER_ID },
             body: {
-              ...latest,
+              ...current,
               type: 'oauth',
               refresh: nextCred.refresh,
               access: nextCred.access,
@@ -509,7 +523,8 @@ export function createOpenCodeAuthHook({
         } catch {
           // Non-fatal: keep refreshed access token in memory even if client persistence fails.
         }
-        return { accessToken: nextCred.access, subscriptionTier: tier, accountEpoch: activeEpoch };
+        const accountKey = computeAccountKey({ ...current, refresh: nextCred.refresh }, nextCred.refresh);
+        return { accessToken: nextCred.access, subscriptionTier: tier, accountEpoch: activeEpoch, accountKey };
       })();
 
       inflightRefresh = refreshPromise;
@@ -531,6 +546,8 @@ export function createOpenCodeAuthHook({
         resolveAccessToken,
         getSubscriptionTier: () => tierState.tier,
         prefixCacheEnabled: () => prefixCache ?? resolvePrefixCacheEnabled(env),
+        ...(prefixCacheStore !== undefined ? { prefixCacheStore } : {}),
+        ...(prefixCachePersist !== undefined ? { prefixCachePersist } : {}),
         ...(openTurn ? { openTurn } : {}),
         ...(uploadImages ? { uploadImages } : {}),
         ...(postCompleteGraceMs !== undefined ? { postCompleteGraceMs } : {}),
@@ -573,32 +590,44 @@ export function createOpenCodeAuthHook({
     if (!auth || auth.type !== 'oauth' || typeof auth.refresh !== 'string' || !auth.refresh) {
       return { error: 'Google Gemini OAuth session is signed out. Sign in again.', windows: [], signIn: 'expired' };
     }
-    let accessToken = typeof auth.access === 'string' ? auth.access : '';
-    if (!accessToken || typeof auth.expires !== 'number' || !Number.isFinite(auth.expires) || auth.expires <= now() + 5_000) {
+    const expectedRefresh = auth.refresh;
+    let refreshedInCall = false;
+    const refreshUsageToken = async (): Promise<string> => {
+      const config = resolveOAuthConfig({ defaultProfile, env });
+      const refreshed = await refreshNativeCredential(config, expectedRefresh);
+      if (!refreshed?.accessToken) {
+        throw Object.assign(new Error('OAuth refresh did not return an access token'), {
+          code: 'OAUTH_REFRESH_FAILED',
+          status: 401,
+        });
+      }
+      const nextAccess = refreshed.accessToken;
+      const nextRefresh = refreshed.refreshToken || expectedRefresh;
+      const nextExpires = computeExpiresAtMs(refreshed.expiresInSeconds);
       try {
-        const config = resolveOAuthConfig({ defaultProfile, env });
-        const refreshed = await refreshNativeCredential(config, auth.refresh);
-        if (!refreshed?.accessToken) {
-          throw Object.assign(new Error('OAuth refresh did not return an access token'), {
-            code: 'OAUTH_REFRESH_FAILED',
-            status: 401,
-          });
-        }
-        accessToken = refreshed.accessToken;
-        try {
+        const current = await getAuth();
+        if (current && current.type === 'oauth' && current.refresh === expectedRefresh) {
           await client?.auth?.set?.({
             path: { id: PROVIDER_ID },
             body: {
-              ...auth,
+              ...current,
               type: 'oauth',
-              access: accessToken,
-              refresh: refreshed.refreshToken || auth.refresh,
-              expires: computeExpiresAtMs(refreshed.expiresInSeconds),
+              access: nextAccess,
+              refresh: nextRefresh,
+              expires: nextExpires,
             },
           });
-        } catch {
-          // Non-fatal: usage can still read with the fresh in-memory access token.
         }
+      } catch {
+        // Non-fatal: usage can still read with the fresh in-memory access token.
+      }
+      return nextAccess;
+    };
+    let accessToken = typeof auth.access === 'string' ? auth.access : '';
+    if (!accessToken || typeof auth.expires !== 'number' || !Number.isFinite(auth.expires) || auth.expires <= now() + 5_000) {
+      try {
+        accessToken = await refreshUsageToken();
+        refreshedInCall = true;
       } catch (err) {
         const rawCode = (err as { code?: unknown } | null)?.code;
         const code = (typeof rawCode === 'string' && rawCode) || 'OAUTH_REFRESH_FAILED';
@@ -606,7 +635,28 @@ export function createOpenCodeAuthHook({
       }
     }
     try {
-      const response = await fetchUsageInfo(accessToken, { timeoutMs: 10_000 });
+      let response: { payload: Uint8Array };
+      try {
+        response = await fetchUsageInfo(accessToken, { timeoutMs: 10_000 });
+      } catch (err) {
+        const rawCode = (err as { code?: unknown } | null)?.code;
+        if (rawCode === 'QUOTA_AUTH_REJECTED' && !refreshedInCall) {
+          try {
+            accessToken = await refreshUsageToken();
+            refreshedInCall = true;
+          } catch (refreshErr) {
+            const refreshCode = (refreshErr as { code?: unknown } | null)?.code;
+            return {
+              error: (typeof refreshCode === 'string' && refreshCode) || 'OAUTH_REFRESH_FAILED',
+              windows: [],
+              signIn: 'expired' as const,
+            };
+          }
+          response = await fetchUsageInfo(accessToken, { timeoutMs: 10_000 });
+        } else {
+          throw err;
+        }
+      }
       const decoded = decodeUsageInfo(response.payload);
       const windows = (decoded.usageRows || []).map((row) => ({
         name: localizeUsageWindowName(row.label),

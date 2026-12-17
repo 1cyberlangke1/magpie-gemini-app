@@ -27,15 +27,14 @@
     "!native-wire/test/",
     "LICENSE",
     "README.md",
-    "README.en.md",
-    "tsconfig.json",
-    "eslint.config.ts"
+    "README.en.md"
   ],
   "scripts": {
     "test": "node --test test/*.test.ts native-wire/test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint . --max-warnings 0",
-    "check": "npm run typecheck && npm run lint && npm test"
+    "lint": "eslint . --max-warnings 0 --cache --cache-location .eslintcache",
+    "deadcode": "knip --production --include files,dependencies,unlisted,binaries,unresolved",
+    "check": "npm run typecheck && npm run lint && npm run deadcode && npm test"
   },
   "keywords": [
     "magpie-plugin",
@@ -61,6 +60,7 @@
     "@types/node": "^26.6.12",
     "eslint": "^10.17.0",
     "jiti": "^2.7.0",
+    "knip": "^6.56.2",
     "openai": "7.42.0",
     "prettier": "3.9.10",
     "typescript": "^6.0.3",
@@ -101,5 +101,10 @@
       "en": "Google Gemini App provider via native HTTP/2 OAuth, with tools and a settings page.",
       "zh": "通过原生 HTTP/2 OAuth 使用 Google Gemini App，附带工具与设置页。"
     }
+  },
+  "dependencies": {
+    "env-paths": "^4.0.0",
+    "lru-cache": "^11.6.0",
+    "steno": "^4.0.2"
   }
 }

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type http2 from 'node:http2';
+import { LRUCache } from 'lru-cache';
 import { protocolError } from '../tool-protocol.ts';
 import { MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES } from '../image-input.ts';
 import { connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
@@ -30,13 +31,11 @@ export interface CreateImageBlobCacheOptions {
   ttlMs?: number | undefined;
   now?: (() => number) | undefined;
 }
-interface BlobCacheStoredEntry extends ImageBlobCacheEntry { expiresAt: number }
-
 /** Ephemeral in-memory per-account hash -> blobId LRU cache. Never stores image bytes or persists to disk. */
 export function createImageBlobCache({ maxEntries = 2048, ttlMs = 15 * 60 * 1000, now = Date.now }: CreateImageBlobCacheOptions = {}): ImageBlobCache {
-  const entries = new Map<string, BlobCacheStoredEntry>();
   const limit = Number.isSafeInteger(maxEntries) && maxEntries > 0 ? maxEntries : 2048;
   const ttl = Number.isSafeInteger(ttlMs) && ttlMs > 0 ? ttlMs : 15 * 60 * 1000;
+  const entries = new LRUCache<string, ImageBlobCacheEntry>({ max: limit, ttl, ttlResolution: 0, perf: { now } });
   function keyOf(accountId: string, mimeType: string, data: Buffer): string {
     const digest = crypto.createHash('sha256').update(data).digest('hex');
     return `${accountId}\0${mimeType}\0${digest}`;
@@ -44,29 +43,16 @@ export function createImageBlobCache({ maxEntries = 2048, ttlMs = 15 * 60 * 1000
   function get(key: string): ImageBlobCacheEntry | null {
     const entry = entries.get(key);
     if (!entry) return null;
-    if (entry.expiresAt <= now()) {
-      entries.delete(key);
-      return null;
-    }
-    // Refresh LRU recency.
-    entries.delete(key);
-    entries.set(key, entry);
     return { blobId: entry.blobId, mimeType: entry.mimeType };
   }
   function set(key: string, { blobId, mimeType }: { blobId: unknown; mimeType: unknown }): void {
     if (typeof key !== 'string' || !key || typeof blobId !== 'string' || !blobId || typeof mimeType !== 'string' || !mimeTypes.has(mimeType)) return;
-    entries.delete(key);
-    while (entries.size >= limit) {
-      const oldest = entries.keys().next().value;
-      if (oldest === undefined) break;
-      entries.delete(oldest);
-    }
-    entries.set(key, { blobId, mimeType, expiresAt: now() + ttl });
+    entries.set(key, { blobId, mimeType });
   }
   function del(key: string): void { entries.delete(key); }
   function deleteAccount(accountId: string): void {
     const prefix = `${accountId}\0`;
-    for (const key of entries.keys()) if (key.startsWith(prefix)) entries.delete(key);
+    for (const key of [...entries.keys()]) if (key.startsWith(prefix)) entries.delete(key);
   }
   function clear(): void { entries.clear(); }
   return {

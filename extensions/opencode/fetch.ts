@@ -8,6 +8,7 @@ import { measurePromptImagePayload as measurePromptImagePayloadImpl, estimateUsa
 import { CANONICAL_BUILT, normalizeChatRequest, toChatAnnotations as toChatAnnotationsImpl } from '../../src/openai-contract.ts';
 import { ContinuationCache, buildContinuationPlan } from '../../src/gateway/continuation-cache.ts';
 import type { ContinuationBodyView, ContinuationGuard, ContinuationPlan } from '../../src/gateway/continuation-cache.ts';
+import { createContinuationStore, resolvePrefixCacheStorePath, type ContinuationStore } from '../../src/gateway/continuation-store.ts';
 import { PrefixCacheAttempt } from '../../src/gateway/app-prefix-cache.ts';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts';
 import { runNativeToolTurn } from '../../src/gateway/native-search-diagnostic.ts';
@@ -67,6 +68,7 @@ export interface ResolvedAccessToken {
   accessToken: string;
   subscriptionTier?: string | undefined;
   accountEpoch?: number | undefined;
+  accountKey?: string | undefined;
 }
 export type ResolveAccessTokenFunction = (options: {
   signal?: AbortSignal | undefined;
@@ -156,6 +158,8 @@ export interface OpenCodeFetchDeps {
   sseHighWaterBytes?: number | undefined;
   sseMaxBufferedBytes?: number | undefined;
   prefixCacheEnabled?: boolean | (() => boolean) | undefined;
+  prefixCacheStore?: ContinuationStore | null | undefined;
+  prefixCachePersist?: boolean | string | null | undefined;
 }
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
@@ -186,12 +190,25 @@ export function createOpenCodeFetch({
   sseHighWaterBytes = DEFAULT_SSE_HIGH_WATER_BYTES,
   sseMaxBufferedBytes = DEFAULT_SSE_MAX_BUFFERED_BYTES,
   prefixCacheEnabled: prefixCacheEnabledOption,
+  prefixCacheStore,
+  prefixCachePersist,
 }: OpenCodeFetchDeps = {} as OpenCodeFetchDeps) {
   if (typeof resolveAccessToken !== 'function') {
     throw new TypeError('resolveAccessToken is required');
   }
   const blobCache = createImageBlobCache();
-  const continuationCache = new ContinuationCache();
+  const resolvedPrefixCacheStore: ContinuationStore | null = (() => {
+    if (prefixCacheStore !== undefined) return prefixCacheStore;
+    if (prefixCachePersist === false || prefixCachePersist === null) return null;
+    if (typeof prefixCachePersist === 'string' && prefixCachePersist.trim()) {
+      return createContinuationStore({ filePath: prefixCachePersist.trim() });
+    }
+    const storePath = resolvePrefixCacheStorePath();
+    return storePath ? createContinuationStore({ filePath: storePath }) : null;
+  })();
+  const continuationCache = new ContinuationCache(
+    resolvedPrefixCacheStore ? { store: resolvedPrefixCacheStore } : {},
+  );
   const resolvePrefixCache = (): boolean => {
     const option = prefixCacheEnabledOption;
     return typeof option === 'function' ? option() : (option ?? resolvePrefixCacheEnabled());
@@ -226,6 +243,7 @@ export function createOpenCodeFetch({
       let currentToken: string | undefined;
       let currentTier: string | undefined;
       let currentEpoch: number | undefined;
+      let currentAccountKey: string | undefined;
       try {
         const resolved = await resolveAccessToken({ signal, forceRefresh: authRefreshed });
         if (typeof resolved === 'string') {
@@ -235,6 +253,7 @@ export function createOpenCodeFetch({
           currentToken = resolved?.accessToken;
           currentTier = resolved?.subscriptionTier ?? getSubscriptionTier();
           currentEpoch = resolved?.accountEpoch;
+          currentAccountKey = resolved?.accountKey;
         }
         if (typeof currentToken !== 'string' || !currentToken) {
           throw Object.assign(new Error('OAuth did not return a valid access token'), {
@@ -285,29 +304,32 @@ export function createOpenCodeFetch({
       );
       const canonicalBody = normalizeChatRequest(payload, { allowAutoModel: isAuto });
 
+      const accountCacheId = currentAccountKey || (currentEpoch !== undefined ? `epoch-${String(currentEpoch)}` : PREFIX_CACHE_ACCOUNT_ID);
+      const accountPartition = `${accountCacheId}\0${cachePartition}`;
+
       if (!prefixAttempt) {
         const requestGuard: ContinuationGuard = continuationCache.captureGuard(PREFIX_CACHE_OWNER, null);
         prefixPlan = prefixCacheEnabled ? buildContinuationPlan(canonicalBody as ContinuationBodyView) : null;
         prefixAttempt = new PrefixCacheAttempt({
           cache: continuationCache,
           owner: PREFIX_CACHE_OWNER,
-          partition: cachePartition,
+          partition: accountPartition,
           active: prefixCacheEnabled,
           plan: prefixPlan,
           requestGuard,
         });
-        prefixAttempt.begin(() => new Set([PREFIX_CACHE_ACCOUNT_ID]));
+        prefixAttempt.begin(() => new Set([accountCacheId]));
         publishPrefixHeader();
       }
       const attempt = prefixAttempt;
       const canUseDelta = attempt.onAttempt(
-        PREFIX_CACHE_ACCOUNT_ID,
+        accountCacheId,
         recoveryCode ?? null,
         typeof recoveryReason === 'string' ? recoveryReason : null,
       );
       publishPrefixHeader();
       const shouldCaptureSeed = attempt.shouldCaptureSeed(recoveryCode);
-      const attemptSeedGuard = attempt.seedGuardFor(PREFIX_CACHE_ACCOUNT_ID);
+      const attemptSeedGuard = attempt.seedGuardFor(accountCacheId);
       const baseContext = {
         incrementalOutput: Boolean(payload.stream),
         deferToolCalls: true,
@@ -334,7 +356,7 @@ export function createOpenCodeFetch({
           );
           onCachedPromptChars?.(savedChars);
           try {
-            const deltaResult = await provider.runTurn(PREFIX_CACHE_ACCOUNT_ID, canonicalBody, onDelta, {
+            const deltaResult = await provider.runTurn(accountCacheId, canonicalBody, onDelta, {
               ...baseContext,
               wireMessages: prefixPlan.deltaMessages,
               wireImageOffset: prefixPlan.deltaImageOffset,
@@ -343,7 +365,7 @@ export function createOpenCodeFetch({
               captureContinuation: true,
             });
             attempt.markDeltaSuccess(savedBytes);
-            attempt.finish(deltaResult, PREFIX_CACHE_ACCOUNT_ID, prefixCacheEnabled);
+            attempt.finish(deltaResult, accountCacheId, prefixCacheEnabled);
             publishPrefixHeader();
             return deltaResult;
           } catch (deltaError) {
@@ -357,12 +379,12 @@ export function createOpenCodeFetch({
             if (!canFallbackInPlace) throw deltaError;
             attempt.markFallback();
             publishPrefixHeader();
-            const fallbackResult = await provider.runTurn(PREFIX_CACHE_ACCOUNT_ID, canonicalBody, onDelta, {
+            const fallbackResult = await provider.runTurn(accountCacheId, canonicalBody, onDelta, {
               ...baseContext,
               captureContinuation: shouldCaptureSeed,
             });
             attempt.markFullReplay(attemptSeedGuard, shouldCaptureSeed);
-            attempt.finish(fallbackResult, PREFIX_CACHE_ACCOUNT_ID, prefixCacheEnabled);
+            attempt.finish(fallbackResult, accountCacheId, prefixCacheEnabled);
             publishPrefixHeader();
             return fallbackResult;
           }
@@ -370,11 +392,11 @@ export function createOpenCodeFetch({
 
         attempt.markFullReplay(attemptSeedGuard, shouldCaptureSeed);
         onCachedPromptChars?.(0);
-        const turnResult = await provider.runTurn(PREFIX_CACHE_ACCOUNT_ID, canonicalBody, onDelta, {
+        const turnResult = await provider.runTurn(accountCacheId, canonicalBody, onDelta, {
           ...baseContext,
           captureContinuation: shouldCaptureSeed,
         });
-        attempt.finish(turnResult, PREFIX_CACHE_ACCOUNT_ID, prefixCacheEnabled);
+        attempt.finish(turnResult, accountCacheId, prefixCacheEnabled);
         publishPrefixHeader();
         return turnResult;
       } catch (err) {
