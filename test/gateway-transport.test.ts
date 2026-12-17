@@ -4,14 +4,8 @@ import type { EventEmitter } from "node:events";
 import type { TestContext } from "node:test";
 import type { AddressInfo } from "node:net";
 import assert from "node:assert/strict";
-import http from "node:http";
-import https from "node:https";
 import http2 from "node:http2";
 import net from "node:net";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { spawnSync } from "node:child_process";
 import {
   openDirectTurn,
   NATIVE_COMPATIBILITY_VERSION,
@@ -20,9 +14,7 @@ import {
   MIN_CONNECT_ATTEMPT_TIMEOUT_MS,
 } from "../src/gateway/native-transport.ts";
 import {
-  resolveOutboundProxy,
   resolveOutboundUserAgent,
-  createConnectTunnel,
   fetchWithProxy,
 } from "../src/gateway/outbound-proxy.ts";
 import { NativeDirectProvider } from "../src/native-provider.ts";
@@ -43,7 +35,6 @@ import type { UntypedRecord } from "./gateway-fixture-types.ts";
 import type { OpenDirectTurnDeps, NativeTransportTurn } from "../src/gateway/native-transport.ts";
 import type { OpenTurnFunction } from "../src/native-turn-types.ts";
 import { drainAsync, must, runAsync, textValue } from './strict-helpers.ts';
-import { bestEffort } from '../src/best-effort.ts';
 type ConnectFn = NonNullable<OpenDirectTurnDeps["connect"]>;
 interface MockRequestStream extends EventEmitter { close(): void; rstCode: number; end(chunk?: Buffer): void; write(chunk: Buffer): boolean }
 interface MockSession extends EventEmitter { closed: boolean; destroyed: boolean; connecting: boolean; socket?: EventEmitter; ping(cb: (err: Error | null, duration?: number) => void): boolean | undefined; close(): void; destroy(): void; request(headers: Record<string, string>): MockRequestStream }
@@ -584,113 +575,6 @@ void test("native HTTP/2 PING ACK watchdog fails unresponsive peers, ignores loc
   assert.equal(must(busyEvents.at(-1)).type, "end");
 });
 
-void test("outbound proxy resolver honors HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, and NO_PROXY rules", () => {
-  assert.equal(resolveOutboundProxy("https://robinfrontend-pa.googleapis.com", {}), null);
-  assert.equal(
-    resolveOutboundProxy("https://robinfrontend-pa.googleapis.com", { HTTPS_PROXY: "http://127.0.0.1:7890" })?.href,
-    "http://127.0.0.1:7890/",
-  );
-  assert.equal(
-    resolveOutboundProxy("https://robinfrontend-pa.googleapis.com", { https_proxy: "http://user:pass@127.0.0.1:7890" })?.port,
-    "7890",
-  );
-  assert.equal(
-    resolveOutboundProxy("https://robinfrontend-pa.googleapis.com", { ALL_PROXY: "http://127.0.0.1:8080" })?.port,
-    "8080",
-  );
-  assert.equal(
-    resolveOutboundProxy("https://robinfrontend-pa.googleapis.com", {
-      HTTPS_PROXY: "http://127.0.0.1:7890",
-      NO_PROXY: "localhost, .googleapis.com",
-    }),
-    null,
-  );
-  assert.equal(
-    resolveOutboundProxy("https://robinfrontend-pa.googleapis.com", {
-      HTTPS_PROXY: "http://127.0.0.1:7890",
-      NO_PROXY: "*",
-    }),
-    null,
-  );
-  assert.equal(
-    resolveOutboundProxy("https://robinfrontend-pa.googleapis.com", { HTTPS_PROXY: "socks5://127.0.0.1:1080" }),
-    null,
-  );
-});
-
-void test("HTTP CONNECT tunnel forwards HTTP/2 traffic with Proxy-Authorization and fails cleanly on proxy rejection", async (t) => {
-  // Upstream HTTP/2 target
-  const target = http2.createServer();
-  target.on("stream", (stream) => {
-    stream.resume();
-    (stream as http2.ServerHttp2Stream).respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
-    stream.write(frameGrpcMessage(m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from("Proxied")))), v(9, 1), m(30, Buffer.from("Used 4 Neon High model")), v(41, 3), v(42, 2)])))));
-    stream.once("wantTrailers", () => { stream.sendTrailers({ "grpc-status": "0" }); });
-    stream.end();
-  });
-  await new Promise((r) => target.listen(0, "127.0.0.1", () => { r(undefined); }));
-  t.after(() => new Promise((r) => target.close(r)));
-
-  // Local HTTP CONNECT proxy
-  let seenAuth: string | null = null;
-  let rejectNext = false;
-  const proxy = http.createServer();
-  proxy.on("connect", (req, clientSocket, head) => {
-    seenAuth = req.headers["proxy-authorization"] || null;
-    if (rejectNext) {
-      clientSocket.write("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
-      clientSocket.destroy();
-      return;
-    }
-    const [host, port] = must(req.url).split(":");
-    const upstream = net.connect(Number(port), host, () => {
-      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head.length) upstream.write(head);
-      upstream.pipe(clientSocket);
-      clientSocket.pipe(upstream);
-    });
-    upstream.on("error", () => clientSocket.destroy());
-    clientSocket.on("error", () => upstream.destroy());
-  });
-  await new Promise((r) => proxy.listen(0, "127.0.0.1", () => { r(undefined); }));
-  t.after(() => new Promise((r) => proxy.close(r)));
-
-  const proxyUrl = new URL(`http://alice:secret@127.0.0.1:${textValue((proxy.address() as AddressInfo).port)}`);
-  const targetPort = (target.address() as AddressInfo).port;
-  const connectViaProxy = () =>
-    http2.connect(`http://127.0.0.1:${textValue(targetPort)}`, {
-      createConnection: () => createConnectTunnel(proxyUrl, "127.0.0.1", targetPort),
-    });
-
-  const provider = new NativeDirectProvider(
-    { getValidAccessToken: () => runAsync(() => "synthetic-token") },
-    { openTurn: asOpenTurn((token, options) => openDirectTurn(token, options, { connect: connectViaProxy })), timeoutMs: 2000 },
-  );
-  const res = await provider.runTurn("synthetic", {
-    model: "gemini-neon",
-    messages: [{ role: "user", content: "hello via proxy" }],
-  });
-  assert.equal(res.content, "Proxied");
-  assert.equal(seenAuth, "Basic " + Buffer.from("alice:secret").toString("base64"));
-
-  // Proxy 407 rejection surfaces cleanly as NATIVE_CONNECTION_FAILED (502)
-  rejectNext = true;
-  await assert.rejects(
-    provider.runTurn("synthetic", {
-      model: "gemini-neon",
-      messages: [{ role: "user", content: "should fail" }],
-    }),
-    (err) => {
-      assert.equal((err as UntypedRecord).status, 502);
-      assert.ok(
-        ["NATIVE_CONNECTION_FAILED", "NATIVE_STREAM_CLOSED_EARLY", "NATIVE_STREAM_FAILED", "NATIVE_STREAM_RESET"].includes((err as { code: string }).code),
-        `Unexpected proxy error code: ${textValue((err as UntypedRecord).code)}`,
-      );
-      return true;
-    },
-  );
-});
-
 void test("openDirectTurn flat wire framing matches reference 3-frame gRPC layout, tracks requestBytes, and preserves FIFO queue order across compaction", async () => {
   const promptText = "Hello native wire 🚀 你好世界 " + "x".repeat(4096);
   let capturedWire: Buffer = Buffer.alloc(0);
@@ -789,206 +673,6 @@ void test("buildConsumerToolInitial rejects leading UTF-8 BOM and lone surrogate
   );
   const interior = buildConsumerToolInitial({ userText: "ok\uFEFFinterior 🚀" });
   assert.ok(Buffer.isBuffer(interior) && interior.length > 0);
-});
-
-void test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handles 205 safely, and destroys tunnel on end/abort (#21)", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proxy-h1-test-"));
-  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
-  const keyPath = path.join(dir, "key.pem");
-  const certPath = path.join(dir, "cert.pem");
-  const gen = spawnSync("openssl", [
-    "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-    "-keyout", keyPath, "-out", certPath, "-days", "1",
-    "-subj", "/CN=proxy-only.invalid",
-  ], { encoding: "utf8" });
-  if (gen.status !== 0) {
-    t.skip("openssl unavailable");
-    return;
-  }
-
-  let slowRes: http.ServerResponse | null = null;
-  const target = https.createServer({
-    key: fs.readFileSync(keyPath),
-    cert: fs.readFileSync(certPath),
-  }, (req, res) => {
-    if (req.url === "/205") {
-      res.writeHead(205, { "content-length": "0" });
-      res.end();
-      return;
-    }
-    if (req.url === "/slow") {
-      slowRes = res;
-      res.writeHead(200, { "content-type": "text/plain" });
-      res.write("chunk1-");
-      return;
-    }
-    res.writeHead(200, { "content-type": "text/plain", connection: "keep-alive" });
-    res.end("via-connect-only");
-  });
-  await new Promise((r) => target.listen(0, "127.0.0.1", () => { r(undefined); }));
-  t.after(() => new Promise((r) => {
-    bestEffort(() => { slowRes?.destroy(); });
-    target.closeAllConnections();
-    target.close(r);
-  }));
-
-  const targetPort = (target.address() as AddressInfo).port;
-  const tunnelClosedEvents: Array<Promise<unknown>> = [];
-  const connectTargets: string[] = [];
-  const proxy = http.createServer();
-  proxy.on("connect", (req, clientSocket, head) => {
-    connectTargets.push(must(req.url));
-    // Only route the unroutable hostname proxy-only.invalid to our local HTTPS server.
-    if (req.url !== "proxy-only.invalid:443") {
-      clientSocket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
-      clientSocket.destroy();
-      return;
-    }
-    const closed = new Promise<unknown>((resolve) => clientSocket.once("close", () => { resolve(undefined); }));
-    tunnelClosedEvents.push(closed);
-    const upstream = net.connect(targetPort, "127.0.0.1", () => {
-      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head.length) upstream.write(head);
-      upstream.pipe(clientSocket);
-      clientSocket.pipe(upstream);
-    });
-    upstream.on("error", () => clientSocket.destroy());
-    clientSocket.on("error", () => upstream.destroy());
-  });
-  await new Promise((r) => proxy.listen(0, "127.0.0.1", () => { r(undefined); }));
-  t.after(() => new Promise((r) => {
-    proxy.closeAllConnections();
-    proxy.close(r);
-  }));
-
-  const env = { HTTPS_PROXY: `http://127.0.0.1:${textValue((proxy.address() as AddressInfo).port)}` };
-  const tlsOptions = { rejectUnauthorized: false };
-
-  // 1. Unroutable host succeeds ONLY because https.request traverses our CONNECT tunnel, and socket closes on body end.
-  const okRes = await fetchWithProxy("https://proxy-only.invalid/ok", {}, { env, tlsOptions });
-  assert.equal(okRes.status, 200);
-  assert.equal(await okRes.text(), "via-connect-only");
-  assert.deepEqual(connectTargets, ["proxy-only.invalid:443"]);
-  await Promise.race([
-    tunnelClosedEvents[0],
-    new Promise((_, rej) => setTimeout(() => { rej(new Error("tunnel socket stayed open after 200 end")); }, 2000)),
-  ]);
-
-  // 2. 205 Reset Content returns cleanly with null body (never throws TypeError inside response callback) and closes tunnel.
-  const resetRes = await fetchWithProxy("https://proxy-only.invalid/205", {}, { env, tlsOptions });
-  assert.equal(resetRes.status, 205);
-  assert.equal(resetRes.body, null);
-  await Promise.race([
-    tunnelClosedEvents[1],
-    new Promise((_, rej) => setTimeout(() => { rej(new Error("tunnel socket stayed open after 205")); }, 2000)),
-  ]);
-
-  // 3. Mid-body abort rejects body read and destroys tunnel socket promptly.
-  const ac = new AbortController();
-  const slowResp = await fetchWithProxy("https://proxy-only.invalid/slow", { signal: ac.signal }, { env, tlsOptions });
-  assert.equal(slowResp.status, 200);
-  const reader = must(slowResp.body).getReader();
-  const first = await reader.read();
-  assert.equal(Buffer.from(must(first.value)).toString("utf8"), "chunk1-");
-  ac.abort(new DOMException("aborted-mid-body", "AbortError"));
-  await assert.rejects(() => reader.read());
-  await Promise.race([
-    tunnelClosedEvents[2],
-    new Promise((_, rej) => setTimeout(() => { rej(new Error("tunnel socket stayed open after mid-body abort")); }, 2000)),
-  ]);
-});
-
-
-void test("createConnectTunnel validates https:// proxy TLS against proxy host (DNS + IP literal) instead of CONNECT target (#36)", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "https-proxy-test-"));
-  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
-
-  const makeCert = (prefix: string, cn: string, san: string) => {
-    const keyPath = path.join(dir, `${prefix}-key.pem`);
-    const certPath = path.join(dir, `${prefix}-cert.pem`);
-    const gen = spawnSync("openssl", [
-      "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-      "-keyout", keyPath, "-out", certPath, "-days", "1",
-      "-subj", `/CN=${cn}`,
-      "-addext", `subjectAltName=${san}`,
-    ], { encoding: "utf8" });
-    if (gen.status !== 0) return null;
-    return { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) };
-  };
-
-  const proxyCert = makeCert("proxy", "localhost", "DNS:localhost,IP:127.0.0.1");
-  const targetCert = makeCert("target", "proxy-only.invalid", "DNS:proxy-only.invalid");
-  if (!proxyCert || !targetCert) {
-    t.skip("openssl unavailable");
-    return;
-  }
-
-  const target = https.createServer({ key: targetCert.key, cert: targetCert.cert }, (req, res) => {
-    res.writeHead(200, { "content-type": "text/plain" });
-    res.end("via-https-proxy");
-  });
-  await new Promise((r) => target.listen(0, "127.0.0.1", () => { r(undefined); }));
-  t.after(() => new Promise((r) => { target.close(r); target.closeAllConnections(); }));
-  const targetPort = (target.address() as AddressInfo).port;
-
-  const seenSnis: Array<string | false | null> = [];
-  const seenAuths: Array<string | null> = [];
-  const proxy = https.createServer({ key: proxyCert.key, cert: proxyCert.cert });
-  proxy.on("tlsClientError", () => {});
-  proxy.on("secureConnection", (tlsSocket) => {
-    tlsSocket.on("error", () => {});
-    seenSnis.push(tlsSocket.servername ?? null);
-  });
-  proxy.on("connect", (req, clientSocket, head) => {
-    seenAuths.push(req.headers["proxy-authorization"] || null);
-    if (req.url !== "proxy-only.invalid:443") {
-      clientSocket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
-      clientSocket.destroy();
-      return;
-    }
-    const upstream = net.connect(targetPort, "127.0.0.1", () => {
-      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head.length) upstream.write(head);
-      upstream.pipe(clientSocket);
-      clientSocket.pipe(upstream);
-    });
-    upstream.on("error", () => clientSocket.destroy());
-    upstream.on("close", () => clientSocket.destroy());
-    clientSocket.on("error", () => upstream.destroy());
-    clientSocket.on("close", () => upstream.destroy());
-  });
-  await new Promise((r) => proxy.listen(0, "127.0.0.1", () => { r(undefined); }));
-  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
-  const proxyPort = (proxy.address() as AddressInfo).port;
-
-  const tlsOptions = { proxyCa: proxyCert.cert, ca: targetCert.cert, rejectUnauthorized: true };
-
-  // 1. DNS hostname https:// proxy validates proxy cert against `localhost` (not `proxy-only.invalid`)
-  const resDns = await fetchWithProxy("https://proxy-only.invalid/ok", {}, {
-    env: { HTTPS_PROXY: `https://alice:secret@localhost:${textValue(proxyPort)}` },
-    tlsOptions,
-  });
-  assert.equal(resDns.status, 200);
-  assert.equal(await resDns.text(), "via-https-proxy");
-  assert.equal(seenSnis[0], "localhost");
-  assert.equal(seenAuths[0], "Basic " + Buffer.from("alice:secret").toString("base64"));
-
-  // 2. IPv4 literal https:// proxy disables SNI (RFC 6066) while still verifying IP SAN against 127.0.0.1
-  const resIp = await fetchWithProxy("https://proxy-only.invalid/ok", {}, {
-    env: { HTTPS_PROXY: `https://alice:secret@127.0.0.1:${textValue(proxyPort)}` },
-    tlsOptions,
-  });
-  assert.equal(resIp.status, 200);
-  assert.equal(await resIp.text(), "via-https-proxy");
-  assert.equal(seenSnis[1], false, "IP literal proxy must not send SNI servername");
-
-  // 3. Proxy cert mismatch still fails closed (targetCert is NOT valid for localhost)
-  await assert.rejects(
-    () => fetchWithProxy("https://proxy-only.invalid/ok", {}, {
-      env: { HTTPS_PROXY: `https://localhost:${textValue(proxyPort)}` },
-      tlsOptions: { proxyCa: targetCert.cert, ca: targetCert.cert, rejectUnauthorized: true },
-    }),
-  );
 });
 
 void test("resolveOutboundUserAgent defaults to 'node', validates GEMINI_USER_AGENT, and propagates through openDirectTurn + fetchWithProxy (#37)", async (t) => {

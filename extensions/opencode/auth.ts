@@ -9,7 +9,7 @@ import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.ts';
 import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.ts';
 import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quota.ts';
-import { PROVIDER_ID, VIRTUAL_BASE_URL } from './models.ts';
+import { GEMINI_APP_ICON, PROVIDER_ID, VIRTUAL_BASE_URL } from './models.ts';
 import { bestEffort } from '../../src/best-effort.ts';
 import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
 import {
@@ -616,6 +616,7 @@ export function createOpenCodeAuthHook({
   return {
     auth: {
       provider: PROVIDER_ID,
+      icon: GEMINI_APP_ICON,
       options: buildOpenCodeAuthOptions({ acceptTermsDefault: defaultAcceptTerms }),
       loader,
       refresh,
