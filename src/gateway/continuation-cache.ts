@@ -370,15 +370,17 @@ function validHandle(convId: unknown, contBytes: unknown): boolean {
 }
 
 /**
- * RAM-only, bounded LRU single-writer leased conversation cursor store for
- * stateless-client Robin continuation prefix caching (`temporaryChat: true`).
+ * Bounded LRU single-writer leased conversation cursor store for
+ * stateless-client Robin continuation prefix caching (`temporaryChat: true`),
+ * with optional `ContinuationStore` persistence across restarts.
  *
  * Security & correctness invariants:
- * - Keys are process-local HMAC-SHA256 digests over (owner, partition, prefixHash).
+ * - Keys are process-local HMAC-SHA256 digests over (owner, partition, prefixHash) in memory-only mode,
+ *   or deterministic SHA-256 digests when backed by a `ContinuationStore`.
  * - Strictly 1 head per `conversationId` (no branching/fork reuse of a single cursor).
  * - Synchronous `available -> leased` lock; concurrent forks miss immediately with zero wait.
  * - Late commits after disable, owner revoke, account removal, or generation change are ignored.
- * - Never persists to disk and never exposes hashes, conversationIds, tokens, or prompts in stats.
+ * - Never exposes hashes, conversationIds, tokens, or prompts in stats, and only persists when a `ContinuationStore` is configured.
  */
 export interface ContinuationGuard {
   epoch: number;
@@ -451,7 +453,7 @@ export class ContinuationCache {
   readonly maxTurnsPerConversation: number;
   readonly now: () => number;
 
-  #secret = crypto.randomBytes(32);
+  #secret: Buffer | null = null;
   #store: ContinuationStore | null = null;
   #byKey = new Map<string, ContinuationEntry>();
   #byConvId = new Map<string, ContinuationEntry>();
@@ -519,6 +521,7 @@ export class ContinuationCache {
         .update(prefixHash)
         .digest("hex");
     }
+    this.#secret ??= crypto.randomBytes(32);
     return crypto
       .createHmac("sha256", this.#secret)
       .update(owner)
@@ -810,10 +813,6 @@ export class ContinuationCache {
 
   recordBypass(): void {
     this.#bypasses++;
-  }
-
-  recordSavedWireBytes(bytes: number): void {
-    if (Number.isFinite(bytes) && bytes > 0) this.#savedWireBytes += Math.floor(bytes);
   }
 
   evictByAccount(accountId: string): number {

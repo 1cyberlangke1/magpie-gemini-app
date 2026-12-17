@@ -1,0 +1,506 @@
+/** Shared orchestration helpers for native Gemini App media generation runners
+ * (image, music, and video): pre-flight budget initialization, single-use same-account
+ * OAuth refresh + committed Phase-2 download retry, best-effort supplemental image
+ * downloads (cover art / video thumbnail), and the direct-turn ProcessQuery runner.
+ */
+import { parse } from '../../native-wire/protobuf.ts';
+import { decodeClientGenerateResponseFields } from '../../native-wire/robin-current.ts';
+import { fault } from './oauth-client-defaults.ts';
+import { openDirectTurn as defaultOpenDirectTurn } from './native-transport.ts';
+import {
+  consumeNativeMediaTurn,
+  DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
+  DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
+} from './native-media-turn.ts';
+import type { MediaDiagnostics } from './native-media-turn.ts';
+import { sanitizeUpstreamMessage } from './native-evidence.ts';
+import type { ImageBlobCacheEntry } from './image-upload.ts';
+import type { downloadGeneratedImage, DownloadedGeneratedImage } from './native-image-download.ts';
+import { errorField, rejectMediaError } from './native-media-errors.ts';
+import type { MediaGenerationError } from './native-media-errors.ts';
+import { bestEffort } from '../best-effort.ts';
+
+type ProtoFieldList = ReturnType<typeof parse>;
+type MediaLabel = 'image' | 'music' | 'video';
+
+const capitalize = (label: string): string => label.charAt(0).toUpperCase() + label.slice(1);
+
+export function resolveMediaDeadlineAt(
+  deadlineAt: number | null | undefined,
+  timeoutMs: number,
+  now: () => number = Date.now,
+): number {
+  return typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
+}
+
+export interface MediaGenerationBudget {
+  accessToken: string;
+  effectiveDeadlineAt: number;
+  remainingMs: () => number;
+}
+
+export function initMediaGenerationBudget(
+  accessToken: unknown,
+  opts: {
+    signal?: AbortSignal | null | undefined;
+    deadlineAt?: number | null | undefined;
+    timeoutMs: number;
+    now?: (() => number) | undefined;
+    mediaLabel: MediaLabel;
+  },
+): MediaGenerationBudget {
+  if (typeof accessToken !== 'string' || !accessToken || /\s/.test(accessToken)) {
+    rejectMediaError('NATIVE_CREDENTIAL_REQUIRED', 'Missing OAuth access token.', 503);
+  }
+  const labelCap = capitalize(opts.mediaLabel);
+  if (opts.signal?.aborted) {
+    rejectMediaError('REQUEST_CANCELLED', `${labelCap} generation was cancelled.`, 499);
+  }
+  const now = opts.now ?? Date.now;
+  const effectiveDeadlineAt = resolveMediaDeadlineAt(opts.deadlineAt, opts.timeoutMs, now);
+  const remainingMs = (): number => Math.floor(effectiveDeadlineAt - now());
+  if (remainingMs() <= 0) {
+    rejectMediaError('NATIVE_TURN_TIMEOUT', `${labelCap} generation deadline expired before starting.`, 504);
+  }
+  return { accessToken, effectiveDeadlineAt, remainingMs };
+}
+
+/** 输入：终态事件与信号/标签；输出：错误或 null；行为：200/0 不算错误。 */
+export function classifyNativeTurnEnd(
+  endEvent: { httpStatus?: number | null | undefined; grpcStatus?: number | null | undefined; [key: string]: unknown } | null | undefined,
+  { signal, mediaLabel = 'image' }: { signal?: AbortSignal | null | undefined; mediaLabel?: string | undefined } = {},
+): MediaGenerationError | null {
+  const labelCap = capitalize(mediaLabel);
+  const makeErr = (code: string, status: number, message: string): MediaGenerationError => {
+    const err = fault(code, status) as MediaGenerationError;
+    err.publicMessage = message;
+    return err;
+  };
+  if (signal?.aborted) return makeErr('REQUEST_CANCELLED', 499, `${labelCap} generation request was cancelled.`);
+  if (!endEvent) return makeErr('NATIVE_TURN_FAILED', 502, `Upstream Gemini ${mediaLabel} generation stream ended without a terminal status.`);
+  const { httpStatus, grpcStatus } = endEvent;
+  if (httpStatus === 200 && grpcStatus === 0) return null;
+  if (httpStatus === 429 || grpcStatus === 8) return makeErr('NATIVE_QUOTA_EXHAUSTED', 429, `Google Gemini ${mediaLabel} generation quota is temporarily exhausted.`);
+  if (httpStatus === 401 || httpStatus === 403 || grpcStatus === 7 || grpcStatus === 16) return makeErr('NATIVE_PERMISSION_OR_AUTH', 403, `Google rejected OAuth authorization for ${mediaLabel} generation.`);
+  if (grpcStatus === 9) return makeErr('NATIVE_PRECONDITION_REQUIRED', 400, 'Google returned a precondition failure (FAILED_PRECONDITION).');
+  if (grpcStatus === 4) return makeErr('NATIVE_TURN_TIMEOUT', 504, `Upstream Gemini ${mediaLabel} generation timed out (DEADLINE_EXCEEDED).`);
+  if (grpcStatus === 1) return makeErr('REQUEST_CANCELLED', 499, `Upstream Gemini ${mediaLabel} generation was cancelled.`);
+  if (httpStatus === 503 || grpcStatus === 14) return makeErr('NATIVE_UPSTREAM_UNAVAILABLE', 503, 'Upstream Google Gemini service is temporarily unavailable.');
+  return makeErr('NATIVE_TURN_FAILED', 502, `Upstream Gemini ${mediaLabel} generation turn failed (HTTP ${String(httpStatus ?? 'unknown')}, gRPC ${String(grpcStatus ?? 'unknown')}).`);
+}
+
+/** 输入：帧字节；输出：内层载荷状态；行为：解析失败标记 malformed。 */
+export interface ExtractedClientGeneratePayload {
+  status: 'malformed' | 'absent' | 'present';
+  payload: Buffer | null;
+}
+
+export function extractClientGeneratePayload(frameBytes: Buffer): ExtractedClientGeneratePayload {
+  let outer!: ProtoFieldList;
+  try {
+    outer = parse(frameBytes);
+  } catch {
+    return { status: 'malformed', payload: null };
+  }
+  const ext1003 = outer.find((f) => f.number === 1003 && f.wire === 2);
+  if (!ext1003 || !ext1003.payload.length) return { status: 'absent', payload: null };
+  let wrapper!: ProtoFieldList;
+  try {
+    wrapper = parse(ext1003.payload);
+  } catch {
+    return { status: 'malformed', payload: null };
+  }
+  const inner = wrapper.find((f) => f.number === 1 && f.wire === 2);
+  if (!inner || !inner.payload.length) return { status: 'absent', payload: null };
+  return { status: 'present', payload: inner.payload };
+}
+
+export function extractModelDisplayName(fields: readonly ProtoFieldList[number][]): string | null {
+  const f = fields.find((item) => item.number === 52 && item.wire === 2);
+  if (!f || !f.payload.length) return null;
+  try {
+    return f.payload.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+export interface SameAccountTokenRefresher {
+  getToken: () => unknown;
+  isRefreshed: () => boolean;
+  canRefresh: () => boolean;
+  refreshOnce: () => Promise<string | null>;
+}
+
+export function createSameAccountTokenRefresher(opts: {
+  initialToken: unknown;
+  refreshAccessToken?: (() => Promise<string> | string) | undefined;
+  signal?: AbortSignal | null | undefined;
+  remainingMs?: (() => number) | undefined;
+  diagnostics?: MediaDiagnostics | null | undefined;
+  ensureCommittedError: (err: unknown) => MediaGenerationError;
+}): SameAccountTokenRefresher {
+  let activeToken: unknown = opts.initialToken;
+  let refreshedOnce = false;
+  const canRefresh = (): boolean =>
+    !refreshedOnce &&
+    typeof opts.refreshAccessToken === 'function' &&
+    !opts.signal?.aborted &&
+    (!opts.remainingMs || opts.remainingMs() > 0);
+  return {
+    getToken: () => activeToken,
+    isRefreshed: () => refreshedOnce,
+    canRefresh,
+    refreshOnce: async (): Promise<string | null> => {
+      if (!canRefresh()) return null;
+      refreshedOnce = true;
+      opts.diagnostics?.setPhase('download_auth_refresh');
+      try {
+        const fresh = await (opts.refreshAccessToken as () => Promise<string> | string)();
+        if (typeof fresh === 'string' && fresh && !/\s/.test(fresh)) {
+          activeToken = fresh;
+          return fresh;
+        }
+        return null;
+      } catch (refreshErr) {
+        if (
+          opts.signal?.aborted ||
+          errorField(refreshErr, 'code') === 'NATIVE_TURN_TIMEOUT' ||
+          errorField(refreshErr, 'code') === 'REQUEST_CANCELLED'
+        ) {
+          throw opts.ensureCommittedError(refreshErr);
+        }
+        return null;
+      }
+    },
+  };
+}
+
+export async function downloadCommittedMediaWithAuthRetry<T>(opts: {
+  mediaLabel: MediaLabel;
+  effectiveDeadlineAt: number;
+  downloadTimeoutMs: number;
+  now?: (() => number) | undefined;
+  signal?: AbortSignal | null | undefined;
+  diagnostics?: MediaDiagnostics | null | undefined;
+  tokenRefresher: SameAccountTokenRefresher;
+  download: (token: unknown, timeoutMs: number) => Promise<T>;
+  authErrorCode: string;
+  acceptCommittedPermissionAuth?: boolean | undefined;
+  rethrowAuthWhenAborted?: boolean | undefined;
+  timeoutErrorCode: string;
+  timeoutMessage?: string | undefined;
+  failedErrorCode: string;
+  authUnavailableMessage: string;
+  refreshFailedMessage?: string | undefined;
+  ensureCommittedError: (err: unknown) => MediaGenerationError;
+}): Promise<T> {
+  const now = opts.now ?? Date.now;
+  const labelCap = capitalize(opts.mediaLabel);
+  const computeDownloadBudget = (): number => {
+    const left = Math.floor(opts.effectiveDeadlineAt - now());
+    if (left <= 0) {
+      rejectMediaError(
+        opts.timeoutErrorCode,
+        opts.timeoutMessage ?? `${labelCap} generation deadline expired before download completed.`,
+        504,
+        { generationCommitted: true },
+      );
+    }
+    return Math.max(1, Math.min(left, opts.downloadTimeoutMs));
+  };
+
+  opts.diagnostics?.setPhase('download');
+  try {
+    return await opts.download(opts.tokenRefresher.getToken(), computeDownloadBudget());
+  } catch (err) {
+    const code = errorField(err, 'code');
+    const isDownloadAuth =
+      code === opts.authErrorCode ||
+      (opts.acceptCommittedPermissionAuth === true &&
+        code === 'NATIVE_PERMISSION_OR_AUTH' &&
+        errorField(err, 'generationCommitted') === true);
+    if (!isDownloadAuth || (opts.rethrowAuthWhenAborted === true && opts.signal?.aborted)) {
+      throw opts.ensureCommittedError(err);
+    }
+    const couldRefresh = opts.tokenRefresher.canRefresh();
+    const freshToken = couldRefresh ? await opts.tokenRefresher.refreshOnce() : null;
+    if (!freshToken) {
+      rejectMediaError(
+        opts.failedErrorCode,
+        couldRefresh && opts.refreshFailedMessage ? opts.refreshFailedMessage : opts.authUnavailableMessage,
+        502,
+        { generationCommitted: true },
+      );
+    }
+    opts.diagnostics?.setPhase('download');
+    try {
+      return await opts.download(freshToken, computeDownloadBudget());
+    } catch (retryErr) {
+      if (errorField(retryErr, 'code') === opts.authErrorCode) {
+        rejectMediaError(
+          opts.failedErrorCode,
+          `${labelCap} was generated, but Google rejected OAuth authorization on download retry.`,
+          502,
+          { generationCommitted: true },
+        );
+      }
+      throw opts.ensureCommittedError(retryErr);
+    }
+  }
+}
+
+export async function downloadSupplementalImageBestEffort(opts: {
+  url: string | null | undefined;
+  enabled: boolean;
+  maxTimeoutMs: number;
+  remainingMs: () => number;
+  signal?: AbortSignal | null | undefined;
+  tokenRefresher: SameAccountTokenRefresher;
+  downloadImage: typeof downloadGeneratedImage;
+  allowGgPath?: boolean | undefined;
+}): Promise<DownloadedGeneratedImage | null> {
+  if (!opts.enabled || !opts.url || opts.signal?.aborted || opts.remainingMs() <= 500) {
+    return null;
+  }
+  const url = opts.url;
+  const attempt = async (token: unknown): Promise<DownloadedGeneratedImage | null> => {
+    const rem = opts.remainingMs();
+    if (rem <= 500) return null;
+    const supplementalBudget = Math.max(500, Math.min(opts.maxTimeoutMs, Math.floor(rem / 2)));
+    const subAbort = new AbortController();
+    const timer = setTimeout(() => { subAbort.abort(); }, supplementalBudget);
+    timer.unref();
+    const onParentAbort = (): void => { subAbort.abort(); };
+    if (opts.signal) {
+      if (opts.signal.aborted) subAbort.abort();
+      else opts.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    try {
+      return await opts.downloadImage(url, token, {
+        signal: subAbort.signal,
+        timeoutMs: supplementalBudget,
+        ...(opts.allowGgPath ? { allowGgPath: true } : {}),
+      });
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onParentAbort);
+    }
+  };
+  try {
+    return await attempt(opts.tokenRefresher.getToken());
+  } catch (err) {
+    const isAuth =
+      errorField(err, 'code') === 'GENERATED_IMAGE_DOWNLOAD_AUTH' ||
+      (errorField(err, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && errorField(err, 'generationCommitted') === true);
+    if (isAuth && !opts.signal?.aborted && opts.remainingMs() > 500) {
+      let freshToken: string | null;
+      try {
+        freshToken = await opts.tokenRefresher.refreshOnce();
+      } catch {
+        freshToken = null;
+      }
+      if (freshToken && !opts.signal?.aborted && opts.remainingMs() > 500) {
+        try {
+          return await attempt(freshToken);
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+}
+
+export interface DirectMediaFrameDecodeResult<TAsset> {
+  assets: TAsset[];
+  hasAsset: boolean;
+  assetSignature: string | null;
+  hasEvidence: boolean;
+  malformed: boolean;
+}
+
+export interface DirectNativeMediaTurnResult<TAsset> {
+  created: number;
+  model: string;
+  attribution: string | null;
+  modelDisplayName: string | null;
+  assets: TAsset[];
+  exitReason: string;
+  wireEnded: boolean;
+}
+
+export async function runDirectNativeMediaTurn<TAsset>(opts: {
+  accessToken: string;
+  effectiveDeadlineAt: number;
+  turnTimeoutMs: number;
+  prompt: string;
+  model: string;
+  modelSpec: {
+    modeCategory?: number | null | undefined;
+    thinkingLevel?: number | null | undefined;
+    smartModelSelection?: boolean | undefined;
+  };
+  nativeToolMode: 'image_generation' | 'music_generation';
+  mediaLabel: 'image' | 'music';
+  images?: ImageBlobCacheEntry[] | undefined;
+  signal?: AbortSignal | null | undefined;
+  postCompleteGraceMs?: number | null | undefined;
+  postAssetIdleMs?: number | null | undefined;
+  openTurn?: typeof defaultOpenDirectTurn | undefined;
+  onGenerationCommitted?: (() => void) | undefined;
+  diagnostics?: MediaDiagnostics | null | undefined;
+  now?: (() => number) | undefined;
+  placeholderRe: RegExp;
+  decodeAssets: (fields: ProtoFieldList, previousAssets: TAsset[]) => DirectMediaFrameDecodeResult<TAsset>;
+  ensureCommittedError: (err: unknown) => MediaGenerationError;
+  onPreCommitError?: ((err: unknown, state: { committed: boolean; observedFrames: number }) => void) | undefined;
+  treatAssetsAsCommitted?: boolean | undefined;
+  malformedErrorCode: string;
+  noAssetErrorCode: string;
+  noAssetRefusalPrefix: string;
+  noAssetEmptyMessage: string;
+}): Promise<DirectNativeMediaTurnResult<TAsset>> {
+  const now = opts.now ?? Date.now;
+  const openTurn = opts.openTurn ?? defaultOpenDirectTurn;
+  opts.diagnostics?.setPhase('open');
+  const { modeCategory, thinkingLevel, smartModelSelection } = opts.modelSpec;
+  const turn = openTurn(opts.accessToken, {
+    messages: [{ role: 'user', content: opts.prompt }],
+    ...(opts.images !== undefined ? { images: opts.images } : {}),
+    modeCategory,
+    thinkingLevel,
+    smartModelSelection,
+    temporaryChat: true,
+    allowNativeTools: true,
+    nativeToolMode: opts.nativeToolMode,
+    timeoutMs: Math.max(1, Math.min(opts.turnTimeoutMs, 600_000)),
+    signal: opts.signal,
+    onHeaders: () => opts.diagnostics?.recordHeaders(),
+  });
+
+  let latestAssets: TAsset[] = [];
+  let latestText = '';
+  let attribution: string | null = null;
+  let modelDisplayName: string | null = null;
+  let hadMalformedFrame = false;
+  let observedFrames = 0;
+  let committed = false;
+  const isCommitted = (): boolean => committed;
+  const hasMalformed = (): boolean => hadMalformedFrame;
+  const getDisplayName = (): string | null => modelDisplayName;
+  const getAttribution = (): string | null => attribution;
+  const shouldMarkCommitted = (): boolean =>
+    isCommitted() || (opts.treatAssetsAsCommitted === true && latestAssets.length > 0);
+  const markCommitted = (): void => {
+    if (committed) return;
+    committed = true;
+    if (typeof opts.onGenerationCommitted === 'function') {
+      bestEffort(() => { opts.onGenerationCommitted?.(); });
+    }
+  };
+
+  let turnResult!: Awaited<ReturnType<typeof consumeNativeMediaTurn>>;
+  try {
+    turnResult = await consumeNativeMediaTurn(turn, {
+      signal: opts.signal,
+      deadlineAt: opts.effectiveDeadlineAt,
+      now,
+      mediaLabel: opts.mediaLabel,
+      postCompleteGraceMs: opts.postCompleteGraceMs === undefined ? DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS : opts.postCompleteGraceMs,
+      postAssetIdleMs: opts.postAssetIdleMs === undefined ? DEFAULT_MEDIA_POST_ASSET_IDLE_MS : opts.postAssetIdleMs,
+      diagnostics: opts.diagnostics,
+      onCommit: markCommitted,
+      onFrame: (frameBytes) => {
+        observedFrames++;
+        const extracted = extractClientGeneratePayload(frameBytes);
+        if (extracted.status === 'malformed') {
+          hadMalformedFrame = true;
+          return { malformed: true };
+        }
+        if (extracted.status !== 'present') return {};
+        let fields!: ProtoFieldList;
+        try {
+          fields = parse(extracted.payload as Buffer);
+        } catch {
+          hadMalformedFrame = true;
+          return { malformed: true };
+        }
+        let modelCompleted = false;
+        let sawTextField = false;
+        try {
+          const decoded = decodeClientGenerateResponseFields(fields);
+          if (decoded.attribution) attribution = decoded.attribution;
+          const text = decoded.models[0]?.text;
+          if (typeof text === 'string') {
+            latestText = text;
+            sawTextField = true;
+          }
+          if (decoded.completed) modelCompleted = true;
+        } catch {
+          hadMalformedFrame = true;
+        }
+        const displayName = extractModelDisplayName(fields);
+        if (displayName) modelDisplayName = displayName;
+        const decodedAssets = opts.decodeAssets(fields, latestAssets);
+        if (decodedAssets.malformed) hadMalformedFrame = true;
+        latestAssets = decodedAssets.assets;
+        const cleanedText = latestText.replace(opts.placeholderRe, '').trim();
+        return {
+          hasAsset: decodedAssets.hasAsset,
+          assetSignature: decodedAssets.assetSignature,
+          ...(sawTextField ? { hasTerminalText: cleanedText.length > 0 } : {}),
+          hasEvidence: decodedAssets.hasEvidence,
+          modelCompleted,
+          malformed: hadMalformedFrame,
+        };
+      },
+    });
+  } catch (err) {
+    opts.onPreCommitError?.(err, { committed: isCommitted(), observedFrames });
+    throw shouldMarkCommitted() ? opts.ensureCommittedError(err) : err;
+  }
+
+  if (turnResult.exitReason === 'wire_end') {
+    const terminalError = classifyNativeTurnEnd(turnResult.endEvent, { signal: opts.signal, mediaLabel: opts.mediaLabel });
+    if (terminalError) {
+      opts.onPreCommitError?.(terminalError, { committed: isCommitted(), observedFrames });
+      throw shouldMarkCommitted() ? opts.ensureCommittedError(terminalError) : terminalError;
+    }
+  } else if (opts.signal?.aborted) {
+    const cancelErr = fault('REQUEST_CANCELLED', 499) as MediaGenerationError;
+    cancelErr.publicMessage = `${capitalize(opts.mediaLabel)} generation request was cancelled.`;
+    throw shouldMarkCommitted() ? opts.ensureCommittedError(cancelErr) : cancelErr;
+  }
+
+  if (!latestAssets.length) {
+    if (hasMalformed()) {
+      rejectMediaError(
+        opts.malformedErrorCode,
+        `Upstream Gemini response contained a malformed ${opts.mediaLabel}-generation protobuf payload.`,
+        502,
+        isCommitted() ? { generationCommitted: true } : null,
+      );
+    }
+    const cleanedText = sanitizeUpstreamMessage(latestText.replace(opts.placeholderRe, '').trim());
+    const reason = cleanedText ? `${opts.noAssetRefusalPrefix}: ${cleanedText}` : opts.noAssetEmptyMessage;
+    rejectMediaError(
+      opts.noAssetErrorCode,
+      reason,
+      cleanedText ? 422 : 502,
+      isCommitted() ? { generationCommitted: true } : null,
+    );
+  }
+
+  const displayName = getDisplayName();
+  const attributionValue = getAttribution();
+  return {
+    created: Math.floor(now() / 1000),
+    model: opts.model,
+    attribution: attributionValue || (displayName ? `Used ${displayName} model` : null),
+    modelDisplayName: displayName || null,
+    assets: latestAssets,
+    exitReason: turnResult.exitReason,
+    wireEnded: turnResult.wireEnded,
+  };
+}
