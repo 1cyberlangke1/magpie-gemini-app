@@ -273,10 +273,19 @@ export function createOpenCodeAuthHook({
       return { type: 'failed' };
     }
     if (readAcceptTerms()) {
-      try {
-        await acceptGoogleMainTerms(scoped.accessToken, { timeoutMs: 15_000 });
-      } catch {
-        // Non-fatal: accounts with already-accepted terms proceed cleanly.
+      // 条款 RPC 首次可能因网络抖动超时（实测 Google 首次 15s 超时、重试即成功）；
+      // 仅重试一次，两次都失败仍保留登录（已接受条款的账号可正常使用），并输出安全错误码便于排查。
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await acceptGoogleMainTerms(scoped.accessToken, { timeoutMs: 15_000 });
+          break;
+        } catch (err) {
+          if (attempt === 1) {
+            const rawCode = (err as { code?: unknown } | null)?.code;
+            const safeCode = typeof rawCode === 'string' && rawCode ? rawCode : 'TOS_COMPLETION_FAILED';
+            console.error(`[gemini-app] accepting native Gemini terms failed: ${safeCode}`);
+          }
+        }
       }
     }
     const [tier, accountId] = await Promise.all([

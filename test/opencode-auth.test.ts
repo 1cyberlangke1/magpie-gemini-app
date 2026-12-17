@@ -111,6 +111,37 @@ void test('OpenCode auth exposes one GUI browser OAuth flow with automatic loopb
   assert.equal(optOutTermsCalls, 0, 'GEMINI_OPENCODE_ACCEPT_TERMS=0 must skip acceptGoogleMainTerms');
 });
 
+void test('OAuth login retries native Gemini terms acceptance once after a transient failure', async () => {
+  let termsCalls = 0;
+  const plugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
+    startLoopbackLogin: () =>
+      runAsync(() => ({
+        authorizationUrl: 'https://accounts.google.com/o/oauth2/v2/auth?state=retry-test',
+        redirectUri: 'http://127.0.0.1:0/callback',
+        done: Promise.resolve({ refreshToken: 'refresh-retry', expiresInSeconds: 3600 }),
+        close: () => {},
+        completeCallbackUrl: () => runAsync(() => undefined),
+      })),
+    refreshNativeCredential: () =>
+      runAsync(() => ({ accessToken: 'access-retry', refreshToken: 'refresh-retry', expiresInSeconds: 3600 })),
+    acceptGoogleMainTerms: () => {
+      termsCalls++;
+      if (termsCalls === 1) {
+        return Promise.reject(Object.assign(new Error('synthetic timeout'), { code: 'TOS_TIMEOUT' }));
+      }
+      return runAsync(() => ({ status: 'accepted' }));
+    },
+    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
+    decodeSubscription: () => ({ tier: 'pro' }),
+    identifyGoogleAccount: () => runAsync(() => ({ email: 'dev@example.invalid' })),
+  }));
+  const hooks = await plugin({});
+  const flow = await must(hooks.auth.methods[0]).authorize();
+  const result = await flow.callback('http://127.0.0.1:0/callback?code=retry-code&state=retry-test');
+  assert.equal(result.type, 'success');
+  assert.equal(termsCalls, 2);
+});
+
 void test('OpenCode auth.loader returns in-process fetch supporting SSE streaming, tool calls, JSON, usage, refresh, and errors', async () => {
   const persistedAuths = [];
   let refreshCount = 0;

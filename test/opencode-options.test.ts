@@ -1,53 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 import {
   AUTH_OPTION_ACCEPT_TERMS,
-  AUTH_OPTION_IMAGE_TOOLS,
-  AUTH_OPTION_MUSIC_TOOLS,
-  AUTH_OPTION_NATIVE_YOUTUBE,
-  AUTH_OPTION_SEARCH_TOOLS,
-  AUTH_OPTION_VIDEO_TOOLS,
   buildOpenCodeAuthOptions,
-  parseMagpiePackageOptions,
   readPluginOption,
   type PluginOptionValue,
 } from '../extensions/opencode/options.ts';
 import { asParam } from './gateway-fixture-types.ts';
-import { must, parseJson, runAsync } from './strict-helpers.ts';
+import { must, runAsync } from './strict-helpers.ts';
 
-void test('accept_terms option declaration keeps only true defaults and reads provider/key safely', () => {
+void test('provider auth.options keeps only the localized accept_terms switch', () => {
   const allOptions = buildOpenCodeAuthOptions({ acceptTermsDefault: true });
   const withDefault = must(allOptions[0]);
-  assert.equal(allOptions.length, 6);
+  assert.equal(allOptions.length, 1);
   assert.equal(withDefault.key, AUTH_OPTION_ACCEPT_TERMS);
   assert.equal(withDefault.default, true);
   assert.equal(withDefault.placement, 'top');
   assert.equal(withDefault.labels.zh, '登录后自动接受 Gemini 原生服务条款');
   assert.match(must(withDefault.confirm), /accept native Gemini Terms of Service/i);
-
-  const expectedToolOptions: Array<[string, string, RegExp]> = [
-    [AUTH_OPTION_IMAGE_TOOLS, 'gemini_generate_image', /图片生成/],
-    [AUTH_OPTION_MUSIC_TOOLS, 'gemini_generate_music', /音乐生成/],
-    [AUTH_OPTION_VIDEO_TOOLS, 'gemini_generate_video', /视频生成/],
-    [AUTH_OPTION_SEARCH_TOOLS, 'gemini_search', /搜索/],
-  ];
-  for (const [index, [key, toolName, zhLabel]] of expectedToolOptions.entries()) {
-    const option = must(allOptions[index + 1]);
-    assert.equal(option.key, key);
-    assert.equal(option.default, true);
-    assert.equal(option.placement, 'top');
-    assert.match(option.description, new RegExp(toolName));
-    assert.match(must(option.labels.zh), zhLabel);
-    assert.equal(Object.hasOwn(option, 'confirm'), false);
+  for (const locale of ['zh', 'zh-TW', 'ja', 'de']) {
+    assert.ok(withDefault.labels[locale], `accept_terms is missing labels.${locale}`);
+    assert.ok(withDefault.descriptions?.[locale], `accept_terms is missing descriptions.${locale}`);
+    assert.ok(withDefault.confirms?.[locale], `accept_terms is missing confirms.${locale}`);
   }
-
-  const youtubeOption = must(allOptions[5]);
-  assert.equal(youtubeOption.key, AUTH_OPTION_NATIVE_YOUTUBE);
-  assert.equal(Object.hasOwn(youtubeOption, 'default'), false);
-  assert.match(youtubeOption.description, /YouTube/i);
-  assert.match(must(youtubeOption.confirms?.zh), /YouTube|gemini_youtube/);
+  assert.match(must(withDefault.descriptions?.zh), /服务条款/);
 
   const withoutDefault = must(buildOpenCodeAuthOptions({ acceptTermsDefault: false })[0]);
   assert.equal(Object.hasOwn(withoutDefault, 'default'), false);
@@ -62,23 +39,12 @@ void test('accept_terms option declaration keeps only true defaults and reads pr
   assert.equal(readPluginOption(undefined, AUTH_OPTION_ACCEPT_TERMS, true), true);
 });
 
-void test('Magpie package option defaultModel is whitelisted and validated for the GUI options editor', () => {
-  assert.deepEqual(parseMagpiePackageOptions(undefined), { defaultModel: 'auto' });
-  assert.deepEqual(parseMagpiePackageOptions({}), { defaultModel: 'auto' });
-  assert.deepEqual(parseMagpiePackageOptions({ defaultModel: 'gemini-carbon' }), { defaultModel: 'gemini-carbon' });
-  assert.deepEqual(parseMagpiePackageOptions({ defaultModel: ' auto ' }), { defaultModel: 'auto' });
-  assert.throws(() => parseMagpiePackageOptions('bad'), /expected an object/i);
-  assert.throws(() => parseMagpiePackageOptions({ unknownOption: true }), /Unknown plugin option: unknownOption/);
-  assert.throws(() => parseMagpiePackageOptions({ defaultModel: 123 }), /defaultModel.*string/i);
-  assert.throws(() => parseMagpiePackageOptions({ defaultModel: 'not-a-model' }), /Unsupported defaultModel/);
-
+void test('root plugin is a pure provider and no longer exposes a tool hook', async () => {
   const plugin = createGeminiAppOpenCodePlugin();
-  assert.throws(() => plugin({}, { defaultModel: 'not-a-model' }), /Unsupported defaultModel/);
-
-  const manifest = parseJson<{ magpie?: { options?: { defaultModel?: unknown } } }>(
-    fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
-  );
-  assert.equal(manifest.magpie?.options?.defaultModel, 'auto');
+  const hooks = await plugin({});
+  assert.equal(Object.hasOwn(hooks, 'tool'), false);
+  assert.equal(hooks.auth.provider, 'gemini-app');
+  assert.equal(hooks.provider.id, 'gemini-app');
 });
 
 void test('Magpie provider option accept_terms is read live by the single browser OAuth method callback', async () => {
