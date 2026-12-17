@@ -1,6 +1,6 @@
 import { PROVIDER_ID, mergeOpenCodeConfig, filterOpenCodeModels, type OpenCodeConfig } from './models.ts';
 import { createOpenCodeAuthHook, type OpenCodeAuthHookDeps, type OpenCodeAuthClient, type StoredAuthRecord } from './auth.ts';
-import type { PluginOptionValue } from './options.ts';
+import { parseMagpiePackageOptions, type PluginOptionValue } from './options.ts';
 import type { MagpieToolAuthClient } from './tool-auth.ts';
 import { createMagpiePluginToolHook, type MagpieToolHandlerDeps } from './tool-hook.ts';
 
@@ -20,15 +20,24 @@ export interface GeminiAppOpenCodePluginDeps extends OpenCodeAuthHookDeps {
 export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps = {}) {
   return function GeminiAppOpenCodePlugin(
     input: OpenCodePluginInput | null | undefined = {},
+    packageOptions?: unknown,
   ) {
     const { toolDeps, ...authDeps } = deps;
+    const parsedOptions = parseMagpiePackageOptions(packageOptions);
     const optionValue = input?.magpie?.option ?? authDeps.optionValue;
+    const defaultModel =
+      parsedOptions.defaultModel !== 'auto' ? parsedOptions.defaultModel : toolDeps?.defaultModel;
     const { auth, getSubscriptionTier } = createOpenCodeAuthHook({
       client: input?.client,
       ...authDeps,
       ...(optionValue ? { optionValue } : {}),
     });
-    const tool = createMagpiePluginToolHook({ client: input?.client, deps: toolDeps, optionValue });
+    const tool = createMagpiePluginToolHook({
+      client: input?.client,
+      deps: toolDeps,
+      ...(optionValue ? { optionValue } : {}),
+      ...(defaultModel ? { defaultModel } : {}),
+    });
 
     return Promise.resolve({
       config(cfg: OpenCodeConfig) {

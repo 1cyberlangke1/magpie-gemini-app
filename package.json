@@ -51,6 +51,9 @@
   },
   "magpie": {
     "maxConcurrency": 2,
+    "options": {
+      "defaultModel": "auto"
+    },
     "summary": {
       "en": "Google Gemini App provider via native HTTP/2 OAuth.",
       "zh": "通过原生 HTTP/2 OAuth 使用 Google Gemini App。"

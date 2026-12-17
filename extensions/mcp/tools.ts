@@ -338,6 +338,7 @@ export interface McpToolHandlersDeps {
   defaultVideoOutputDir?: string | undefined;
   deleteConversation?: PassThroughFunction | undefined;
   timeoutMs?: number | undefined;
+  defaultModel?: string | undefined;
   enableYoutube?: boolean | undefined;
 }
 
@@ -358,6 +359,7 @@ export function createMcpToolHandlers({
   defaultVideoOutputDir = path.join(os.tmpdir(), 'gemini-app-videos'),
   deleteConversation,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  defaultModel,
   enableYoutube = false,
 }: McpToolHandlersDeps = {} as McpToolHandlersDeps) {
   const youtubeEnabled = enableYoutube;
@@ -382,7 +384,8 @@ export function createMcpToolHandlers({
   ): Promise<DirectNativeResult> {
     const cred = await authManager.getValidCredential({ signal });
     const confirmedTier = cred.subscriptionRpc === 'GetUserStatus' ? cred.subscriptionTier : 'unknown';
-    const baseModel = payload.model;
+    const baseModel =
+      !modelExplicit && defaultModel && defaultModel !== 'auto' ? defaultModel : payload.model;
     const effectiveModel = !payload.native_search && !payload.native_youtube
       ? confirmedTier === 'free'
         ? 'gemini-auto'

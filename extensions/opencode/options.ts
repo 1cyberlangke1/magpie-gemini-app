@@ -1,20 +1,38 @@
+import { MODEL_SPECS } from '../../src/openai-contract.ts';
 import { PROVIDER_ID } from './models.ts';
 
 // 输入：Magpie 提供的 provider 选项读取函数；输出：布尔选项值或环境回落。
 // 预期：仅声明给 Magpie 的选项通过 option() 实时读取，旧环境变量仍可作为默认值。
 export type PluginOptionValue = (provider: string, key: string) => boolean;
 
+// 输入：Magpie 传入的插件第二参数（plugins.json 的 options）；输出：校验后的配置视图。
+export interface MagpiePackageOptions {
+  defaultModel: string;
+}
+
 export const AUTH_OPTION_ACCEPT_TERMS = 'accept_terms';
+export const AUTH_OPTION_IMAGE_TOOLS = 'image_tools';
+export const AUTH_OPTION_MUSIC_TOOLS = 'music_tools';
+export const AUTH_OPTION_VIDEO_TOOLS = 'video_tools';
+export const AUTH_OPTION_SEARCH_TOOLS = 'search_tools';
 export const AUTH_OPTION_NATIVE_YOUTUBE = 'native_youtube';
+export const DEFAULT_PACKAGE_DEFAULT_MODEL = 'auto';
+export const ALLOWED_DEFAULT_MODELS = Object.freeze([
+  DEFAULT_PACKAGE_DEFAULT_MODEL,
+  ...Object.keys(MODEL_SPECS),
+]);
+
+const KNOWN_PACKAGE_OPTIONS = new Set(['defaultModel']);
 
 export interface AuthOptionDefinition {
   key: string;
   label: string;
   description: string;
   default?: boolean | undefined;
-  confirm: string;
+  confirm?: string | undefined;
   labels: Record<string, string>;
-  confirms: Record<string, string>;
+  descriptions?: Record<string, string> | undefined;
+  confirms?: Record<string, string> | undefined;
   placement: 'top';
 }
 
@@ -27,6 +45,60 @@ export function readPluginOption(
   provider = PROVIDER_ID,
 ): boolean {
   return optionValue ? optionValue(provider, key) : fallback;
+}
+
+// 输入：Magpie 传入的插件第二参数；输出：白名单校验后的配置。
+// 行为：仅接受对象与已知键，defaultModel 只允许 auto 或 MODEL_SPECS 中的模型。
+export function parseMagpiePackageOptions(raw: unknown): MagpiePackageOptions {
+  if (raw === undefined) return { defaultModel: DEFAULT_PACKAGE_DEFAULT_MODEL };
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid plugin options: expected an object.');
+  }
+  const record: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!KNOWN_PACKAGE_OPTIONS.has(key)) {
+      throw new Error(`Unknown plugin option: ${key}`);
+    }
+    record[key] = value;
+  }
+  let defaultModel = DEFAULT_PACKAGE_DEFAULT_MODEL;
+  if (Object.hasOwn(record, 'defaultModel') && record.defaultModel !== undefined) {
+    if (typeof record.defaultModel !== 'string') {
+      throw new Error('Invalid plugin option defaultModel: must be a string.');
+    }
+    const trimmed = record.defaultModel.trim();
+    if (!ALLOWED_DEFAULT_MODELS.includes(trimmed)) {
+      throw new Error(`Unsupported defaultModel "${trimmed}". Allowed: ${ALLOWED_DEFAULT_MODELS.join(', ')}`);
+    }
+    defaultModel = trimmed;
+  }
+  return { defaultModel };
+}
+
+function defineToolSwitch({
+  key,
+  toolName,
+  label,
+  description,
+  labels,
+  descriptions,
+}: {
+  key: string;
+  toolName: string;
+  label: string;
+  description: string;
+  labels: Record<string, string>;
+  descriptions: Record<string, string>;
+}): AuthOptionDefinition {
+  return {
+    key,
+    label: `${label} (${toolName})`,
+    description: `When on, ${toolName} can be called. ${description}`,
+    default: true,
+    labels,
+    descriptions,
+    placement: 'top',
+  };
 }
 
 // 输入：accept_terms 的默认值（来自旧环境变量语义）；输出：Magpie auth.options 声明。
@@ -59,6 +131,78 @@ export function buildOpenCodeAuthOptions({
       },
       placement: 'top',
     },
+    defineToolSwitch({
+      key: AUTH_OPTION_IMAGE_TOOLS,
+      toolName: 'gemini_generate_image',
+      label: 'Enable image generation tool',
+      description: 'Turning it off keeps the tool listed but rejects calls with FEATURE_DISABLED.',
+      labels: {
+        zh: '启用图片生成工具',
+        'zh-TW': '啟用圖片生成工具',
+        ja: '画像生成ツールを有効にする',
+        de: 'Bildgenerierungstool aktivieren',
+      },
+      descriptions: {
+        zh: '开启时允许调用 gemini_generate_image；关闭后工具仍显示但调用会返回 FEATURE_DISABLED。',
+        'zh-TW': '開啟時允許呼叫 gemini_generate_image；關閉後工具仍顯示但呼叫會回傳 FEATURE_DISABLED。',
+        ja: 'オンのとき gemini_generate_image を呼び出せます。オフでも一覧には残りますが、呼び出すと FEATURE_DISABLED になります。',
+        de: 'Wenn aktiviert, kann gemini_generate_image aufgerufen werden. Ausgeschaltet bleibt das Tool gelistet, Aufrufe werden aber mit FEATURE_DISABLED abgelehnt.',
+      },
+    }),
+    defineToolSwitch({
+      key: AUTH_OPTION_MUSIC_TOOLS,
+      toolName: 'gemini_generate_music',
+      label: 'Enable music generation tool',
+      description: 'Turning it off keeps the tool listed but rejects calls with FEATURE_DISABLED.',
+      labels: {
+        zh: '启用音乐生成工具',
+        'zh-TW': '啟用音樂生成工具',
+        ja: '音楽生成ツールを有効にする',
+        de: 'Musikgenerierungstool aktivieren',
+      },
+      descriptions: {
+        zh: '开启时允许调用 gemini_generate_music；关闭后工具仍显示但调用会返回 FEATURE_DISABLED。',
+        'zh-TW': '開啟時允許呼叫 gemini_generate_music；關閉後工具仍顯示但呼叫會回傳 FEATURE_DISABLED。',
+        ja: 'オンのとき gemini_generate_music を呼び出せます。オフでも一覧には残りますが、呼び出すと FEATURE_DISABLED になります。',
+        de: 'Wenn aktiviert, kann gemini_generate_music aufgerufen werden. Ausgeschaltet bleibt das Tool gelistet, Aufrufe werden aber mit FEATURE_DISABLED abgelehnt.',
+      },
+    }),
+    defineToolSwitch({
+      key: AUTH_OPTION_VIDEO_TOOLS,
+      toolName: 'gemini_generate_video',
+      label: 'Enable video generation tool',
+      description: 'Turning it off keeps the tool listed but rejects calls with FEATURE_DISABLED.',
+      labels: {
+        zh: '启用视频生成工具',
+        'zh-TW': '啟用影片生成工具',
+        ja: '動画生成ツールを有効にする',
+        de: 'Videogenerierungstool aktivieren',
+      },
+      descriptions: {
+        zh: '开启时允许调用 gemini_generate_video；关闭后工具仍显示但调用会返回 FEATURE_DISABLED。',
+        'zh-TW': '開啟時允許呼叫 gemini_generate_video；關閉後工具仍顯示但呼叫會回傳 FEATURE_DISABLED。',
+        ja: 'オンのとき gemini_generate_video を呼び出せます。オフでも一覧には残りますが、呼び出すと FEATURE_DISABLED になります。',
+        de: 'Wenn aktiviert, kann gemini_generate_video aufgerufen werden. Ausgeschaltet bleibt das Tool gelistet, Aufrufe werden aber mit FEATURE_DISABLED abgelehnt.',
+      },
+    }),
+    defineToolSwitch({
+      key: AUTH_OPTION_SEARCH_TOOLS,
+      toolName: 'gemini_search',
+      label: 'Enable web search tool',
+      description: 'Turning it off keeps the tool listed but rejects calls with FEATURE_DISABLED.',
+      labels: {
+        zh: '启用搜索工具',
+        'zh-TW': '啟用搜尋工具',
+        ja: '検索ツールを有効にする',
+        de: 'Websuchtool aktivieren',
+      },
+      descriptions: {
+        zh: '开启时允许调用 gemini_search；关闭后工具仍显示但调用会返回 FEATURE_DISABLED。',
+        'zh-TW': '開啟時允許呼叫 gemini_search；關閉後工具仍顯示但呼叫會回傳 FEATURE_DISABLED。',
+        ja: 'オンのとき gemini_search を呼び出せます。オフでも一覧には残りますが、呼び出すと FEATURE_DISABLED になります。',
+        de: 'Wenn aktiviert, kann gemini_search aufgerufen werden. Ausgeschaltet bleibt das Tool gelistet, Aufrufe werden aber mit FEATURE_DISABLED abgelehnt.',
+      },
+    }),
     {
       key: AUTH_OPTION_NATIVE_YOUTUBE,
       label: 'Enable YouTube Summary tool (gemini_youtube)',

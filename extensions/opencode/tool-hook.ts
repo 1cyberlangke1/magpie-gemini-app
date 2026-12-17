@@ -2,7 +2,11 @@ import { createMcpToolHandlers, type McpToolHandlersDeps, type McpToolResult } f
 import type { McpToolDefinition } from '../mcp/tool-definitions.ts';
 import { createMagpieToolAuth, type MagpieToolAuthClient } from './tool-auth.ts';
 import {
+  AUTH_OPTION_IMAGE_TOOLS,
+  AUTH_OPTION_MUSIC_TOOLS,
   AUTH_OPTION_NATIVE_YOUTUBE,
+  AUTH_OPTION_SEARCH_TOOLS,
+  AUTH_OPTION_VIDEO_TOOLS,
   readPluginOption,
   type PluginOptionValue,
 } from './options.ts';
@@ -93,25 +97,40 @@ export function createMagpiePluginToolHook({
   client,
   deps = {},
   optionValue,
+  defaultModel,
 }: {
   client?: MagpieToolAuthClient | null | undefined;
   deps?: MagpieToolHandlerDeps | undefined;
   optionValue?: PluginOptionValue | undefined;
+  defaultModel?: string | undefined;
 } = {}): Record<string, MagpieToolDefinition> {
   const authManager = createMagpieToolAuth(client);
-  const handlers = createMcpToolHandlers({ ...deps, authManager, enableYoutube: true });
+  const handlers = createMcpToolHandlers({
+    ...deps,
+    ...(defaultModel !== undefined ? { defaultModel } : {}),
+    authManager,
+    enableYoutube: true,
+  });
   const hook = buildMagpieToolHook(handlers);
-  const youtube = hook.gemini_youtube;
-  if (youtube) {
-    hook.gemini_youtube = {
-      ...youtube,
+  const gates = [
+    { toolName: 'gemini_generate_image', optionKey: AUTH_OPTION_IMAGE_TOOLS, fallback: true },
+    { toolName: 'gemini_generate_music', optionKey: AUTH_OPTION_MUSIC_TOOLS, fallback: true },
+    { toolName: 'gemini_generate_video', optionKey: AUTH_OPTION_VIDEO_TOOLS, fallback: true },
+    { toolName: 'gemini_search', optionKey: AUTH_OPTION_SEARCH_TOOLS, fallback: true },
+    { toolName: 'gemini_youtube', optionKey: AUTH_OPTION_NATIVE_YOUTUBE, fallback: false },
+  ] as const;
+  for (const gate of gates) {
+    const original = hook[gate.toolName];
+    if (!original) continue;
+    hook[gate.toolName] = {
+      ...original,
       execute: async (args: unknown, ctx: MagpieToolContext = {}) => {
-        if (!readPluginOption(optionValue, AUTH_OPTION_NATIVE_YOUTUBE, false)) {
+        if (!readPluginOption(optionValue, gate.optionKey, gate.fallback)) {
           throw new Error(
-            '[FEATURE_DISABLED] gemini_youtube is disabled; turn on the native_youtube provider option.',
+            `[FEATURE_DISABLED] ${gate.toolName} is disabled; turn on the ${gate.optionKey} provider option.`,
           );
         }
-        return youtube.execute(args, ctx);
+        return original.execute(args, ctx);
       },
     };
   }

@@ -12,7 +12,8 @@
 - Prompt 协议工具调用：严格 JSON 校验、流式发布与恢复逻辑。
 - 图片输入与生成、音乐/视频生成、原生搜索。
 - 插件工具 hook：`ask_gemini`、`gemini_search`、`gemini_generate_image`、`gemini_generate_music`、`gemini_generate_video`，以及通过 `native_youtube` 开关启用的 `gemini_youtube`。
-- Provider 选项：`accept_terms`（登录后自动接受 Gemini 原生服务条款）和 `native_youtube`（默认关闭，运行时门控）。
+- Magpie GUI 设置：Provider 编辑器 → Plugin options 提供 `accept_terms`、`image_tools`、`music_tools`、`video_tools`、`search_tools`、`native_youtube` 六个布尔开关（前五个默认开启，YouTube 默认关闭，实时生效）。
+- 默认模型：Plugins → Installed → Options JSON 编辑器配置 `defaultModel`（`auto` / `gemini-neon` / `gemini-carbon` / `gemini-hydrogen` / `gemini-flash-lite`，默认 `auto`），`package.json` 的 `magpie.options` 提供 GUI 示例。
 
 ## 目录结构
 
@@ -39,11 +40,16 @@ magpie plugin --json
 
 OAuth 登录通过 Magpie 的 provider 认证流程完成；如需自定义 OAuth 客户端，可设置环境变量 `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET`。
 
-查看或修改 provider 选项：
+在 Magpie GUI 中设置：
+
+- **工具与服务条款开关**：打开 `gemini-app` 的 Provider 编辑器 → **Plugin options**，切换 `accept_terms`、`image_tools`、`music_tools`、`video_tools`、`search_tools`、`native_youtube`，保存后实时生效。
+- **默认模型**：打开 **Plugins → Installed** 中本插件的 **Options** JSON 编辑器，设置 `{"defaultModel":"gemini-hydrogen"}`；支持 `auto`、`gemini-neon`、`gemini-carbon`、`gemini-hydrogen`、`gemini-flash-lite`，保存后宿主会重新加载插件。
+
+也支持命令行查看/修改：
 
 ```bash
-magpie plugin options . '{"accept_terms": true}'
-magpie plugin options . '{"native_youtube": true}'
+magpie plugin options . '{"accept_terms": true, "image_tools": true}'
+magpie plugin options . '{"defaultModel": "gemini-hydrogen"}'
 ```
 
 ## 测试

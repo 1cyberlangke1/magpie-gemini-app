@@ -12,7 +12,8 @@ A trimmed and adapted **Magpie** plugin based on [ShawTim/gemini-app2api](https:
 - Prompt tool protocol with strict JSON validation, streaming and recovery.
 - Image input/generation, music/video generation, and native search.
 - Tool hook: `ask_gemini`, `gemini_search`, `gemini_generate_image`, `gemini_generate_music`, `gemini_generate_video`, and opt-in `gemini_youtube` gated by `native_youtube`.
-- Provider options: `accept_terms` and `native_youtube`.
+- Magpie GUI settings: Provider editor → **Plugin options** exposes boolean switches `accept_terms`, `image_tools`, `music_tools`, `video_tools`, `search_tools`, `native_youtube` (first five default on, YouTube default off, applied live).
+- Default model: **Plugins → Installed → Options** JSON editor sets `defaultModel` (`auto` / `gemini-neon` / `gemini-carbon` / `gemini-hydrogen` / `gemini-flash-lite`, default `auto`); `package.json` `magpie.options` seeds the GUI editor.
 
 ## Usage
 
@@ -23,11 +24,16 @@ magpie plugin --json
 
 Complete OAuth through the Magpie provider flow. Optional environment variables: `GEMINI_OAUTH_CLIENT_ID`, `GEMINI_OAUTH_CLIENT_SECRET`.
 
-Provider options:
+In the Magpie GUI:
+
+- **Tool and terms switches**: open the `gemini-app` provider editor → **Plugin options** and toggle `accept_terms`, `image_tools`, `music_tools`, `video_tools`, `search_tools`, `native_youtube`; changes apply live.
+- **Default model**: open **Plugins → Installed** → this plugin's **Options** JSON editor and set `{"defaultModel":"gemini-hydrogen"}`; allowed values are `auto`, `gemini-neon`, `gemini-carbon`, `gemini-hydrogen`, `gemini-flash-lite`. Saving restarts the plugin host.
+
+CLI equivalents:
 
 ```bash
-magpie plugin options . '{"accept_terms": true}'
-magpie plugin options . '{"native_youtube": true}'
+magpie plugin options . '{"accept_terms": true, "image_tools": true}'
+magpie plugin options . '{"defaultModel": "gemini-hydrogen"}'
 ```
 
 ## Tests

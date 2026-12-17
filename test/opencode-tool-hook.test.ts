@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 import { buildMagpieToolHook, type MagpieToolHandlerSource } from '../extensions/opencode/tool-hook.ts';
 import type { McpToolDefinition } from '../extensions/mcp/tool-definitions.ts';
+import { makeFrame } from './opencode-fixture.ts';
 import { asParam } from './gateway-fixture-types.ts';
-import { must, runAsync, textValue, throwingAsyncIterable } from './strict-helpers.ts';
+import { asyncFromSync, must, runAsync, textValue, throwingAsyncIterable } from './strict-helpers.ts';
 
 void test('root plugin exposes retained Magpie tools and drops host-managed account/quota tools', async () => {
   const plugin = createGeminiAppOpenCodePlugin();
@@ -55,6 +56,32 @@ void test('native_youtube provider option exposes gemini_youtube alongside the c
   ]);
   const option = must(hooks.auth.options.find((entry) => entry.key === 'native_youtube'));
   assert.equal(Object.hasOwn(option, 'default'), false);
+});
+
+void test('tool provider options gate image/music/video/search/youtube at execute time', async () => {
+  const cases: Array<[string, string]> = [
+    ['image_tools', 'gemini_generate_image'],
+    ['music_tools', 'gemini_generate_music'],
+    ['video_tools', 'gemini_generate_video'],
+    ['search_tools', 'gemini_search'],
+    ['native_youtube', 'gemini_youtube'],
+  ];
+  for (const [optionKey, toolName] of cases) {
+    const plugin = createGeminiAppOpenCodePlugin();
+    const hooks = await plugin({
+      magpie: {
+        option: (provider, key) => {
+          assert.equal(provider, 'gemini-app');
+          return key !== optionKey;
+        },
+      },
+    });
+    const tool = hooks.tool;
+    assert.ok(tool);
+    await assert.rejects(must(tool[toolName]).execute({}, {}), {
+      message: new RegExp(`\\[FEATURE_DISABLED\\].*${optionKey}`),
+    });
+  }
 });
 
 void test('buildMagpieToolHook filters tools, preserves schema, executes with abort signal, and throws errors', async () => {
@@ -114,6 +141,45 @@ void test('buildMagpieToolHook filters tools, preserves schema, executes with ab
     message: '[FEATURE_DISABLED] Search disabled\nsecond line',
   });
   assert.equal(must(calls[2]).name, 'gemini_search');
+});
+
+void test('root plugin forwards Magpie package option defaultModel to ask_gemini', async () => {
+  let seenMode: number | null | undefined;
+  const authClient = {
+    auth: {
+      lock: (
+        _request: { path: { id: string } },
+        fn: (stored: { type: string; refresh?: string; access?: string; expires?: number; subscriptionTier?: string } | undefined) => unknown,
+      ) =>
+        runAsync(() => fn({
+          type: 'oauth',
+          refresh: 'refresh-1',
+          access: 'access-1',
+          expires: Date.now() + 600_000,
+          subscriptionTier: 'pro',
+        })),
+      set: () => runAsync(() => ({ data: true })),
+    },
+  };
+  const openTurn = (_token: string, opts: { modeCategory?: number | null; thinkingLevel?: number | null }) => {
+    seenMode = opts.modeCategory;
+    return {
+      cancel: () => {},
+      getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 0, ended: true }),
+      events: asyncFromSync((function* () {
+        yield { type: 'frame', bytes: makeFrame('reply:gemini-carbon', { mode: 8, thinking: 2, attribution: 'Used 4 Carbon High model' }) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })()),
+    };
+  };
+  const plugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
+    toolDeps: { openTurn },
+  }));
+  const hooks = await plugin({ client: authClient }, { defaultModel: 'gemini-carbon' });
+  const tool = hooks.tool;
+  assert.ok(tool);
+  await must(tool.ask_gemini).execute({ prompt: 'hello' }, {});
+  assert.equal(seenMode, 8);
 });
 
 void test('root plugin injects Magpie tool auth into executable tools', async () => {
