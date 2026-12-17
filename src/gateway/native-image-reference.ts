@@ -9,15 +9,9 @@ import {
 } from '../image-input.ts';
 import type { DecodedImageBytes } from '../image-input.ts';
 import { reject } from './native-image-errors.ts';
+import { isPlainObject } from './native-media-errors.ts';
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(
-    value &&
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    [Object.prototype, null].includes(Reflect.getPrototypeOf(value)),
-  );
-}
+export { isPlainObject };
 export interface NormalizedReferenceImage {
   data: Buffer;
   mimeType: string;
