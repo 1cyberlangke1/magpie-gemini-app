@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
   # 供 publish.yml 复用：发布前必须先跑完整检查。
   workflow_call:
