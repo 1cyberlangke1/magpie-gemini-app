@@ -51,8 +51,11 @@ export function createImageBlobCache({ maxEntries = 2048, ttlMs = 15 * 60 * 1000
   }
   function del(key: string): void { entries.delete(key); }
   function deleteAccount(accountId: string): void {
-    const prefix = `${accountId}\0`;
-    for (const key of [...entries.keys()]) if (key.startsWith(prefix)) entries.delete(key);
+    const nullPrefix = `${accountId}\0`;
+    const colonPrefix = `${accountId}:`;
+    for (const key of [...entries.keys()]) {
+      if (key.startsWith(nullPrefix) || key.startsWith(colonPrefix)) entries.delete(key);
+    }
   }
   function clear(): void { entries.clear(); }
   return {

@@ -119,6 +119,12 @@ export class PrefixCacheAttempt {
     this.lease = null;
   }
 
+  releaseAfterTransientFailure(): void {
+    this.lease?.releaseWithoutCommit();
+    this.leaseSettled = true;
+    this.lease = null;
+  }
+
   markFallback(): void {
     this.#cache.recordFallback();
     this.header = "fallback";

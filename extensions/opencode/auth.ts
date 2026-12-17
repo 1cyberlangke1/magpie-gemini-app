@@ -407,32 +407,58 @@ export function createOpenCodeAuthHook({
       return current;
     };
 
+    const abortErrorFor = (signal: AbortSignal): Error =>
+      signal.reason instanceof Error
+        ? signal.reason
+        : Object.assign(new Error('Aborted'), { code: 'REQUEST_CANCELLED', status: 499 });
+
+    const raceWithSignal = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
+      if (!signal) return promise;
+      if (signal.aborted) return Promise.reject(abortErrorFor(signal));
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = (): void => { reject(abortErrorFor(signal)); };
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+          (value) => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(value);
+          },
+          (err: unknown) => {
+            signal.removeEventListener('abort', onAbort);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          },
+        );
+      });
+    };
+
     const resolveTierForIdentity = async (
       accessToken: string,
       identity: string,
       { signal }: { signal?: AbortSignal | undefined } = {},
     ): Promise<string> => {
-      if (tierState.identity === identity) return tierState.tier;
+      if (tierState.identity === identity && tierState.tier !== 'unknown') return tierState.tier;
+      if (signal?.aborted) throw abortErrorFor(signal);
       if (inflightTierProbe && inflightTierProbeIdentity === identity) {
-        return inflightTierProbe;
+        return await raceWithSignal(inflightTierProbe, signal);
       }
       const probePromise = (async () => {
-        const tier = await detectSubscriptionTier(accessToken, { signal });
+        const tier = await detectSubscriptionTier(accessToken);
         await verifyIdentityMatches(identity);
-        tierState = { identity, tier };
-        displayTierState = { identity, tier };
+        if (tier !== 'unknown') {
+          tierState = { identity, tier };
+          displayTierState = { identity, tier };
+        }
         return tier;
       })();
       inflightTierProbe = probePromise;
       inflightTierProbeIdentity = identity;
-      try {
-        return await probePromise;
-      } finally {
+      void probePromise.finally(() => {
         if (inflightTierProbe === probePromise) {
           inflightTierProbe = null;
           inflightTierProbeIdentity = null;
         }
-      }
+      }).catch(() => {});
+      return await raceWithSignal(probePromise, signal);
     };
 
     const resolveAccessToken = async (
@@ -483,13 +509,14 @@ export function createOpenCodeAuthHook({
       }
 
       const startRefreshIdentity = liveCred.refresh;
+      if (signal?.aborted) throw abortErrorFor(signal);
       if (inflightRefresh && inflightRefreshIdentity === startRefreshIdentity) {
-        return inflightRefresh;
+        return await raceWithSignal(inflightRefresh, signal);
       }
 
       const refreshPromise = (async () => {
         const config = resolveOAuthConfig({ defaultProfile, env });
-        const refreshed = await refreshNativeCredential(config, startRefreshIdentity, { signal });
+        const refreshed = await refreshNativeCredential(config, startRefreshIdentity);
         if (!refreshed?.accessToken) {
           throw Object.assign(new Error('OAuth refresh did not return an access token'), {
             code: 'OAUTH_REFRESH_FAILED',
@@ -499,7 +526,7 @@ export function createOpenCodeAuthHook({
         // Probe subscription tier BEFORE mutating live state or writing back, then re-verify
         // auth identity AFTER all network awaits so account switch / logout during tier detection
         // can never overwrite the new account or return a stale token.
-        const tier = await detectSubscriptionTier(refreshed.accessToken, { signal });
+        const tier = await detectSubscriptionTier(refreshed.accessToken);
         const current = await verifyIdentityMatches(startRefreshIdentity);
         const nextCred = {
           refresh: refreshed.refreshToken || startRefreshIdentity,
@@ -507,8 +534,10 @@ export function createOpenCodeAuthHook({
           expires: computeExpiresAtMs(refreshed.expiresInSeconds),
         };
         liveCred = nextCred;
-        tierState = { identity: nextCred.refresh, tier };
-        displayTierState = { identity: nextCred.refresh, tier };
+        if (tier !== 'unknown') {
+          tierState = { identity: nextCred.refresh, tier };
+          displayTierState = { identity: nextCred.refresh, tier };
+        }
         try {
           await client?.auth?.set?.({
             path: { id: PROVIDER_ID },
@@ -526,17 +555,15 @@ export function createOpenCodeAuthHook({
         const accountKey = computeAccountKey({ ...current, refresh: nextCred.refresh }, nextCred.refresh);
         return { accessToken: nextCred.access, subscriptionTier: tier, accountEpoch: activeEpoch, accountKey };
       })();
-
       inflightRefresh = refreshPromise;
       inflightRefreshIdentity = startRefreshIdentity;
-      try {
-        return await refreshPromise;
-      } finally {
+      void refreshPromise.finally(() => {
         if (inflightRefresh === refreshPromise) {
           inflightRefresh = null;
           inflightRefreshIdentity = null;
         }
-      }
+      }).catch(() => {});
+      return await raceWithSignal(refreshPromise, signal);
     };
 
     return {

@@ -505,8 +505,11 @@ export async function saveGeneratedMediaFile(
     targetPath = path.join(defaultDir, `${filenamePrefix}-${String(stamp)}-${rand}.${ext}`);
   }
   let handle: fs.promises.FileHandle | undefined;
+  let created = false;
+  let written = false;
   try {
     handle = await fs.promises.open(targetPath, flags, 0o600);
+    created = true;
     const stat = await handle.stat();
     if (!stat.isFile()) {
       throw Object.assign(new Error(`Output path is not a regular file: ${targetPath}`), {
@@ -514,6 +517,7 @@ export async function saveGeneratedMediaFile(
       });
     }
     await handle.writeFile(bytes);
+    written = true;
     return targetPath;
   } catch (err) {
     const errView = err as { code?: unknown; message?: unknown } | null;
@@ -531,6 +535,9 @@ export async function saveGeneratedMediaFile(
     });
   } finally {
     if (handle) await handle.close().catch(() => undefined);
+    if (created && !written) {
+      await fs.promises.unlink(targetPath).catch(() => undefined);
+    }
   }
 }
 

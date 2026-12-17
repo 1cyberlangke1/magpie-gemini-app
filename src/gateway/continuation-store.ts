@@ -8,6 +8,10 @@ export const CONTINUATION_STORE_VERSION = 1;
 const DEFAULT_DEBOUNCE_MS = 150;
 const STORE_APP_NAME = 'magpie-gemini-app';
 const STORE_FILENAME = 'prefix-cache.v1.json';
+const activeBeforeExitHooks = new Set<() => void>();
+const runBeforeExitHooks = (): void => {
+  for (const hook of activeBeforeExitHooks) hook();
+};
 
 export interface PersistedContinuationEntry {
   key: string;
@@ -105,15 +109,28 @@ export function createContinuationStore({
   }
 
   async function writeNow(entries: PersistedContinuationEntry[]): Promise<void> {
-    if (!dirReady) {
-      await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-      dirReady = true;
-    }
     const payload: PersistedContinuationFile = {
       version: CONTINUATION_STORE_VERSION,
       entries,
     };
-    await writer.write(JSON.stringify(payload));
+    const serialized = JSON.stringify(payload);
+    try {
+      if (!dirReady) {
+        await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+        dirReady = true;
+      }
+      await writer.write(serialized);
+    } catch (err) {
+      dirReady = false;
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code === 'ENOENT') {
+        await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+        dirReady = true;
+        await writer.write(serialized);
+      } else {
+        throw err;
+      }
+    }
     if (process.platform !== 'win32') {
       try {
         await fsp.chmod(filePath, 0o600);
@@ -161,7 +178,19 @@ export function createContinuationStore({
     await inflightWrite;
   }
 
+  const onBeforeExit = (): void => {
+    if (pendingSnapshot) void triggerWrite();
+  };
+  if (activeBeforeExitHooks.size === 0) {
+    process.on('beforeExit', runBeforeExitHooks);
+  }
+  activeBeforeExitHooks.add(onBeforeExit);
+
   function dispose(): void {
+    activeBeforeExitHooks.delete(onBeforeExit);
+    if (activeBeforeExitHooks.size === 0) {
+      process.removeListener('beforeExit', runBeforeExitHooks);
+    }
     if (timer) {
       clearTimeout(timer);
       timer = null;

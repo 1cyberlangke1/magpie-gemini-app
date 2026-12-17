@@ -164,7 +164,7 @@ export async function pollNativeVideoTurn(
         finish(makePollError('NATIVE_UPSTREAM_UNAVAILABLE', 'Transient error while polling Google video generation status.', 503, err));
       });
       client.on('close', () => {
-        if (!settled) {
+        if (!settled && !ended) {
           finish(makePollError('NATIVE_UPSTREAM_UNAVAILABLE', 'Connection closed while polling Google video generation status.', 503));
         }
       });

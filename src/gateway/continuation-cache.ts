@@ -844,13 +844,13 @@ export class ContinuationCache {
     return removed;
   }
 
-  clear(): void {
+  clear({ persist = true }: { persist?: boolean } = {}): void {
     this.#epoch++;
     for (const entry of this.#byKey.values()) entry.alive = false;
     this.#byKey.clear();
     this.#byConvId.clear();
     this.#ownerCounts.clear();
-    this.#schedulePersist();
+    if (persist) this.#schedulePersist();
   }
 
   async flushPersistence(): Promise<void> {
