@@ -42,6 +42,7 @@ import { downloadGeneratedVideo, downloadGeneratedGif, validateGeneratedGifUrl, 
 import type { DownloadedGeneratedGif } from './native-video-download.ts';
 import { pollNativeVideoTurn, DEFAULT_VIDEO_POLL_INTERVAL_MS } from './native-video-poll.ts';
 import { bestEffort, bestEffortValue } from '../best-effort.ts';
+import { hasNonWhitespaceControlChars } from '../text-guards.ts';
 export { MAX_VIDEO_GEN_PROMPT_BYTES, MAX_VIDEO_GEN_REFERENCE_IMAGES, MAX_HTTP_JSON_VIDEO_BYTES, MAX_HTTP_MCP_INLINE_VIDEO_BYTES, MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES, DEFAULT_VIDEO_GEN_TIMEOUT_MS, VIDEO_GEN_ASPECT_RATIOS, VIDEO_GEN_FORMATS, VIDEO_GEN_MODEL_SPECS, SUPPORTED_VIDEO_GEN_MODELS, resolveVideoGenModelSpec, normalizeVideoAspectRatio, normalizeVideoFormat, sanitizeVideoFilename, normalizeVideoGenerationRequest } from './native-video-request.ts';
 export type { VideoGenModelSpec, NormalizedVideoGenerationRequest, NormalizeVideoGenerationRequestOptions } from './native-video-request.ts';
 export { MAX_GENERATED_VIDEO_BYTES, DEFAULT_GENERATED_VIDEO_DOWNLOAD_TIMEOUT_MS, MAX_SUPPLEMENTAL_THUMBNAIL_TIMEOUT_MS, validateGeneratedVideoUrl, validateGeneratedGifUrl, downloadGeneratedGif, downloadGeneratedVideo } from './native-video-download.ts';
@@ -73,11 +74,39 @@ function decodeStrictUtf8(buf: Buffer | null | undefined): string | null {
   }
 }
 
+const MAX_THOUGHT_SUMMARY_BYTES = 16384;
 function isThoughtSummaryStatus(statusFields: ProtoFieldList): boolean {
-  const thought = statusFields.find((f) => f.number === 1 && f.wire === 2);
-  if (!thought) return false;
-  const parsed = parseStrict(thought.payload);
-  return !parsed.malformed && parsed.fields.some((f) => f.number === 1 && f.wire === 2);
+  if (statusFields.length !== 2) return false;
+  const label = statusFields.find((field) => field.number === 1 && field.wire === 2);
+  const wrapper = statusFields.find((field) => field.number === 6 && field.wire === 2);
+  if (
+    !label ||
+    !wrapper ||
+    label.payload.length === 0 ||
+    label.payload.length > MAX_THOUGHT_SUMMARY_BYTES ||
+    wrapper.payload.length > label.payload.length + 16
+  ) {
+    return false;
+  }
+  const text = decodeStrictUtf8(label.payload);
+  if (
+    !text ||
+    !text.trim() ||
+    hasNonWhitespaceControlChars(text) ||
+    !/[^\s\p{Cf}]/u.test(text)
+  ) {
+    return false;
+  }
+  const wrapped = parseStrict(wrapper.payload);
+  const wrappedField = wrapped.fields[0];
+  return (
+    !wrapped.malformed &&
+    wrapped.fields.length === 1 &&
+    wrappedField !== undefined &&
+    wrappedField.number === 1 &&
+    wrappedField.wire === 2 &&
+    wrappedField.payload.equals(label.payload)
+  );
 }
 
 /** Inspect ClientGenerateResponse typed native-tool status fields (6 = statusUpdate,
@@ -232,6 +261,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal | null): Promise<void> 
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
+    timer.unref();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -455,9 +485,11 @@ export async function startNativeVideoGeneration(
     }
   } catch (err) {
     const cid = safeCleanupId();
-    if (err && typeof err === 'object' && cid) (err as VideoGenerationError).conversationId = cid;
-    if (isCommitted()) throw ensureCommittedError(err);
-    throw err;
+    const outErr = isCommitted() ? ensureCommittedError(err) : err;
+    if (outErr && typeof outErr === 'object' && cid) {
+      (outErr as VideoGenerationError).conversationId = cid;
+    }
+    throw outErr;
   } finally {
     bestEffort(() => { turn.cancel(); });
   }
@@ -743,13 +775,11 @@ export async function runNativeVideoGeneration(
             }
             throw ensureCommittedError(pollErr);
           }
-          // Allow up to 3 consecutive transient network/5xx/single-poll-timeout blips during long Veo renders
+          // Allow up to 3 consecutive transient network/single-poll-timeout blips during long Veo renders
           // as long as overall deadline still has remaining time.
-          const pollStatus = errorField(pollErr, 'status');
           const isTransient =
             errorField(pollErr, 'code') === 'NATIVE_UPSTREAM_UNAVAILABLE' ||
-            errorField(pollErr, 'code') === 'NATIVE_TURN_TIMEOUT' ||
-            (typeof pollStatus === 'number' && Number.isInteger(pollStatus) && pollStatus >= 500 && pollStatus <= 504);
+            errorField(pollErr, 'code') === 'NATIVE_TURN_TIMEOUT';
           if (isTransient && consecutiveTransient < 3 && remainingMs() > 0) {
             consecutiveTransient++;
             continue;
@@ -866,6 +896,7 @@ export async function runNativeVideoGeneration(
         const supplementalBudget = Math.max(500, Math.min(thumbnailTimeoutMs, Math.floor(rem / 2)));
         const thumbAbort = new AbortController();
         const thumbTimer = setTimeout(() => { thumbAbort.abort(); }, supplementalBudget);
+        thumbTimer.unref();
         const onParentAbort = (): void => { thumbAbort.abort(); };
         if (signal) {
           if (signal.aborted) thumbAbort.abort();

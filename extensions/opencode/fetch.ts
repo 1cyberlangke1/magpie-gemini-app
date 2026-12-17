@@ -374,7 +374,11 @@ export function createOpenCodeFetch({
             const errView = codedErrorView(deltaError);
             const code = typeof errView.code === 'string' ? errView.code : '';
             const canFallbackInPlace = !replayBlocked && !signal?.aborted && PRE_OUTPUT_CONTINUATION_FALLBACK_CODES.has(code);
-            attempt.invalidateAfterDeltaFailure();
+            if (PRE_OUTPUT_CONTINUATION_FALLBACK_CODES.has(code) || replayBlocked) {
+              attempt.invalidateAfterDeltaFailure();
+            } else {
+              attempt.releaseAfterTransientFailure();
+            }
             onCachedPromptChars?.(0);
             if (!canFallbackInPlace) throw deltaError;
             attempt.markFallback();
@@ -451,7 +455,7 @@ export function createOpenCodeFetch({
     let effectiveModel = requestedModel;
     const cachePartition = getRequestHeader(input, init, 'x-magpie-session');
     const prefixCacheEnabledNow = resolvePrefixCache();
-    if (!prefixCacheEnabledNow) continuationCache.clear();
+    if (!prefixCacheEnabledNow) continuationCache.clear({ persist: false });
     let prefixCacheHeader: string | null = null;
     let cachedPromptChars = 0;
     const onPrefixCacheHeader = (value: string): void => { prefixCacheHeader = value; };
@@ -522,7 +526,9 @@ export function createOpenCodeFetch({
     // and link ReadableStream.cancel() to abort the underlying Google HTTP/2 turn.
     const encoder = new TextEncoder();
     const streamAbort = new AbortController();
+    let callerAborted = Boolean(callerSignal?.aborted);
     const onCallerAbort = () => {
+      callerAborted = true;
       streamAbort.abort(callerSignal?.reason || new Error('Aborted'));
     };
     if (callerSignal) {
@@ -828,7 +834,7 @@ export function createOpenCodeFetch({
               publishedBytes,
               callCount: toolCallCount,
               hasVisibleText: publishedBytes > 0,
-              aborted: streamAbort.signal.aborted,
+              aborted: callerAborted,
               allowPrefixPartialOnTransport: false,
               salvageToolErrors: true,
               toolErrors: TOOL_ERRORS,
@@ -887,6 +893,7 @@ export function createOpenCodeFetch({
           flushPending();
         },
         cancel(reason) {
+          callerAborted = true;
           streamClosed = true;
           pendingChunks.length = 0;
           pendingHead = 0;

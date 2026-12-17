@@ -177,15 +177,10 @@ export function openDirectTurn(
   const stopPing = (): void => {
     pingWatchdog?.stop();
   };
-  const stop = (): void => {
-    clearTimeout(timer);
-    stopPing();
-    signal?.removeEventListener("abort", abort);
-    detachSocketListeners();
-    note('local_stream_close', { requestedCode: ended ? 0 : 8, rstCode: request?.rstCode });
-    bestEffort(() => {
-      request?.close(ended ? http2.constants.NGHTTP2_NO_ERROR : http2.constants.NGHTTP2_CANCEL);
-    });
+  let sessionClosed = false;
+  const closeSession = (): void => {
+    if (sessionClosed) return;
+    sessionClosed = true;
     const session = client;
     const destroy = (): void => { note('local_session_destroy'); bestEffort(() => { session?.destroy(); }); };
     if (typeof session?.close !== "function") { destroy(); return; }
@@ -195,6 +190,17 @@ export function openDirectTurn(
     const cleanup = setTimeout(destroy, 250); cleanup.unref();
     session.once("close", () => { clearTimeout(cleanup); });
     try { session.close(); } catch { clearTimeout(cleanup); destroy(); }
+  };
+  const stop = (): void => {
+    clearTimeout(timer);
+    stopPing();
+    signal?.removeEventListener("abort", abort);
+    detachSocketListeners();
+    note('local_stream_close', { requestedCode: ended ? 0 : 8, rstCode: request?.rstCode });
+    bestEffort(() => {
+      request?.close(ended ? http2.constants.NGHTTP2_NO_ERROR : http2.constants.NGHTTP2_CANCEL);
+    });
+    closeSession();
   };
   const push = (event: NativeTransportEvent): void => {
     if (queue.closed) return;
@@ -210,7 +216,7 @@ export function openDirectTurn(
   const events: NativeTransportEventIterator = queue;
   const cancel = (): void => {
     if (queue.closed) return;
-    queue.cancel(() => { note('local_cancel'); });
+    queue.cancel(() => { if (!ended) note('local_cancel'); });
     stop();
   };
   const rejectPeerReset = (): boolean => {
@@ -234,7 +240,12 @@ export function openDirectTurn(
     if (headers[":status"] !== undefined)
       httpStatus = Number(headers[":status"]);
     if (headers["grpc-status"] !== undefined) {
-      const parsed = Number(headers["grpc-status"]);
+      const rawStatus = Array.isArray(headers["grpc-status"])
+        ? (headers["grpc-status"].length === 1 ? headers["grpc-status"][0] : undefined)
+        : headers["grpc-status"];
+      const trimmed = typeof rawStatus === "string" ? rawStatus.trim() : "";
+      if (!/^\d{1,2}$/.test(trimmed)) { fail("NATIVE_INVALID_STATUS"); return; }
+      const parsed = Number(trimmed);
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > 16) { fail("NATIVE_INVALID_STATUS"); return; }
       grpcStatus = parsed;
     }
@@ -330,6 +341,9 @@ export function openDirectTurn(
         queue.markEnded();
         clearTimeout(timer);
         stopPing();
+        signal?.removeEventListener("abort", abort);
+        detachSocketListeners();
+        closeSession();
       } catch {
         fail("NATIVE_FRAME_REJECTED");
       }

@@ -139,6 +139,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   const note = (name: string, values?: Record<string, unknown>): void => { if (values === undefined) observeNative(context.nativeDiagnostic, 'event', name); else observeNative(context.nativeDiagnostic, 'event', name, values); };
   let turn: NativeTurnHandle | undefined, iterator: AsyncIterator<NativeTurnEvent> | undefined, rejectDeadline: ((reason?: unknown) => void) | undefined;
   const deadline = new Promise<never>((_: unknown, reject: (reason?: unknown) => void) => { rejectDeadline = reject; });
+  deadline.catch(() => {});
   const stop = (error: ProtocolError): void => {
     note('provider_stop', { code: error.code });
     rejectDeadline?.(error);
@@ -146,7 +147,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     bestEffort(() => { turn?.cancel?.(); });
   };
   const abort = (): void => {
-    stop(errorCode(context.signal?.reason) === 'REQUEST_DEADLINE'
+    const reasonCode = errorCode(context.signal?.reason);
+    stop(reasonCode === 'REQUEST_DEADLINE' || reasonCode === 'NATIVE_TURN_TIMEOUT'
       ? protocolError('NATIVE_TURN_TIMEOUT', 504) : protocolError('NATIVE_TURN_ABORTED', 499));
   };
   context.signal?.addEventListener('abort', abort, { once: true });

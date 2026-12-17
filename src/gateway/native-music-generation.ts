@@ -412,15 +412,18 @@ export async function runNativeMusicGeneration(
       }
     }
 
-    // Optional cover art uses a strictly bounded supplemental budget so slow cover downloads
-    // never consume the full deadline or discard an already-downloaded music track.
+    // Optional cover art uses a strictly bounded supplemental budget recomputed from remaining deadline
+    // so slow cover downloads never consume the full deadline or discard an already-downloaded music track.
     let cover: Awaited<ReturnType<typeof downloadGeneratedImage>> | null = null;
-    const coverRemaining = Math.floor(effectiveDeadlineAt - now());
-    if (normalizedRequest.includeCover && selected.coverUrl && !signal?.aborted && coverRemaining > 500) {
-      const supplementalBudget = Math.max(500, Math.min(coverTimeoutMs, Math.floor(coverRemaining / 2)));
-      const attemptCover = async (token: unknown): Promise<Awaited<ReturnType<typeof downloadGeneratedImage>>> => {
+    const coverRemainingMs = (): number => Math.floor(effectiveDeadlineAt - now());
+    if (normalizedRequest.includeCover && selected.coverUrl && !signal?.aborted && coverRemainingMs() > 500) {
+      const attemptCover = async (token: unknown): Promise<Awaited<ReturnType<typeof downloadGeneratedImage>> | null> => {
+        const rem = coverRemainingMs();
+        if (rem <= 500) return null;
+        const supplementalBudget = Math.max(500, Math.min(coverTimeoutMs, Math.floor(rem / 2)));
         const coverAbort = new AbortController();
         const coverTimer = setTimeout(() => { coverAbort.abort(); }, supplementalBudget);
+        coverTimer.unref();
         const onParentAbort = (): void => { coverAbort.abort(); };
         if (signal) {
           if (signal.aborted) coverAbort.abort();
@@ -442,9 +445,14 @@ export async function runNativeMusicGeneration(
         const isCoverAuth =
           errorField(coverErr, 'code') === 'GENERATED_IMAGE_DOWNLOAD_AUTH' ||
           (errorField(coverErr, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && errorField(coverErr, 'generationCommitted') === true);
-        if (isCoverAuth && !signal?.aborted) {
-          const freshToken = await refreshDownloadTokenOnce();
-          if (freshToken && !signal?.aborted) {
+        if (isCoverAuth && !signal?.aborted && coverRemainingMs() > 500) {
+          let freshToken: string | null = null;
+          try {
+            freshToken = await refreshDownloadTokenOnce();
+          } catch {
+            freshToken = null;
+          }
+          if (freshToken && !signal?.aborted && coverRemainingMs() > 500) {
             try {
               cover = await attemptCover(freshToken);
             } catch {
