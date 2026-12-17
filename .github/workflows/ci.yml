@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 jobs:
-  # 三平台矩阵：typecheck / lint / test / 打包清单必须跨 OS 一致。
+  # 三平台矩阵：typecheck / lint / deadcode / test / 打包清单必须跨 OS 一致。
   check:
     name: check (${{ matrix.os }})
     strategy:
@@ -31,12 +31,18 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: actions/cache@v4
+        with:
+          path: .eslintcache
+          key: eslint-${{ runner.os }}-${{ hashFiles('package-lock.json', 'eslint.config.ts') }}-${{ github.sha }}
+          restore-keys: |
+            eslint-${{ runner.os }}-${{ hashFiles('package-lock.json', 'eslint.config.ts') }}-
       # 本地 lockfile 的 resolved 指向 npmmirror，CI 统一从 npmjs 拉取。
       - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
       - run: npm run check
       - run: npm pack --dry-run
 
-  # 验证 npm 打包后的实际产物能被 Bun（Magpie 插件宿主运行时）加载并返回插件 hooks。
+  # 验证 npm 打包后的实际产物能被 Bun（Magpie 插件宿主运行时）安装生产依赖、加载并返回完整插件 hooks。
   package:
     name: package smoke (ubuntu-latest)
     runs-on: ubuntu-latest
@@ -50,13 +56,22 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('package.json') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
       - name: Smoke test packed npm package
         run: |
           set -euo pipefail
           npm pack --pack-destination "$RUNNER_TEMP"
           mkdir -p "$RUNNER_TEMP/pkg"
           tar -xzf "$RUNNER_TEMP"/magpie-gemini-app-*.tgz -C "$RUNNER_TEMP/pkg"
+          (
+            cd "$RUNNER_TEMP/pkg/package"
+            bun install --production --frozen-lockfile || bun install --production
+          )
           cat > "$RUNNER_TEMP/smoke.mjs" <<'JS'
           import assert from 'node:assert/strict';
           const entry = process.env.PKG_ENTRY;
@@ -68,8 +83,35 @@ jobs:
           assert.equal(typeof hooks.config, 'function');
           assert.equal(typeof hooks.auth?.loader, 'function');
           assert.equal(typeof hooks.auth?.usage, 'function');
+          assert.equal(hooks.auth?.methods?.length, 1);
           assert.equal(typeof hooks.provider?.models, 'function');
-          assert.equal(Object.keys(hooks.tool).length, 6);
-          console.log('packed hooks:', Object.keys(hooks).join(','), 'tools:', Object.keys(hooks.tool).join(','));
+
+          const cfg = {};
+          await hooks.config(cfg);
+          const providerCfg = cfg.provider?.['gemini-app'];
+          assert.ok(providerCfg && typeof providerCfg === 'object');
+          assert.ok(providerCfg.models && Object.keys(providerCfg.models).length > 0);
+
+          const filteredModels = await hooks.provider.models(providerCfg, {
+            auth: { type: 'oauth', subscriptionTier: 'pro' },
+          });
+          assert.ok(filteredModels && Object.keys(filteredModels).length > 0);
+          assert.ok('gemini-neon' in filteredModels);
+
+          const expectedTools = [
+            'ask_gemini',
+            'gemini_search',
+            'gemini_generate_image',
+            'gemini_generate_music',
+            'gemini_generate_video',
+            'gemini_youtube',
+          ];
+          const toolNames = Object.keys(hooks.tool);
+          assert.equal(toolNames.length, expectedTools.length);
+          for (const name of expectedTools) {
+            assert.ok(name in hooks.tool, `missing tool: ${name}`);
+            assert.equal(typeof hooks.tool[name]?.execute, 'function', `tool ${name} missing execute`);
+          }
+          console.log('packed hooks:', Object.keys(hooks).join(','), 'tools:', toolNames.join(','));
           JS
           PKG_ENTRY="file://$RUNNER_TEMP/pkg/package/index.ts" bun "$RUNNER_TEMP/smoke.mjs"

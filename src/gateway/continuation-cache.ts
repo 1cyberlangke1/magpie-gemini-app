@@ -4,12 +4,13 @@ import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledS
 import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.ts";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.ts";
 import { formatAttachmentMarker } from "../image-input.ts";
+import type { ContinuationStore, PersistedContinuationEntry } from "./continuation-store.ts";
 
-export const DEFAULT_MAX_CONTINUATION_ENTRIES = 128;
-export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 8;
-export const DEFAULT_CONTINUATION_IDLE_TTL_MS = 25 * 60 * 1000;
-export const DEFAULT_CONTINUATION_MAX_AGE_MS = 60 * 60 * 1000;
-export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 64;
+export const DEFAULT_MAX_CONTINUATION_ENTRIES = 512;
+export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 256;
+export const DEFAULT_CONTINUATION_IDLE_TTL_MS = 6 * 60 * 60 * 1000;
+export const DEFAULT_CONTINUATION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 512;
 export { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH };
 
 export interface ContinuationToolCallView {
@@ -109,8 +110,38 @@ function isMediaContentPart(part: unknown): boolean {
   return MEDIA_CONTENT_PART_TYPES.has(contentPartType(part));
 }
 
+function hashCanonicalJson(hash: crypto.Hash, value: unknown): void {
+  if (Array.isArray(value)) {
+    hash.update("[");
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) hash.update(",");
+      hashCanonicalJson(hash, value[i]);
+    }
+    hash.update("]");
+    return;
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    hash.update("{");
+    for (let i = 0; i < keys.length; i++) {
+      if (i > 0) hash.update(",");
+      const k = keys[i] as string;
+      hash.update(JSON.stringify(k));
+      hash.update(":");
+      hashCanonicalJson(hash, record[k]);
+    }
+    hash.update("}");
+    return;
+  }
+  const serialized = JSON.stringify(value) as string | undefined;
+  hash.update(serialized ?? "undefined");
+}
+
 function digestValue(value: unknown): string {
-  return crypto.createHash("sha256").update(canonicalJsonValue(value)).digest("hex");
+  const hash = crypto.createHash("sha256");
+  hashCanonicalJson(hash, value);
+  return hash.digest("hex");
 }
 
 function normalizeContentForPrefixKey(content: unknown): NormalizedContent {
@@ -380,6 +411,7 @@ export interface ContinuationCacheOptions {
   maxAgeMs?: number | undefined;
   maxTurnsPerConversation?: number | undefined;
   now?: (() => number) | undefined;
+  store?: ContinuationStore | null | undefined;
 }
 
 export interface ContinuationSnapshot {
@@ -420,6 +452,7 @@ export class ContinuationCache {
   readonly now: () => number;
 
   #secret = crypto.randomBytes(32);
+  #store: ContinuationStore | null = null;
   #byKey = new Map<string, ContinuationEntry>();
   #byConvId = new Map<string, ContinuationEntry>();
   #ownerCounts = new Map<string, number>();
@@ -441,6 +474,7 @@ export class ContinuationCache {
     maxAgeMs = DEFAULT_CONTINUATION_MAX_AGE_MS,
     maxTurnsPerConversation = DEFAULT_MAX_TURNS_PER_CONVERSATION,
     now = Date.now,
+    store = null,
   }: ContinuationCacheOptions = {}) {
     this.maxEntries = maxEntries;
     this.maxEntriesPerOwner = maxEntriesPerOwner;
@@ -448,6 +482,10 @@ export class ContinuationCache {
     this.maxAgeMs = maxAgeMs;
     this.maxTurnsPerConversation = maxTurnsPerConversation;
     this.now = now;
+    this.#store = store ?? null;
+    if (this.#store) {
+      this.#hydrateFromStore();
+    }
   }
 
   get epoch(): number {
@@ -470,6 +508,17 @@ export class ContinuationCache {
   }
 
   #hmac(owner: string, partition: string | null | undefined, prefixHash: string): string {
+    if (this.#store) {
+      return crypto
+        .createHash("sha256")
+        .update("v2\0")
+        .update(owner)
+        .update("\0")
+        .update(partition ?? "")
+        .update("\0")
+        .update(prefixHash)
+        .digest("hex");
+    }
     return crypto
       .createHmac("sha256", this.#secret)
       .update(owner)
@@ -478,6 +527,67 @@ export class ContinuationCache {
       .update("\0")
       .update(prefixHash)
       .digest("hex");
+  }
+
+  #hydrateFromStore(): void {
+    if (!this.#store) return;
+    const persisted = this.#store.loadSync();
+    const now = this.now();
+    for (const e of persisted) {
+      const contBuf = Buffer.from(e.contBytes, "base64");
+      if (!validHandle(e.convId, contBuf)) continue;
+      const entry: ContinuationEntry = {
+        key: e.key,
+        owner: e.owner,
+        partition: e.partition,
+        accountId: e.accountId,
+        convId: e.convId,
+        contBytes: contBuf,
+        createdAt: e.createdAt,
+        lastUsedAt: e.lastUsedAt,
+        turns: e.turns,
+        leased: false,
+        generation: 0,
+        alive: true,
+      };
+      if (this.#isExpired(entry, now)) continue;
+      if (this.#byKey.has(entry.key) || this.#byConvId.has(entry.convId)) continue;
+      while ((this.#ownerCounts.get(entry.owner) ?? 0) >= this.maxEntriesPerOwner) {
+        if (!this.#evictOldest(entry.owner, false)) break;
+      }
+      if ((this.#ownerCounts.get(entry.owner) ?? 0) >= this.maxEntriesPerOwner) continue;
+      while (this.#byKey.size >= this.maxEntries) {
+        if (!this.#evictOldest(null, false)) break;
+      }
+      if (this.#byKey.size >= this.maxEntries) continue;
+      this.#byKey.set(entry.key, entry);
+      this.#byConvId.set(entry.convId, entry);
+      this.#ownerCounts.set(entry.owner, (this.#ownerCounts.get(entry.owner) ?? 0) + 1);
+    }
+  }
+
+  #exportPersistedEntries(): PersistedContinuationEntry[] {
+    const now = this.now();
+    const entries: PersistedContinuationEntry[] = [];
+    for (const entry of this.#byKey.values()) {
+      if (!entry.alive || this.#isExpired(entry, now)) continue;
+      entries.push({
+        key: entry.key,
+        owner: entry.owner,
+        partition: entry.partition,
+        accountId: entry.accountId,
+        convId: entry.convId,
+        contBytes: entry.contBytes.toString("base64"),
+        createdAt: entry.createdAt,
+        lastUsedAt: entry.lastUsedAt,
+        turns: entry.turns,
+      });
+    }
+    return entries;
+  }
+
+  #schedulePersist(): void {
+    this.#store?.scheduleSave(() => this.#exportPersistedEntries());
   }
 
   #isExpired(entry: ContinuationEntry, now: number = this.now()): boolean {
@@ -509,11 +619,11 @@ export class ContinuationCache {
     }
   }
 
-  #evictOldest(owner: string | null = null): boolean {
+  #evictOldest(owner: string | null = null, countEviction = true): boolean {
     for (const entry of this.#byKey.values()) {
       if (entry.leased) continue;
       if (owner !== null && entry.owner !== owner) continue;
-      this.#deleteEntry(entry, true);
+      this.#deleteEntry(entry, countEviction);
       return true;
     }
     return false;
@@ -590,6 +700,7 @@ export class ContinuationCache {
         ) {
           if (entry.alive && entry.generation === generation) {
             this.#deleteEntry(entry, false);
+            this.#schedulePersist();
           }
           return false;
         }
@@ -599,6 +710,7 @@ export class ContinuationCache {
         // accurately decrements #ownerCounts without leaking owner quota.
         if (commitNow - entry.createdAt > this.maxAgeMs || nextTurns >= this.maxTurnsPerConversation) {
           this.#deleteEntry(entry, true);
+          this.#schedulePersist();
           if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
             this.#savedWireBytes += Math.floor(savedWireBytes);
           }
@@ -619,6 +731,7 @@ export class ContinuationCache {
         if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
           this.#savedWireBytes += Math.floor(savedWireBytes);
         }
+        this.#schedulePersist();
         return true;
       },
       invalidate: () => {
@@ -626,6 +739,7 @@ export class ContinuationCache {
         finished = true;
         if (entry.alive && entry.generation === generation) {
           this.#deleteEntry(entry, false);
+          this.#schedulePersist();
         }
       },
       releaseWithoutCommit: () => {
@@ -686,6 +800,7 @@ export class ContinuationCache {
     this.#byConvId.set(convId, entry);
     this.#ownerCounts.set(owner, (this.#ownerCounts.get(owner) ?? 0) + 1);
     this.#seeds++;
+    this.#schedulePersist();
     return true;
   }
 
@@ -711,6 +826,7 @@ export class ContinuationCache {
         removed++;
       }
     }
+    if (removed > 0) this.#schedulePersist();
     return removed;
   }
 
@@ -724,6 +840,7 @@ export class ContinuationCache {
         removed++;
       }
     }
+    if (removed > 0) this.#schedulePersist();
     return removed;
   }
 
@@ -733,6 +850,15 @@ export class ContinuationCache {
     this.#byKey.clear();
     this.#byConvId.clear();
     this.#ownerCounts.clear();
+    this.#schedulePersist();
+  }
+
+  async flushPersistence(): Promise<void> {
+    await this.#store?.flush();
+  }
+
+  dispose(): void {
+    this.#store?.dispose();
   }
 
   snapshot({ enabled = false }: { enabled?: boolean | undefined } = {}): ContinuationSnapshot {

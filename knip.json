@@ -1,0 +1,11 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": ["index.ts!"],
+  "project": [
+    "index.ts!",
+    "extensions/**/*.ts!",
+    "src/**/*.ts!",
+    "native-wire/**/*.ts!"
+  ],
+  "ignore": ["page/**"]
+}
