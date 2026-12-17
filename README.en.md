@@ -1,5 +1,7 @@
 # magpie-gemini-app
 
+[简体中文](README.md) | English
+
 A trimmed and adapted **Magpie** mixed plugin based on [ShawTim/gemini-app2api](https://github.com/ShawTim/gemini-app2api) (v1.16.3). The same package provides the `gemini-app` provider over native HTTP/2 + Google OAuth and a tool hook (`ask_gemini`, `gemini_search`, image/music/video generation, `gemini_youtube`) that reuses the same Magpie sign-in.
 
 > This is a derivative work. The protocol implementation, tool-call parser, quota queries and media code come from the original project: <https://github.com/ShawTim/gemini-app2api>.
