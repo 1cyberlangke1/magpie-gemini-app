@@ -2,6 +2,13 @@
 
 简体中文 | [English](README.en.md)
 
+[![CI](https://github.com/1cyberlangke1/magpie-gemini-app/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/1cyberlangke1/magpie-gemini-app/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/magpie-gemini-app.svg)](https://www.npmjs.com/package/magpie-gemini-app)
+[![npm downloads](https://img.shields.io/npm/dm/magpie-gemini-app.svg)](https://www.npmjs.com/package/magpie-gemini-app)
+[![Node](https://img.shields.io/node/v/magpie-gemini-app.svg)](https://www.npmjs.com/package/magpie-gemini-app)
+[![License](https://img.shields.io/github/license/1cyberlangke1/magpie-gemini-app.svg)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/1cyberlangke1/magpie-gemini-app.svg)](https://github.com/1cyberlangke1/magpie-gemini-app)
+
 基于 [ShawTim/gemini-app2api](https://github.com/ShawTim/gemini-app2api)（v1.16.3）裁剪并适配的 **Magpie** 混合插件：同一插件同时提供 `gemini-app` provider（原生 HTTP/2 + Google OAuth）与工具 hook（`ask_gemini`、`gemini_search`、图片/音乐/视频生成、`gemini_youtube`），工具复用同一份 Magpie 登录态。
 
 > 本项目是原项目的二开衍生版本，核心协议实现、工具调用解析、额度查询等代码来自原项目。原项目地址：<https://github.com/ShawTim/gemini-app2api>。

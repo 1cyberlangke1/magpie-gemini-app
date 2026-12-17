@@ -2,6 +2,13 @@
 
 [简体中文](README.md) | English
 
+[![CI](https://github.com/1cyberlangke1/magpie-gemini-app/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/1cyberlangke1/magpie-gemini-app/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/magpie-gemini-app.svg)](https://www.npmjs.com/package/magpie-gemini-app)
+[![npm downloads](https://img.shields.io/npm/dm/magpie-gemini-app.svg)](https://www.npmjs.com/package/magpie-gemini-app)
+[![Node](https://img.shields.io/node/v/magpie-gemini-app.svg)](https://www.npmjs.com/package/magpie-gemini-app)
+[![License](https://img.shields.io/github/license/1cyberlangke1/magpie-gemini-app.svg)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/1cyberlangke1/magpie-gemini-app.svg)](https://github.com/1cyberlangke1/magpie-gemini-app)
+
 A trimmed and adapted **Magpie** mixed plugin based on [ShawTim/gemini-app2api](https://github.com/ShawTim/gemini-app2api) (v1.16.3). The same package provides the `gemini-app` provider over native HTTP/2 + Google OAuth and a tool hook (`ask_gemini`, `gemini_search`, image/music/video generation, `gemini_youtube`) that reuses the same Magpie sign-in.
 
 > This is a derivative work. The protocol implementation, tool-call parser, quota queries and media code come from the original project: <https://github.com/ShawTim/gemini-app2api>.
