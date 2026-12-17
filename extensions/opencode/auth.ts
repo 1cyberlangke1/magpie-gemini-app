@@ -295,8 +295,10 @@ export function createOpenCodeAuthHook({
     };
   }
 
-  async function beginLoopbackAuthorize({ remote = false }: { remote?: boolean | undefined } = {}) {
-    const acceptTermsNow = readAcceptTerms();
+  // 输入：无；输出：Magpie GUI 可直接自动发起的单浏览器登录流程。
+  // 行为：启动本机 loopback 服务；返回 method=auto 让宿主直接打开浏览器，空 instructions 让宿主使用本地化提示；
+  // 远程/无头场景由宿主把粘贴的回调地址打到本机端口，或调用 callback(url) 走 completeCallbackUrl 兜底。
+  async function beginLoopbackAuthorize() {
     const config = resolveOAuthConfig({ defaultProfile, env });
     const session = await startLoopbackLogin(config);
     const authUrl = typeof session.authorizationUrl === 'string' && session.authorizationUrl.trim()
@@ -307,42 +309,22 @@ export function createOpenCodeAuthHook({
       throw new Error('OAuth loopback login did not return an authorization URL');
     }
 
-    if (remote) {
-      return {
-        url: authUrl,
-        instructions: acceptTermsNow
-          ? 'Open the URL in your browser, complete Google sign-in, then paste the full localhost redirect URL (containing code=...) below. Completing sign-in also accepts native Gemini Terms of Service on your behalf (set GEMINI_OPENCODE_ACCEPT_TERMS=0 to opt out).'
-          : 'Open the URL in your browser, complete Google sign-in, then paste the full localhost redirect URL (containing code=...) below. Native Gemini Terms of Service acceptance is disabled (GEMINI_OPENCODE_ACCEPT_TERMS=0).',
-        method: 'code',
-        async callback(pastedUrl: string) {
-          try {
-            if (typeof pastedUrl !== 'string' || !pastedUrl.includes('code=')) {
-              return { type: 'failed' };
-            }
-            await session.completeCallbackUrl(pastedUrl.trim());
-            const tokens = await session.done;
-            return await finalizeLoginTokens(config, tokens);
-          } catch {
-            return { type: 'failed' };
-          } finally {
-            bestEffort(() => { session.close('LOGIN_CLEANUP'); });
-          }
-        },
-      };
-    }
-
     return {
       url: authUrl,
-      instructions: acceptTermsNow
-        ? 'Complete Google sign-in in your browser. OpenCode will detect the localhost callback automatically and accept native Gemini Terms of Service on your behalf (set GEMINI_OPENCODE_ACCEPT_TERMS=0 to opt out).'
-        : 'Complete Google sign-in in your browser. OpenCode will detect the localhost callback automatically. Native Gemini Terms of Service acceptance is disabled (GEMINI_OPENCODE_ACCEPT_TERMS=0).',
-      method: 'auto',
-      async callback() {
+      instructions: '',
+      method: 'auto' as const,
+      async callback(pastedUrl?: string) {
         try {
+          if (typeof pastedUrl === 'string' && pastedUrl.trim()) {
+            if (!pastedUrl.includes('code=')) {
+              return { type: 'failed' as const };
+            }
+            await session.completeCallbackUrl(pastedUrl.trim());
+          }
           const tokens = await session.done;
           return await finalizeLoginTokens(config, tokens);
         } catch {
-          return { type: 'failed' };
+          return { type: 'failed' as const };
         } finally {
           bestEffort(() => { session.close('LOGIN_CLEANUP'); });
         }
@@ -618,7 +600,6 @@ export function createOpenCodeAuthHook({
     }
   }
 
-  const acceptTermsForLabels = readAcceptTerms();
   return {
     auth: {
       provider: PROVIDER_ID,
@@ -626,20 +607,14 @@ export function createOpenCodeAuthHook({
       loader,
       refresh,
       usage,
+      // 仅暴露一个 OAuth 方式：Magpie GUI 对单方式 provider 会自动打开浏览器并显示等待页；
+      // 多方式会先弹出“用哪种方式登录”选择框，新插件没有 moved 内置一键逻辑。
       methods: [
         {
           type: 'oauth',
-          label: acceptTermsForLabels
-            ? 'Google Gemini OAuth (Browser — accepts native Gemini Terms)'
-            : 'Google Gemini OAuth (Browser — automatic localhost callback)',
-          authorize: () => beginLoopbackAuthorize({ remote: false }),
-        },
-        {
-          type: 'oauth',
-          label: acceptTermsForLabels
-            ? 'Google Gemini OAuth (Remote / Paste URL — accepts native Gemini Terms)'
-            : 'Google Gemini OAuth (Remote / Headless — paste redirect URL)',
-          authorize: () => beginLoopbackAuthorize({ remote: true }),
+          label: 'Sign in with Google (browser)',
+          labels: { zh: '使用 Google 账号登录（浏览器）' },
+          authorize: () => beginLoopbackAuthorize(),
         },
       ],
     },

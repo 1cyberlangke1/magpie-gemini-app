@@ -22,7 +22,7 @@ interface ChatCompletionBody { choices: Array<{ message: { content: string }; fi
 interface ErrorJsonBody { error: { code?: string } }
 type TurnOpts = { messages?: Array<{ content?: string }>; signal?: AbortSignal; modeCategory?: number | null; thinkingLevel?: number | null; [key: string]: unknown };
 
-void test('OpenCode auth methods perform real loopback OAuth + scoped exchange for both auto and code flows', async () => {
+void test('OpenCode auth exposes one GUI browser OAuth flow with automatic loopback and paste fallback', async () => {
   const fetchCalls: Array<{ url: string; bodyText: string }> = [];
   const syntheticFetch = (url: string | URL | Request, init?: RequestInit) => runAsync(() => {
     const bodyText = (init?.body as URLSearchParams).toString();
@@ -54,14 +54,15 @@ void test('OpenCode auth methods perform real loopback OAuth + scoped exchange f
 
   const hooks = await plugin({});
   assert.equal(hooks.auth.provider, 'gemini-app');
-  assert.equal(hooks.auth.methods.length, 2);
-  assert.match(must(hooks.auth.methods[0]).label, /accepts native Gemini Terms/i);
-  assert.match(must(hooks.auth.methods[1]).label, /accepts native Gemini Terms/i);
+  assert.equal(hooks.auth.methods.length, 1);
+  const browserMethod = must(hooks.auth.methods[0]);
+  assert.equal(browserMethod.label, 'Sign in with Google (browser)');
+  assert.equal(browserMethod.labels.zh, '使用 Google 账号登录（浏览器）');
 
-  // 1. Auto localhost loopback method
-  const autoFlow = await must(hooks.auth.methods[0]).authorize();
+  // 1. Single GUI browser method: Magpie opens the URL and finishes on its own loopback callback
+  const autoFlow = await browserMethod.authorize();
   assert.equal(autoFlow.method, 'auto');
-  assert.match(autoFlow.instructions, /accept native Gemini Terms of Service/i);
+  assert.equal(autoFlow.instructions, '');
   assert.match(autoFlow.url, /^https:\/\/accounts\.google\.com\//);
   const autoUrl = new URL(autoFlow.url);
   const autoRedirect = autoUrl.searchParams.get('redirect_uri');
@@ -75,10 +76,10 @@ void test('OpenCode auth methods perform real loopback OAuth + scoped exchange f
   assert.match(autoResult.access, /^oc-scoped-/);
   assert.equal(autoResult.accountId, 'dev@example.invalid');
 
-  // 2. Remote copy-paste code method
-  const codeFlow = await must(hooks.auth.methods[1]).authorize();
-  assert.equal(codeFlow.method, 'code');
-  assert.match(codeFlow.instructions, /accepts native Gemini Terms of Service/i);
+  // 2. Remote paste fallback stays available through the same method (host pasted callback / explicit URL)
+  const codeFlow = await browserMethod.authorize();
+  assert.equal(codeFlow.method, 'auto');
+  assert.equal(codeFlow.instructions, '');
   const codeUrl = new URL(codeFlow.url);
   const codeRedirect = codeUrl.searchParams.get('redirect_uri');
   const codeState = codeUrl.searchParams.get('state');
@@ -100,9 +101,8 @@ void test('OpenCode auth methods perform real loopback OAuth + scoped exchange f
     identifyGoogleAccount: () => runAsync(() => ({ email: 'dev@example.invalid' })),
   }));
   const optOutHooks = await optOutPlugin({});
-  assert.doesNotMatch(must(optOutHooks.auth.methods[0]).label, /accepts native Gemini Terms/i);
-  const optOutFlow = await must(optOutHooks.auth.methods[1]).authorize();
-  assert.match(optOutFlow.instructions, /GEMINI_OPENCODE_ACCEPT_TERMS=0/);
+  assert.equal(optOutHooks.auth.methods.length, 1);
+  const optOutFlow = await must(optOutHooks.auth.methods[0]).authorize();
   const optOutUrl = new URL(optOutFlow.url);
   const optOutResult = asParam<OAuthSuccess>(await optOutFlow.callback(
     `${textValue(optOutUrl.searchParams.get('redirect_uri'))}?code=optout-code&state=${textValue(optOutUrl.searchParams.get('state'))}`,

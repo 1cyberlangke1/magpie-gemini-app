@@ -81,7 +81,7 @@ void test('Magpie package option defaultModel is whitelisted and validated for t
   assert.equal(manifest.magpie?.options?.defaultModel, 'auto');
 });
 
-void test('Magpie provider option accept_terms is read live by OAuth authorize and login callback', async () => {
+void test('Magpie provider option accept_terms is read live by the single browser OAuth method callback', async () => {
   let optionOn = false;
   let termsCalls = 0;
   const authorizationUrl = 'https://accounts.google.com/o/oauth2/v2/auth?state=option-test';
@@ -119,17 +119,20 @@ void test('Magpie provider option accept_terms is read live by OAuth authorize a
 
   const option = must(hooks.auth.options.find((entry) => entry.key === AUTH_OPTION_ACCEPT_TERMS));
   assert.equal(option.default, true);
-  const codeMethod = must(hooks.auth.methods[1]);
+  assert.equal(hooks.auth.methods.length, 1);
+  const browserMethod = must(hooks.auth.methods[0]);
+  assert.equal(browserMethod.labels.zh, '使用 Google 账号登录（浏览器）');
 
-  const disabledFlow = await codeMethod.authorize();
-  assert.match(disabledFlow.instructions, /acceptance is disabled/i);
+  const disabledFlow = await browserMethod.authorize();
+  assert.equal(disabledFlow.method, 'auto');
+  assert.equal(disabledFlow.instructions, '');
   const disabledResult = await disabledFlow.callback(`${redirectUri}?code=disabled-code&state=option-test`);
   assert.equal(disabledResult.type, 'success');
   assert.equal(termsCalls, 0);
 
   optionOn = true;
-  const enabledFlow = await codeMethod.authorize();
-  assert.match(enabledFlow.instructions, /also accepts native Gemini Terms of Service/i);
+  const enabledFlow = await browserMethod.authorize();
+  assert.equal(enabledFlow.method, 'auto');
   const enabledResult = await enabledFlow.callback(`${redirectUri}?code=enabled-code&state=option-test`);
   assert.equal(enabledResult.type, 'success');
   assert.equal(termsCalls, 1);
