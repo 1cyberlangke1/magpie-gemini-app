@@ -166,7 +166,7 @@ function googleValue(bytes: Buffer, budget: ToolBudget, depth: number): unknown 
   if (f === undefined) rejectTool('INVALID_NATIVE_ARGUMENTS', 502);
   if (f.number === 1 && f.wire === 0 && scalar(f.payload) === 0) return null;
   if (f.number === 2 && f.wire === 1) { const n = f.payload.readDoubleLE(); if (!Number.isFinite(n)) rejectTool('INVALID_NATIVE_ARGUMENTS', 502); return n; }
-  if (f.number === 3 && f.wire === 2) return utf8.decode(f.payload);
+  if (f.number === 3 && f.wire === 2) { try { return utf8.decode(f.payload); } catch { rejectTool('INVALID_NATIVE_ARGUMENTS', 502); } }
   if (f.number === 4 && f.wire === 0) { const n = scalar(f.payload); if (n > 1) rejectTool('INVALID_NATIVE_ARGUMENTS', 502); return n === 1; }
   if (f.number === 5 && f.wire === 2) return googleStruct(f.payload, budget, depth + 1);
   if (f.number === 6 && f.wire === 2) return parse(f.payload).map(item => { if (item.number !== 1 || item.wire !== 2) rejectTool('INVALID_NATIVE_ARGUMENTS', 502); return googleValue(item.payload, budget, depth + 1); });

@@ -296,8 +296,10 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
                 }
                 const durationSec = optionalScalar(dur31.fields, 1);
                 const durationNanos = optionalScalar(dur31.fields, 2);
-                const durationMs = durationSec !== null && Number.isSafeInteger(durationSec) && durationSec >= 0
-                  ? Math.round(durationSec * 1000 + (durationNanos !== null && Number.isSafeInteger(durationNanos) && durationNanos >= 0 ? durationNanos / 1e6 : 0))
+                const hasValidSec = durationSec !== null && Number.isSafeInteger(durationSec) && durationSec >= 0;
+                const hasValidNanos = durationNanos !== null && Number.isSafeInteger(durationNanos) && durationNanos >= 0;
+                const durationMs = hasValidSec || hasValidNanos
+                  ? Math.round((hasValidSec ? durationSec : 0) * 1000 + (hasValidNanos ? durationNanos / 1e6 : 0))
                   : null;
                 const width = optionalScalar(meta3.fields, 2);
                 const height = optionalScalar(meta3.fields, 3);

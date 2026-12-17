@@ -11,7 +11,7 @@ function codedError(message: string, code: string, extra?: Record<string, unknow
 }
 
 function assertArgsObject(args: unknown): void {
-  if (typeof args !== 'object' || Array.isArray(args)) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw codedError('Invalid arguments object', 'INVALID_ARGUMENTS');
   }
 }
