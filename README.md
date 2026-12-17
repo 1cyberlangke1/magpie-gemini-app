@@ -11,6 +11,7 @@
 - 5 小时 / 每周额度窗口查询（`auth.usage`）。
 - 模型工具调用协议（tool_calls）：严格 JSON 校验、流式发布与恢复逻辑（属于 provider 能力，不是插件工具）。
 - 图片输入与多模态请求。
+- Prefix cache（RAM-only）：对完全匹配的多轮对话前缀复用临时对话 continuation 句柄，只发送新增 delta（默认开启，`GATEWAY_PREFIX_CACHE=0` 可关闭；`store:false`、图片、结构化输出、原生搜索/YouTube、`gemini-auto` 自动 bypass，失效句柄在首字输出前自动回退完整重播，响应头 `X-Gemini-Prefix-Cache: seed|hit|miss|bypass|fallback`）。
 - Magpie GUI 设置：Provider 编辑器 → Plugin options 提供 `accept_terms` 开关（登录后自动接受 Gemini 原生服务条款）。
 
 ## 目录结构

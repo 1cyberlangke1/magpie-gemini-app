@@ -11,6 +11,7 @@ A trimmed and adapted **Magpie** provider-only plugin based on [ShawTim/gemini-a
 - 5-hour / weekly quota windows (`auth.usage`).
 - Model tool-calling protocol (tool_calls) with strict JSON validation, streaming and recovery.
 - Image input and multimodal requests.
+- RAM-only prefix cache: reuses `temporaryChat: true` continuation handles for exact-matching multi-turn prefixes and sends only the delta (enabled by default; set `GATEWAY_PREFIX_CACHE=0` to disable; `store:false`, images, structured output, native search/YouTube and `gemini-auto` bypass automatically; stale handles fall back to full replay before output; response header `X-Gemini-Prefix-Cache: seed|hit|miss|bypass|fallback`).
 - Magpie GUI setting: Provider editor → **Plugin options** exposes the `accept_terms` switch (accept native Gemini Terms of Service after sign-in).
 
 ## Usage

@@ -5,11 +5,14 @@ import { createImageBlobCache } from '../../src/gateway/image-upload.ts';
 import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.ts';
 import { canCompleteInterruptedOutput as canCompleteInterruptedOutputImpl } from '../../src/gateway/output-recovery.ts';
 import { measurePromptImagePayload as measurePromptImagePayloadImpl, estimateUsage as estimateUsageImpl } from '../../src/openai-usage.ts';
-import { toChatAnnotations as toChatAnnotationsImpl } from '../../src/openai-contract.ts';
+import { CANONICAL_BUILT, normalizeChatRequest, toChatAnnotations as toChatAnnotationsImpl } from '../../src/openai-contract.ts';
+import { ContinuationCache, buildContinuationPlan } from '../../src/gateway/continuation-cache.ts';
+import type { ContinuationBodyView, ContinuationGuard, ContinuationPlan } from '../../src/gateway/continuation-cache.ts';
+import { PrefixCacheAttempt } from '../../src/gateway/app-prefix-cache.ts';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts';
 import { bestEffort } from '../../src/best-effort.ts';
 import { normalizeOpenCodeModelId } from './models.ts';
-import { codedErrorView, getRequestSignal, getRequestUrl, jsonErrorResponse, measurePromptChars, readRequestJson } from './fetch-request.ts';
+import { codedErrorView, getRequestHeader, getRequestSignal, getRequestUrl, jsonErrorResponse, measurePromptChars, readRequestJson } from './fetch-request.ts';
 import type { ChatBodyRecord } from './fetch-request.ts';
 export type { ChatBodyRecord } from './fetch-request.ts';
 
@@ -73,10 +76,14 @@ interface RunTurnContext {
   incrementalOutput: boolean;
   deferToolCalls: boolean;
   signal?: AbortSignal | undefined;
-  recoveryCode?: string | undefined;
+  recoveryCode?: string | null | undefined;
   recoveryReason?: unknown;
   getOutputCommitState: () => { publishedBytes: number; toolCallCount: number };
   timeoutMs: number;
+  preNormalized?: boolean | undefined;
+  wireMessages?: unknown[] | undefined;
+  continuation?: { bytes: Buffer; expectedConvId: string } | undefined;
+  captureContinuation?: boolean | undefined;
 }
 
 // 输入：native provider 类；输出：桥接层构造视图；预期：仅用于本模块实例化。
@@ -118,6 +125,7 @@ const estimateUsage = estimateUsageImpl as (options: {
   promptChars: number;
   imageCount: number;
   outputBytes: number;
+  cachedPromptChars?: number;
 }) => Record<string, unknown>;
 const toChatAnnotations = toChatAnnotationsImpl as (annotations: unknown[]) => unknown[];
 type AutomaticRecoveryKindFunction = (
@@ -140,12 +148,28 @@ export interface OpenCodeFetchDeps {
   keepaliveMs?: number | undefined;
   sseHighWaterBytes?: number | undefined;
   sseMaxBufferedBytes?: number | undefined;
+  prefixCacheEnabled?: boolean | undefined;
 }
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
 const DEFAULT_TIMEOUT_MS = 300_000;
 const DEFAULT_SSE_HIGH_WATER_BYTES = 256 * 1024;
 const DEFAULT_SSE_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
+const PREFIX_CACHE_OWNER = 'gemini-app';
+const PREFIX_CACHE_ACCOUNT_ID = 'opencode-session';
+const PRE_OUTPUT_CONTINUATION_FALLBACK_CODES = new Set([
+  'CONTINUATION_STALE_HANDLE',
+  'NATIVE_TURN_FAILED',
+  'NATIVE_PRECONDITION_REQUIRED',
+  'NATIVE_HTTP_REJECTED',
+  'NATIVE_INVALID_STATUS',
+]);
+
+// 输入：无；输出：prefix cache 默认开关。行为：插件默认开启（GATEWAY_PREFIX_CACHE=0/false 可关闭）。
+function defaultPrefixCacheEnabled(): boolean {
+  const raw = typeof process.env.GATEWAY_PREFIX_CACHE === 'string' ? process.env.GATEWAY_PREFIX_CACHE.trim().toLowerCase() : '';
+  return raw !== '0' && raw !== 'false';
+}
 
 
 // 输入：fetch 桥接依赖；输出：供 OpenCode 调用的 fetch 函数；预期：非聊天路径回落全局 fetch。
@@ -160,26 +184,38 @@ export function createOpenCodeFetch({
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
   sseHighWaterBytes = DEFAULT_SSE_HIGH_WATER_BYTES,
   sseMaxBufferedBytes = DEFAULT_SSE_MAX_BUFFERED_BYTES,
+  prefixCacheEnabled: prefixCacheEnabledOption,
 }: OpenCodeFetchDeps = {} as OpenCodeFetchDeps) {
   if (typeof resolveAccessToken !== 'function') {
     throw new TypeError('resolveAccessToken is required');
   }
   const blobCache = createImageBlobCache();
+  const prefixCacheEnabled = prefixCacheEnabledOption ?? defaultPrefixCacheEnabled();
+  const continuationCache = new ContinuationCache();
 
-  // 输入：原始请求体与增量回调；输出：直接轮次结果；预期：账号 epoch 固定后才允许重试。
-  async function runWithRetry({ rawBody, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved }: {
+  // 输入：原始请求体与增量回调；输出：直接轮次结果；预期：账号 epoch 固定后才允许重试，prefix cache 在首字输出前可回退完整重播。
+  async function runWithRetry({ rawBody, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved, cachePartition, onPrefixCacheHeader, onCachedPromptChars }: {
     rawBody: ChatBodyRecord;
     requestedModel: string;
     signal?: AbortSignal | undefined;
     onDelta: (ev: DirectDelta) => void | Promise<void>;
     getOutputCommitState: () => { publishedBytes: number; toolCallCount: number };
     onModelResolved?: ((model: string) => void) | undefined;
+    cachePartition: string;
+    onPrefixCacheHeader?: ((value: string) => void) | undefined;
+    onCachedPromptChars?: ((chars: number) => void) | undefined;
   }): Promise<DirectTurnResult> {
     let attempts = 0;
     let recoveryCode: string | undefined;
     let recoveryReason: unknown;
     let authRefreshed = false;
     let pinnedAccountEpoch: number | undefined;
+    let prefixAttempt: PrefixCacheAttempt | null = null;
+    let prefixPlan: ContinuationPlan | null = null;
+    const publishPrefixHeader = (): void => {
+      const header = prefixAttempt?.header;
+      if (header) onPrefixCacheHeader?.(header);
+    };
 
     for (;;) {
       let currentToken: string | undefined;
@@ -240,18 +276,100 @@ export function createOpenCodeFetch({
           timeoutMs,
         },
       );
+      const canonicalBody = normalizeChatRequest(payload, { allowAutoModel: isAuto });
+
+      if (!prefixAttempt) {
+        const requestGuard: ContinuationGuard = continuationCache.captureGuard(PREFIX_CACHE_OWNER, null);
+        prefixPlan = prefixCacheEnabled ? buildContinuationPlan(canonicalBody as ContinuationBodyView) : null;
+        prefixAttempt = new PrefixCacheAttempt({
+          cache: continuationCache,
+          owner: PREFIX_CACHE_OWNER,
+          partition: cachePartition,
+          active: prefixCacheEnabled,
+          plan: prefixPlan,
+          requestGuard,
+        });
+        prefixAttempt.begin(() => new Set([PREFIX_CACHE_ACCOUNT_ID]));
+        publishPrefixHeader();
+      }
+      const attempt = prefixAttempt;
+      const canUseDelta = attempt.onAttempt(
+        PREFIX_CACHE_ACCOUNT_ID,
+        recoveryCode ?? null,
+        typeof recoveryReason === 'string' ? recoveryReason : null,
+      );
+      publishPrefixHeader();
+      const shouldCaptureSeed = attempt.shouldCaptureSeed(recoveryCode);
+      const attemptSeedGuard = attempt.seedGuardFor(PREFIX_CACHE_ACCOUNT_ID);
+      const baseContext = {
+        incrementalOutput: Boolean(payload.stream),
+        deferToolCalls: true,
+        signal,
+        recoveryCode,
+        recoveryReason,
+        getOutputCommitState,
+        timeoutMs,
+        preNormalized: true,
+      };
 
       try {
-        return await provider.runTurn('opencode-session', payload, onDelta, {
-          incrementalOutput: Boolean(payload.stream),
-          deferToolCalls: true,
-          signal,
-          recoveryCode,
-          recoveryReason,
-          getOutputCommitState,
-          timeoutMs,
+        const lease = attempt.lease;
+        if (canUseDelta && prefixPlan?.deltaMessages && lease) {
+          attempt.markDeltaAttempted();
+          const built = canonicalBody[CANONICAL_BUILT];
+          const fullContent = built?.messages[0]?.content;
+          const fullWireStr = typeof fullContent === 'string' ? fullContent : '';
+          const deltaPrompt = prefixPlan.deltaPrompt ?? '';
+          const savedChars = Math.max(0, prefixPlan.fullPromptChars - prefixPlan.deltaPromptChars);
+          const savedBytes = Math.max(
+            0,
+            Buffer.byteLength(fullWireStr, 'utf8') - Buffer.byteLength(deltaPrompt, 'utf8'),
+          );
+          onCachedPromptChars?.(savedChars);
+          try {
+            const deltaResult = await provider.runTurn(PREFIX_CACHE_ACCOUNT_ID, canonicalBody, onDelta, {
+              ...baseContext,
+              wireMessages: prefixPlan.deltaMessages,
+              continuation: { bytes: lease.contBytes, expectedConvId: lease.convId },
+              captureContinuation: true,
+            });
+            attempt.markDeltaSuccess(savedBytes);
+            attempt.finish(deltaResult, PREFIX_CACHE_ACCOUNT_ID, prefixCacheEnabled);
+            publishPrefixHeader();
+            return deltaResult;
+          } catch (deltaError) {
+            const commitState = getOutputCommitState();
+            const replayBlocked = commitState.publishedBytes > 0 || commitState.toolCallCount > 0;
+            const errView = codedErrorView(deltaError);
+            const code = typeof errView.code === 'string' ? errView.code : '';
+            const canFallbackInPlace = !replayBlocked && !signal?.aborted && PRE_OUTPUT_CONTINUATION_FALLBACK_CODES.has(code);
+            attempt.invalidateAfterDeltaFailure();
+            onCachedPromptChars?.(0);
+            if (!canFallbackInPlace) throw deltaError;
+            attempt.markFallback();
+            publishPrefixHeader();
+            const fallbackResult = await provider.runTurn(PREFIX_CACHE_ACCOUNT_ID, canonicalBody, onDelta, {
+              ...baseContext,
+              captureContinuation: shouldCaptureSeed,
+            });
+            attempt.markFullReplay(attemptSeedGuard, shouldCaptureSeed);
+            attempt.finish(fallbackResult, PREFIX_CACHE_ACCOUNT_ID, prefixCacheEnabled);
+            publishPrefixHeader();
+            return fallbackResult;
+          }
+        }
+
+        attempt.markFullReplay(attemptSeedGuard, shouldCaptureSeed);
+        onCachedPromptChars?.(0);
+        const turnResult = await provider.runTurn(PREFIX_CACHE_ACCOUNT_ID, canonicalBody, onDelta, {
+          ...baseContext,
+          captureContinuation: shouldCaptureSeed,
         });
+        attempt.finish(turnResult, PREFIX_CACHE_ACCOUNT_ID, prefixCacheEnabled);
+        publishPrefixHeader();
+        return turnResult;
       } catch (err) {
+        attempt.cleanup();
         const commitState = getOutputCommitState();
         const committed = commitState.publishedBytes > 0 || commitState.toolCallCount > 0;
         const errView = codedErrorView(err);
@@ -300,6 +418,12 @@ export function createOpenCodeFetch({
 
     const requestedModel = normalizeOpenCodeModelId(rawBody.model);
     let effectiveModel = requestedModel;
+    const cachePartition = getRequestHeader(input, init, 'x-magpie-session');
+    let prefixCacheHeader: string | null = null;
+    let cachedPromptChars = 0;
+    const onPrefixCacheHeader = (value: string): void => { prefixCacheHeader = value; };
+    const currentPrefixCacheHeader = (): string | null => prefixCacheHeader;
+    const onCachedPromptChars = (chars: number): void => { cachedPromptChars = chars; };
 
     const stream = Boolean(rawBody.stream);
     const includeUsage = Boolean(
@@ -319,12 +443,15 @@ export function createOpenCodeFetch({
           onDelta: () => {},
           getOutputCommitState: () => ({ publishedBytes: 0, toolCallCount: 0 }),
           onModelResolved: (m) => { effectiveModel = m; },
+          cachePartition,
+          onPrefixCacheHeader,
+          onCachedPromptChars,
         });
         const outputBytes = Buffer.byteLength(
           (result.content || '') + (result.calls?.length ? JSON.stringify(result.calls) : ''),
           'utf8',
         );
-        const usage = estimateUsage({ promptChars, imageCount, outputBytes });
+        const usage = estimateUsage({ promptChars, imageCount, outputBytes, cachedPromptChars });
         const finishReason = result.incomplete ? null : result.calls?.length ? 'tool_calls' : 'stop';
         const message = {
           role: 'assistant',
@@ -332,6 +459,7 @@ export function createOpenCodeFetch({
           ...(result.calls?.length ? { tool_calls: result.calls } : {}),
           ...(result.annotations?.length ? { annotations: toChatAnnotations(result.annotations) } : {}),
         };
+        const prefixCacheHeaderValue = currentPrefixCacheHeader();
         return new Response(
           JSON.stringify({
             id: result.id || completionId,
@@ -342,7 +470,13 @@ export function createOpenCodeFetch({
             choices: [{ index: 0, message, finish_reason: finishReason }],
             usage,
           }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
+          {
+            status: 200,
+            headers: {
+              'content-type': 'application/json',
+              ...(prefixCacheHeaderValue ? { 'x-gemini-prefix-cache': prefixCacheHeaderValue } : {}),
+            },
+          },
         );
       } catch (err) {
         return jsonErrorResponse(err);
@@ -610,6 +744,9 @@ export function createOpenCodeFetch({
           signal: streamAbort.signal,
           getOutputCommitState: () => ({ publishedBytes, toolCallCount }),
           onModelResolved: (m) => { effectiveModel = m; },
+          cachePartition,
+          onPrefixCacheHeader,
+          onCachedPromptChars,
           onDelta: async (ev) => {
             if (ev.reset && !emittedAny) return;
             if (typeof ev.content === 'string' && ev.content.length > 0) {
@@ -633,7 +770,7 @@ export function createOpenCodeFetch({
         const annotations = result.annotations?.length ? toChatAnnotations(result.annotations) : null;
         await sendDeltaChunk(annotations ? { annotations } : {}, finishReason);
         if (includeUsage) {
-          const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
+          const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes, cachedPromptChars });
           await sendUsageChunk(usage);
         }
         await pushSse('data: [DONE]\n\n');
@@ -664,7 +801,7 @@ export function createOpenCodeFetch({
           ) {
             await sendDeltaChunk({}, toolCallCount > 0 ? 'tool_calls' : 'stop', { incomplete: true });
             if (includeUsage) {
-              const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
+              const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes, cachedPromptChars });
               await sendUsageChunk(usage);
             }
             await pushSse('data: [DONE]\n\n');
@@ -727,11 +864,13 @@ export function createOpenCodeFetch({
       new ByteLengthQueuingStrategy({ highWaterMark: highWaterBytes }),
     );
 
+    const prefixCacheHeaderValue = currentPrefixCacheHeader();
     return new Response(sseStream, {
       status: 200,
       headers: {
         'content-type': 'text/event-stream',
         'cache-control': 'no-cache',
+        ...(prefixCacheHeaderValue ? { 'x-gemini-prefix-cache': prefixCacheHeaderValue } : {}),
       },
     });
   };

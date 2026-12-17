@@ -719,7 +719,6 @@ export interface OverviewBody {
   metrics?: OverviewMetricsBody;
   trafficShaping?: TrafficShapingBody;
   audit?: Array<{ action?: string; [key: string]: unknown }>;
-  prefixCache?: { enabled?: boolean; entries?: number; hits?: number; savedWireBytes?: number; fallbacks?: number; [key: string]: unknown };
   requestResumption?: { detached?: number; retained?: number; retainedBytes?: number; pending?: number; resumed?: number; [key: string]: unknown };
   [key: string]: unknown;
 }

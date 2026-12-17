@@ -120,6 +120,33 @@ export function getRequestUrl(input: string | URL | Request): string {
   return '';
 }
 
+// 输入：fetch 输入与 init；输出：指定请求头（不区分大小写，init 优先）；预期：缺失返回空字符串。
+export function getRequestHeader(input: string | URL | Request, init: RequestInit | undefined, name: string): string {
+  const wanted = name.toLowerCase();
+  const read = (headers: unknown): string => {
+    if (!headers) return '';
+    if (headers instanceof Headers) return headers.get(wanted) ?? '';
+    if (Array.isArray(headers)) {
+      for (const entry of headers as unknown[]) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string' && entry[0].toLowerCase() === wanted) {
+          return entry[1];
+        }
+      }
+      return '';
+    }
+    if (typeof headers === 'object') {
+      for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+        if (key.toLowerCase() === wanted && typeof value === 'string') return value;
+      }
+    }
+    return '';
+  };
+  const fromInit = read(init?.headers);
+  if (fromInit) return fromInit;
+  if (input instanceof Request) return input.headers.get(wanted) ?? '';
+  return '';
+}
+
 // 输入：fetch 输入与 init；输出：调用方 AbortSignal（若有）；预期：init.signal 优先。
 export function getRequestSignal(input: string | URL | Request, init: RequestInit | undefined): AbortSignal | undefined {
   return init?.signal ?? (input instanceof Request ? input.signal : undefined);
