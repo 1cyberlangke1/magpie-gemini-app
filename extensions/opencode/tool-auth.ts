@@ -9,7 +9,7 @@ import {
   type DecodeSubscriptionFunction,
 } from './auth.ts';
 import { PROVIDER_ID } from './models.ts';
-import type { McpCredential } from '../mcp/auth.ts';
+import type { McpCredential } from '../mcp/tool-types.ts';
 
 // 输入：Magpie 插件认证记录；输出：读取/写回视图；预期：仅消费 OAuth 字段并保留其他元数据。
 export interface MagpieStoredAuthRecord {

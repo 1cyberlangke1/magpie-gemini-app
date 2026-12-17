@@ -70,8 +70,6 @@ export const productTests = Object.freeze([
   'native-wire/test/native-provider.test.ts',
   'native-wire/test/tool-protocol.test.ts',
   'native-wire/test/oauth-loopback.test.ts',
-  'test/mcp-extension.test.ts',
-  'test/mcp-package-build.test.ts',
   'test/opencode-extension.test.ts',
   'test/opencode-package-build.test.ts',
 ]);

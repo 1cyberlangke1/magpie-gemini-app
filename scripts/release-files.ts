@@ -102,8 +102,6 @@ const fixed = [
   "scripts/js-module-tokenizer.ts",
   "scripts/js-module-lexical.ts",
   "scripts/lib/package-builder.ts",
-  "scripts/build-mcp-package.ts",
-  "scripts/check-mcp-package.ts",
   "scripts/build-opencode-package.ts",
   "scripts/check-opencode-package.ts",
   "scripts/sdk-smoke.ts",

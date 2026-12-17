@@ -318,14 +318,5 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
         },
       },
     },
-    {
-      name: 'gemini_quota',
-      description: 'Check Gemini account availability, tier, and quota windows.',
-      inputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {},
-      },
-    },
   ]);
 }

@@ -20,8 +20,20 @@ void test('traceOpenCodeRuntimeClosure resolves zero-dependency ESM closure with
   assert.ok(files.includes('extensions/opencode/tool-auth.ts'));
   assert.ok(files.includes('extensions/opencode/tool-hook.ts'));
   assert.ok(files.includes('extensions/opencode/fetch.ts'));
+  assert.ok(files.includes('extensions/mcp/tool-types.ts'));
   assert.ok(files.includes('src/native-provider.ts'));
   assert.equal(files.includes('src/gateway/state.ts'), false);
+  for (const removed of [
+    'extensions/mcp/auth.ts',
+    'extensions/mcp/auth-store.ts',
+    'extensions/mcp/settings.ts',
+    'extensions/mcp/settings-file.ts',
+    'extensions/mcp/account-app.ts',
+    'extensions/mcp/server.ts',
+    'extensions/mcp/cli.ts',
+  ]) {
+    assert.equal(files.includes(removed), false, `Removed runtime file still in closure: ${removed}`);
+  }
   for (const f of files) {
     assert.ok(ALLOWED_OPENCODE_RUNTIME_FILES.includes(f), `Unexpected runtime file: ${f}`);
   }

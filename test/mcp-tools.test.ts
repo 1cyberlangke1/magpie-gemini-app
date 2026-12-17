@@ -8,7 +8,6 @@ import path from 'node:path';
 
 
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
-import { createMcpAuthManager } from '../extensions/mcp/auth.ts';
 
 import { createMcpToolHandlers, MCP_TOOL_DEFINITIONS } from '../extensions/mcp/tools.ts';
 
@@ -30,7 +29,7 @@ interface McpHandlersLike {
   tools: Array<{ name: string; inputSchema: { properties: { model: { enum: string[] } } } }>;
 }
 
-void test('ask_gemini, gemini_search, and gemini_quota work in direct mode and free-tier auto mode (ignoring GEMINI_GATEWAY_URL)', async (t) => {
+void test('ask_gemini and gemini_search work in direct mode and free-tier auto mode', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-tools-test-'));
   t.after(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
   const imgPath = path.join(tmpDir, 'sample.png');
@@ -107,12 +106,6 @@ void test('ask_gemini, gemini_search, and gemini_quota work in direct mode and f
         })()); })(),
       };
     },
-    fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.from('mock') })),
-    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.from('mock-sub') })),
-    decodeUsageInfo: () => ({
-      usageRows: [{ label: 'Daily limit', providerPercent: 25, percentMeaning: 'used' }],
-    }),
-    decodeSubscription: () => ({ tier: 'ultra' }),
   })));
 
   // 1. ask_gemini retries once after auth refresh and loads both local file PNG and inline data URL
@@ -188,25 +181,51 @@ void test('ask_gemini, gemini_search, and gemini_quota work in direct mode and f
   assert.equal(must(seenTurns.at(-1)).opts.modeCategory, 1);
   assert.equal(must(seenTurns.at(-1)).opts.thinkingLevel, 1);
 
-  // 5. gemini_quota returns formatted subscription + usage rows
-  const quotaRes = await handlers.callTool('gemini_quota', {});
-  assert.equal(quotaRes.isError, undefined);
-  assert.match(must(quotaRes.content[0]).text, /AI Ultra/);
-  assert.match(must(quotaRes.content[0]).text, /Daily limit/);
-
-  // 6. Direct-only contract: GEMINI_GATEWAY_URL in env is ignored; status stays oauth and tools include gemini-auto
-  const ignoredGwAuth = createMcpAuthManager({
-    authPath: path.join(os.tmpdir(), `mcp-unused-${textValue(Date.now())}.json`),
-    env: { GEMINI_GATEWAY_URL: 'http://127.0.0.1:49688', GEMINI_GATEWAY_API_KEY: 'gw-key' },
-  });
-  assert.equal(ignoredGwAuth.status().mode, 'oauth');
-  assert.equal(ignoredGwAuth.status().signedIn, false);
-  const directHandlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({ authManager: ignoredGwAuth })));
-  const askToolEnum = must(directHandlers.tools.find((x) => x.name === 'ask_gemini')).inputSchema.properties.model.enum;
+  // 5. Direct contract: unauthenticated calls surface login guidance; schema stays direct native.
+  const unsignedHandlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
+    authManager: {
+      getValidCredential: () => runAsync(() => {
+        throw Object.assign(new Error('Not signed in. Run `npx mcp-gemini-app login`.'), { code: 'MCP_AUTH_REQUIRED' });
+      }),
+    },
+  })));
+  const askToolEnum = must(unsignedHandlers.tools.find((x) => x.name === 'ask_gemini')).inputSchema.properties.model.enum;
   assert.equal(askToolEnum.includes('gemini-auto'), true);
-  const unsignedRes = await directHandlers.callTool('ask_gemini', { prompt: 'hello' });
+  const unsignedRes = await unsignedHandlers.callTool('ask_gemini', { prompt: 'hello' });
   assert.equal(unsignedRes.isError, true);
   assert.match(must(unsignedRes.content[0]).text, /npx mcp-gemini-app login/);
+});
+
+void test('MCP tool definitions expose only the retained plugin tools with opt-in YouTube', () => {
+  assert.deepEqual(MCP_TOOL_DEFINITIONS.map((tool) => tool.name), [
+    'ask_gemini',
+    'gemini_search',
+    'gemini_generate_image',
+    'gemini_generate_music',
+    'gemini_generate_video',
+  ]);
+  const handlers = asParam<{ getTools: () => Array<{ name: string }> }>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
+    authManager: {},
+  })));
+  assert.deepEqual(handlers.getTools().map((tool) => tool.name), [
+    'ask_gemini',
+    'gemini_search',
+    'gemini_generate_image',
+    'gemini_generate_music',
+    'gemini_generate_video',
+  ]);
+  const youtubeHandlers = asParam<{ getTools: () => Array<{ name: string }> }>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
+    authManager: {},
+    enableYoutube: true,
+  })));
+  assert.deepEqual(youtubeHandlers.getTools().map((tool) => tool.name), [
+    'ask_gemini',
+    'gemini_search',
+    'gemini_youtube',
+    'gemini_generate_image',
+    'gemini_generate_music',
+    'gemini_generate_video',
+  ]);
 });
 
 void test('MCP ask_gemini offers gemini-carbon in the direct schema, sends native mode 8 on Ultra, and still routes Free to gemini-auto', async () => {

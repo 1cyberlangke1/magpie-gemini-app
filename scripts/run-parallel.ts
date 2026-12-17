@@ -87,7 +87,6 @@ if (!modeRelease && !modePrerelease) {
 if (modeRelease) {
   await runStagesParallel([
     { name: 'check-release', cmd: process.execPath, args: ['scripts/check-release.ts'], printSummaryLine: true },
-    { name: 'check-mcp-package', cmd: process.execPath, args: ['scripts/check-mcp-package.ts'], printSummaryLine: true },
     { name: 'check-opencode-package', cmd: process.execPath, args: ['scripts/check-opencode-package.ts'], printSummaryLine: true },
   ]);
 } else {
