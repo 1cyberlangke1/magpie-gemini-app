@@ -7,10 +7,11 @@ import { NativeDirectProvider } from '../src/native-provider.ts';
 import { normalizeChatRequest } from '../src/openai-contract.ts';
 import { buildContinuationPlan } from '../src/gateway/continuation-cache.ts';
 import type { ContinuationBodyView } from '../src/gateway/continuation-cache.ts';
+import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 import { makeFrame } from './opencode-fixture.ts';
 import { TINY_GIF_URL, TINY_PNG_URL } from './mcp-fixture.ts';
 import { asParam } from './gateway-fixture-types.ts';
-import { asyncFromSync, must, parseJson, runAsync, textValue } from './strict-helpers.ts';
+import { asyncFromSync, must, parseJson, parseSseJson, runAsync, textValue } from './strict-helpers.ts';
 
 interface ChatBody {
   choices?: Array<{ message?: { content?: string | null } }>;
@@ -399,4 +400,234 @@ void test('prefix cache re-renders delta media markers after remote image downlo
   assert.match(content, /remote screenshot/);
   assert.match(content, /\[Attached user image 1: image-1\.png\]/);
   assert.doesNotMatch(content, /start/);
+});
+
+void test('native turn keeps continuation handle when completion ends through post-complete grace', async () => {
+  const body = normalizeChatRequest({
+    model: 'gemini-neon',
+    messages: [{ role: 'user', content: 'grace seed' }],
+  });
+  const convId = 'conv-grace-1';
+  const provider = new NativeDirectProvider(
+    { getValidAccessToken: () => Promise.resolve('tok') },
+    asParam<ConstructorParameters<typeof NativeDirectProvider>[1]>({
+      postCompleteGraceMs: 20,
+      openTurn: () => ({
+        cancel() {},
+        events: (async function* () {
+          yield { type: 'frame', bytes: contFrame(convId) };
+          yield { type: 'frame', bytes: makeFrame('Grace reply', { convId }) };
+          await new Promise<never>(() => {});
+        })(),
+      }),
+    }),
+  );
+  const result = await provider.runTurn('acct', body, () => {}, {
+    preNormalized: true,
+    incrementalOutput: false,
+    captureContinuation: true,
+  });
+  assert.equal(result.content, 'Grace reply');
+  const handle = asParam<{ conversationId?: string; bytes?: Buffer }>(result.continuationHandle);
+  assert.equal(handle.conversationId, convId);
+  assert.ok(Buffer.isBuffer(handle.bytes));
+});
+
+void test('prefix cache seeds through post-complete grace and hits on the next turn', async () => {
+  const seen: TurnOpts[] = [];
+  let turn = 0;
+  const convId = 'conv-grace-cache-1';
+  const fetchFn = makeFetch((_token, opts) => {
+    seen.push(opts);
+    turn++;
+    if (turn === 1) {
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield { type: 'frame', bytes: contFrame(convId) };
+          yield { type: 'frame', bytes: makeFrame('Grace reply', { convId }) };
+          await new Promise<never>(() => {});
+        })(),
+      };
+    }
+    return {
+      cancel() {},
+      events: asyncFromSync((function* () {
+        yield { type: 'frame', bytes: contFrame(convId) };
+        yield { type: 'frame', bytes: makeFrame('Second reply', { convId }) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })()),
+    };
+  }, { postCompleteGraceMs: 20 });
+
+  const first = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'grace seed' }],
+  });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-gemini-prefix-cache'), 'seed');
+
+  const second = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    messages: [
+      { role: 'user', content: 'grace seed' },
+      { role: 'assistant', content: 'Grace reply' },
+      { role: 'user', content: 'grace follow up' },
+    ],
+  });
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-gemini-prefix-cache'), 'hit');
+  assert.equal(seen.length, 2);
+  assert.ok(Buffer.isBuffer(seen[1]?.continuation));
+});
+
+void test('prefix cache streaming hits carry cached token usage', async () => {
+  const seen: TurnOpts[] = [];
+  let turn = 0;
+  const convId = 'conv-stream-1';
+  const fetchFn = makeFetch((_token, opts) => {
+    seen.push(opts);
+    turn++;
+    return {
+      cancel() {},
+      events: asyncFromSync((function* () {
+        yield { type: 'frame', bytes: contFrame(convId) };
+        yield { type: 'frame', bytes: makeFrame(turn === 1 ? 'Stream first' : 'Stream second', { convId }) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })()),
+    };
+  });
+  const send = (messages: unknown[]) => fetchFn(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-magpie-session': 'sess-stream' },
+    body: JSON.stringify({
+      model: 'gemini-neon',
+      stream: true,
+      stream_options: { include_usage: true },
+      messages,
+    }),
+  });
+
+  const first = await send([{ role: 'user', content: 'stream start' }]);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-gemini-prefix-cache'), 'seed');
+  await first.text();
+
+  const second = await send([
+    { role: 'user', content: 'stream start' },
+    { role: 'assistant', content: 'Stream first' },
+    { role: 'user', content: 'stream follow up' },
+  ]);
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-gemini-prefix-cache'), 'hit');
+  const raw = await second.text();
+  const events = parseSseJson<{ usage?: { prompt_tokens_details?: { cached_tokens?: number } } | null }>(raw);
+  const usageEvent = events.find((event) => event.usage !== undefined && event.usage !== null);
+  assert.ok((usageEvent?.usage?.prompt_tokens_details?.cached_tokens ?? 0) > 0);
+  assert.equal(seen.length, 2);
+  assert.ok(Buffer.isBuffer(seen[1]?.continuation));
+});
+
+void test('Magpie plugin loader preserves prefix cache across complete_grace, image, and streaming turns', async () => {
+  const seen: TurnOpts[] = [];
+  let turn = 0;
+  const convId = 'conv-magpie-cache-1';
+  const plugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
+    decodeSubscription: () => ({ tier: 'pro' }),
+    postCompleteGraceMs: 20,
+    openTurn: (_token: string, opts: TurnOpts) => {
+      seen.push(opts);
+      turn++;
+      if (turn === 1) {
+        return {
+          cancel() {},
+          events: (async function* () {
+            yield { type: 'frame', bytes: contFrame(convId) };
+            yield { type: 'frame', bytes: makeFrame('Magpie first', { convId }) };
+            await new Promise<never>(() => {});
+          })(),
+        };
+      }
+      return {
+        cancel() {},
+        events: asyncFromSync((function* () {
+          yield { type: 'frame', bytes: contFrame(convId) };
+          yield { type: 'frame', bytes: makeFrame(turn === 2 ? 'Magpie image' : 'Magpie third', { convId }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })()),
+      };
+    },
+    uploadImages: (_token: string, images: unknown[]) => runAsync(() => images.map((image, index) => {
+      const record = asParam<{ mimeType?: string }>(image);
+      return { blobId: `magpie-blob-${String(index)}`, mimeType: record.mimeType };
+    })),
+  }));
+  const hooks = await plugin({
+    client: {
+      auth: {
+        set: () => Promise.resolve(),
+      },
+    },
+  });
+  const loaded = await hooks.auth.loader(() => runAsync(() => ({
+    type: 'oauth',
+    refresh: 'fake-refresh',
+    access: 'fake-access',
+    expires: Date.now() + 600_000,
+  })));
+  const fetchFn = must(loaded.fetch);
+  const request = (messages: unknown[], stream: boolean) => fetchFn(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-magpie-session': 'magpie-plugin-prefix' },
+    body: JSON.stringify({
+      model: 'gemini-neon',
+      stream,
+      ...(stream ? { stream_options: { include_usage: true } } : {}),
+      messages,
+    }),
+  });
+
+  const first = await request([{ role: 'user', content: 'magpie start' }], true);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-gemini-prefix-cache'), 'seed');
+  await first.text();
+
+  const imageMessage = {
+    role: 'user',
+    content: [
+      { type: 'text', text: 'magpie screenshot' },
+      { type: 'image_url', image_url: { url: TINY_PNG_URL } },
+    ],
+  };
+  const second = await request([
+    { role: 'user', content: 'magpie start' },
+    { role: 'assistant', content: 'Magpie first' },
+    imageMessage,
+  ], true);
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-gemini-prefix-cache'), 'hit');
+  const secondText = await second.text();
+  assert.match(secondText, /Magpie image/);
+  const secondEvents = parseSseJson<{ usage?: { prompt_tokens_details?: { cached_tokens?: number } } | null }>(secondText);
+  const secondUsage = secondEvents.find((event) => event.usage !== undefined && event.usage !== null);
+  assert.ok((secondUsage?.usage?.prompt_tokens_details?.cached_tokens ?? 0) > 0);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1]?.images?.length, 1);
+
+  const third = await request([
+    { role: 'user', content: 'magpie start' },
+    { role: 'assistant', content: 'Magpie first' },
+    imageMessage,
+    { role: 'assistant', content: 'Magpie image' },
+    { role: 'user', content: 'magpie follow up' },
+  ], false);
+  assert.equal(third.status, 200);
+  assert.equal(third.headers.get('x-gemini-prefix-cache'), 'hit');
+  assert.equal(seen.length, 3);
+  const thirdTurn = must(seen[2]);
+  assert.equal(thirdTurn.images?.length, 0);
+  assert.ok(Buffer.isBuffer(thirdTurn.continuation));
 });

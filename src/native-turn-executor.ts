@@ -826,7 +826,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     }
     const cleanWireComplete =
       captureContinuation &&
-      readExit === 'wire_end' &&
+      // post-complete grace is a valid clean finish after a verified completed
+      // frame; the upstream often holds the end frame open past the grace.
+      (readExit === 'wire_end' || readExit === 'complete_grace') &&
       !outputSuppressed &&
       ended &&
       modelComplete &&

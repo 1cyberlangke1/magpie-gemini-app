@@ -125,6 +125,7 @@ export interface OpenCodeAuthHookDeps {
   defaultProfile?: OAuthProfile | undefined;
   openTurn?: OpenTurnFunction | undefined;
   uploadImages?: UploadImagesFunction | undefined;
+  postCompleteGraceMs?: number | undefined;
   now?: (() => number) | undefined;
 }
 
@@ -224,6 +225,7 @@ export function createOpenCodeAuthHook({
   defaultProfile = defaultOAuthProfile,
   openTurn,
   uploadImages,
+  postCompleteGraceMs,
   now = Date.now,
 }: OpenCodeAuthHookDeps = {}) {
   const defaultAcceptTerms = acceptTerms ?? resolveOpenCodeAcceptTerms(env);
@@ -516,6 +518,7 @@ export function createOpenCodeAuthHook({
         prefixCacheEnabled: () => prefixCache ?? resolvePrefixCacheEnabled(env),
         ...(openTurn ? { openTurn } : {}),
         ...(uploadImages ? { uploadImages } : {}),
+        ...(postCompleteGraceMs !== undefined ? { postCompleteGraceMs } : {}),
       }),
     };
   }

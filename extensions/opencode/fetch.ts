@@ -101,6 +101,7 @@ type NativeDirectProviderCtor = new (
     modelAlias: string;
     allowAutoModel: boolean;
     timeoutMs: number;
+    postCompleteGraceMs?: number | undefined;
   },
 ) => {
   runTurn: (
@@ -150,6 +151,7 @@ export interface OpenCodeFetchDeps {
   automaticRecoveryKind?: AutomaticRecoveryKindFunction | undefined;
   fallbackFetch?: typeof fetch | undefined;
   timeoutMs?: number | undefined;
+  postCompleteGraceMs?: number | undefined;
   keepaliveMs?: number | undefined;
   sseHighWaterBytes?: number | undefined;
   sseMaxBufferedBytes?: number | undefined;
@@ -179,6 +181,7 @@ export function createOpenCodeFetch({
   automaticRecoveryKind = defaultAutomaticRecoveryKindTyped,
   fallbackFetch = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  postCompleteGraceMs,
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
   sseHighWaterBytes = DEFAULT_SSE_HIGH_WATER_BYTES,
   sseMaxBufferedBytes = DEFAULT_SSE_MAX_BUFFERED_BYTES,
@@ -277,6 +280,7 @@ export function createOpenCodeFetch({
           modelAlias: payload.model as string,
           allowAutoModel: isAuto,
           timeoutMs,
+          postCompleteGraceMs,
         },
       );
       const canonicalBody = normalizeChatRequest(payload, { allowAutoModel: isAuto });
