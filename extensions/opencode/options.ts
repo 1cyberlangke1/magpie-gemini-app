@@ -1,11 +1,24 @@
+import { MODEL_SPECS } from '../../src/openai-contract.ts';
 import { PROVIDER_ID } from './models.ts';
 
 // 输入：Magpie 提供的 provider 选项读取函数；输出：布尔选项值或环境回落。
 // 预期：仅声明给 Magpie 的选项通过 option() 实时读取，旧环境变量仍可作为默认值。
 export type PluginOptionValue = (provider: string, key: string) => boolean;
 
+// 输入：Magpie 传入的插件第二参数（plugins.json 的 options）；输出：校验后的配置视图。
+export interface MagpiePackageOptions {
+  defaultModel: string;
+}
+
 export const AUTH_OPTION_ACCEPT_TERMS = 'accept_terms';
 export const AUTH_OPTION_PREFIX_CACHE = 'prefix_cache';
+export const DEFAULT_PACKAGE_DEFAULT_MODEL = 'auto';
+export const ALLOWED_DEFAULT_MODELS = Object.freeze([
+  DEFAULT_PACKAGE_DEFAULT_MODEL,
+  ...Object.keys(MODEL_SPECS),
+]);
+
+const KNOWN_PACKAGE_OPTIONS = new Set(['defaultModel']);
 
 // 输入：环境变量；输出：prefix cache 默认开关；预期：仅显式 0/false 关闭，插件默认开启。
 export function resolvePrefixCacheEnabled(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
@@ -34,6 +47,34 @@ export function readPluginOption(
   provider = PROVIDER_ID,
 ): boolean {
   return optionValue ? optionValue(provider, key) : fallback;
+}
+
+// 输入：Magpie 传入的插件第二参数；输出：白名单校验后的配置。
+// 行为：仅接受对象与已知键，defaultModel 只允许 auto 或 MODEL_SPECS 中的模型。
+export function parseMagpiePackageOptions(raw: unknown): MagpiePackageOptions {
+  if (raw === undefined) return { defaultModel: DEFAULT_PACKAGE_DEFAULT_MODEL };
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid plugin options: expected an object.');
+  }
+  const record: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!KNOWN_PACKAGE_OPTIONS.has(key)) {
+      throw new Error(`Unknown plugin option: ${key}`);
+    }
+    record[key] = value;
+  }
+  let defaultModel = DEFAULT_PACKAGE_DEFAULT_MODEL;
+  if (Object.hasOwn(record, 'defaultModel') && record.defaultModel !== undefined) {
+    if (typeof record.defaultModel !== 'string') {
+      throw new Error('Invalid plugin option defaultModel: must be a string.');
+    }
+    const trimmed = record.defaultModel.trim();
+    if (!ALLOWED_DEFAULT_MODELS.includes(trimmed)) {
+      throw new Error(`Unsupported defaultModel "${trimmed}". Allowed: ${ALLOWED_DEFAULT_MODELS.join(', ')}`);
+    }
+    defaultModel = trimmed;
+  }
+  return { defaultModel };
 }
 
 // 输入：accept_terms 的默认值（来自旧环境变量语义）；输出：Magpie auth.options 声明。

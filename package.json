@@ -1,7 +1,7 @@
 {
   "name": "magpie-gemini-app",
   "version": "0.1.0",
-  "description": "Google Gemini App native HTTP/2 provider plugin for Magpie (Direct OAuth, Gemini 4 Neon/Carbon/Hydrogen, native tool calling and image input)",
+  "description": "Google Gemini App native HTTP/2 provider plugin for Magpie (Direct OAuth, Gemini 4 Neon/Carbon/Hydrogen, native Search, images and tools)",
   "private": true,
   "type": "module",
   "main": "./index.ts",
@@ -9,6 +9,7 @@
   "files": [
     "index.ts",
     "extensions/opencode/",
+    "extensions/mcp/",
     "src/",
     "native-wire/",
     "LICENSE",
@@ -50,6 +51,9 @@
   },
   "magpie": {
     "maxConcurrency": 2,
+    "options": {
+      "defaultModel": "auto"
+    },
     "summary": {
       "en": "Google Gemini App provider via native HTTP/2 OAuth.",
       "zh": "通过原生 HTTP/2 OAuth 使用 Google Gemini App。"
