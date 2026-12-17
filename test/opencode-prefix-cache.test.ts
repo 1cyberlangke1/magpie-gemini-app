@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import { lengthDelimited as m } from '../native-wire/protobuf.ts';
 import { createOpenCodeFetch } from '../extensions/opencode/fetch.ts';
 import { VIRTUAL_BASE_URL } from '../extensions/opencode/models.ts';
+import { NativeDirectProvider } from '../src/native-provider.ts';
+import { normalizeChatRequest } from '../src/openai-contract.ts';
+import { buildContinuationPlan } from '../src/gateway/continuation-cache.ts';
+import type { ContinuationBodyView } from '../src/gateway/continuation-cache.ts';
 import { makeFrame } from './opencode-fixture.ts';
+import { TINY_GIF_URL, TINY_PNG_URL } from './mcp-fixture.ts';
 import { asParam } from './gateway-fixture-types.ts';
 import { asyncFromSync, must, parseJson, runAsync, textValue } from './strict-helpers.ts';
 
@@ -14,6 +19,7 @@ interface ChatBody {
 }
 interface TurnOpts {
   messages?: Array<{ role?: string; content?: unknown }>;
+  images?: Array<{ blobId?: string; mimeType?: string }>;
   continuation?: Buffer;
   [key: string]: unknown;
 }
@@ -29,6 +35,10 @@ function makeFetch(openTurn: (token: string, opts: TurnOpts) => unknown, extra: 
   return createOpenCodeFetch(asParam<Parameters<typeof createOpenCodeFetch>[0]>({
     resolveAccessToken: () => runAsync(() => ({ accessToken: 'tok-cache', subscriptionTier: 'pro' })),
     openTurn,
+    uploadImages: (_token: string, images: unknown[]) => runAsync(() => images.map((image, index) => {
+      const record = asParam<{ mimeType?: string }>(image);
+      return { blobId: `blob-${String(index)}`, mimeType: record.mimeType };
+    })),
     prefixCacheEnabled: true,
     ...extra,
   }));
@@ -198,4 +208,195 @@ void test('prefix cache bypasses store:false requests and stays off when disable
   assert.equal(off.status, 200);
   assert.equal(off.headers.get('x-gemini-prefix-cache'), null);
   assert.equal(disabledSeen.length, 1);
+});
+
+void test('prefix cache hits with a delta image and stays cached after it is in history', async () => {
+  const seen: TurnOpts[] = [];
+  let turn = 0;
+  const fetchFn = makeFetch((_token, opts) => {
+    seen.push(opts);
+    turn++;
+    const convId = 'conv-media-1';
+    const reply = turn === 1 ? 'First reply' : turn === 2 ? 'Screenshot seen' : 'Next reply';
+    return {
+      cancel() {},
+      events: asyncFromSync((function* () {
+        yield { type: 'frame', bytes: contFrame(convId) };
+        yield { type: 'frame', bytes: makeFrame(reply, { convId }) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })()),
+    };
+  });
+
+  const first = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'start' }],
+  });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-gemini-prefix-cache'), 'seed');
+
+  const imageMessage = {
+    role: 'user',
+    content: [
+      { type: 'text', text: 'look at screenshot' },
+      { type: 'image_url', image_url: { url: TINY_PNG_URL } },
+    ],
+  };
+  const second = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    messages: [
+      { role: 'user', content: 'start' },
+      { role: 'assistant', content: 'First reply' },
+      imageMessage,
+    ],
+  });
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-gemini-prefix-cache'), 'hit');
+  assert.equal(seen.length, 2);
+  const secondTurn = must(seen[1]);
+  assert.ok(Buffer.isBuffer(secondTurn.continuation));
+  assert.equal(secondTurn.images?.length, 1);
+  assert.equal(secondTurn.images[0]?.mimeType, 'image/png');
+  const deltaMessages = must(secondTurn.messages);
+  assert.equal(deltaMessages.length, 1);
+  const deltaContent = textValue(must(deltaMessages[0]).content);
+  assert.match(deltaContent, /look at screenshot/);
+  assert.match(deltaContent, /\[Attached user image 1: image-1\.png\]/);
+  assert.doesNotMatch(deltaContent, /start/);
+
+  const third = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    messages: [
+      { role: 'user', content: 'start' },
+      { role: 'assistant', content: 'First reply' },
+      imageMessage,
+      { role: 'assistant', content: 'Screenshot seen' },
+      { role: 'user', content: 'continue after screenshot' },
+    ],
+  });
+  assert.equal(third.status, 200);
+  assert.equal(third.headers.get('x-gemini-prefix-cache'), 'hit');
+  assert.equal(seen.length, 3);
+  const thirdTurn = must(seen[2]);
+  assert.ok(Buffer.isBuffer(thirdTurn.continuation));
+  assert.equal(thirdTurn.images?.length, 0);
+  const thirdContent = textValue(must(must(thirdTurn.messages)[0]).content);
+  assert.match(thirdContent, /continue after screenshot/);
+  assert.doesNotMatch(thirdContent, /start/);
+});
+
+void test('prefix cache hashes media bytes so different images do not collide', async () => {
+  const seen: TurnOpts[] = [];
+  let turn = 0;
+  const fetchFn = makeFetch((_token, opts) => {
+    seen.push(opts);
+    turn++;
+    const convId = `conv-media-hash-${String(turn)}`;
+    return {
+      cancel() {},
+      events: asyncFromSync((function* () {
+        yield { type: 'frame', bytes: contFrame(convId) };
+        yield { type: 'frame', bytes: makeFrame('Reply', { convId }) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })()),
+    };
+  });
+  const imageMessage = (url: string) => ({
+    role: 'user',
+    content: [
+      { type: 'text', text: 'same text' },
+      { type: 'image_url', image_url: { url } },
+    ],
+  });
+  const first = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    messages: [imageMessage(TINY_PNG_URL)],
+  });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-gemini-prefix-cache'), 'seed');
+  const second = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    messages: [
+      imageMessage(TINY_GIF_URL),
+      { role: 'assistant', content: 'Reply' },
+      { role: 'user', content: 'next' },
+    ],
+  });
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-gemini-prefix-cache'), 'miss');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1]?.continuation, undefined);
+});
+
+void test('prefix cache re-renders delta media markers after remote image download', async () => {
+  const body = normalizeChatRequest({
+    model: 'gemini-neon',
+    messages: [
+      { role: 'user', content: 'start' },
+      { role: 'assistant', content: 'First reply' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'remote screenshot' },
+          { type: 'image_url', image_url: { url: 'https://example.com/shot.png' } },
+        ],
+      },
+    ],
+  });
+  const plan = buildContinuationPlan(asParam<ContinuationBodyView>(body));
+  assert.equal(plan.canHit, true);
+  assert.equal(plan.deltaImageOffset, 0);
+  assert.equal(plan.deltaImageCount, 1);
+  const seen: TurnOpts[] = [];
+  const provider = new NativeDirectProvider(
+    { getValidAccessToken: () => Promise.resolve('tok') },
+    asParam<ConstructorParameters<typeof NativeDirectProvider>[1]>({
+      openTurn: (_token: string, opts: TurnOpts) => {
+        seen.push(opts);
+        return {
+          cancel() {},
+          events: asyncFromSync((function* () {
+            yield { type: 'frame', bytes: contFrame('conv-remote') };
+            yield { type: 'frame', bytes: makeFrame('Remote reply', { convId: 'conv-remote' }) };
+            yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+          })()),
+        };
+      },
+      uploadImages: (_token: string, images: unknown[]) => runAsync(() => images.map((image, index) => {
+        const record = asParam<{ mimeType?: string }>(image);
+        return { blobId: `remote-blob-${String(index)}`, mimeType: record.mimeType };
+      })),
+      downloadImages: (images: unknown[]) => runAsync(() => images.map(() => ({
+        kind: 'image',
+        mimeType: 'image/png',
+        data: Buffer.from([1, 2, 3]),
+        width: 1,
+        height: 1,
+      }))),
+    }),
+  );
+  const result = await provider.runTurn('acct', body, () => {}, {
+    preNormalized: true,
+    incrementalOutput: false,
+    wireMessages: plan.deltaMessages ?? undefined,
+    wireImageOffset: plan.deltaImageOffset,
+    wireRenderMessages: plan.renderDeltaMessages,
+    continuation: { bytes: Buffer.from('handle'), expectedConvId: 'conv-remote' },
+    captureContinuation: true,
+  });
+  assert.equal(result.content, 'Remote reply');
+  assert.equal(seen.length, 1);
+  const turn = must(seen[0]);
+  assert.ok(Buffer.isBuffer(turn.continuation));
+  assert.equal(turn.images?.length, 1);
+  assert.equal(turn.images[0]?.blobId, 'remote-blob-0');
+  const content = textValue(must(must(turn.messages)[0]).content);
+  assert.match(content, /remote screenshot/);
+  assert.match(content, /\[Attached user image 1: image-1\.png\]/);
+  assert.doesNotMatch(content, /start/);
 });

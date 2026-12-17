@@ -15,6 +15,7 @@ export interface NativeTurnHandle {
   getSafeStatus?: (() => Record<string, unknown>) | undefined;
 }
 export type OpenTurnFunction = (token: string, request: Record<string, unknown>) => NativeTurnHandle;
+export type WireMessageRenderer = (images: readonly { kind?: unknown; mimeType?: unknown }[]) => Array<{ role: string; content: string }>;
 export interface AuthManagerLike {
   getValidAccessToken(accountId: string, options?: { accountTest?: boolean | undefined }): Promise<string>;
 }
@@ -35,6 +36,8 @@ export interface NativeTurnContext {
   continuation?: { bytes: Buffer; expectedConvId: string } | null | undefined;
   captureContinuation?: boolean | undefined;
   wireMessages?: CollectInputMessage[] | undefined;
+  wireImageOffset?: number | undefined;
+  wireRenderMessages?: WireMessageRenderer | undefined;
   incrementalOutput?: boolean | undefined;
   deferToolCalls?: boolean | undefined;
   getOutputCommitState?: (() => { publishedBytes: number; toolCallCount: number }) | undefined;

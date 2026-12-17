@@ -11,7 +11,7 @@
 - 5 小时 / 每周额度窗口查询（`auth.usage`）。
 - 模型工具调用协议（tool_calls）：严格 JSON 校验、流式发布与恢复逻辑（属于 provider 能力，不是插件工具）。
 - 图片输入与多模态请求。
-- Prefix cache（RAM-only）：对完全匹配的多轮对话前缀复用临时对话 continuation 句柄，只发送新增 delta（默认开启，`GATEWAY_PREFIX_CACHE=0` 可关闭；`store:false`、图片、结构化输出、原生搜索/YouTube、`gemini-auto` 自动 bypass，失效句柄在首字输出前自动回退完整重播，响应头 `X-Gemini-Prefix-Cache: seed|hit|miss|bypass|fallback`）。
+- Prefix cache（RAM-only）：对完全匹配的多轮对话前缀复用临时对话 continuation 句柄，只发送新增 delta（默认开启，`GATEWAY_PREFIX_CACHE=0` 可关闭；`store:false`、结构化输出、原生搜索/YouTube、`gemini-auto` 自动 bypass；图片/音频/视频/文件按内容摘要参与前缀哈希并随 delta 轮次上传，不再整段绕过；失效句柄在首字输出前自动回退完整重播，响应头 `X-Gemini-Prefix-Cache: seed|hit|miss|bypass|fallback`）。
 - 插件工具 hook：`ask_gemini`、`gemini_search`、`gemini_generate_image`、`gemini_generate_music`、`gemini_generate_video`、`gemini_youtube`。工具通过 Magpie 宿主注入的 `client.auth.lock` 读取/刷新同一份登录态，并暴露到 Magpie 的 Plugin tools（`/mcp/magpie/tools`）与 Library 单插件 MCP server。
 - 工具启停：插件设置页提供六个工具开关，关闭后该工具不会暴露给 Magpie；按 agent 的可见性仍在 Library → MCP 中管理。
 - 独立插件设置页：侧边栏 **Gemini App 设置** 页面提供 GUI，可设置默认模型（`auto` / `gemini-auto` / `gemini-neon` / `gemini-carbon` / `gemini-hydrogen` / `gemini-flash-lite`）、六个工具开关、`acceptTerms`（登录后自动接受 Gemini 原生服务条款）与 `prefixCache`（启用 prefix cache 续接缓存）；保存后 Magpie 会重新加载插件宿主使设置生效。设置不再放在 Provider 编辑器的 Plugin options 里。

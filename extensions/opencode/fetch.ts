@@ -84,6 +84,8 @@ interface RunTurnContext {
   timeoutMs: number;
   preNormalized?: boolean | undefined;
   wireMessages?: unknown[] | undefined;
+  wireImageOffset?: number | undefined;
+  wireRenderMessages?: ((images: readonly { kind?: unknown; mimeType?: unknown }[]) => Array<{ role: string; content: string }>) | undefined;
   continuation?: { bytes: Buffer; expectedConvId: string } | undefined;
   captureContinuation?: boolean | undefined;
 }
@@ -331,6 +333,8 @@ export function createOpenCodeFetch({
             const deltaResult = await provider.runTurn(PREFIX_CACHE_ACCOUNT_ID, canonicalBody, onDelta, {
               ...baseContext,
               wireMessages: prefixPlan.deltaMessages,
+              wireImageOffset: prefixPlan.deltaImageOffset,
+              wireRenderMessages: prefixPlan.renderDeltaMessages,
               continuation: { bytes: lease.contBytes, expectedConvId: lease.convId },
               captureContinuation: true,
             });

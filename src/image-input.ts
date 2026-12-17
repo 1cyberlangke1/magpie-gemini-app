@@ -363,6 +363,11 @@ export type CollectedImage = {
   [key: string]: unknown;
 };
 
+// 输入：附件类型、1 起始序号、MIME；输出：文本占位符；预期：全量提示词与增量续写共用同一格式。
+export function formatAttachmentMarker(kind: string, index: number, mimeType: unknown): string {
+  const extension = (typeof mimeType === 'string' && Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType)) ? NATIVE_ATTACHMENT_EXTENSIONS[mimeType] as string : kind;
+  return `\n[Attached user ${kind} ${String(index)}: ${kind}-${String(index)}.${extension}]\n`;
+}
 export function collectImageInputs(messages: CollectInputMessage[], resolvedImages?: readonly DecodedCollectable[] | null, decodedCache?: unknown, maxImages: number | null | undefined = MAX_IMAGES): { messages: CollectInputMessage[]; images: CollectedImage[] } {
   const limit = resolveMaxImages(maxImages);
   let total = 0;
@@ -391,8 +396,7 @@ export function collectImageInputs(messages: CollectInputMessage[], resolvedImag
       const kind: string = decoded.kind ?? attachmentKindForMime(mimeType) ?? 'image';
       if ((total += (data?.length ?? 0)) > MAX_TOTAL_IMAGE_BYTES) fail('IMAGES_TOO_LARGE', 413);
       images.push((data ? { kind, data, mimeType, ...(width !== undefined ? { width, height } : {}) } : { kind, ...decoded }) as CollectedImage);
-      const extension = (typeof mimeType === 'string' && Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType)) ? NATIVE_ATTACHMENT_EXTENSIONS[mimeType] as string : kind;
-      return `\n[Attached user ${kind} ${String(images.length)}: ${kind}-${String(images.length)}.${extension}]\n`;
+      return formatAttachmentMarker(kind, images.length, mimeType);
     }).join('');
     return { ...message, content };
   });

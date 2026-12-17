@@ -3,6 +3,7 @@ import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from "./native-res
 import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, formatCallerToolResult, buildToolInstruction } from "../tool-protocol.ts";
 import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.ts";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.ts";
+import { formatAttachmentMarker } from "../image-input.ts";
 
 export const DEFAULT_MAX_CONTINUATION_ENTRIES = 128;
 export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 8;
@@ -23,6 +24,11 @@ export interface ContinuationMessageView {
   tool_calls?: ContinuationToolCallView[] | undefined;
 }
 
+export interface ContinuationImageView {
+  kind?: unknown;
+  mimeType?: unknown;
+}
+
 export interface ContinuationBodyView {
   store?: unknown;
   native_search?: unknown;
@@ -34,7 +40,7 @@ export interface ContinuationBodyView {
   tool_choice?: unknown;
   thinking_level?: unknown;
   parallel_tool_calls?: unknown;
-  [CANONICAL_BUILT]?: { images?: unknown[] | undefined; messages?: Array<{ content?: string | undefined }> | undefined } | undefined;
+  [CANONICAL_BUILT]?: { images?: readonly ContinuationImageView[] | undefined; messages?: Array<{ content?: string | undefined }> | undefined } | undefined;
   [RESPONSE_TOOL_IDENTITIES]?: Map<string, unknown> | undefined;
   [key: string]: unknown;
 }
@@ -49,12 +55,20 @@ export interface ContinuationPlan {
   deltaPrompt: string | null;
   fullPromptChars: number;
   deltaPromptChars: number;
+  deltaImageOffset: number;
+  deltaImageCount: number;
+  renderDeltaMessages: (images: readonly ContinuationImageView[]) => Array<{ role: string; content: string }>;
   computeNextPrefixHash: (assistantMessage: ContinuationMessageView | null | undefined) => string | null;
 }
 
+type NormalizedContentPart =
+  | { type: "text"; text: string }
+  | { type: "media"; mediaType: string; digest: string }
+  | { type: "other"; digest: string };
+type NormalizedContent = string | NormalizedContentPart[];
 type NormalizedMessage =
-  | { role: unknown; tool_call_id: string; content: string }
-  | { role: unknown; content: string; tool_calls?: Array<{ id: string; name: unknown; arguments: string }> | undefined };
+  | { role: unknown; tool_call_id: string; content: NormalizedContent }
+  | { role: unknown; content: NormalizedContent; tool_calls?: Array<{ id: string; name: unknown; arguments: string }> | undefined };
 
 const NATIVE_MODEL_IDS: readonly string[] = NATIVE_MODELS;
 
@@ -77,9 +91,58 @@ function normalizeToolCallIdForPrefixKey(id: unknown): string {
   return GATEWAY_STRICT_TOOL_CALL_ID_RE.test(id) ? `call_${id.slice(4)}` : id;
 }
 
+const MEDIA_CONTENT_PART_TYPES = new Set(["image_url", "input_image", "input_audio", "video_url", "file", "input_file"]);
+
+function contentPartType(part: unknown): string {
+  if (part === null || typeof part !== "object") return "";
+  const type = (part as { type?: unknown }).type;
+  return typeof type === "string" ? type : "";
+}
+
+function isTextContentPart(part: unknown): part is { type: "text"; text: string } {
+  if (part === null || typeof part !== "object") return false;
+  const record = part as { type?: unknown; text?: unknown };
+  return record.type === "text" && typeof record.text === "string";
+}
+
+function isMediaContentPart(part: unknown): boolean {
+  return MEDIA_CONTENT_PART_TYPES.has(contentPartType(part));
+}
+
+function digestValue(value: unknown): string {
+  return crypto.createHash("sha256").update(canonicalJsonValue(value)).digest("hex");
+}
+
+function normalizeContentForPrefixKey(content: unknown): NormalizedContent {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: NormalizedContentPart[] = [];
+  for (const partRaw of content as unknown[]) {
+    if (isTextContentPart(partRaw)) {
+      parts.push({ type: "text", text: partRaw.text });
+      continue;
+    }
+    if (isMediaContentPart(partRaw)) {
+      parts.push({ type: "media", mediaType: contentPartType(partRaw), digest: digestValue(partRaw) });
+      continue;
+    }
+    parts.push({ type: "other", digest: digestValue(partRaw) });
+  }
+  return parts;
+}
+
+function countMediaParts(content: unknown): number {
+  if (!Array.isArray(content)) return 0;
+  let count = 0;
+  for (const partRaw of content as unknown[]) {
+    if (isMediaContentPart(partRaw)) count++;
+  }
+  return count;
+}
+
 function normalizeMessageForPrefixKey(message: ContinuationMessageView): NormalizedMessage {
   const role = message.role;
-  const content = typeof message.content === "string" ? message.content : "";
+  const content = normalizeContentForPrefixKey(message.content);
   if (role === "tool") {
     return { role, tool_call_id: normalizeToolCallIdForPrefixKey(message.tool_call_id), content };
   }
@@ -89,7 +152,8 @@ function normalizeMessageForPrefixKey(message: ContinuationMessageView): Normali
       name: call.function?.name,
       arguments: canonicalJsonValue(parseBoundedJson(call.function?.arguments)),
     }));
-    const normalizedContent = calls.length && !content.trim() ? "" : content;
+    const contentEmpty = typeof content === "string" ? !content.trim() : content.length === 0;
+    const normalizedContent = calls.length && contentEmpty ? "" : content;
     return calls.length ? { role, content: normalizedContent, tool_calls: calls } : { role, content };
   }
   return { role, content };
@@ -110,25 +174,27 @@ function hashContinuationPrefix(policyHash: string, normalizedMessages: Normaliz
  * Shared single-source-of-truth planner for opt-in stateless-client Robin
  * continuation prefix caching (`temporaryChat: true`, Gateway Only).
  */
-function isMediaContentPart(part: unknown): boolean {
-  if (part === null || typeof part !== "object" || !("type" in part)) return false;
-  const type = (part as { type?: unknown }).type;
-  return type === "image_url" || type === "input_image" || type === "input_audio" || type === "video_url" || type === "file" || type === "input_file";
-}
-
 export function buildContinuationPlan(
   body: ContinuationBodyView | null | undefined,
   { compiledPolicy }: { compiledPolicy?: unknown } = {},
 ): ContinuationPlan {
-  const ineligible: ContinuationPlan = { eligible: false, canHit: false, canSeed: false, lastAssistantIdx: -1, prefixHash: null, deltaMessages: null, deltaPrompt: null, fullPromptChars: 0, deltaPromptChars: 0, computeNextPrefixHash: () => null };
+  const ineligible: ContinuationPlan = {
+    eligible: false, canHit: false, canSeed: false, lastAssistantIdx: -1, prefixHash: null,
+    deltaMessages: null, deltaPrompt: null, fullPromptChars: 0, deltaPromptChars: 0,
+    deltaImageOffset: 0, deltaImageCount: 0, renderDeltaMessages: () => [], computeNextPrefixHash: () => null,
+  };
   if (!body || typeof body !== "object") return ineligible;
   if (body.store === false || body.native_search || body.native_youtube || body.response_format) return ineligible;
   const resolvedModel = canonicalModel(body.model);
   if (resolvedModel === "gemini-auto" || !NATIVE_MODEL_IDS.includes(resolvedModel)) return ineligible;
   if (!Array.isArray(body.messages) || body.messages.length === 0) return ineligible;
+  const built = body[CANONICAL_BUILT] ?? null;
+  const builtImages = built?.images ?? [];
+  const mediaCounts = body.messages.map((msg) => countMediaParts(msg.content));
+  const totalMediaParts = mediaCounts.reduce((sum, count) => sum + count, 0);
+  if (builtImages.length !== totalMediaParts) return ineligible;
   const seenNormalizedCallIds = new Map<string, string>();
   for (const msg of body.messages) {
-    if (Array.isArray(msg.content) && msg.content.some(isMediaContentPart)) return ineligible;
     if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
       for (const call of msg.tool_calls) {
         const rawId = call.id;
@@ -140,8 +206,6 @@ export function buildContinuationPlan(
       }
     }
   }
-  const built = body[CANONICAL_BUILT] ?? null;
-  if ((built?.images?.length ?? 0) > 0) return ineligible;
 
   let lastAssistantIdx = -1;
   for (let i = body.messages.length - 1; i >= 0; i--) {
@@ -169,10 +233,19 @@ export function buildContinuationPlan(
   const normalizedAll = body.messages.map(normalizeMessageForPrefixKey);
   const fullPromptChars = built?.messages?.[0]?.content?.length ?? 0;
 
+  let deltaImageOffset = 0;
+  if (lastAssistantIdx >= 0) {
+    for (let i = 0; i <= lastAssistantIdx; i++) {
+      deltaImageOffset += mediaCounts[i] ?? 0;
+    }
+  }
+  const deltaImageCount = Math.max(0, totalMediaParts - deltaImageOffset);
+
   let canHit = false;
   let prefixHash: string | null = null;
   let deltaPrompt: string | null = null;
   let deltaMessages: Array<{ role: string; content: string }> | null = null;
+  let renderDeltaMessages: ContinuationPlan["renderDeltaMessages"] = () => [];
 
   if (lastAssistantIdx >= 0) {
     const rawDelta = body.messages.slice(lastAssistantIdx + 1);
@@ -184,32 +257,52 @@ export function buildContinuationPlan(
         const callName = typeof call.function?.name === 'string' ? call.function.name : '';
         if (typeof call.id === 'string' && call.id) callIndexById.set(call.id, { index, name: callName });
       });
-      const renderedParts = [];
-      let hasToolResults = false;
-      for (const msg of rawDelta) {
-        const content = typeof msg.content === "string" ? msg.content : "";
-        if (msg.role === "user") {
-          renderedParts.push("[User]\n" + content);
-        } else {
-          hasToolResults = true;
-          const linked = callIndexById.get(msg.tool_call_id as string);
-          renderedParts.push(formatCallerToolResult({
-            toolCallId: msg.tool_call_id,
-            content,
-            ...(linked ? { callIndex: linked.index, name: linked.name } : {}),
-          }));
+      const renderPrompt = (images: readonly ContinuationImageView[]): string => {
+        let imageCursor = 0;
+        const renderedParts: string[] = [];
+        let hasToolResults = false;
+        for (const msg of rawDelta) {
+          let content = "";
+          if (typeof msg.content === "string") {
+            content = msg.content;
+          } else if (Array.isArray(msg.content)) {
+            for (const partRaw of msg.content as unknown[]) {
+              if (isTextContentPart(partRaw)) {
+                content += partRaw.text;
+                continue;
+              }
+              if (isMediaContentPart(partRaw)) {
+                const imageMeta = images[imageCursor];
+                const kind = typeof imageMeta?.kind === "string" && imageMeta.kind ? imageMeta.kind : "image";
+                content += formatAttachmentMarker(kind, imageCursor + 1, imageMeta?.mimeType);
+                imageCursor++;
+              }
+            }
+          }
+          if (msg.role === "user") {
+            renderedParts.push("[User]\n" + content);
+          } else {
+            hasToolResults = true;
+            const linked = callIndexById.get(msg.tool_call_id as string);
+            renderedParts.push(formatCallerToolResult({
+              toolCallId: msg.tool_call_id,
+              content,
+              ...(linked ? { callIndex: linked.index, name: linked.name } : {}),
+            }));
+          }
         }
-      }
-      const tail = policy.enabled
-        ? buildToolTailReminder(policy, false)
-        : (hasToolResults ? "\n\n" + buildToolInstruction([], "none") : "");
-      deltaPrompt = renderedParts.join("\n\n") + tail;
-      if (Buffer.byteLength(deltaPrompt, "utf8") <= PROMPT_MAX_BYTES) {
+        const tail = policy.enabled
+          ? buildToolTailReminder(policy, false)
+          : (hasToolResults ? "\n\n" + buildToolInstruction([], "none") : "");
+        return renderedParts.join("\n\n") + tail;
+      };
+      const initialDeltaPrompt = renderPrompt(builtImages.slice(deltaImageOffset));
+      if (Buffer.byteLength(initialDeltaPrompt, "utf8") <= PROMPT_MAX_BYTES) {
         canHit = true;
         prefixHash = hashContinuationPrefix(policyHash, normalizedAll.slice(0, lastAssistantIdx + 1));
-        deltaMessages = [{ role: "user", content: deltaPrompt }];
-      } else {
-        deltaPrompt = null;
+        deltaPrompt = initialDeltaPrompt;
+        deltaMessages = [{ role: "user", content: initialDeltaPrompt }];
+        renderDeltaMessages = (images) => [{ role: "user", content: renderPrompt(images) }];
       }
     }
   }
@@ -224,6 +317,9 @@ export function buildContinuationPlan(
     deltaPrompt,
     fullPromptChars,
     deltaPromptChars: deltaPrompt ? deltaPrompt.length : 0,
+    deltaImageOffset,
+    deltaImageCount,
+    renderDeltaMessages,
     computeNextPrefixHash(assistantMessage: ContinuationMessageView | null | undefined) {
       if (!assistantMessage || assistantMessage.role !== "assistant") return null;
       return hashContinuationPrefix(policyHash, [...normalizedAll, normalizeMessageForPrefixKey(assistantMessage)]);

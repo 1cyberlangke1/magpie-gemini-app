@@ -114,13 +114,17 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   // Never seed/capture continuation when a retry appended toolRecoveryInstruction,
   // because the upstream prompt diverges from the client's canonical history.
   const captureContinuation = Boolean((context.captureContinuation === true && !recoveryInstruction) || continuationRequest);
+  let useWireDelta = false;
   if (
     continuationRequest &&
     Array.isArray(context.wireMessages) &&
     context.wireMessages.length === 1 &&
-    !recoveryInstruction &&
-    images.length === 0
+    !recoveryInstruction
   ) {
+    useWireDelta = true;
+    const rawImageOffset = context.wireImageOffset;
+    const imageOffset = typeof rawImageOffset === 'number' && Number.isSafeInteger(rawImageOffset) && rawImageOffset >= 0 ? rawImageOffset : 0;
+    if (imageOffset > 0) images = images.slice(imageOffset);
     messages = context.wireMessages;
   } else {
     messages = appendRecovery(messages);
@@ -320,8 +324,13 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       } finally {
         observeNative(context.timing, 'imageDownload', performance.now() - downloadStart);
       }
-      ({ messages, images } = buildCanonicalPrompt(body, images, undefined, policy));
-      messages = appendRecovery(messages);
+      if (useWireDelta) {
+        const renderedMessages = context.wireRenderMessages?.(images);
+        if (renderedMessages) messages = renderedMessages;
+      } else {
+        ({ messages, images } = buildCanonicalPrompt(body, images, undefined, policy));
+        messages = appendRecovery(messages);
+      }
     }
     phase = 'auth';
     let token = '';
