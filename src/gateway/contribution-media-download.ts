@@ -49,6 +49,10 @@ export async function fetchBoundedMediaBytes({
   onTooLarge,
   onError,
 }: BoundedMediaDownloadParams): Promise<{ bytes: Buffer; response: Response }> {
+  if (typeof maxBytes !== 'number' || !Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new RangeError('Invalid maxBytes: expected a finite positive number');
+  }
+  const boundedMaxBytes = Math.max(1, Math.floor(maxBytes));
   const controller = new AbortController();
   const onAbort = (): void => { controller.abort(signal?.reason || new Error('Aborted')); };
   signal?.addEventListener('abort', onAbort, { once: true });
@@ -88,7 +92,7 @@ export async function fetchBoundedMediaBytes({
       if (done) break;
       if (!value.byteLength) continue;
       total += value.byteLength;
-      if (total > maxBytes) {
+      if (total > boundedMaxBytes) {
         await reader.cancel().catch(() => undefined);
         onTooLarge();
       }
@@ -200,7 +204,10 @@ export async function downloadContributionMedia(
   }: DownloadContributionMediaOptions = {},
 ): Promise<ContributionMediaDownloadResult> {
   const expectedMime: string = expectedMimeType as string;
-  const maxBytesLimit: number = maxBytes as number;
+  if (typeof maxBytes !== 'number' || !Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new RangeError('Invalid maxBytes: expected a finite positive number');
+  }
+  const maxBytesLimit = Math.max(1, Math.floor(maxBytes));
   const c = {
     unsafeUrl: codes.unsafeUrl || 'UNSAFE_GENERATED_MEDIA_URL',
     auth: codes.auth || 'GENERATED_MEDIA_DOWNLOAD_AUTH',

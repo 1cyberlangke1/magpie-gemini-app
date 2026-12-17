@@ -234,6 +234,8 @@ export function createOpenCodeFetch({
     let pinnedAccountEpoch: number | undefined;
     let prefixAttempt: PrefixCacheAttempt | null = null;
     let prefixPlan: ContinuationPlan | null = null;
+    let prefixAttemptModel: string | null = null;
+    let prefixAttemptPartition: string | null = null;
     const publishPrefixHeader = (): void => {
       const header = prefixAttempt?.header;
       if (header) onPrefixCacheHeader?.(header);
@@ -307,6 +309,14 @@ export function createOpenCodeFetch({
       const accountCacheId = currentAccountKey || (currentEpoch !== undefined ? `epoch-${String(currentEpoch)}` : PREFIX_CACHE_ACCOUNT_ID);
       const accountPartition = `${accountCacheId}\0${cachePartition}`;
 
+      if (prefixAttempt && (prefixAttemptModel !== effectiveModel || prefixAttemptPartition !== accountPartition)) {
+        prefixAttempt.cleanup();
+        prefixAttempt = null;
+        prefixPlan = null;
+        prefixAttemptModel = null;
+        prefixAttemptPartition = null;
+      }
+
       if (!prefixAttempt) {
         const requestGuard: ContinuationGuard = continuationCache.captureGuard(PREFIX_CACHE_OWNER, null);
         prefixPlan = prefixCacheEnabled ? buildContinuationPlan(canonicalBody as ContinuationBodyView) : null;
@@ -318,6 +328,8 @@ export function createOpenCodeFetch({
           plan: prefixPlan,
           requestGuard,
         });
+        prefixAttemptModel = effectiveModel;
+        prefixAttemptPartition = accountPartition;
         prefixAttempt.begin(() => new Set([accountCacheId]));
         publishPrefixHeader();
       }
@@ -446,7 +458,11 @@ export function createOpenCodeFetch({
     const callerSignal = getRequestSignal(input, init);
     let rawBody: ChatBodyRecord;
     try {
-      rawBody = (await readRequestJson(input, init)) as ChatBodyRecord;
+      const parsed = await readRequestJson(input, init);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return jsonErrorResponse(Object.assign(new Error('Expected JSON object request body'), { code: 'INVALID_JSON', status: 400 }));
+      }
+      rawBody = parsed as ChatBodyRecord;
     } catch (err) {
       return jsonErrorResponse(Object.assign(err as object, { code: 'INVALID_JSON', status: 400 }));
     }

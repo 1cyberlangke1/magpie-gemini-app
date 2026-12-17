@@ -177,12 +177,13 @@ export async function uploadNativeImages(
   };
   const getBatchError = (): Error | null => batchError;
   const abortCode = (): [string, number] | null => signal?.aborted ? ['CANCELLED', 499] : Date.now() >= deadline ? ['TIMEOUT', 504] : null;
-  const ensureAlive = (): void => {
+  let finalPutEnded = 0;
+  const ensureAlive = (allowClosed = false): void => {
     if (batchError) throw batchError;
     const stopped = abortCode(); if (stopped) fail(...stopped);
-    if (sessionFailed || session?.destroyed || session?.closed) fail('RESET');
+    if (sessionFailed || session?.destroyed || (!allowClosed && session?.closed)) fail('RESET');
   };
-  const request = (headers: http2.OutgoingHttpHeaders, body: Buffer | null, maxBody: number): Promise<UploadResponseData> => new Promise<UploadResponseData>((resolve, reject) => {
+  const request = (headers: http2.OutgoingHttpHeaders, body: Buffer | null, maxBody: number, onCleanEnd?: () => void): Promise<UploadResponseData> => new Promise<UploadResponseData>((resolve, reject) => {
     let stream: http2.ClientHttp2Stream | undefined, responseHeaders: http2.IncomingHttpHeaders | undefined, size = 0, settled = false, ended = false;
     const chunks: Buffer[] = [];
     const cleanup = () => {
@@ -222,11 +223,18 @@ export async function uploadNativeImages(
     const onData = (chunk: Buffer): void => { size += chunk.length; if (size > maxBody) { finish(protocolError('NATIVE_IMAGE_UPLOAD_INVALID_RESPONSE', 502)); bestEffort(() => { stream?.close(); }); return; } chunks.push(Buffer.from(chunk)); };
     const onError = (): void => { const c = abortCode(); finish(c ? protocolError(`NATIVE_IMAGE_UPLOAD_${c[0]}`, c[1]) : protocolError('NATIVE_IMAGE_UPLOAD_RESET', 502)); };
     const onAborted = (): void => { onError(); };
-    const onEnd = (): void => { ended = true; };
+    let cleanEndRecorded = false;
+    const onEnd = (): void => {
+      ended = true;
+      if (!cleanEndRecorded && !stream?.rstCode) {
+        cleanEndRecorded = true;
+        onCleanEnd?.();
+      }
+    };
     const onClose = (): void => {
       if (!ended || stream?.rstCode) { onError(); return; }
       const c = abortCode(); if (c) { finish(protocolError(`NATIVE_IMAGE_UPLOAD_${c[0]}`, c[1])); return; }
-      if (session?.destroyed || session?.closed || stream?.rstCode) { finish(protocolError('NATIVE_IMAGE_UPLOAD_RESET', 502)); return; }
+      if (session?.destroyed || stream?.rstCode) { finish(protocolError('NATIVE_IMAGE_UPLOAD_RESET', 502)); return; }
       if (!responseHeaders) { finish(protocolError('NATIVE_IMAGE_UPLOAD_INVALID_RESPONSE', 502)); return; }
       const status = Number(responseHeaders[':status']);
       if (status !== 200) { finish(protocolError('NATIVE_IMAGE_UPLOAD_INVALID_RESPONSE', status === 401 || status === 403 ? 403 : status === 429 ? 429 : 502)); return; }
@@ -248,6 +256,7 @@ export async function uploadNativeImages(
     }
   });
   const onSessionError = (): void => { sessionFailed = true; stopAll(protocolError('NATIVE_IMAGE_UPLOAD_RESET', 502)); };
+  const onSessionClose = (): void => { if (finalPutEnded < images.length) onSessionError(); };
   const uploadOne = async (image: NativeUploadImage): Promise<ImageBlobCacheEntry> => {
     await acquireByteBudget(image.data.length);
     try {
@@ -257,12 +266,12 @@ export async function uploadNativeImages(
       if (String(initial.headers['x-goog-upload-status'] ?? '').toLowerCase() !== 'active') fail('INVALID_RESPONSE');
       const location = boundedLocation(initial.headers['x-goog-upload-url']);
       ensureAlive();
-      const final = await request({ ':method': 'PUT', ':path': location.pathname + location.search, 'content-length': String(image.data.length), 'x-goog-upload-protocol': 'resumable', 'x-goog-upload-command': 'upload, finalize', 'x-goog-upload-offset': '0', 'user-agent': userAgent }, image.data, 4096);
+      const final = await request({ ':method': 'PUT', ':path': location.pathname + location.search, 'content-length': String(image.data.length), 'x-goog-upload-protocol': 'resumable', 'x-goog-upload-command': 'upload, finalize', 'x-goog-upload-offset': '0', 'user-agent': userAgent }, image.data, 4096, () => { finalPutEnded++; });
       if (String(final.headers['x-goog-upload-status'] ?? '').toLowerCase() !== 'final') fail('INVALID_RESPONSE');
       let blobId!: string;
       try { blobId = new TextDecoder('utf-8', { fatal: true }).decode(final.body); } catch { fail('INVALID_RESPONSE'); }
       if (!blobId || Buffer.byteLength(blobId) > 4096 || /\s/u.test(blobId) || hasControlChars(blobId)) fail('INVALID_RESPONSE');
-      ensureAlive();
+      ensureAlive(true);
       return { blobId, mimeType: image.mimeType };
     } finally {
       releaseByteBudget(image.data.length);
@@ -276,7 +285,7 @@ export async function uploadNativeImages(
     const activeSession = session as http2.ClientHttp2Session;
     bestEffort(() => { activeSession.socket.setKeepAlive(true, 15_000); });
     activeSession.on('error', onSessionError);
-    activeSession.on('close', onSessionError);
+    activeSession.on('close', onSessionClose);
     timeout = setTimeout(() => { stopAll(protocolError('NATIVE_IMAGE_UPLOAD_TIMEOUT', 504)); bestEffort(() => { activeSession.destroy(); }); }, Math.max(1, deadline - Date.now()));
     const results = new Array<ImageBlobCacheEntry>(images.length);
     const workerCount = Math.min(concurrency, images.length);
@@ -296,6 +305,7 @@ export async function uploadNativeImages(
       }
     };
     const outcomes = await Promise.allSettled(Array.from({ length: workerCount }, () => worker()));
+    bestEffort(() => { activeSession.removeListener('close', onSessionClose); });
     const failed = outcomes.find(o => o.status === 'rejected');
     if (failed) throw failed.reason;
     const finalBatchError = getBatchError();
@@ -315,7 +325,7 @@ export async function uploadNativeImages(
       if (sessionRef) {
         sessionRef.on('error', drainError);
         sessionRef.removeListener('error', onSessionError);
-        sessionRef.removeListener('close', onSessionError);
+        sessionRef.removeListener('close', onSessionClose);
       }
     });
     bestEffort(() => { session?.destroy(); });

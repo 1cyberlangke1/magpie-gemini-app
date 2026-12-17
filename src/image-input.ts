@@ -187,9 +187,10 @@ export function decodeImageDataUrl(urlInput: unknown): DecodedImageDataUrl {
   if (!data.length || data.length !== (b64.length / 4) * 3 - pad) fail('INVALID_IMAGE_DATA_URL');
   return { ...decodeImageBytes(data, mimeType), url: `data:${mimeType};base64,${b64}` };
 }
-export function decodeImageBytes(data: Buffer, mimeType: string): DecodedImageBytes {
+export function decodeImageBytes(data: Buffer, mimeType: string, maxBytes: number = MAX_IMAGE_BYTES): DecodedImageBytes {
   if (!Buffer.isBuffer(data) || !data.length) fail('INVALID_IMAGE_BYTES');
-  if (data.length > MAX_IMAGE_BYTES) fail('IMAGE_TOO_LARGE', 413);
+  const limit = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0 ? Math.max(1, Math.floor(maxBytes)) : MAX_IMAGE_BYTES;
+  if (data.length > limit) fail('IMAGE_TOO_LARGE', 413);
   const [width, height] = imageDimensions(data, mimeType);
   if (!width || !height || width > 32768 || height > 32768 || width * height > MAX_PIXELS) fail('IMAGE_DIMENSIONS_TOO_LARGE', 413);
   return { kind: 'image', mimeType, data, width, height };

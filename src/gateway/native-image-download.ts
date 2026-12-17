@@ -80,13 +80,16 @@ export async function downloadGeneratedImage(
     reject('REQUEST_CANCELLED', 'Image download was cancelled.', 499);
   }
   const boundedTimeoutMs = Math.max(1, Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS);
+  const boundedMaxBytes = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0
+    ? Math.max(1, Math.floor(maxBytes))
+    : MAX_GENERATED_IMAGE_BYTES;
 
   let rawCt = '';
   const { bytes } = await fetchBoundedMediaBytes({
     targetUrl,
     accessToken,
     accept: SUPPORTED_IMAGE_MIMES.join(', '),
-    maxBytes,
+    maxBytes: boundedMaxBytes,
     timeoutMs: boundedTimeoutMs,
     timeoutMessage: 'Generated image download timed out',
     signal,
@@ -115,8 +118,8 @@ export async function downloadGeneratedImage(
         });
       }
       const declaredLen = response.headers.get('content-length');
-      if (declaredLen !== null && (!/^\d+$/.test(declaredLen) || Number(declaredLen) > maxBytes)) {
-        reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(maxBytes)}-byte safety limit.`, 502, {
+      if (declaredLen !== null && (!/^\d+$/.test(declaredLen) || Number(declaredLen) > boundedMaxBytes)) {
+        reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(boundedMaxBytes)}-byte safety limit.`, 502, {
           generationCommitted: true,
         });
       }
@@ -124,7 +127,7 @@ export async function downloadGeneratedImage(
     onNoStream: () => reject('GENERATED_IMAGE_DOWNLOAD_FAILED', 'Upstream generated image response did not expose a readable stream.', 502, {
       generationCommitted: true,
     }),
-    onTooLarge: () => reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(maxBytes)}-byte safety limit.`, 502, {
+    onTooLarge: () => reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(boundedMaxBytes)}-byte safety limit.`, 502, {
       generationCommitted: true,
     }),
     onError: (err, { timedOut }) => {
@@ -148,8 +151,13 @@ export async function downloadGeneratedImage(
   }
   let decoded!: DecodedImageBytes;
   try {
-    decoded = decodeImageBytes(bytes, (rawCt || undefined) as string);
-  } catch {
+    decoded = decodeImageBytes(bytes, (rawCt || undefined) as string, boundedMaxBytes);
+  } catch (err) {
+    if (errorField(err, 'code') === 'IMAGE_TOO_LARGE') {
+      reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(boundedMaxBytes)}-byte safety limit.`, 502, {
+        generationCommitted: true,
+      });
+    }
     reject('UNSUPPORTED_IMAGE_FORMAT', 'Downloaded generated image failed magic-byte/header validation.', 502, {
       generationCommitted: true,
     });

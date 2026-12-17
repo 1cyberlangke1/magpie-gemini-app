@@ -69,7 +69,9 @@ export async function downloadGeneratedGif(
     filename,
   }: DownloadGeneratedGifOptions = {},
 ): Promise<DownloadedGeneratedGif> {
-  const boundedMaxBytes = Math.max(1, Math.min(maxBytes, MAX_GENERATED_VIDEO_BYTES));
+  const boundedMaxBytes = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0
+    ? Math.max(1, Math.min(Math.floor(maxBytes), MAX_GENERATED_VIDEO_BYTES))
+    : MAX_GENERATED_VIDEO_BYTES;
   const validatedUrl = validateGeneratedGifUrl(rawUrl);
   let downloaded!: DownloadedGeneratedImage;
   try {
@@ -149,7 +151,9 @@ export async function downloadGeneratedVideo(
     fetchImpl = fetch,
   }: DownloadGeneratedVideoOptions = {},
 ): Promise<DownloadedGeneratedVideo> {
-  const boundedMaxBytes = Math.max(1, Math.min(maxBytes, MAX_GENERATED_VIDEO_BYTES));
+  const boundedMaxBytes = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0
+    ? Math.max(1, Math.min(Math.floor(maxBytes), MAX_GENERATED_VIDEO_BYTES))
+    : MAX_GENERATED_VIDEO_BYTES;
   const { data, mimeType, targetUrl } = await downloadContributionMedia(rawUrl, accessToken, {
     expectedMimeType: 'video/mp4',
     maxBytes: boundedMaxBytes,

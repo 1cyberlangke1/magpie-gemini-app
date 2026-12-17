@@ -105,8 +105,14 @@ async function tokenRequest(body: URLSearchParams, config: LoopbackLoginConfig, 
     if (description) failure.description = description;
     throw failure;
   }
+  const rawExpiresIn = dataRecord.expires_in;
+  const expiresInSeconds = typeof rawExpiresIn === 'number'
+    ? (Number.isFinite(rawExpiresIn) ? rawExpiresIn : null)
+    : typeof rawExpiresIn === 'string' && rawExpiresIn.trim() !== ''
+      ? (Number.isFinite(Number(rawExpiresIn)) ? Number(rawExpiresIn) : null)
+      : null;
   return { accessToken, refreshToken: typeof dataRecord.refresh_token === 'string' ? dataRecord.refresh_token : null,
-    expiresInSeconds: Number.isFinite(Number(dataRecord.expires_in)) ? Number(dataRecord.expires_in) : null,
+    expiresInSeconds,
     scope: typeof dataRecord.scope === 'string' ? dataRecord.scope : null };
 }
 
