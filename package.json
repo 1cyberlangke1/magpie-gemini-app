@@ -2,10 +2,21 @@
   "name": "magpie-gemini-app",
   "version": "0.1.0",
   "description": "Google Gemini App native HTTP/2 provider plugin for Magpie (Direct OAuth, Gemini 4 Neon/Carbon/Hydrogen, native Search, images and tools)",
-  "private": true,
   "type": "module",
   "main": "./index.ts",
   "exports": "./index.ts",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/1cyberlangke1/magpie-gemini-app.git"
+  },
+  "homepage": "https://github.com/1cyberlangke1/magpie-gemini-app#readme",
+  "bugs": {
+    "url": "https://github.com/1cyberlangke1/magpie-gemini-app/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
   "files": [
     "index.ts",
     "extensions/opencode/",
@@ -13,6 +24,7 @@
     "page/",
     "src/",
     "native-wire/",
+    "!native-wire/test/",
     "LICENSE",
     "README.md",
     "README.en.md",
@@ -22,11 +34,15 @@
   "scripts": {
     "test": "node --test test/*.test.ts native-wire/test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint . --max-warnings 0"
+    "lint": "eslint . --max-warnings 0",
+    "check": "npm run typecheck && npm run lint && npm test"
   },
   "keywords": [
     "magpie-plugin",
     "magpie",
+    "opencode",
+    "opencode-plugin",
+    "provider",
     "gemini",
     "gemini-app",
     "neon",

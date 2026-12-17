@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  # 供 publish.yml 复用：发布前必须先跑完整检查。
+  workflow_call:
+
+# 同一 PR 新推送时取消旧跑，省 CI 分钟；push/workflow_call 不取消。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # 三平台矩阵：typecheck / lint / test / 打包清单必须跨 OS 一致。
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      # 本地 lockfile 的 resolved 指向 npmmirror，CI 统一从 npmjs 拉取。
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+      - run: npm run check
+      - run: npm pack --dry-run

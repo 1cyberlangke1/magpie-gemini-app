@@ -4,7 +4,7 @@ import tseslint from 'typescript-eslint';
 
 export default defineConfig(
   {
-    ignores: ['node_modules/**', 'tmp/**', 'dist/**', 'page/**'],
+    ignores: ['node_modules/**', 'tmp/**', 'dist/**', 'page/**', '.github/**'],
   },
   js.configs.recommended,
   tseslint.configs.strictTypeChecked,
