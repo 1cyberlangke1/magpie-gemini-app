@@ -167,7 +167,7 @@ void test('OpenCode fetch: byte-bounded SSE backpressure pauses slow consumer wi
   assert.ok(pausedCount < 12, `expected backpressure to pause upstream before frame 12, got ${textValue(pausedCount)}`);
 
   // Now drain the stream completely: every single chunk and [DONE] must arrive intact.
-  const reader = must(res.body).getReader();
+  const reader: ReadableStreamDefaultReader<Uint8Array> = must(res.body).getReader();
   const decoder = new TextDecoder();
   let wire = '';
   for (;;) {

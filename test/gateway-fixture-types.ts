@@ -1,8 +1,7 @@
-// Shared test-side types for the offline gateway fixture.
-// 输入：网关运行时实际返回/接收的 JSON 与状态形状（由各测试断言反推）；
-// 输出：gateway-fixture.ts 与各 gateway 测试共用的具名类型；
+// Shared test-side types for synthetic fixtures.
+// 输入：测试运行时实际返回/接收的 JSON 形状（由各测试断言反推）；
+// 输出：插件与共享模块测试共用的具名类型；
 // 预期行为：类型仅描述测试已断言的字段，未声明字段走索引签名，不改变任何运行时行为。
-import type { StateStore } from "../src/gateway/state.ts";
 import type {
   NativeTurnEvent,
   NativeTurnHandle,
@@ -101,10 +100,10 @@ export interface CreatedKey {
 }
 
 /**
- * StateStore 源码未声明字段（data/file/directory 等），TS 只能看见类方法。
+ * StateStore 源码未声明字段（data/file/directory 等）。
  * 这里用交叉类型补上测试实际读取的字段形状，行为与运行时对象完全一致。
  */
-export type TestStateStore = StateStore & {
+export type TestStateStore = {
   directory: string;
   file: string;
   data: StateData;

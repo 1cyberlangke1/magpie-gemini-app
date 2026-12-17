@@ -256,7 +256,7 @@ export async function startOpenCodeV2Bridge({
         return;
       }
 
-      const reader = response.body.getReader();
+      const reader: ReadableStreamDefaultReader<Uint8Array> = response.body.getReader();
       try {
         for (;;) {
           const { done, value } = await reader.read();

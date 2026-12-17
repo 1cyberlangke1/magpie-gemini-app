@@ -69,7 +69,7 @@ export async function identifyGoogleAccount(
       await response.body?.cancel();
       throw fault("GOOGLE_IDENTITY_UNAVAILABLE", 502);
     }
-    const reader = response.body?.getReader();
+    const reader: ReadableStreamDefaultReader<Uint8Array> | undefined = response.body?.getReader();
     if (!reader) throw fault("GOOGLE_IDENTITY_UNAVAILABLE", 502);
     const chunks: Buffer[] = [];
     let length = 0;
