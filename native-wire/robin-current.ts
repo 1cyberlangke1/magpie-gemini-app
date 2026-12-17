@@ -168,8 +168,8 @@ function imageAttachments(images: readonly unknown[]): Buffer[] {
     const kind = attachmentKindForMime(mimeType);
     const id = record.blobId;
     if (!extension || !kind || Object.hasOwn(record, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s/.test(id) || hasControlChars(id) || !isWellFormedString(id)) throw new TypeError('Invalid native image');
-    // Verified UserQueryAttachment.Blob.FileType: FILE_TYPE_PDF = 11, FILE_TYPE_IMAGE = 1.
-    const fileType = mimeType === 'application/pdf' ? 11 : 1;
+    // Verified UserQueryAttachment.Blob.FileType: image=1, video=2, audio=4, PDF=11.
+    const fileType = kind === 'image' ? 1 : kind === 'video' ? 2 : kind === 'audio' ? 4 : 11;
     const blob = Buffer.concat([string(1, id), varintField(2, fileType), string(3, mimeType), varintField(4, 1)]);
     return message(3, Buffer.concat([message(1, blob), string(2, `${kind}-${String(index + 1)}.${extension}`)]));
   });

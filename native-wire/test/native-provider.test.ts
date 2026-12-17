@@ -773,3 +773,40 @@ void test('Batch 3A: incremental preCallContent scales linearly across 800 defer
     assert.deepEqual(actualTemplate, expectedTemplate, `flat protobuf wire mismatch for allowNativeTools=${String(allowNativeTools)}`);
   }
 });
+
+void test('native attachments encode Robin FileType per media kind', async () => {
+  const { buildClientGenerate } = await import('../robin-current.ts');
+  const { parse } = await import('../protobuf.ts');
+  const requireField = (fields: ProtoField[], number: number): ProtoField => {
+    const found = fields.find((field) => field.number === number);
+    assert.ok(found, `missing protobuf field ${String(number)}`);
+    return found;
+  };
+  const cg = buildClientGenerate({
+    userText: 'media types',
+    images: [
+      { blobId: 'blob-img', mimeType: 'image/png' },
+      { blobId: 'blob-vid', mimeType: 'video/mp4' },
+      { blobId: 'blob-aud', mimeType: 'audio/wav' },
+      { blobId: 'blob-pdf', mimeType: 'application/pdf' },
+    ],
+  });
+  const query = parse(requireField(parse(cg), 1).payload);
+  const decoded = query
+    .filter((field) => field.number === 3)
+    .map((field) => {
+      const attachment = parse(field.payload);
+      const blob = parse(requireField(attachment, 1).payload);
+      return {
+        name: requireField(attachment, 2).payload.toString('utf8'),
+        fileType: requireField(blob, 2).payload[0],
+        mimeType: requireField(blob, 3).payload.toString('utf8'),
+      };
+    });
+  assert.deepEqual(decoded, [
+    { name: 'image-1.png', fileType: 1, mimeType: 'image/png' },
+    { name: 'video-2.mp4', fileType: 2, mimeType: 'video/mp4' },
+    { name: 'audio-3.wav', fileType: 4, mimeType: 'audio/wav' },
+    { name: 'document-4.pdf', fileType: 11, mimeType: 'application/pdf' },
+  ]);
+});

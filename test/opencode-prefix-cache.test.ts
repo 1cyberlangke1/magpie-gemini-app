@@ -631,3 +631,136 @@ void test('Magpie plugin loader preserves prefix cache across complete_grace, im
   assert.equal(thirdTurn.images?.length, 0);
   assert.ok(Buffer.isBuffer(thirdTurn.continuation));
 });
+
+void test('Magpie plugin loader caches video, audio, and PDF deltas without bypassing', async () => {
+  const seen: TurnOpts[] = [];
+  let turn = 0;
+  const convId = 'conv-magpie-media-1';
+  const plugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
+    decodeSubscription: () => ({ tier: 'pro' }),
+    postCompleteGraceMs: 20,
+    openTurn: (_token: string, opts: TurnOpts) => {
+      seen.push(opts);
+      turn++;
+      const reply = turn === 1 ? 'Magpie start' : turn === 2 ? 'Magpie video' : turn === 3 ? 'Magpie audio pdf' : 'Magpie follow';
+      return {
+        cancel() {},
+        events: asyncFromSync((function* () {
+          yield { type: 'frame', bytes: contFrame(convId) };
+          yield { type: 'frame', bytes: makeFrame(reply, { convId }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })()),
+      };
+    },
+    uploadImages: (_token: string, images: unknown[]) => runAsync(() => images.map((image, index) => {
+      const record = asParam<{ mimeType?: string }>(image);
+      return { blobId: `magpie-media-blob-${String(index)}`, mimeType: record.mimeType };
+    })),
+  }));
+  const hooks = await plugin({});
+  const loaded = await hooks.auth.loader(() => runAsync(() => ({
+    type: 'oauth',
+    refresh: 'fake-refresh',
+    access: 'fake-access',
+    expires: Date.now() + 600_000,
+  })));
+  const fetchFn = must(loaded.fetch);
+  const request = (messages: unknown[]) => fetchFn(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-magpie-session': 'magpie-media-prefix' },
+    body: JSON.stringify({ model: 'gemini-neon', stream: false, messages }),
+  });
+  const cachedOf = (body: ChatBody) => body.usage?.prompt_tokens_details?.cached_tokens ?? 0;
+
+  // Tiny container-valid fixtures: 16-byte MP4 ftyp, 46-byte PCM WAV, minimal PDF.
+  const mp4 = Buffer.from([0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0]);
+  const wav = Buffer.alloc(46);
+  wav.write('RIFF', 0, 'latin1');
+  wav.writeUInt32LE(38, 4);
+  wav.write('WAVE', 8, 'latin1');
+  wav.write('fmt ', 12, 'latin1');
+  wav.writeUInt32LE(16, 16);
+  wav.write('data', 36, 'latin1');
+  wav.writeUInt32LE(2, 40);
+  const pdf = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n', 'latin1');
+  const videoMessage = {
+    role: 'user',
+    content: [
+      { type: 'text', text: 'watch this video' },
+      { type: 'video_url', video_url: { url: `data:video/mp4;base64,${mp4.toString('base64')}` } },
+    ],
+  };
+  const audioPdfMessage = {
+    role: 'user',
+    content: [
+      { type: 'text', text: 'listen and read' },
+      { type: 'input_audio', input_audio: { data: wav.toString('base64'), format: 'wav' } },
+      { type: 'file', file: { file_data: `data:application/pdf;base64,${pdf.toString('base64')}`, filename: 'doc.pdf' } },
+    ],
+  };
+
+  const first = await request([{ role: 'user', content: 'magpie media start' }]);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-gemini-prefix-cache'), 'seed');
+  await first.text();
+
+  const second = await request([
+    { role: 'user', content: 'magpie media start' },
+    { role: 'assistant', content: 'Magpie start' },
+    videoMessage,
+  ]);
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-gemini-prefix-cache'), 'hit');
+  const secondBody = parseJson<ChatBody>(await second.text());
+  assert.ok(cachedOf(secondBody) > 0);
+  assert.equal(seen.length, 2);
+  const secondTurn = must(seen[1]);
+  const secondImages = must(secondTurn.images);
+  assert.equal(secondImages.length, 1);
+  assert.equal(must(secondImages[0]).mimeType, 'video/mp4');
+  const videoDelta = textValue(must(must(secondTurn.messages)[0]).content);
+  assert.match(videoDelta, /\[Attached user video 1: video-1\.mp4\]/);
+  assert.doesNotMatch(videoDelta, /magpie media start/);
+
+  const third = await request([
+    { role: 'user', content: 'magpie media start' },
+    { role: 'assistant', content: 'Magpie start' },
+    videoMessage,
+    { role: 'assistant', content: 'Magpie video' },
+    audioPdfMessage,
+  ]);
+  assert.equal(third.status, 200);
+  assert.equal(third.headers.get('x-gemini-prefix-cache'), 'hit');
+  const thirdBody = parseJson<ChatBody>(await third.text());
+  assert.ok(cachedOf(thirdBody) > 0);
+  assert.equal(seen.length, 3);
+  const thirdTurn = must(seen[2]);
+  const thirdImages = must(thirdTurn.images);
+  assert.equal(thirdImages.length, 2);
+  assert.deepEqual(thirdImages.map((image) => image.mimeType), ['audio/wav', 'application/pdf']);
+  const audioPdfDelta = textValue(must(must(thirdTurn.messages)[0]).content);
+  assert.match(audioPdfDelta, /\[Attached user audio 1: audio-1\.wav\]/);
+  assert.match(audioPdfDelta, /\[Attached user document 2: document-2\.pdf\]/);
+  assert.doesNotMatch(audioPdfDelta, /watch this video/);
+
+  const fourth = await request([
+    { role: 'user', content: 'magpie media start' },
+    { role: 'assistant', content: 'Magpie start' },
+    videoMessage,
+    { role: 'assistant', content: 'Magpie video' },
+    audioPdfMessage,
+    { role: 'assistant', content: 'Magpie audio pdf' },
+    { role: 'user', content: 'magpie media follow up' },
+  ]);
+  assert.equal(fourth.status, 200);
+  assert.equal(fourth.headers.get('x-gemini-prefix-cache'), 'hit');
+  const fourthBody = parseJson<ChatBody>(await fourth.text());
+  assert.ok(cachedOf(fourthBody) > 0);
+  assert.equal(seen.length, 4);
+  const fourthTurn = must(seen[3]);
+  assert.equal(must(fourthTurn.images).length, 0);
+  const fourthDelta = textValue(must(must(fourthTurn.messages)[0]).content);
+  assert.match(fourthDelta, /magpie media follow up/);
+  assert.doesNotMatch(fourthDelta, /magpie media start/);
+});

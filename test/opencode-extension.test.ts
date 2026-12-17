@@ -57,7 +57,7 @@ void test('OpenCode registers gemini-carbon with Neon-equivalent metadata and li
   assert.equal(must(carbon).attachment, true);
   assert.equal(must(carbon).limit.context, 512000);
   assert.equal(must(carbon).limit.output, 16384);
-  assert.deepEqual(must(carbon).modalities.input, ['text', 'image']);
+  assert.deepEqual(must(carbon).modalities.input, ['text', 'image', 'audio', 'video', 'pdf']);
 
   const cfg: { provider: Record<string, { models: Record<string, unknown> }> } = { provider: {} };
   mergeOpenCodeConfig(asParam<Parameters<typeof mergeOpenCodeConfig>[0]>(cfg));

@@ -48,7 +48,7 @@ export const OPENCODE_MODELS = Object.freeze(
         tool_call: true,
         temperature: false,
         modalities: Object.freeze({
-          input: Object.freeze(['text', 'image']),
+          input: Object.freeze(['text', 'image', 'audio', 'video', 'pdf']),
           output: Object.freeze(['text']),
         }),
         cost: Object.freeze({
