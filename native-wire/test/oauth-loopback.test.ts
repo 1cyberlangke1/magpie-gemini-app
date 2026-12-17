@@ -67,8 +67,17 @@ void test('exchange errors are redacted and cannot masquerade as login success',
   const rejected = assert.rejects(session.done, (error: unknown): boolean => { const oauthError: Error & { code?: unknown } = error as Error & { code?: unknown }; return oauthError.code === 'unauthorized_client' && !oauthError.message.includes('PRIVATE'); });
   const response = await fetch(url); assert.equal(response.status, 400);
   const page = await response.text();
-  assert.match(page, /unauthorized_client HTTP 401/);
+  assert.match(page, /unauthorized_client HTTP 401: \[redacted\]/);
   assert.equal(page.includes('PRIVATE'), false); await rejected;
+});
+
+void test('token errors show safe Google error_description', async () => {
+  const session = await startLoopbackLogin(config, { fetchImpl: () => Promise.resolve(reply({ error: 'access_denied', error_description: 'Account restricted' }, 403)) });
+  const url: URL = callback(session); url.search = new URLSearchParams({ state: new URL(session.authorizationUrl).searchParams.get('state') as string, code: 'fixture-code' }).toString();
+  const rejected = assert.rejects(session.done, { code: 'access_denied' });
+  const response = await fetch(url); assert.equal(response.status, 400);
+  assert.match(await response.text(), /access_denied HTTP 403: Account restricted/);
+  await rejected;
 });
 
 void test('login timeout and explicit close terminate independently of App', async () => {

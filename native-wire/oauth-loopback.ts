@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { fetchWithProxy } from '../src/gateway/outbound-proxy.ts';
 import { bestEffort } from '../src/best-effort.ts';
+import { replaceControlCharsWithSpace } from '../src/text-guards.ts';
 
 const AUTH = 'https://accounts.google.com/o/oauth2/auth';
 const TOKEN = 'https://oauth2.googleapis.com/token';
@@ -49,21 +50,29 @@ export interface LoopbackLoginSession {
 
 interface CodedError extends Error {
   code: string;
+  status?: number;
+  description?: string;
 }
 
 function codedError(message: string, code: string): CodedError {
   return Object.assign(new Error(message), { code });
 }
 
-// 输入：token 交换异常；输出：可安全展示的短错误码；预期：只暴露白名单/标准错误码，不带响应体或凭证。
+// 输入：Google 返回的 error_description；输出：可安全展示的短说明；预期：去控制字符、折叠空白、截断并遮蔽长 token。
+function safeErrorDescription(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const cleaned = replaceControlCharsWithSpace(value).replace(/\s+/g, ' ').trim().slice(0, 240);
+  return cleaned.replace(/[A-Za-z0-9_+/=-]{20,}/g, '[redacted]');
+}
+
+// 输入：token 交换异常；输出：可安全展示的短错误码与说明；预期：只暴露白名单错误码和脱敏说明，不带响应体或凭证。
 function oauthFailureDetail(error: unknown): string {
-  const record = typeof error === 'object' && error !== null ? error as { code?: unknown; status?: unknown; name?: unknown } : {};
+  const record = typeof error === 'object' && error !== null ? error as { code?: unknown; status?: unknown; name?: unknown; description?: unknown } : {};
   const code = typeof record.code === 'string' && /^[a-z0-9_]{1,64}$/i.test(record.code) ? record.code : '';
   const status = typeof record.status === 'number' && Number.isInteger(record.status) ? ` HTTP ${String(record.status)}` : '';
-  if (code) return code + status;
-  if (record.name === 'TimeoutError') return 'TIMEOUT';
-  if (record.name === 'AbortError') return 'ABORTED';
-  return 'NETWORK_ERROR';
+  const description = safeErrorDescription(record.description);
+  const base = code ? code + status : record.name === 'TimeoutError' ? 'TIMEOUT' : record.name === 'AbortError' ? 'ABORTED' : 'NETWORK_ERROR';
+  return description ? `${base}: ${description}` : base;
 }
 
 function safeEqual(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -90,8 +99,10 @@ async function tokenRequest(body: URLSearchParams, config: LoopbackLoginConfig, 
     // Never echo token endpoint bodies: they can contain credentials or account data.
     const allowed = new Set(['invalid_grant','invalid_client','unauthorized_client','invalid_scope','access_denied']);
     const errorCode: unknown = dataRecord.error;
-    const failure = codedError(`OAuth exchange rejected (HTTP ${String(response.status)})`, typeof errorCode === 'string' && allowed.has(errorCode) ? errorCode : 'OAUTH_REJECTED') as CodedError & { status?: number };
+    const failure: CodedError = codedError(`OAuth exchange rejected (HTTP ${String(response.status)})`, typeof errorCode === 'string' && allowed.has(errorCode) ? errorCode : 'OAUTH_REJECTED');
     failure.status = response.status;
+    const description = safeErrorDescription(dataRecord.error_description);
+    if (description) failure.description = description;
     throw failure;
   }
   return { accessToken, refreshToken: typeof dataRecord.refresh_token === 'string' ? dataRecord.refresh_token : null,
