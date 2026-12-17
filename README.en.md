@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/1cyberlangke1/magpie-gemini-app/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/1cyberlangke1/magpie-gemini-app/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/magpie-gemini-app.svg)](https://www.npmjs.com/package/magpie-gemini-app)
-[![npm downloads](https://img.shields.io/npm/dm/magpie-gemini-app.svg)](https://www.npmjs.com/package/magpie-gemini-app)
+[![Last commit](https://img.shields.io/github/last-commit/1cyberlangke1/magpie-gemini-app.svg)](https://github.com/1cyberlangke1/magpie-gemini-app/commits/main)
 [![Node](https://img.shields.io/node/v/magpie-gemini-app.svg)](https://www.npmjs.com/package/magpie-gemini-app)
 [![License](https://img.shields.io/github/license/1cyberlangke1/magpie-gemini-app.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/1cyberlangke1/magpie-gemini-app.svg)](https://github.com/1cyberlangke1/magpie-gemini-app)
