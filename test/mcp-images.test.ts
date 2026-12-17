@@ -89,7 +89,7 @@ void test('MCP async local image preload preserves symlink/regular-file guards, 
   assert.equal(uploadedCount, 1);
 });
 
-void test('MCP/CLI surfaces sanitized nativeEvidence.upstreamMessage on NATIVE_PRECONDITION_REQUIRED with accept_terms guidance', async () => {
+void test('MCP/CLI surfaces sanitized nativeEvidence.upstreamMessage on NATIVE_PRECONDITION_REQUIRED with settings-page guidance', async () => {
   const handlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager: {
       getValidCredential: () => runAsync(() => ({ access: 'tok-mcp-precond', accountEpoch: 1 })),
@@ -114,7 +114,7 @@ void test('MCP/CLI surfaces sanitized nativeEvidence.upstreamMessage on NATIVE_P
   const msg = must(out.content[0]).text;
   assert.match(msg, /NATIVE_PRECONDITION_REQUIRED/);
   assert.match(msg, /upstream: BardStatusException: TOS_NOT_ACCEPTED for \[email redacted\] \[credential redacted\]/);
-  assert.match(msg, /turn on the accept_terms provider option/);
+  assert.match(msg, /enable "Accept terms after sign-in" in the Gemini App settings page/);
   assert.match(msg, /npx gemini-app-cli login/);
   assert.doesNotMatch(msg, /bob@example\.com|ya29\.secret456/);
 });

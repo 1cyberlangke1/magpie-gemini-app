@@ -310,7 +310,7 @@ function formatFriendlyMcpError(err: unknown, loginCommand: string = 'magpie plu
   const upstreamMessage = extractSafeUpstreamMessage(err, { singleLine: true });
   if (code === 'NATIVE_PRECONDITION_REQUIRED') {
     const detail = upstreamMessage ? ` (upstream: ${upstreamMessage})` : '';
-    return `Google rejected the request (${code})${detail}. Check account/model eligibility, or if native Gemini Terms of Service have not been accepted yet, turn on the accept_terms provider option and sign in again with \`${loginCommand}\`.`;
+    return `Google rejected the request (${code})${detail}. Check account/model eligibility, or if native Gemini Terms of Service have not been accepted yet, enable "Accept terms after sign-in" in the Gemini App settings page and sign in again with \`${loginCommand}\`.`;
   }
   const msg: string =
     (typeof view?.publicMessage === 'string' && view.publicMessage) ||

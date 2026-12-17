@@ -1,15 +1,12 @@
 import { PROVIDER_ID, mergeOpenCodeConfig, filterOpenCodeModels, type OpenCodeConfig } from './models.ts';
 import { createOpenCodeAuthHook, type OpenCodeAuthHookDeps, type OpenCodeAuthClient, type StoredAuthRecord } from './auth.ts';
-import { parseMagpiePackageOptions, type PluginOptionValue } from './options.ts';
+import { parseMagpiePackageOptions } from './options.ts';
 import type { MagpieToolAuthClient } from './tool-auth.ts';
 import { createMagpiePluginToolHook, type MagpieToolHandlerDeps } from './tool-hook.ts';
 
-// 输入：插件宿主注入的 client 与 Magpie 选项读取器；输出：插件工厂消费的输入视图；预期：缺失时按 undefined 处理。
+// 输入：插件宿主注入的 client；输出：插件工厂消费的输入视图；预期：缺失时按 undefined 处理。
 export interface OpenCodePluginInput {
   client?: (OpenCodeAuthClient & MagpieToolAuthClient) | undefined;
-  magpie?: {
-    option?: PluginOptionValue | undefined;
-  } | undefined;
 }
 
 export interface GeminiAppOpenCodePluginDeps extends OpenCodeAuthHookDeps {
@@ -23,19 +20,20 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
     packageOptions?: unknown,
   ) {
     const { toolDeps, ...authDeps } = deps;
-    const parsedOptions = parseMagpiePackageOptions(packageOptions);
-    const optionValue = input?.magpie?.option ?? authDeps.optionValue;
+    const parsedOptions = parseMagpiePackageOptions(packageOptions, authDeps.env);
     const defaultModel =
       parsedOptions.defaultModel !== 'auto' ? parsedOptions.defaultModel : toolDeps?.defaultModel;
     const { auth, getSubscriptionTier } = createOpenCodeAuthHook({
       client: input?.client,
       ...authDeps,
-      ...(optionValue ? { optionValue } : {}),
+      acceptTerms: authDeps.acceptTerms ?? parsedOptions.acceptTerms,
+      prefixCache: authDeps.prefixCache ?? parsedOptions.prefixCache,
     });
     const tool = createMagpiePluginToolHook({
       client: input?.client,
       deps: toolDeps,
       ...(defaultModel ? { defaultModel } : {}),
+      tools: parsedOptions.tools,
     });
 
     return Promise.resolve({

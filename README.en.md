@@ -13,9 +13,8 @@ A trimmed and adapted **Magpie** mixed plugin based on [ShawTim/gemini-app2api](
 - Image input and multimodal requests.
 - RAM-only prefix cache: reuses `temporaryChat: true` continuation handles for exact-matching multi-turn prefixes and sends only the delta (enabled by default; set `GATEWAY_PREFIX_CACHE=0` to disable; `store:false`, images, structured output, native search/YouTube and `gemini-auto` bypass automatically; stale handles fall back to full replay before output; response header `X-Gemini-Prefix-Cache: seed|hit|miss|bypass|fallback`).
 - Tool hook: `ask_gemini`, `gemini_search`, `gemini_generate_image`, `gemini_generate_music`, `gemini_generate_video`, `gemini_youtube`. Tools read/refresh the same sign-in through Magpie's injected `client.auth.lock` and are exposed via Magpie's Plugin tools (`/mcp/magpie/tools`) and per-plugin Library MCP server.
-- Tool visibility is managed by Magpie: **Plugins → Installed** (Tools for agents / hidden) and **Library → MCP** (per-agent / per-tool switches), not by provider options.
-- Default model: **Plugins → Installed → Options** JSON editor sets `defaultModel` (`auto` / `gemini-neon` / `gemini-carbon` / `gemini-hydrogen` / `gemini-flash-lite`, default `auto`) for `ask_gemini` when no model is specified.
-- Magpie GUI settings: Provider editor → **Plugin options** exposes `accept_terms` (accept native Gemini Terms of Service after sign-in, default on) and `prefix_cache` (enable prefix cache continuation, default on, applied live).
+- Tool switches: the plugin settings page exposes six tool switches; a disabled tool is not exposed to Magpie. Per-agent visibility is still managed in Library → MCP.
+- Dedicated settings page: the sidebar **Gemini App** page provides a GUI for the default model (`auto` / `gemini-auto` / `gemini-neon` / `gemini-carbon` / `gemini-hydrogen` / `gemini-flash-lite`), six tool switches, `acceptTerms` (accept native Gemini Terms of Service after sign-in) and `prefixCache` (enable prefix cache continuation). Saving reloads the plugin host so the new settings take effect. Settings are no longer placed in the provider editor's Plugin options.
 
 ## Usage
 
@@ -28,14 +27,13 @@ Complete OAuth through the Magpie provider flow. Optional environment variables:
 
 In the Magpie GUI:
 
-- **Terms, cache and default model**: open the `gemini-app` provider editor → **Plugin options** and toggle `accept_terms` (default on) and `prefix_cache` (default on); changes apply live. In **Plugins → Installed** → **Options** JSON editor set `{"defaultModel":"gemini-hydrogen"}` (allowed: `auto`, `gemini-neon`, `gemini-carbon`, `gemini-hydrogen`, `gemini-flash-lite`, default `auto`).
-- **Tool visibility**: managed by Magpie under **Plugins → Installed** (Tools for agents / hidden) and **Library → MCP** (per-agent / per-tool switches).
+- **Plugin settings page**: open the sidebar **Gemini App** page to set the default model, six tool switches, `acceptTerms` and `prefixCache`. Saving reloads the plugin host and applies the settings from the next request.
+- **Per-agent tool visibility**: still managed by Magpie under **Plugins → Installed** (Tools for agents / hidden) and **Library → MCP** (per-agent / per-tool switches).
 
-CLI equivalents:
+CLI equivalent (same plugin options as the settings page):
 
 ```bash
-magpie plugin options . '{"accept_terms": true, "prefix_cache": true}'
-magpie plugin options . '{"defaultModel": "gemini-hydrogen"}'
+magpie plugin options . '{"defaultModel":"gemini-hydrogen","acceptTerms":true,"prefixCache":true,"tools":{"gemini_youtube":false}}'
 ```
 
 ## Tests

@@ -10,6 +10,7 @@
     "index.ts",
     "extensions/opencode/",
     "extensions/mcp/",
+    "page/",
     "src/",
     "native-wire/",
     "LICENSE",
@@ -51,12 +52,33 @@
   },
   "magpie": {
     "maxConcurrency": 2,
+    "page": {
+      "title": "Gemini App",
+      "titles": {
+        "zh": "Gemini App 设置",
+        "zh-TW": "Gemini App 設定",
+        "ja": "Gemini App 設定",
+        "de": "Gemini App Einstellungen"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg"
+    },
     "options": {
-      "defaultModel": "auto"
+      "defaultModel": "auto",
+      "acceptTerms": true,
+      "prefixCache": true,
+      "tools": {
+        "ask_gemini": true,
+        "gemini_search": true,
+        "gemini_generate_image": true,
+        "gemini_generate_music": true,
+        "gemini_generate_video": true,
+        "gemini_youtube": true
+      }
     },
     "summary": {
-      "en": "Google Gemini App provider via native HTTP/2 OAuth.",
-      "zh": "通过原生 HTTP/2 OAuth 使用 Google Gemini App。"
+      "en": "Google Gemini App provider via native HTTP/2 OAuth, with tools and a settings page.",
+      "zh": "通过原生 HTTP/2 OAuth 使用 Google Gemini App，附带工具与设置页。"
     }
   }
 }

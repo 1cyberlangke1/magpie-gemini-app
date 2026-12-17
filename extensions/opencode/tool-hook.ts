@@ -1,6 +1,7 @@
 import { createMcpToolHandlers, type McpToolHandlersDeps, type McpToolResult } from '../mcp/tools.ts';
 import type { McpToolDefinition } from '../mcp/tool-definitions.ts';
 import { createMagpieToolAuth, type MagpieToolAuthClient } from './tool-auth.ts';
+import { MAGPIE_TOOL_NAMES, type MagpieToolName } from './options.ts';
 
 // 输入：Magpie 工具调用上下文；输出：本地视图；预期：仅透传取消信号与调用代理。
 export interface MagpieToolContext {
@@ -28,16 +29,14 @@ export interface MagpieToolHandlerSource {
 
 export type MagpieToolHandlerDeps = Omit<McpToolHandlersDeps, 'authManager'>;
 
-export const MAGPIE_RETAINED_TOOL_NAMES = Object.freeze([
-  'ask_gemini',
-  'gemini_search',
-  'gemini_generate_image',
-  'gemini_generate_music',
-  'gemini_generate_video',
-  'gemini_youtube',
-]);
+export const MAGPIE_RETAINED_TOOL_NAMES = MAGPIE_TOOL_NAMES;
 
-const RETAINED_TOOL_SET = new Set<string>(MAGPIE_RETAINED_TOOL_NAMES);
+const RETAINED_TOOL_SET: ReadonlySet<string> = new Set(MAGPIE_TOOL_NAMES);
+
+// 输入：任意工具名；输出：是否为插件保留工具；预期：用于安全收窄工具名类型。
+function isRetainedToolName(value: string): value is MagpieToolName {
+  return RETAINED_TOOL_SET.has(value);
+}
 
 // 输入：Magpie 宿主传入的任意参数；输出：纯对象参数；预期：非对象按空参数处理。
 function normalizeToolArgs(value: unknown): Record<string, unknown> {
@@ -56,14 +55,16 @@ function errorResultMessage(name: string, result: McpToolResult): string {
   return text || `${name} failed`;
 }
 
-// 输入：MCP 工具处理器；输出：Magpie `tool` hook 对象。
-// 行为：仅暴露保留工具；成功返回 MCP content，isError 转为抛错以便 Magpie 标记失败。
+// 输入：MCP 工具处理器与工具开关表；输出：Magpie `tool` hook 对象。
+// 行为：仅暴露保留且开启的工具；成功返回 MCP content，isError 转为抛错以便 Magpie 标记失败。
 export function buildMagpieToolHook(
   handlers: MagpieToolHandlerSource,
+  enabledTools?: Readonly<Partial<Record<MagpieToolName, boolean>>>,
 ): Record<string, MagpieToolDefinition> {
   const hook: Record<string, MagpieToolDefinition> = {};
   for (const tool of handlers.getTools()) {
-    if (!RETAINED_TOOL_SET.has(tool.name)) continue;
+    if (!isRetainedToolName(tool.name)) continue;
+    if (enabledTools?.[tool.name] === false) continue;
     const schema =
       tool.inputSchema && typeof tool.inputSchema === 'object'
         ? tool.inputSchema
@@ -84,15 +85,17 @@ export function buildMagpieToolHook(
 }
 
 // 输入：Magpie client 与可注入工具依赖；输出：可挂到 provider 插件上的 tool hook。
-// 行为：工具启用/隐藏交给 Magpie Plugins/Library MCP 管理，此处始终暴露全部保留工具。
+// 行为：按设置页保存的工具开关过滤工具，未配置的工具默认开启。
 export function createMagpiePluginToolHook({
   client,
   deps = {},
   defaultModel,
+  tools,
 }: {
   client?: MagpieToolAuthClient | null | undefined;
   deps?: MagpieToolHandlerDeps | undefined;
   defaultModel?: string | undefined;
+  tools?: Readonly<Partial<Record<MagpieToolName, boolean>>> | undefined;
 } = {}): Record<string, MagpieToolDefinition> {
   const authManager = createMagpieToolAuth(client);
   const handlers = createMcpToolHandlers({
@@ -101,5 +104,5 @@ export function createMagpiePluginToolHook({
     authManager,
     enableYoutube: true,
   });
-  return buildMagpieToolHook(handlers);
+  return buildMagpieToolHook(handlers, tools);
 }

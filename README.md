@@ -13,9 +13,8 @@
 - 图片输入与多模态请求。
 - Prefix cache（RAM-only）：对完全匹配的多轮对话前缀复用临时对话 continuation 句柄，只发送新增 delta（默认开启，`GATEWAY_PREFIX_CACHE=0` 可关闭；`store:false`、图片、结构化输出、原生搜索/YouTube、`gemini-auto` 自动 bypass，失效句柄在首字输出前自动回退完整重播，响应头 `X-Gemini-Prefix-Cache: seed|hit|miss|bypass|fallback`）。
 - 插件工具 hook：`ask_gemini`、`gemini_search`、`gemini_generate_image`、`gemini_generate_music`、`gemini_generate_video`、`gemini_youtube`。工具通过 Magpie 宿主注入的 `client.auth.lock` 读取/刷新同一份登录态，并暴露到 Magpie 的 Plugin tools（`/mcp/magpie/tools`）与 Library 单插件 MCP server。
-- 工具启停由 Magpie 管理：Plugins → Installed 的 “Tools for agents / hidden” 与 Library → MCP 的按 agent / 按工具开关，不放进 Provider 选项。
-- 默认模型：Plugins → Installed → Options JSON 设置 `defaultModel`（`auto` / `gemini-neon` / `gemini-carbon` / `gemini-hydrogen` / `gemini-flash-lite`，默认 `auto`），用于 `ask_gemini` 未显式指定模型时。
-- Magpie GUI 设置：Provider 编辑器 → Plugin options 提供 `accept_terms`（登录后自动接受 Gemini 原生服务条款，默认开启）与 `prefix_cache`（启用 prefix cache 续接缓存，默认开启，实时生效）。
+- 工具启停：插件设置页提供六个工具开关，关闭后该工具不会暴露给 Magpie；按 agent 的可见性仍在 Library → MCP 中管理。
+- 独立插件设置页：侧边栏 **Gemini App 设置** 页面提供 GUI，可设置默认模型（`auto` / `gemini-auto` / `gemini-neon` / `gemini-carbon` / `gemini-hydrogen` / `gemini-flash-lite`）、六个工具开关、`acceptTerms`（登录后自动接受 Gemini 原生服务条款）与 `prefixCache`（启用 prefix cache 续接缓存）；保存后 Magpie 会重新加载插件宿主使设置生效。设置不再放在 Provider 编辑器的 Plugin options 里。
 
 ## 目录结构
 
@@ -25,6 +24,7 @@ package.json             Magpie 插件清单与脚本
 extensions/
   opencode/              provider 与工具 hook（config/auth/provider/tool）
   mcp/                   插件工具运行时
+page/                    独立插件设置页（magpie.page）
 src/                     协议、模型、工具解析与媒体能力实现
 native-wire/             线协议与 OAuth 底层
 test/                    自动化测试（含 native-wire/test）
@@ -44,14 +44,13 @@ OAuth 登录通过 Magpie 的 provider 认证流程完成；如需自定义 OAut
 
 在 Magpie GUI 中设置：
 
-- **服务条款、缓存与默认模型**：打开 `gemini-app` 的 Provider 编辑器 → **Plugin options**，切换 `accept_terms`（默认开启）和 `prefix_cache`（默认开启），保存后实时生效；在 **Plugins → Installed** 的 **Options** JSON 编辑器设置 `{"defaultModel":"gemini-hydrogen"}`（支持 `auto`、`gemini-neon`、`gemini-carbon`、`gemini-hydrogen`、`gemini-flash-lite`，默认 `auto`）。
-- **工具启停**：工具列表与 agent 可见性由 Magpie 的 **Plugins → Installed**（Tools for agents / hidden）和 **Library → MCP**（按 agent / 按工具开关）管理。
+- **插件设置页**：打开侧边栏 **Gemini App 设置** 页面，设置默认模型、六个工具开关、`acceptTerms` 与 `prefixCache`；保存后插件宿主会自动重新加载，设置从下一个请求生效。
+- **按 agent 的工具可见性**：仍由 Magpie 的 **Plugins → Installed**（Tools for agents / hidden）和 **Library → MCP**（按 agent / 按工具开关）管理。
 
-也支持命令行查看/修改：
+也支持命令行查看/修改（对应设置页里的同一份插件选项）：
 
 ```bash
-magpie plugin options . '{"accept_terms": true, "prefix_cache": true}'
-magpie plugin options . '{"defaultModel": "gemini-hydrogen"}'
+magpie plugin options . '{"defaultModel":"gemini-hydrogen","acceptTerms":true,"prefixCache":true,"tools":{"gemini_youtube":false}}'
 ```
 
 ## 测试

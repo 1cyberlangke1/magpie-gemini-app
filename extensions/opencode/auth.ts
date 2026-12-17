@@ -13,13 +13,11 @@ import { GEMINI_APP_ICON, PROVIDER_ID, VIRTUAL_BASE_URL } from './models.ts';
 import { bestEffort } from '../../src/best-effort.ts';
 import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
 import {
-  AUTH_OPTION_ACCEPT_TERMS,
-  AUTH_OPTION_PREFIX_CACHE,
-  buildOpenCodeAuthOptions,
-  readPluginOption,
+  resolveOpenCodeAcceptTerms,
   resolvePrefixCacheEnabled,
-  type PluginOptionValue,
 } from './options.ts';
+
+export { resolveOpenCodeAcceptTerms } from './options.ts';
 
 // 输入：OAuth 客户端默认配置；输出：解析配置时读取的字段视图；预期：未知字段忽略。
 export interface OAuthProfile {
@@ -114,7 +112,7 @@ export interface OpenCodeAuthHookDeps {
   client?: OpenCodeAuthClient | undefined;
   env?: NodeJS.ProcessEnv | undefined;
   acceptTerms?: boolean | undefined;
-  optionValue?: PluginOptionValue | undefined;
+  prefixCache?: boolean | undefined;
   startLoopbackLogin?: StartLoopbackLoginFunction | undefined;
   refreshNativeCredential?: RefreshNativeCredentialFunction | undefined;
   acceptGoogleMainTerms?: AcceptGoogleMainTermsFunction | undefined;
@@ -196,20 +194,12 @@ export function computeExpiresAtMs(expiresInSeconds: number | null | undefined):
   return Date.now() + Math.max(60, ttlSeconds - 300) * 1000;
 }
 
-// 输入：环境变量；输出：是否自动接受条款；预期：仅显式 0/false 关闭。
-export function resolveOpenCodeAcceptTerms(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
-  const raw = typeof env?.GEMINI_OPENCODE_ACCEPT_TERMS === 'string'
-    ? env.GEMINI_OPENCODE_ACCEPT_TERMS.trim().toLowerCase()
-    : '';
-  return raw !== '0' && raw !== 'false';
-}
-
 // 输入：hook 依赖；输出：auth hook 与展示层级 getter；预期：依赖均可注入测试替身。
 export function createOpenCodeAuthHook({
   client,
   env = process.env,
   acceptTerms,
-  optionValue,
+  prefixCache,
   startLoopbackLogin = defaultStartLoopbackLoginTyped,
   refreshNativeCredential = defaultRefreshNativeCredentialTyped,
   acceptGoogleMainTerms = defaultAcceptGoogleMainTermsTyped,
@@ -225,9 +215,8 @@ export function createOpenCodeAuthHook({
   now = Date.now,
 }: OpenCodeAuthHookDeps = {}) {
   const defaultAcceptTerms = acceptTerms ?? resolveOpenCodeAcceptTerms(env);
-  // 输入：无；输出：当前是否接受条款。行为：优先读取 Magpie 实时 provider 开关。
-  const readAcceptTerms = (): boolean =>
-    readPluginOption(optionValue, AUTH_OPTION_ACCEPT_TERMS, defaultAcceptTerms, PROVIDER_ID);
+  // 输入：无；输出：当前是否接受条款；行为：设置页保存后宿主重载插件，本次加载内值固定。
+  const readAcceptTerms = (): boolean => defaultAcceptTerms;
   const subscriptionFetch: FetchPayloadFunction =
     fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscriptionTyped;
   // Advisory display-only tier for provider.models(); each loader maintains its own isolated { identity, tier }.
@@ -512,8 +501,7 @@ export function createOpenCodeAuthHook({
       fetch: createOpenCodeFetch({
         resolveAccessToken,
         getSubscriptionTier: () => tierState.tier,
-        prefixCacheEnabled: () =>
-          readPluginOption(optionValue, AUTH_OPTION_PREFIX_CACHE, resolvePrefixCacheEnabled(env), PROVIDER_ID),
+        prefixCacheEnabled: () => prefixCache ?? resolvePrefixCacheEnabled(env),
         ...(openTurn ? { openTurn } : {}),
         ...(uploadImages ? { uploadImages } : {}),
       }),
@@ -617,7 +605,6 @@ export function createOpenCodeAuthHook({
     auth: {
       provider: PROVIDER_ID,
       icon: GEMINI_APP_ICON,
-      options: buildOpenCodeAuthOptions({ acceptTermsDefault: defaultAcceptTerms }),
       loader,
       refresh,
       usage,

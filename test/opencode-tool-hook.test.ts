@@ -33,15 +33,19 @@ void test('root plugin exposes retained Magpie tools alongside provider auth and
   assert.equal(hooks.provider.id, 'gemini-app');
 });
 
-void test('tool enablement stays out of provider auth.options and is managed by Magpie Plugins/Library MCP', async () => {
+void test('tool enablement stays out of provider auth.options and comes from the plugin settings page', async () => {
   const plugin = createGeminiAppOpenCodePlugin();
   const hooks = await plugin({});
-  const optionKeys = hooks.auth.options.map((entry) => entry.key);
-  assert.deepEqual(optionKeys, ['accept_terms', 'prefix_cache']);
-  for (const key of ['image_tools', 'music_tools', 'video_tools', 'search_tools', 'native_youtube']) {
-    assert.equal(optionKeys.includes(key), false, `${key} must not be a provider option`);
-  }
+  assert.equal(Object.hasOwn(hooks.auth, 'options'), false);
   assert.ok(hooks.tool, 'tool hook is always exposed for Magpie Plugins/Library MCP to manage');
+  const disabledHooks = await plugin({}, { tools: { gemini_search: false, gemini_youtube: false } });
+  assert.ok(disabledHooks.tool);
+  assert.deepEqual(Object.keys(disabledHooks.tool).sort(), [
+    'ask_gemini',
+    'gemini_generate_image',
+    'gemini_generate_music',
+    'gemini_generate_video',
+  ]);
 });
 
 void test('buildMagpieToolHook filters tools, preserves schema, executes with abort signal, and throws errors', async () => {

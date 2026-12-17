@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemini App</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="_magpie/bridge.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="wrap">
+    <header class="head">
+      <img class="logo" src="icon.svg" alt="" width="36" height="36">
+      <div>
+        <h1 id="page-title">Gemini App 设置</h1>
+        <p id="page-subtitle" class="muted">配置默认模型、工具开关与 Provider 行为；保存后插件宿主会重新加载。</p>
+      </div>
+    </header>
+
+    <form id="settings-form" class="card">
+      <section class="section">
+        <h2 id="model-heading">默认模型</h2>
+        <p id="model-desc" class="muted small">ask_gemini 未显式指定 model 时使用的默认模型。</p>
+        <label class="row" for="default-model">
+          <span id="model-label">默认模型</span>
+          <select id="default-model" name="defaultModel"></select>
+        </label>
+      </section>
+
+      <section class="section">
+        <h2 id="tools-heading">工具</h2>
+        <p id="tools-desc" class="muted small">关闭后该工具不会暴露给 Magpie；按 agent 的可见性仍在 Library → MCP 中管理。</p>
+        <div id="tools-list" class="rows"></div>
+      </section>
+
+      <section class="section">
+        <h2 id="behavior-heading">Provider 行为</h2>
+        <div class="rows">
+          <label class="row switch-row" for="accept-terms">
+            <span class="row-text">
+              <span id="accept-terms-label">登录后自动接受 Gemini 原生服务条款</span>
+              <span id="accept-terms-desc" class="muted small">开启后，插件会在 OAuth 登录完成时代表你接受 Gemini 原生服务条款；关闭后仅登录。</span>
+            </span>
+            <input id="accept-terms" type="checkbox" role="switch">
+          </label>
+          <label class="row switch-row" for="prefix-cache">
+            <span class="row-text">
+              <span id="prefix-cache-label">启用 prefix cache 续接缓存</span>
+              <span id="prefix-cache-desc" class="muted small">完全匹配的多轮对话前缀复用临时对话 continuation 句柄，只发送新增 delta 以节省额度。</span>
+            </span>
+            <input id="prefix-cache" type="checkbox" role="switch">
+          </label>
+        </div>
+      </section>
+
+      <footer class="foot">
+        <span id="status" class="status" role="status" aria-live="polite"></span>
+        <button id="save" type="submit" class="primary">保存</button>
+      </footer>
+    </form>
+  </main>
+</body>
+</html>
