@@ -114,33 +114,47 @@ export function errorMessage(errorValue: unknown): string | undefined {
   return undefined;
 }
 
+const DEFAULT_JSON_TREE_LIMITS: Readonly<Required<JsonTreeLimits>> = Object.freeze({
+  maxNodes: LIMITS.nodes,
+  maxBytes: LIMITS.bytes,
+  paramPrefix: 'tools',
+});
+
+function addTreeBytes(state: JsonTreeState, n: number, maxBytes: number, paramPrefix: string): void {
+  const next = (state.bytes || 0) + n;
+  state.bytes = next;
+  if (next > maxBytes) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, paramPrefix ? `${paramPrefix}.bytes` : null);
+}
+
 function jsonTree(
   value: unknown,
   state: JsonTreeState,
   depth: number = 0,
   seen: Set<unknown> = new Set(),
   maxDepth: number = LIMITS.depth,
-  limits: JsonTreeLimits = { maxNodes: LIMITS.nodes, maxBytes: LIMITS.bytes, paramPrefix: 'tools' },
+  limits: JsonTreeLimits = DEFAULT_JSON_TREE_LIMITS,
 ): void {
-  const { maxNodes = LIMITS.nodes, maxBytes = LIMITS.bytes, paramPrefix = 'tools' } = limits;
+  const maxNodes = limits.maxNodes ?? LIMITS.nodes;
+  const maxBytes = limits.maxBytes ?? LIMITS.bytes;
+  const paramPrefix = limits.paramPrefix ?? 'tools';
   if (++state.nodes > maxNodes) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, paramPrefix ? `${paramPrefix}.nodes` : null);
   if (depth > maxDepth) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, paramPrefix ? `${paramPrefix}.depth` : null);
-  const add = (n: number): void => {
-    state.bytes = (state.bytes || 0) + n;
-    if (state.bytes > maxBytes) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, paramPrefix ? `${paramPrefix}.bytes` : null);
-  };
-  if (typeof value === 'string') { if (!value.isWellFormed()) throw error('INVALID_TOOL_STRING'); add(Buffer.byteLength(value)); return; }
-  if (value === null || typeof value === 'boolean') { add(4); return; }
-  if (typeof value === 'number') { if (!Number.isFinite(value)) throw declaration('Non-finite JSON number'); add(8); return; }
+  if (typeof value === 'string') { if (!value.isWellFormed()) throw error('INVALID_TOOL_STRING'); addTreeBytes(state, Buffer.byteLength(value), maxBytes, paramPrefix); return; }
+  if (value === null || typeof value === 'boolean') { addTreeBytes(state, 4, maxBytes, paramPrefix); return; }
+  if (typeof value === 'number') { if (!Number.isFinite(value)) throw declaration('Non-finite JSON number'); addTreeBytes(state, 8, maxBytes, paramPrefix); return; }
   if (typeof value !== 'object') throw declaration('Value is not plain JSON');
   if (seen.has(value)) throw declaration('Cyclic JSON value');
-  if (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) throw declaration('Non-plain JSON object');
+  if (!Array.isArray(value)) {
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) throw declaration('Non-plain JSON object');
+  }
   seen.add(value);
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) { if (!Object.hasOwn(value, i)) throw declaration('Sparse array'); jsonTree(value[i], state, depth + 1, seen, maxDepth, limits); }
   } else {
     const record = value as Record<string, unknown>;
-    for (const key of Object.keys(record)) { add(Buffer.byteLength(key)); jsonTree(record[key], state, depth + 1, seen, maxDepth, limits); }
+    const objKeys = Object.keys(record);
+    for (let i = 0; i < objKeys.length; i++) { const key = objKeys[i] as string; addTreeBytes(state, Buffer.byteLength(key), maxBytes, paramPrefix); jsonTree(record[key], state, depth + 1, seen, maxDepth, limits); }
   }
   seen.delete(value);
 }
@@ -307,6 +321,13 @@ const OUTPUT_SCHEMA_METADATA = new Set([
   '$comment',
 ]);
 
+const NONNEG_INT_KEYS = ['minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'] as const;
+const FINITE_NUM_KEYS = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as const;
+const COMBINATOR_KEYS = ['anyOf', 'oneOf', 'allOf'] as const;
+const DEF_KEYS = ['$defs', 'definitions'] as const;
+const MAP_SCHEMA_KEYS = ['properties', '$defs', 'definitions'] as const;
+const DIRECT_CHILD_KEYS = ['items', 'additionalProperties', 'additionalItems', 'not'] as const;
+
 function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rejectUnsupportedKeywords?: boolean } = {}): void {
   const walked = new WeakSet<object>();
   const refState = { sawRef: false };
@@ -332,22 +353,22 @@ function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rej
     if (own(s,'nullable') && typeof s.nullable !== 'boolean') throw badSchema('Invalid nullable');
     if (own(s,'const') && !literalValid(s.const)) throw badSchema('Invalid const');
     if (own(s,'enum') && (!Array.isArray(s.enum) || !s.enum.length || s.enum.some((v: unknown) => !literalValid(v)))) throw badSchema('Invalid enum');
-    for (const k of ['minLength','maxLength','minItems','maxItems','minProperties','maxProperties']) nonnegativeInt(s,k);
-    for (const k of ['minimum','maximum','exclusiveMinimum','exclusiveMaximum','multipleOf']) finite(s,k);
+    for (let i = 0; i < NONNEG_INT_KEYS.length; i++) nonnegativeInt(s, NONNEG_INT_KEYS[i] as string);
+    for (let i = 0; i < FINITE_NUM_KEYS.length; i++) finite(s, FINITE_NUM_KEYS[i] as string);
     if (s.multipleOf !== undefined && (s.multipleOf as number) <= 0) throw badSchema('Invalid multipleOf');
     if (typeof s.uniqueItems === 'string' || typeof s.uniqueItems === 'number' || (own(s,'uniqueItems') && typeof s.uniqueItems !== 'boolean')) throw badSchema('Invalid uniqueItems');
     if (own(s,'required') && (!Array.isArray(s.required) || s.required.some((x: unknown) => typeof x !== 'string') || new Set(s.required).size !== s.required.length)) throw badSchema('Invalid required');
     if (own(s,'properties') && (!s.properties || typeof s.properties !== 'object' || Array.isArray(s.properties))) throw badSchema('Invalid properties');
     if (own(s,'additionalProperties') && typeof s.additionalProperties !== 'boolean' && (!s.additionalProperties || typeof s.additionalProperties !== 'object' || Array.isArray(s.additionalProperties))) throw badSchema('Invalid additionalProperties');
-    for (const k of ['anyOf','oneOf','allOf']) if (own(s,k) && (!Array.isArray(s[k]) || !s[k].length)) throw badSchema(`Invalid ${k}`);
+    for (let i = 0; i < COMBINATOR_KEYS.length; i++) { const k = COMBINATOR_KEYS[i] as string; if (own(s,k) && (!Array.isArray(s[k]) || !(s[k] as unknown[]).length)) throw badSchema(`Invalid ${k}`); }
     if (own(s,'items') && typeof s.items !== 'boolean' && (!s.items || typeof s.items !== 'object')) throw badSchema('Invalid items');
     if (own(s,'prefixItems') && !Array.isArray(s.prefixItems)) throw badSchema('Invalid prefixItems');
-    for (const k of ['$defs','definitions']) if (own(s,k) && (!s[k] || typeof s[k] !== 'object' || Array.isArray(s[k]))) throw badSchema('Invalid definitions');
+    for (let i = 0; i < DEF_KEYS.length; i++) { const k = DEF_KEYS[i] as string; if (own(s,k) && (!s[k] || typeof s[k] !== 'object' || Array.isArray(s[k]))) throw badSchema('Invalid definitions'); }
     if (own(s,'patternProperties') && (!s.patternProperties || typeof s.patternProperties !== 'object' || Array.isArray(s.patternProperties))) throw badSchema('Invalid patternProperties');
-    for (const k of ['properties','$defs','definitions']) if (s[k] && typeof s[k]==='object') for (const v of Object.values(s[k] as Record<string, unknown>)) walk(v,depth+1,visited);
-    for (const k of ['items','additionalProperties','additionalItems','not']) if (own(s,k)) { const children = k === 'items' && Array.isArray(s[k]) ? (s[k] as unknown[]) : [s[k]]; for (const child of children) walk(child,depth+1,visited); }
+    for (let i = 0; i < MAP_SCHEMA_KEYS.length; i++) { const mapObj = s[MAP_SCHEMA_KEYS[i] as string]; if (mapObj && typeof mapObj === 'object') { const vals = Object.values(mapObj as Record<string, unknown>); for (let j = 0; j < vals.length; j++) walk(vals[j], depth + 1, visited); } }
+    for (let i = 0; i < DIRECT_CHILD_KEYS.length; i++) { const k = DIRECT_CHILD_KEYS[i] as string; if (own(s, k)) { const val = s[k]; if (k === 'items' && Array.isArray(val)) { for (let j = 0; j < val.length; j++) walk(val[j], depth + 1, visited); } else { walk(val, depth + 1, visited); } } }
     if (s.prefixItems) for (const child of s.prefixItems as unknown[]) walk(child,depth+1,visited);
-    for (const k of ['anyOf','oneOf','allOf']) if (s[k]) for (const v of s[k] as unknown[]) walk(v,depth+1,visited);
+    for (let i = 0; i < COMBINATOR_KEYS.length; i++) { const arr = s[COMBINATOR_KEYS[i] as string]; if (arr) { const list = arr as unknown[]; for (let j = 0; j < list.length; j++) walk(list[j], depth + 1, visited); } }
     if (s.patternProperties && typeof s.patternProperties==='object' && !Array.isArray(s.patternProperties)) for (const [p,v] of Object.entries(s.patternProperties as Record<string, unknown>)) { if (p !== '^(.*)$' && p !== '^.*$') { if (rejectUnsupportedKeywords) throw badSchema('Unsupported patternProperties pattern'); continue; } walk(v,depth+1,visited); }
     visited.delete(s);
   }
@@ -401,13 +422,13 @@ export function compilePromptToolsWithMeta(tools: unknown = [], toolLimits?: Pro
     if (Object.getPrototypeOf(toolRaw) !== Object.prototype && Object.getPrototypeOf(toolRaw) !== null) throw declaration('Non-plain JSON object');
     const tool = toolRaw as Record<string, unknown>;
     if (tool.type !== 'function') throw error('UNSUPPORTED_TOOL_TYPE');
-    for (const k of Object.keys(tool)) if (!['type', 'function'].includes(k)) throw declaration(`Unexpected tool key ${k}`);
+    for (const k of Object.keys(tool)) if (k !== 'type' && k !== 'function') throw declaration(`Unexpected tool key ${k}`);
     const fnRaw = tool.function;
     if (fnRaw === tools || fnRaw === toolRaw) throw declaration('Cyclic JSON value');
     if (!fnRaw || typeof fnRaw !== 'object' || Array.isArray(fnRaw)) throw declaration('Invalid function declaration');
     if (Object.getPrototypeOf(fnRaw) !== Object.prototype && Object.getPrototypeOf(fnRaw) !== null) throw declaration('Non-plain JSON object');
     const fn = fnRaw as Record<string, unknown>;
-    for (const k of Object.keys(fn)) if (!['name', 'description', 'parameters', 'strict'].includes(k)) throw declaration(`Unexpected function key ${k}`);
+    for (const k of Object.keys(fn)) if (k !== 'name' && k !== 'description' && k !== 'parameters' && k !== 'strict') throw declaration(`Unexpected function key ${k}`);
     if (typeof fn.name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(fn.name)) throw declaration('Invalid function name');
     if (out.has(fn.name)) throw declaration('Duplicate function name');
     addDecl(4, 4 + 8 + 8 + 4 + Buffer.byteLength(fn.name));
@@ -425,11 +446,7 @@ export function compilePromptToolsWithMeta(tools: unknown = [], toolLimits?: Pro
       const parameters: unknown = fn.parameters;
       const paramState: JsonTreeState = { nodes: 0, bytes: 0 };
       const seen = new Set<unknown>([tools, toolRaw, fnRaw]);
-      jsonTree(parameters, paramState, 0, seen, LIMITS.depth * 3 + 1, {
-        maxNodes: LIMITS.nodes,
-        maxBytes: LIMITS.bytes,
-        paramPrefix: 'tools',
-      });
+      jsonTree(parameters, paramState, 0, seen, LIMITS.depth * 3 + 1, DEFAULT_JSON_TREE_LIMITS);
       addDecl(paramState.nodes, 10 + (paramState.bytes || 0));
       checkSchema(parameters);
       compiledParameters = cloneAndFreeze(parameters) as SchemaValue;
