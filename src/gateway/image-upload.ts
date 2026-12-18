@@ -8,6 +8,8 @@ import { NATIVE_ATTACHMENT_EXTENSIONS } from '../../native-wire/robin-current.ts
 import { bestEffort } from '../best-effort.ts';
 import { hasControlChars } from '../text-guards.ts';
 
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
 const ORIGIN = 'https://push.clients6.google.com';
 export const DEFAULT_UPLOAD_CONCURRENCY = 8;
 export const DEFAULT_MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024;
@@ -220,7 +222,7 @@ export async function uploadNativeImages(
         if (headerBytes > 8192) { finish(protocolError('NATIVE_IMAGE_UPLOAD_INVALID_RESPONSE', 502)); return; }
       }
     };
-    const onData = (chunk: Buffer): void => { size += chunk.length; if (size > maxBody) { finish(protocolError('NATIVE_IMAGE_UPLOAD_INVALID_RESPONSE', 502)); bestEffort(() => { stream?.close(); }); return; } chunks.push(Buffer.from(chunk)); };
+    const onData = (chunk: Buffer | Uint8Array): void => { size += chunk.length; if (size > maxBody) { finish(protocolError('NATIVE_IMAGE_UPLOAD_INVALID_RESPONSE', 502)); bestEffort(() => { stream?.close(); }); return; } chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); };
     const onError = (): void => { const c = abortCode(); finish(c ? protocolError(`NATIVE_IMAGE_UPLOAD_${c[0]}`, c[1]) : protocolError('NATIVE_IMAGE_UPLOAD_RESET', 502)); };
     const onAborted = (): void => { onError(); };
     let cleanEndRecorded = false;
@@ -234,7 +236,7 @@ export async function uploadNativeImages(
     const onClose = (): void => {
       if (!ended || stream?.rstCode) { onError(); return; }
       const c = abortCode(); if (c) { finish(protocolError(`NATIVE_IMAGE_UPLOAD_${c[0]}`, c[1])); return; }
-      if (session?.destroyed || stream?.rstCode) { finish(protocolError('NATIVE_IMAGE_UPLOAD_RESET', 502)); return; }
+      if (session?.destroyed) { finish(protocolError('NATIVE_IMAGE_UPLOAD_RESET', 502)); return; }
       if (!responseHeaders) { finish(protocolError('NATIVE_IMAGE_UPLOAD_INVALID_RESPONSE', 502)); return; }
       const status = Number(responseHeaders[':status']);
       if (status !== 200) { finish(protocolError('NATIVE_IMAGE_UPLOAD_INVALID_RESPONSE', status === 401 || status === 403 ? 403 : status === 429 ? 429 : 502)); return; }
@@ -269,7 +271,7 @@ export async function uploadNativeImages(
       const final = await request({ ':method': 'PUT', ':path': location.pathname + location.search, 'content-length': String(image.data.length), 'x-goog-upload-protocol': 'resumable', 'x-goog-upload-command': 'upload, finalize', 'x-goog-upload-offset': '0', 'user-agent': userAgent }, image.data, 4096, () => { finalPutEnded++; });
       if (String(final.headers['x-goog-upload-status'] ?? '').toLowerCase() !== 'final') fail('INVALID_RESPONSE');
       let blobId!: string;
-      try { blobId = new TextDecoder('utf-8', { fatal: true }).decode(final.body); } catch { fail('INVALID_RESPONSE'); }
+      try { blobId = STRICT_UTF8_DECODER.decode(final.body); } catch { fail('INVALID_RESPONSE'); }
       if (!blobId || Buffer.byteLength(blobId) > 4096 || /\s/u.test(blobId) || hasControlChars(blobId)) fail('INVALID_RESPONSE');
       ensureAlive(true);
       return { blobId, mimeType: image.mimeType };
@@ -382,21 +384,27 @@ export async function resolveNativeImageAttachments(
       : 60_000;
   const uploadTimeoutMs = Math.max(1, Math.min(safeTimeoutMs, safeMaxUploadTimeoutMs));
   const cache = !bypassCache ? blobCache : null;
-  const scope = `${accountId ? `${accountId}:` : ''}${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}`;
-  const cacheKeys: Array<string | null> = images.map(img =>
-    blobCache && Buffer.isBuffer(img.data) && typeof img.mimeType === 'string'
-      ? blobCache.keyOf(scope, img.mimeType, img.data)
-      : null,
-  );
-  const dedupKeys: Array<string | null> = images.map((img, i) => {
-    const existingKey = cacheKeys[i];
-    if (existingKey) return existingKey;
-    if (Buffer.isBuffer(img.data) && typeof img.mimeType === 'string') {
-      const digest = crypto.createHash('sha256').update(img.data).digest('hex');
-      return `${img.mimeType}\0${digest}`;
-    }
-    return null;
-  });
+  const scope = blobCache
+    ? `${accountId ? `${accountId}:` : ''}${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}`
+    : '';
+  const cacheKeys: Array<string | null> = blobCache
+    ? images.map(img =>
+        Buffer.isBuffer(img.data) && typeof img.mimeType === 'string'
+          ? blobCache.keyOf(scope, img.mimeType, img.data)
+          : null,
+      )
+    : images.map(() => null);
+  const dedupKeys: Array<string | null> = images.length > 1
+    ? images.map((img, i) => {
+        const existingKey = cacheKeys[i];
+        if (existingKey) return existingKey;
+        if (Buffer.isBuffer(img.data) && typeof img.mimeType === 'string') {
+          const digest = crypto.createHash('sha256').update(img.data).digest('hex');
+          return `${img.mimeType}\0${digest}`;
+        }
+        return null;
+      })
+    : cacheKeys;
   const attachments = new Array<ImageBlobCacheEntry>(images.length);
   const usedCachedKeys: string[] = [];
   const missImages: NativeUploadImage[] = [];

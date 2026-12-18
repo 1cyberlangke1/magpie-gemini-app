@@ -163,7 +163,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   const requiresHydrogen = body.model === 'gemini-hydrogen';
   const requiresNeon = body.model === 'gemini-neon';
   const requiresCarbon = body.model === 'gemini-carbon';
-  let rawText = '', hasNonWhitespaceRawText = false, frames = 0, received = 0;
+  let rawText = '', lastCallerMarkerIdx = 0, hasNonWhitespaceRawText = false, frames = 0, received = 0;
   let observedMode: number | bigint | null = null, observedThinking: number | null = null;
   let modelComplete = false, modelCompleteAt: number | null = null, lastTextProgressAt: number | null = null, lastGenerationProgressAt: number | null = null, ended = false, grpc: number | null = null, httpStatus: number | null = null, downgrade = false, phase = 'auth';
   let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
@@ -651,6 +651,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           if (id) snapshotId = id;
           if (!extendsPrior) {
             revisionCount++;
+            lastCallerMarkerIdx = 0;
             thoughtHighWaterBytes = 0;
             allowThoughtRebase = false;
             if (sentReasoningLength === 0) {
@@ -797,24 +798,28 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
             break;
           }
         }
-        if (!incremental && !allowTextSnapshotReplacement && rawText.length > 0 && rawText.includes('[Caller tool result]') && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
-          const snap = probeFullRawText();
-          if (snap.kind === 'closed_tool_error' && snap.error?.toolProtocolReason === 'hallucinated_caller_result') {
-            liveToolError = snap.error;
-            note('early_stop_post_tool_error', { code: liveToolError.code, bytes: Buffer.byteLength(rawText) });
-            bestEffort(() => { turn?.cancel?.(); });
-            readExit = 'deferred_tool_error';
-            break;
-          }
-          if (snap.suppressed) {
-            note('early_stop_post_tool_hallucination', { calls: snap.calls?.length ?? 0 });
-            bestEffort(() => { turn?.cancel?.(); });
-            readExit = snap.hasCalls ? 'suppressed_after_valid_call' : 'suppressed_after_valid_text';
-            ended = true;
-            modelComplete = true;
-            httpStatus = 200;
-            grpc = 0;
-            break;
+        if (!incremental && !allowTextSnapshotReplacement && rawText.length > 0 && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
+          const markerIdx = rawText.indexOf('[Caller tool result]', lastCallerMarkerIdx);
+          if (markerIdx !== -1) {
+            lastCallerMarkerIdx = markerIdx + 20;
+            const snap = probeFullRawText();
+            if (snap.kind === 'closed_tool_error' && snap.error?.toolProtocolReason === 'hallucinated_caller_result') {
+              liveToolError = snap.error;
+              note('early_stop_post_tool_error', { code: liveToolError.code, bytes: Buffer.byteLength(rawText) });
+              bestEffort(() => { turn?.cancel?.(); });
+              readExit = 'deferred_tool_error';
+              break;
+            }
+            if (snap.suppressed) {
+              note('early_stop_post_tool_hallucination', { calls: snap.calls?.length ?? 0 });
+              bestEffort(() => { turn?.cancel?.(); });
+              readExit = snap.hasCalls ? 'suppressed_after_valid_call' : 'suppressed_after_valid_text';
+              ended = true;
+              modelComplete = true;
+              httpStatus = 200;
+              grpc = 0;
+              break;
+            }
           }
         }
         if (incremental && liveToolError && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {

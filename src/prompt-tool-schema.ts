@@ -171,8 +171,23 @@ function jsonTree(
   }
   seen.delete(value);
 }
-// Input: unknown JSON-ish value. Output: deep clone (unknown). Expected: arrays/objects cloned, scalars as-is.
-function clone(v: unknown): unknown { return Array.isArray(v) ? v.map(clone) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]: [string, unknown]) => [k, clone(x)])) : v; }
+// Input: unknown JSON-ish value. Output: deeply frozen deep clone.
+function cloneAndFreeze(v: unknown): unknown {
+  if (!v || typeof v !== 'object') return v;
+  if (Array.isArray(v)) {
+    const out = new Array<unknown>(v.length);
+    for (let i = 0; i < v.length; i++) out[i] = cloneAndFreeze(v[i]);
+    return Object.freeze(out);
+  }
+  const src = v as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const keys = Object.keys(src);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i] as string;
+    Object.defineProperty(out, k, { value: cloneAndFreeze(src[k]), enumerable: true, configurable: true, writable: true });
+  }
+  return Object.freeze(out);
+}
 const own = (o: unknown, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 const isPlainObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) && [Object.prototype, null].includes(Reflect.getPrototypeOf(v));
 const SCHEMA_ANNOTATIONS = new Set([
@@ -307,12 +322,14 @@ const OUTPUT_SCHEMA_METADATA = new Set([
 
 function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rejectUnsupportedKeywords?: boolean } = {}): void {
   const walked = new WeakSet<object>();
+  const refState = { sawRef: false };
   function walk(sInput: unknown, depth: number = 0, visited: Set<unknown> = new Set()): void {
     if (depth > LIMITS.depth) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.depth');
     if (typeof sInput === 'boolean') return;
     if (!sInput || typeof sInput !== 'object' || Array.isArray(sInput)) throw badSchema('Schema must be an object');
     if (visited.has(sInput)) throw badSchema('Cyclic schema'); visited.add(sInput); walked.add(sInput);
     const s = sInput as Record<string, unknown>;
+    if (own(s, '$ref')) refState.sawRef = true;
     if (rejectUnsupportedKeywords) {
       for (const k of Object.keys(s)) {
         if (!OUTPUT_SCHEMA_KEYWORDS.has(k) && !OUTPUT_SCHEMA_METADATA.has(k)) {
@@ -348,6 +365,7 @@ function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rej
     visited.delete(s);
   }
   walk(root);
+  if (!refState.sawRef) return;
   // Validate all local references syntactically and resolve only known definition pointers.
   function refs(sInput: unknown, seen: Set<unknown> = new Set()): void {
     if (!sInput || typeof sInput!=='object' || seen.has(sInput)) return; seen.add(sInput);
@@ -373,15 +391,7 @@ const compiledOutputSchemas = new WeakSet();
 export const HISTORICAL_OBJECT_SCHEMA: SchemaValue = Object.freeze({ type: 'object' });
 compiledToolSchemas.add(HISTORICAL_OBJECT_SCHEMA);
 
-function deepFreeze(value: unknown): unknown {
-  if (!value || typeof value !== 'object') return value;
-  if (Object.isFrozen(value)) return value;
-  Object.freeze(value);
-  for (const child of Array.isArray(value) ? value : Object.values(value)) {
-    deepFreeze(child);
-  }
-  return value;
-}
+
 
 export function compilePromptToolsWithMeta(tools: unknown = [], toolLimits?: PromptToolLimitsInput | PromptToolLimits | null): { registry: Map<string, CompiledTool>; serializedTools: string } {
   if (!Array.isArray(tools)) throw declaration('Tools must be an array');
@@ -435,7 +445,7 @@ export function compilePromptToolsWithMeta(tools: unknown = [], toolLimits?: Pro
       });
       addDecl(paramState.nodes, 10 + (paramState.bytes || 0));
       checkSchema(parameters);
-      compiledParameters = deepFreeze(clone(parameters)) as SchemaValue;
+      compiledParameters = cloneAndFreeze(parameters) as SchemaValue;
       if (compiledParameters && typeof compiledParameters === 'object') {
         compiledToolSchemas.add(compiledParameters);
       }
@@ -483,7 +493,7 @@ export function compileOutputSchema(schema: unknown): SchemaValue {
   } catch (e) {
     throw error(errorCode(e) === 'TOOL_SIZE_LIMIT' ? 'OUTPUT_SCHEMA_SIZE_LIMIT' : 'UNSUPPORTED_OUTPUT_SCHEMA', errorMessage(e) || 'Unsupported output schema', 400);
   }
-  const compiled = deepFreeze(clone(schema)) as SchemaValue;
+  const compiled = cloneAndFreeze(schema) as SchemaValue;
   if (compiled && typeof compiled === 'object') {
     compiledOutputSchemas.add(compiled);
   }
@@ -515,7 +525,7 @@ function isExactMultipleOf(value: number, multiple: number): boolean {
   return mCoeff !== 0n && vCoeff % mCoeff === 0n;
 }
 
-function codePointLength(value: string): number {
+export function codePointLength(value: string): number {
   let count = 0;
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
@@ -561,9 +571,15 @@ function validateValueAgainstSchema(value: unknown, schema: SchemaValue, mismatc
     if(s.allOf)for(const x of s.allOf as SchemaValue[])visit(v,x,depth+1);
     if(own(s,'not')){let matched=true;try{visit(v,s.not as SchemaValue,depth+1);}catch(e){if(errorCode(e)!==mismatchCode||exhausted)throw e;matched=false;}if(matched)mismatch();}
     for(const k of ['anyOf','oneOf'])if(s[k]){let n=0;for(const x of s[k] as SchemaValue[]){try{visit(v,x,depth+1);n++;if(k==='anyOf')break;}catch(e){if(errorCode(e)!==mismatchCode||exhausted)throw e;}}if(k==='anyOf'?n<1:n!==1)mismatch();}
-    let ts: string[] | null = schemaType(s);if(!ts&&!strictApplicability)ts=s.properties||s.required||s.additionalProperties!==undefined||s.patternProperties?['object']:null;
     const match=(t: string): boolean=>t==='null'?v===null:t==='boolean'?typeof v==='boolean':t==='string'?typeof v==='string':t==='number'?typeof v==='number'&&Number.isFinite(v):t==='integer'?Number.isSafeInteger(v):t==='array'?Array.isArray(v):t==='object'?v!==null&&typeof v==='object'&&!Array.isArray(v):false;
-    if(ts&&!ts.some(match))mismatch();
+    if (typeof s.type === 'string') {
+      if (!types.has(s.type)) throw badSchema('Unsupported schema type');
+      if (!match(s.type)) mismatch();
+    } else {
+      let ts: string[] | null = schemaType(s);
+      if (!ts && !strictApplicability) ts = s.properties || s.required || s.additionalProperties !== undefined || s.patternProperties ? ['object'] : null;
+      if (ts && !ts.some(match)) mismatch();
+    }
     if(typeof v==='string'&&(s.minLength!==undefined||s.maxLength!==undefined)){const n=codePointLength(v);if(s.minLength!==undefined&&n<(s.minLength as number)||s.maxLength!==undefined&&n>(s.maxLength as number))mismatch();}
     if(typeof v==='number'){if(s.minimum!==undefined&&v<(s.minimum as number)||s.maximum!==undefined&&v>(s.maximum as number)||s.exclusiveMinimum!==undefined&&v<=(s.exclusiveMinimum as number)||s.exclusiveMaximum!==undefined&&v>=(s.exclusiveMaximum as number)||s.multipleOf!==undefined&&!isExactMultipleOf(v,s.multipleOf as number))mismatch();}
     if(Array.isArray(v)){

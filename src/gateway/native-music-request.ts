@@ -95,6 +95,8 @@ export interface NormalizeMusicGenerationRequestOptions {
   defaultModel?: string | undefined;
   allowAutoModel?: boolean | undefined;
 }
+const MUSIC_REQUEST_ALLOWED_KEYS = new Set(['prompt', 'model', 'format', 'include_cover']);
+
 export function normalizeMusicGenerationRequest(
   body: unknown,
   {
@@ -105,7 +107,7 @@ export function normalizeMusicGenerationRequest(
 ): NormalizedMusicGenerationRequest {
   const { body: validatedBody, prompt } = validateMediaPromptRequest(
     body,
-    new Set(['prompt', 'model', 'format', 'include_cover']),
+    MUSIC_REQUEST_ALLOWED_KEYS,
     'music',
     'Music',
     maxPromptBytes,

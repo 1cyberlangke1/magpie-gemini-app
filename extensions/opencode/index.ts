@@ -74,22 +74,29 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
 
     return (async () => {
       if (shouldStartPageServer) {
-        try {
-          const server = await startPageServer({
-            cache: sharedCache,
-            isPrefixCacheEnabled: () => effectivePrefixCache,
-            resolveAccountLabel,
-            port: pagePort ?? parsedOptions.pagePort,
-            ...(pageDir ? { pageDir } : {}),
-          });
-          onPageServerReady?.(server);
-          if (!isInTestRunner()) {
-            process.stdin.once('end', () => {
-              void server.close();
+        const launchPageServer = async (): Promise<void> => {
+          try {
+            const server = await startPageServer({
+              cache: sharedCache,
+              isPrefixCacheEnabled: () => effectivePrefixCache,
+              resolveAccountLabel,
+              port: pagePort ?? parsedOptions.pagePort,
+              ...(pageDir ? { pageDir } : {}),
             });
+            onPageServerReady?.(server);
+            if (!isInTestRunner()) {
+              process.stdin.once('end', () => {
+                void server.close();
+              });
+            }
+          } catch {
+            // Best-effort local UI service; never fail plugin load if loopback bind or runtime file write fails.
           }
-        } catch {
-          // Best-effort local UI service; never fail plugin load if loopback bind or runtime file write fails.
+        };
+        if (onPageServerReady) {
+          await launchPageServer();
+        } else {
+          void launchPageServer();
         }
       }
 

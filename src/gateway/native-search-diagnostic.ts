@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import { TextDecoder } from "node:util";
 import { parse } from "../../native-wire/protobuf.ts";
 import { NativeDirectProvider, EXECUTE_NATIVE_TURN } from "../native-provider.ts";
 import {
@@ -23,8 +22,7 @@ import type { AuthManagerLike, NativeTurnContext } from "../native-provider.ts";
 import type { CanonicalBody } from "../openai-contract.ts";
 import {
   INTERNAL_RAW_ANSWER,
-  mapNativeSearchAnnotations,
-  extractNativeSearchSources,
+  extractNativeSearchAnnotationsAndSources,
 } from "./native-search-citations.ts";
 import { deleteNativeConversation, isValidConversationId } from "./native-conversation-cleanup.ts";
 import type { NativeSearchAnnotation } from "./native-search-citations.ts";
@@ -36,13 +34,8 @@ const MAX_FRAME_BYTES = 1024 * 1024;
 const MAX_METADATA_FRAMES = 128;
 const MAX_METADATA_ITEMS = 256;
 export const INTERNAL_ATTRIBUTION = Symbol("nativeSearchInternalAttribution");
-const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 function validUtf8Query(value: string): boolean {
-  try {
-    return strictUtf8.decode(Buffer.from(value)) === value;
-  } catch {
-    return false;
-  }
+  return value.isWellFormed() && value.charCodeAt(0) !== 0xfeff;
 }
 export interface NativeSearchDiagnosticFailure {
   ok: false;
@@ -687,8 +680,9 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
     throw protocolError("NATIVE_SEARCH_NOT_OBSERVED", 502);
   }
   const searchObserved = !isYoutube && report.googleToolReported;
-  const annotations = searchObserved ? mapNativeSearchAnnotations(report.answer, report) : [];
-  const sources = searchObserved ? extractNativeSearchSources(report) : [];
+  const { annotations, sources } = searchObserved
+    ? extractNativeSearchAnnotationsAndSources(report.answer, report)
+    : { annotations: [], sources: [] };
   interface NativeToolTurnResultAccumulator {
     id: string;
     created: number;

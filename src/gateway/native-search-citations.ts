@@ -279,36 +279,38 @@ function resolveSpan(
   spanMapper: RawSpanMapper | null = null,
   utf16OffsetMap: Map<number, number> | null = null,
 ): [number, number] {
-  const literalIndex = answerText.indexOf(url);
-  const fallback: [number, number] = literalIndex >= 0
-    ? [literalIndex, literalIndex + url.length]
-    : [answerText.length, answerText.length];
+  const fallback = (): [number, number] => {
+    const literalIndex = answerText.indexOf(url);
+    return literalIndex >= 0
+      ? [literalIndex, literalIndex + url.length]
+      : [answerText.length, answerText.length];
+  };
 
   const start = citation?.startIndex;
   const end = citation?.endIndex;
   if (typeof start !== 'number' || typeof end !== 'number' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
-    return fallback;
+    return fallback();
   }
 
   if (spanMapper?.mode === 'unmappable') {
-    return fallback;
+    return fallback();
   }
   if (spanMapper?.mode === 'mapped') {
-    return spanMapper.remap?.(start, end) ?? fallback;
+    return spanMapper.remap?.(start, end) ?? fallback();
   }
 
   const byteLen = answerBuf.length;
   if (byteLen === answerText.length) {
-    return end <= answerText.length ? [start, end] : fallback;
+    return end <= answerText.length ? [start, end] : fallback();
   }
 
-  if (end > byteLen) return fallback;
+  if (end > byteLen) return fallback();
   const isUtf8Boundary = (offset: number): boolean => offset === 0 || offset === byteLen || ((answerBuf[offset] as number) & 0xc0) !== 0x80;
-  if (!isUtf8Boundary(start) || !isUtf8Boundary(end)) return fallback;
+  if (!isUtf8Boundary(start) || !isUtf8Boundary(end)) return fallback();
 
   const startUtf16 = utf16OffsetMap?.get(start) ?? answerBuf.subarray(0, start).toString('utf8').length;
   const endUtf16 = utf16OffsetMap?.get(end) ?? answerBuf.subarray(0, end).toString('utf8').length;
-  if (endUtf16 < startUtf16 || endUtf16 > answerText.length) return fallback;
+  if (endUtf16 < startUtf16 || endUtf16 > answerText.length) return fallback();
   return [startUtf16, endUtf16];
 }
 
@@ -320,7 +322,13 @@ export interface NativeSearchAnnotation {
   start_index: number;
   end_index: number;
 }
-export function mapNativeSearchAnnotations(answerText: unknown, report: unknown): NativeSearchAnnotation[] {
+export interface NativeSearchSourceEntry { url: string; title: string }
+
+/** Single-pass extraction of both url_citation annotations and unique web sources from final-frame metadata. */
+export function extractNativeSearchAnnotationsAndSources(
+  answerText: unknown,
+  report: unknown,
+): { annotations: NativeSearchAnnotation[]; sources: NativeSearchSourceEntry[] } {
   const text = typeof answerText === 'string' ? answerText : '';
   const answerBuf = Buffer.from(text, 'utf8');
   const canonicalUrl = createCanonicalUrlMemo();
@@ -331,22 +339,34 @@ export function mapNativeSearchAnnotations(answerText: unknown, report: unknown)
       ? buildUtf8ToUtf16Map(answerBuf, collectCitationOffsets(citations, answerBuf.length))
       : null;
 
-  const out: NativeSearchAnnotation[] = [];
-  const seen = new Set<string>();
+  const annotations: NativeSearchAnnotation[] = [];
+  const sources: NativeSearchSourceEntry[] = [];
+  const seenAnnotations = new Set<string>();
   const citedUrls = new Set<string>();
+  const seenSourceUrls = new Set<string>();
 
   const pushAnnotation = (url: string, title: string, [start_index, end_index]: [number, number]): void => {
-    if (out.length >= CITATION_LIMITS.MAX_ANNOTATIONS) return;
+    if (annotations.length >= CITATION_LIMITS.MAX_ANNOTATIONS) return;
     const canonical = canonicalUrl(url);
     const key = `${canonical}\0${String(start_index)}\0${String(end_index)}`;
-    if (seen.has(key)) return;
-    seen.add(key);
+    if (seenAnnotations.has(key)) return;
+    seenAnnotations.add(key);
     citedUrls.add(canonical);
-    out.push({ type: 'url_citation', url, title, start_index, end_index });
+    annotations.push({ type: 'url_citation', url, title, start_index, end_index });
+  };
+
+  const pushSource = (url: string, title: string): void => {
+    if (sources.length >= CITATION_LIMITS.MAX_ANNOTATIONS) return;
+    const canonical = canonicalUrl(url);
+    if (seenSourceUrls.has(canonical)) return;
+    seenSourceUrls.add(canonical);
+    sources.push({ url, title });
   };
 
   for (const citation of citations) {
-    if (out.length >= CITATION_LIMITS.MAX_ANNOTATIONS) break;
+    const needAnn = annotations.length < CITATION_LIMITS.MAX_ANNOTATIONS;
+    const needSrc = sources.length < CITATION_LIMITS.MAX_ANNOTATIONS;
+    if (!needAnn && !needSrc) break;
     const url = citation.link;
     const title = resolveTitle(url, {
       sourceTitles,
@@ -354,56 +374,30 @@ export function mapNativeSearchAnnotations(answerText: unknown, report: unknown)
       untrustedHtmlTitle: citation.untrustedHtmlTitle,
       canonicalUrl,
     });
-    pushAnnotation(url, title, resolveSpan(text, answerBuf, citation, url, spanMapper, utf16OffsetMap));
+    if (needAnn) pushAnnotation(url, title, resolveSpan(text, answerBuf, citation, url, spanMapper, utf16OffsetMap));
+    if (needSrc) pushSource(url, title);
   }
 
   for (const src of webSources) {
-    if (out.length >= CITATION_LIMITS.MAX_ANNOTATIONS) break;
-    if (citedUrls.has(canonicalUrl(src.url))) continue;
+    const needAnn = annotations.length < CITATION_LIMITS.MAX_ANNOTATIONS;
+    const needSrc = sources.length < CITATION_LIMITS.MAX_ANNOTATIONS;
+    if (!needAnn && !needSrc) break;
+    const canonical = canonicalUrl(src.url);
+    const wantAnn = needAnn && !citedUrls.has(canonical);
+    const wantSrc = needSrc && !seenSourceUrls.has(canonical);
+    if (!wantAnn && !wantSrc) continue;
     const title = resolveTitle(src.url, {
       sourceTitles,
       directTitle: src.sourceTitle || src.title || src.attributionTitle,
       canonicalUrl,
     });
-    pushAnnotation(src.url, title, resolveSpan(text, answerBuf, null, src.url));
+    if (wantAnn) pushAnnotation(src.url, title, resolveSpan(text, answerBuf, null, src.url));
+    if (wantSrc) pushSource(src.url, title);
   }
 
-  return out;
+  return { annotations, sources };
 }
 
-/** Extract sanitized public web sources list (<= 64 unique URLs) from final-frame metadata. */
-export interface NativeSearchSourceEntry { url: string; title: string }
-export function extractNativeSearchSources(report: unknown): NativeSearchSourceEntry[] {
-  const canonicalUrl = createCanonicalUrlMemo();
-  const { citations, webSources, sourceTitles } = filterReportMetadata(report, canonicalUrl);
-  const sources: NativeSearchSourceEntry[] = [];
-  const seenUrls = new Set<string>();
-
-  const pushSource = (url: string, title: string): void => {
-    const canonical = canonicalUrl(url);
-    if (sources.length >= CITATION_LIMITS.MAX_ANNOTATIONS || seenUrls.has(canonical)) return;
-    seenUrls.add(canonical);
-    sources.push({ url, title });
-  };
-
-  for (const citation of citations) {
-    if (sources.length >= CITATION_LIMITS.MAX_ANNOTATIONS) break;
-    pushSource(citation.link, resolveTitle(citation.link, {
-      sourceTitles,
-      directTitle: citation.title,
-      untrustedHtmlTitle: citation.untrustedHtmlTitle,
-      canonicalUrl,
-    }));
-  }
-
-  for (const src of webSources) {
-    if (sources.length >= CITATION_LIMITS.MAX_ANNOTATIONS) break;
-    pushSource(src.url, resolveTitle(src.url, {
-      sourceTitles,
-      directTitle: src.sourceTitle || src.title || src.attributionTitle,
-      canonicalUrl,
-    }));
-  }
-
-  return sources;
+export function mapNativeSearchAnnotations(answerText: unknown, report: unknown): NativeSearchAnnotation[] {
+  return extractNativeSearchAnnotationsAndSources(answerText, report).annotations;
 }

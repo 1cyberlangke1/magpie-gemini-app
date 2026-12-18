@@ -285,14 +285,17 @@ export function buildContinuationPlan(
     : compileToolPolicy(body.tools ?? [], body.tool_choice ?? "auto");
   const serializedTools = getCompiledSerializedTools(policy) ?? "[]";
   const identities = body[RESPONSE_TOOL_IDENTITIES];
-  const policyHash = crypto.createHash("sha256").update(JSON.stringify({
-    model: resolvedModel,
-    thinkingLevel: body.thinking_level ?? null,
-    parallelToolCalls: body.parallel_tool_calls ?? true,
-    tools: serializedTools,
-    toolChoice: policy.choice,
-    namespaces: identities?.size ? [...identities.entries()] : null,
-  })).digest("hex");
+  const policyHash = crypto.createHash("sha256")
+    .update(JSON.stringify({
+      model: resolvedModel,
+      thinkingLevel: body.thinking_level ?? null,
+      parallelToolCalls: body.parallel_tool_calls ?? true,
+      toolChoice: policy.choice,
+      namespaces: identities?.size ? [...identities.entries()] : null,
+    }))
+    .update("\0")
+    .update(serializedTools)
+    .digest("hex");
 
   const fullPromptChars = built?.messages?.[0]?.content?.length ?? 0;
 

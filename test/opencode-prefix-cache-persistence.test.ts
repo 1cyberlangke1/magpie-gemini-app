@@ -811,14 +811,17 @@ void test('hashCanonicalJson clean-string fast path matches JSON.stringify SHA-2
   ];
 
   const policy = compileToolPolicy([], 'auto');
-  const policyHash = crypto.createHash('sha256').update(JSON.stringify({
-    model: 'gemini-flash-lite',
-    thinkingLevel: null,
-    parallelToolCalls: true,
-    tools: getCompiledSerializedTools(policy) ?? '[]',
-    toolChoice: policy.choice,
-    namespaces: null,
-  })).digest('hex');
+  const policyHash = crypto.createHash('sha256')
+    .update(JSON.stringify({
+      model: 'gemini-flash-lite',
+      thinkingLevel: null,
+      parallelToolCalls: true,
+      toolChoice: policy.choice,
+      namespaces: null,
+    }))
+    .update('\0')
+    .update(getCompiledSerializedTools(policy) ?? '[]')
+    .digest('hex');
 
   for (const sample of cases) {
     const plan = buildContinuationPlan({

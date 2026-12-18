@@ -172,6 +172,7 @@ export interface ClientGenerateIdentifiers {
 
 export interface ClientGenerateOptions {
   userText?: string | undefined;
+  userTextBytes?: Buffer | undefined;
   images?: readonly NativeImageAttachmentInput[] | undefined;
   systemText?: string | undefined;
   modelId?: string | undefined;
@@ -188,7 +189,7 @@ export interface ClientGenerateOptions {
   videoFormat?: string | undefined;
 }
 
-export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false, musicGeneration = false, videoGeneration = false, videoAspectRatio = '16:9', videoFormat = 'mp4' }: ClientGenerateOptions = {}): Buffer {
+export function buildClientGenerate({ userText, userTextBytes, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false, musicGeneration = false, videoGeneration = false, videoAspectRatio = '16:9', videoFormat = 'mp4' }: ClientGenerateOptions = {}): Buffer {
   if (typeof smartModelSelection !== 'boolean') throw new TypeError('Invalid smart model selection');
   if (typeof disableNativeTools !== 'boolean') throw new TypeError('Invalid native tools flag');
   if (typeof generateMessageTree !== 'boolean') throw new TypeError('Invalid generate message tree flag');
@@ -208,7 +209,7 @@ export function buildClientGenerate({ userText, images = [], systemText, modelId
     const formatCompanionId = VIDEO_FORMAT_COMPANION_IDS[videoFormat];
     if (formatCompanionId !== null && formatCompanionId !== undefined) videoCompanionIds.push(formatCompanionId);
   }
-  const queryParts: Buffer[] = [string(1, userText), ...imageAttachments(images)];
+  const queryParts: Buffer[] = [userTextBytes !== undefined ? message(1, userTextBytes) : string(1, userText), ...imageAttachments(images)];
   // Query.user_query_attached_context (5) -> media_gen_context (5) -> music_gen (3) or video_gen (1) + source (11=3)
   if (musicGeneration) {
     queryParts.push(message(5, message(5, message(3, Buffer.alloc(0)))));

@@ -1,3 +1,4 @@
+import { codePointLength } from './prompt-tool-schema.ts';
 import { plainObject, protocolError } from './tool-protocol.ts';
 import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, normalizeImageUrl, normalizeAudioInput, normalizeVideoUrl, normalizeDocumentFile, resolveMaxImages } from './image-input.ts';
 import type { ValidatedImageCache } from './image-input.ts';
@@ -379,7 +380,7 @@ function validBoundedUtf8(value: unknown, maxBytes: number): value is string {
   return typeof value === 'string' && value.isWellFormed() && Buffer.byteLength(value, 'utf8') <= maxBytes;
 }
 export function validBoundedChars(value: unknown, maxChars: number, maxBytes: number = maxChars * 4): value is string {
-  return validBoundedUtf8(value, maxBytes) && Array.from(value).length <= maxChars;
+  return validBoundedUtf8(value, maxBytes) && codePointLength(value) <= maxChars;
 }
 export function validateInertOpenAIFields(payload: RequestRecord, { responses = false }: { responses?: boolean } = {}): void {
   if (payload.user !== undefined && payload.user !== null && !validBoundedUtf8(payload.user, 256)) {

@@ -112,6 +112,8 @@ export interface NormalizeVideoGenerationRequestOptions {
   maxReferenceImages?: number | undefined;
   defaultModel?: string | undefined;
 }
+const VIDEO_REQUEST_ALLOWED_KEYS = new Set(['prompt', 'model', 'aspect_ratio', 'format', 'include_thumbnail', 'images']);
+
 export function normalizeVideoGenerationRequest(
   body: unknown,
   {
@@ -122,7 +124,7 @@ export function normalizeVideoGenerationRequest(
 ): NormalizedVideoGenerationRequest {
   const { body: validatedBody, prompt } = validateMediaPromptRequest(
     body,
-    new Set(['prompt', 'model', 'aspect_ratio', 'format', 'include_thumbnail', 'images']),
+    VIDEO_REQUEST_ALLOWED_KEYS,
     'video',
     'Video',
     maxPromptBytes,

@@ -127,6 +127,7 @@ export function openDirectTurn(
   const textBytes = Buffer.from(text, "utf8");
   const initial = buildConsumerToolInitial({
     userText: text,
+    userTextBytes: textBytes,
     images,
     modeCategory,
     thinkingLevel,
