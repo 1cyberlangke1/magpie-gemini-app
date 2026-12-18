@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -357,32 +357,49 @@ async function getPluginFrame(page: Page): Promise<Frame> {
   return frame;
 }
 
+// 等待 iframe 加载完成且异步 options.get() + apply() 已落盘（#accept-terms 初始未勾选，apply 后变为 checked）。
+async function waitForSettingsReady(frame: Frame): Promise<void> {
+  await frame.waitForLoadState('load');
+  await frame.waitForSelector('#settings-form');
+  await frame.waitForSelector('#tools-list input');
+  await frame.waitForSelector('#accept-terms:checked');
+}
+
 const CHROMIUM_PATH = findChromiumExecutable();
 
-void test(
-  'Browser UI E2E (Magpie sandbox iframe): settings, live LRU SSE updates, restart reconnect, and port-conflict protection',
+void describe(
+  'Browser UI E2E (Magpie sandbox iframe)',
   { skip: CHROMIUM_PATH ? false : 'No local Chromium/Edge/Chrome executable found' },
-  async () => {
-    const mockHost = await startMockMagpieHost(9178);
-    let browser: Browser | null = null;
+  () => {
+    let mockHost!: Awaited<ReturnType<typeof startMockMagpieHost>>;
+    let browser!: Browser;
 
-    try {
+    const openPage = () => browser.newPage({ viewport: { width: 1280, height: 1200 } });
+
+    before(async () => {
+      mockHost = await startMockMagpieHost(9178);
       browser = await chromium.launch({
         executablePath: must(CHROMIUM_PATH),
         headless: true,
+        args: ['--disable-gpu', '--disable-dev-shm-usage', '--no-first-run', '--no-default-browser-check'],
       });
+    });
 
-      // Scenario 1: Settings ("配置") tab works inside Magpie sandbox without touching 127.0.0.1.
-      {
-        const page = await browser.newPage();
+    after(async () => {
+      await browser.close();
+      await mockHost.close();
+    });
+
+    // Scenario 1: Settings ("配置") tab works inside Magpie sandbox without touching 127.0.0.1.
+    void test('settings tab edits, preset dropdown, alignment, and save without iframe reload', async () => {
+      const page = await openPage();
+      try {
         const pageErrors: string[] = [];
         page.on('pageerror', (err) => pageErrors.push(err.message));
 
         await page.goto(mockHost.url, { waitUntil: 'domcontentloaded' });
         const frame = await getPluginFrame(page);
-        await frame.waitForLoadState('load');
-        await frame.waitForSelector('#settings-form');
-        await frame.waitForSelector('#tools-list input');
+        await waitForSettingsReady(frame);
         assert.equal(await frame.textContent('#page-title'), 'Gemini App');
         assert.equal(await frame.isVisible('#panel-config'), true);
         assert.equal(await frame.isVisible('#panel-cache'), false);
@@ -438,21 +455,22 @@ void test(
         assert.equal(await frame.getAttribute('#view-tabs', 'aria-label'), '视图');
         assert.equal(await frame.getAttribute('#prefix-cache-max-toggle', 'aria-label'), '预设');
         assert.deepEqual(pageErrors, []);
+      } finally {
         await page.close();
       }
+    });
 
-      // Scenario 1b: Settings UI preserves streamThoughts and timeoutMs when originally present in plugins.json.
-      {
-        mockHost.setExtraOptions({ streamThoughts: true, timeoutMs: 90_000 });
-        const page = await browser.newPage();
+    // Scenario 1b: Settings UI preserves streamThoughts and timeoutMs when originally present in plugins.json.
+    void test('settings tab preserves streamThoughts and timeoutMs from plugins.json', async () => {
+      mockHost.setExtraOptions({ streamThoughts: true, timeoutMs: 90_000 });
+      const page = await openPage();
+      try {
         const pageErrors: string[] = [];
         page.on('pageerror', (err) => pageErrors.push(err.message));
 
         await page.goto(mockHost.url, { waitUntil: 'domcontentloaded' });
         const frame = await getPluginFrame(page);
-        await frame.waitForLoadState('load');
-        await frame.waitForSelector('#settings-form');
-        await frame.waitForSelector('#tools-list input');
+        await waitForSettingsReady(frame);
         await frame.selectOption('#default-model', 'gemini-neon');
         await frame.click('#save');
         await waitForText(frame, '#status', '已保存');
@@ -462,11 +480,14 @@ void test(
         assert.equal(saved.streamThoughts, true);
         assert.equal(saved.timeoutMs, 90_000);
         assert.deepEqual(pageErrors, []);
+      } finally {
         await page.close();
         mockHost.setExtraOptions({});
       }
+    });
 
-      // Scenario 2: Live plugin server + real OpenCode fetch turns -> real-time LRU blocks, copy, restart reconnect, and port-conflict guard.
+    // Scenario 2: Live plugin server + real OpenCode fetch turns -> real-time LRU blocks, copy, restart reconnect, and port-conflict guard.
+    void test('live LRU SSE updates, visibility pause/resume, restart reconnect, and port-conflict guard', async () => {
       let readyServer: RunningPageServer | null = null;
       const plugin = createGeminiAppOpenCodePlugin(
         asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
@@ -504,15 +525,13 @@ void test(
       mockHost.setPagePort(liveServer.port);
 
       try {
-        const page = await browser.newPage();
+        const page = await openPage();
         const pageErrors: string[] = [];
         page.on('pageerror', (err) => pageErrors.push(err.message));
 
         await page.goto(mockHost.url, { waitUntil: 'domcontentloaded' });
         let frame = await getPluginFrame(page);
-        await frame.waitForLoadState('load');
-        await frame.waitForSelector('#settings-form');
-        await frame.waitForSelector('#tools-list input');
+        await waitForSettingsReady(frame);
 
         // Zero overhead while on Settings tab.
         assert.equal(liveServer.subscriberCount(), 0);
@@ -664,9 +683,10 @@ void test(
       } finally {
         await liveServer.close().catch(() => {});
       }
+    });
 
-      // Scenario 3: In-place tile/detail reconciliation preserves focus & copy feedback, short prefix hash renders verbatim, and formatBytes handles GB & negative values.
-      {
+    // Scenario 3: In-place tile/detail reconciliation preserves focus & copy feedback, short prefix hash renders verbatim, and formatBytes handles GB & negative values.
+    void test('in-place tile/detail reconciliation preserves focus, copy feedback, and GB formatting', async () => {
         const cache = new ContinuationCache({ maxEntries: 32 });
         assert.equal(
           cache.commitSeed({
@@ -706,15 +726,13 @@ void test(
         mockHost.setPagePort(directServer.port);
 
         try {
-          const page = await browser.newPage();
+          const page = await openPage();
           const pageErrors: string[] = [];
           page.on('pageerror', (err) => pageErrors.push(err.message));
 
           await page.goto(mockHost.url, { waitUntil: 'domcontentloaded' });
           let frame = await getPluginFrame(page);
-          await frame.waitForLoadState('load');
-          await frame.waitForSelector('#settings-form');
-          await frame.waitForSelector('#tools-list input');
+          await waitForSettingsReady(frame);
           await frame.click('#tab-cache');
           await waitUntil(() => directServer.subscriberCount() === 1);
 
@@ -782,8 +800,10 @@ void test(
         } finally {
           await directServer.close().catch(() => {});
         }
+    });
 
-        // Verify negative savedWireBytes clamps cleanly to "0 B" and short prefix hashes (<= 20 chars) render verbatim.
+    // Scenario 4: Verify negative savedWireBytes clamps cleanly to "0 B" and short prefix hashes (<= 20 chars) render verbatim.
+    void test('negative savedWireBytes clamps to 0 B and short prefix hashes render verbatim', async () => {
         const now = Date.now();
         const negativeServer = await startPageServer({
           cache: asParam<ContinuationCache>({
@@ -815,15 +835,13 @@ void test(
         });
         mockHost.setPagePort(negativeServer.port);
         try {
-          const page = await browser.newPage();
+          const page = await openPage();
           const pageErrors: string[] = [];
           page.on('pageerror', (err) => pageErrors.push(err.message));
 
           await page.goto(mockHost.url, { waitUntil: 'domcontentloaded' });
           let frame = await getPluginFrame(page);
-          await frame.waitForLoadState('load');
-          await frame.waitForSelector('#settings-form');
-          await frame.waitForSelector('#tools-list input');
+          await waitForSettingsReady(frame);
           await frame.click('#tab-cache');
           await waitUntil(() => negativeServer.subscriberCount() === 1);
 
@@ -840,10 +858,6 @@ void test(
         } finally {
           await negativeServer.close().catch(() => {});
         }
-      }
-    } finally {
-      if (browser) await browser.close();
-      await mockHost.close();
-    }
+    });
   },
 );
