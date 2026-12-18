@@ -11,7 +11,6 @@ import {
   MAX_TOTAL_IMAGE_BYTES,
 } from '../../src/image-input.ts';
 import { MAX_MCP_TOOL_IMAGES } from '../../src/gateway/mcp-core.ts';
-import { bestEffort } from '../../src/best-effort.ts';
 
 // 输入：附件字节预算；输出：累计消费视图；预期：usedBytes 只增不减。
 export interface AttachmentByteBudget {
@@ -166,51 +165,6 @@ function createBoundedChunkCollector(byteBudget: AttachmentByteBudget | null, in
   };
 }
 
-// 输入：本地路径与字节预算；输出：文件字节；预期：拒绝符号链接/非普通文件并有界读取。
-export function readLocalImageBounded(filePath: string, byteBudget: AttachmentByteBudget | null = null): Buffer {
-  const resolved = prepareLocalImageRead(filePath);
-  let fd: number;
-  try {
-    fd = fs.openSync(resolved, LOCAL_READ_FLAGS);
-  } catch (err) {
-    throw openLocalImageError(filePath, err);
-  }
-  try {
-    const stat = fs.fstatSync(fd);
-    assertLocalImageStat(stat, filePath, byteBudget);
-    // Pre-allocate exact stat.size buffer for regular files and perform a 1-byte trailing read for TOCTOU growth protection.
-    const target = Buffer.allocUnsafe(stat.size);
-    let offset = 0;
-    while (offset < target.length) {
-      const n = fs.readSync(fd, target, offset, target.length - offset, null);
-      if (n === 0) break;
-      offset += n;
-    }
-    if (offset === 0) {
-      throw Object.assign(new Error('Image file is empty'), { code: 'INVALID_IMAGE_BYTES' });
-    }
-    if (offset < target.length) {
-      return target.subarray(0, offset);
-    }
-    const probe = Buffer.allocUnsafe(1);
-    const extra = fs.readSync(fd, probe, 0, 1, null);
-    if (extra === 0) {
-      return target;
-    }
-    const collector = createBoundedChunkCollector(byteBudget, target);
-    collector.push(probe, extra);
-    const buf = Buffer.allocUnsafe(64 * 1024);
-    for (;;) {
-      const n = fs.readSync(fd, buf, 0, buf.length, null);
-      if (n === 0) break;
-      collector.push(buf, n);
-    }
-    return collector.finish();
-  } finally {
-    bestEffort(() => { fs.closeSync(fd); });
-  }
-}
-
 // 输入：本地路径与字节预算；输出：文件字节；预期：异步版本语义与同步版一致。
 export async function readLocalImageBoundedAsync(filePath: string, byteBudget: AttachmentByteBudget | null = null): Promise<Buffer> {
   const resolved = prepareLocalImageRead(filePath);
@@ -318,23 +272,6 @@ export function consumeAttachmentBytes(budget: AttachmentByteBudget | null | und
   }
 }
 
-function loadMediaPartsSync(entries: unknown, { imageCache, byteBudget }: AttachmentLoadOptions, adapter: MediaPartAdapter): McpContentPart[] {
-  const list = adapter.validateList(entries);
-  if (!list) return [];
-  const budget = byteBudget ?? createAttachmentByteBudget();
-  const parts: McpContentPart[] = [];
-  for (const item of list) {
-    const entry = adapter.parseEntry(item);
-    if (entry.kind === 'url') {
-      parts.push(adapter.buildInlinePart(entry.value, budget, imageCache));
-      continue;
-    }
-    const bytes = readLocalImageBounded(entry.value, budget);
-    parts.push(adapter.buildLocalPart(bytes, entry.value, budget, imageCache));
-  }
-  return parts;
-}
-
 async function loadMediaPartsAsync(entries: unknown, { imageCache, byteBudget }: AttachmentLoadOptions, adapter: MediaPartAdapter): Promise<McpContentPart[]> {
   const list = adapter.validateList(entries);
   if (!list) return [];
@@ -407,10 +344,6 @@ const DOCUMENT_PART_ADAPTER: MediaPartAdapter = {
 };
 
 // 输入：图片条目与缓存/预算；输出：Chat 图片部件；预期：内联与本地路径统一转 data URL/缓存 URL。
-export function loadLocalOrInlineImageParts(images: unknown, options: AttachmentLoadOptions = {}): McpContentPart[] {
-  return loadMediaPartsSync(images, options, IMAGE_PART_ADAPTER);
-}
-
 // 输入：图片条目与缓存/预算；输出：Chat 图片部件；预期：异步版本语义与同步版一致。
 export async function loadLocalOrInlineImagePartsAsync(images: unknown, options: AttachmentLoadOptions = {}): Promise<McpContentPart[]> {
   return loadMediaPartsAsync(images, options, IMAGE_PART_ADAPTER);
@@ -427,10 +360,6 @@ export function parseDocumentEntry(item: unknown): MediaEntryKind {
 }
 
 // 输入：文档条目与缓存/预算；输出：Chat 文件部件；预期：PDF 内联与本地路径统一处理。
-export function loadLocalOrInlineDocumentParts(documents: unknown, options: AttachmentLoadOptions = {}): McpContentPart[] {
-  return loadMediaPartsSync(documents, options, DOCUMENT_PART_ADAPTER);
-}
-
 // 输入：文档条目与缓存/预算；输出：Chat 文件部件；预期：异步版本语义与同步版一致。
 export async function loadLocalOrInlineDocumentPartsAsync(documents: unknown, options: AttachmentLoadOptions = {}): Promise<McpContentPart[]> {
   return loadMediaPartsAsync(documents, options, DOCUMENT_PART_ADAPTER);

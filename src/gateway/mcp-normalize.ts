@@ -1,6 +1,5 @@
 // MCP tool argument normalization (input: raw tool args; output: gateway-ready bodies or coded errors).
 import { MODEL_SPECS, canonicalModel, isNativeYoutubeModeAllowed, extractPublicYouTubeVideoId } from '../openai-contract.ts';
-import { decodeDocumentDataUrl, decodeImageDataUrl } from '../image-input.ts';
 import { MAX_IMAGE_GEN_REFERENCE_IMAGES, normalizeImageGenerationRequest } from './native-image-generation.ts';
 import { normalizeMusicGenerationRequest } from './native-music-generation.ts';
 import { MAX_VIDEO_GEN_REFERENCE_IMAGES, normalizeVideoGenerationRequest } from './native-video-generation.ts';
@@ -51,15 +50,6 @@ function parseOptionalOutputPath(raw: unknown, fieldName: string): string | null
   throw codedError(`\`${fieldName}\` must be a non-empty string`, 'INVALID_ARGUMENTS');
 }
 
-function assertOutputPathsAllowed(allowOutputPath: boolean, hasAnyPath: boolean, fieldNames: readonly string[]): void {
-  if (!hasAnyPath || allowOutputPath) return;
-  const formatted = fieldNames.map((name) => `\`${name}\``);
-  const subject = formatted.length === 1
-    ? `${formatted[0] as string} is`
-    : `${formatted.join(' and ')} are`;
-  throw codedError(`${subject} only supported in local stdio MCP mode, not on HTTP /mcp.`, 'OUTPUT_PATH_DISABLED');
-}
-
 function assertModelArgAllowed(body: Record<string, unknown>, allowModel: boolean): void {
   if (!allowModel && Object.hasOwn(body, 'model')) {
     throw codedError('Unsupported argument "model"', 'INVALID_ARGUMENTS');
@@ -83,9 +73,7 @@ function normalizeReferenceImageList(
   if (raw.length > maxRefs) {
     throw codedError(`Too many reference images (max ${String(maxRefs)})`, 'IMAGE_COUNT_EXCEEDED');
   }
-  return loadReferenceImages
-    ? loadReferenceImages(raw)
-    : loadInlineOnlyImageParts(raw, { validate: false }).map((part) => part.image_url.url);
+  return loadReferenceImages ? loadReferenceImages(raw) : [];
 }
 
 function reconcileSupplementalOutputFlag(
@@ -133,11 +121,10 @@ export type AskGeminiArgsResult = {
 
 export function normalizeAskGeminiArgs(
   args: Record<string, unknown>,
-  { allowedModels = Object.keys(MODEL_SPECS), loadImages, loadDocuments, deferInlineDecode = false }: {
+  { allowedModels = Object.keys(MODEL_SPECS), loadImages, loadDocuments }: {
     allowedModels?: readonly string[] | undefined;
     loadImages?: ((images: unknown) => McpAttachmentPart[]) | undefined;
     loadDocuments?: ((documents: unknown) => McpAttachmentPart[]) | undefined;
-    deferInlineDecode?: boolean | undefined;
   } = {},
 ): AskGeminiArgsResult {
   assertArgsObject(args);
@@ -158,8 +145,8 @@ export function normalizeAskGeminiArgs(
       'IMAGE_COUNT_EXCEEDED',
   );
   }
-  const imageParts = loadImages ? loadImages(args.images) : loadInlineOnlyImageParts(args.images, { validate: !deferInlineDecode });
-  const documentParts = loadDocuments ? loadDocuments(args.documents) : loadInlineOnlyDocumentParts(args.documents, { validate: !deferInlineDecode });
+  const imageParts = loadImages ? loadImages(args.images) : [];
+  const documentParts = loadDocuments ? loadDocuments(args.documents) : [];
   const attachments = [...imageParts, ...documentParts];
   if (attachments.length > MAX_MCP_TOOL_IMAGES) {
     throw codedError(
@@ -242,14 +229,12 @@ export function normalizeGeminiYoutubeArgs(args: Record<string, unknown>): Gemin
 export function normalizeGeminiGenerateImageArgs(
   args: Record<string, unknown>,
   {
-    allowOutputPath = false,
     allowAutoModel = false,
     maxPromptBytes,
     maxReferenceImages = MAX_IMAGE_GEN_REFERENCE_IMAGES,
     defaultModel = 'nano-banana',
     loadReferenceImages,
   }: {
-    allowOutputPath?: boolean | undefined;
     allowAutoModel?: boolean | undefined;
     maxPromptBytes?: number | undefined;
     maxReferenceImages?: number | undefined;
@@ -259,7 +244,6 @@ export function normalizeGeminiGenerateImageArgs(
 ): Record<string, unknown> & { outputPath: string | null; model: string; modelSpec: { routingModel: string }; images?: unknown[] | undefined } {
   assertArgsObject(args);
   const outputPath = parseOptionalOutputPath(args.output_path, 'output_path');
-  assertOutputPathsAllowed(allowOutputPath, Boolean(outputPath), ['output_path']);
   const effectiveMaxRefs = resolveEffectiveMaxRefs(maxReferenceImages, MAX_IMAGE_GEN_REFERENCE_IMAGES);
   const rawImages = args.images !== undefined
     ? normalizeReferenceImageList(args.images, effectiveMaxRefs, loadReferenceImages)
@@ -284,13 +268,11 @@ export function normalizeGeminiGenerateImageArgs(
 export function normalizeGeminiGenerateMusicArgs(
   args: Record<string, unknown>,
   {
-    allowOutputPath = false,
     allowModel = false,
     allowAutoModel = false,
     maxPromptBytes,
     defaultModel = 'lyria',
   }: {
-    allowOutputPath?: boolean | undefined;
     allowModel?: boolean | undefined;
     allowAutoModel?: boolean | undefined;
     maxPromptBytes?: number | undefined;
@@ -300,7 +282,6 @@ export function normalizeGeminiGenerateMusicArgs(
   assertArgsObject(args);
   const outputPath = parseOptionalOutputPath(args.output_path, 'output_path');
   const coverOutputPath = parseOptionalOutputPath(args.cover_output_path, 'cover_output_path');
-  assertOutputPathsAllowed(allowOutputPath, Boolean(outputPath || coverOutputPath), ['output_path', 'cover_output_path']);
   const nativeBody = { ...args };
   delete nativeBody.output_path;
   delete nativeBody.cover_output_path;
@@ -317,14 +298,12 @@ export function normalizeGeminiGenerateMusicArgs(
 export function normalizeGeminiGenerateVideoArgs(
   args: Record<string, unknown>,
   {
-    allowOutputPath = false,
     allowModel = false,
     maxPromptBytes,
     maxReferenceImages = MAX_VIDEO_GEN_REFERENCE_IMAGES,
     defaultModel = 'veo',
     loadReferenceImages,
   }: {
-    allowOutputPath?: boolean | undefined;
     allowModel?: boolean | undefined;
     maxPromptBytes?: number | undefined;
     maxReferenceImages?: number | undefined;
@@ -335,7 +314,6 @@ export function normalizeGeminiGenerateVideoArgs(
   assertArgsObject(args);
   const outputPath = parseOptionalOutputPath(args.output_path, 'output_path');
   const thumbnailOutputPath = parseOptionalOutputPath(args.thumbnail_output_path, 'thumbnail_output_path');
-  assertOutputPathsAllowed(allowOutputPath, Boolean(outputPath || thumbnailOutputPath), ['output_path', 'thumbnail_output_path']);
   const effectiveMaxRefs = resolveEffectiveMaxRefs(maxReferenceImages, MAX_VIDEO_GEN_REFERENCE_IMAGES);
   const nativeBody = { ...args };
   delete nativeBody.output_path;
@@ -353,89 +331,3 @@ export function normalizeGeminiGenerateVideoArgs(
   return { ...normalized, outputPath, thumbnailOutputPath };
 }
 
-export type InlineImagePart = {
-  type: string;
-  image_url: { url: string; detail: string };
-};
-
-export type InlineDocumentPart = {
-  type: string;
-  file: { file_data: string };
-};
-
-interface InlineAttachmentSpec<T> {
-  fieldName: string;
-  singular: string;
-  dataUrlHint: string;
-  localPathDisabledCode: string;
-  unsupportedUrlCode: string;
-  decode: (rawUrl: string) => { url: string };
-  buildPart: (url: string) => T;
-}
-
-function loadInlineOnlyAttachmentParts<T>(
-  raw: unknown,
-  { validate = true }: { validate?: boolean | undefined },
-  spec: InlineAttachmentSpec<T>,
-): T[] {
-  if (raw === undefined) return [];
-  if (!Array.isArray(raw)) {
-    throw codedError(`\`${spec.fieldName}\` must be an array`, 'INVALID_ARGUMENTS');
-  }
-  if (raw.length > MAX_MCP_TOOL_IMAGES) {
-    throw codedError(`Too many ${spec.fieldName} (max ${String(MAX_MCP_TOOL_IMAGES)})`, 'IMAGE_COUNT_EXCEEDED');
-  }
-  const parts: T[] = [];
-  for (const item of raw as Array<Record<string, unknown> | null>) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      throw codedError(`Each ${spec.singular} entry must be an object with \`url\``, 'INVALID_ARGUMENTS');
-    }
-    if (item.path !== undefined) {
-      throw codedError(
-        `Local filesystem \`${spec.fieldName}[].path\` is disabled on HTTP /mcp; pass inline \`${spec.dataUrlHint}\` in \`url\` instead.`,
-        spec.localPathDisabledCode,
-    );
-    }
-    if (typeof item.url !== 'string' || !item.url.trim()) {
-      throw codedError(`Each ${spec.singular} entry must specify an inline \`${spec.dataUrlHint}\` \`url\``, 'INVALID_ARGUMENTS');
-    }
-    const rawUrl = item.url.trim();
-    if (!validate && !rawUrl.startsWith('data:')) {
-      throw codedError(
-        `Each ${spec.singular} entry must specify an inline \`${spec.dataUrlHint}\` \`url\``,
-        spec.unsupportedUrlCode,
-    );
-    }
-    const url = validate ? spec.decode(rawUrl).url : rawUrl;
-    parts.push(spec.buildPart(url));
-  }
-  return parts;
-}
-
-const INLINE_IMAGE_SPEC: InlineAttachmentSpec<InlineImagePart> = {
-  fieldName: 'images',
-  singular: 'image',
-  dataUrlHint: 'data:image/...',
-  localPathDisabledCode: 'LOCAL_IMAGE_PATH_DISABLED',
-  unsupportedUrlCode: 'UNSUPPORTED_IMAGE_URL',
-  decode: decodeImageDataUrl,
-  buildPart: (url) => ({ type: 'image_url', image_url: { url, detail: 'auto' } }),
-};
-
-const INLINE_DOCUMENT_SPEC: InlineAttachmentSpec<InlineDocumentPart> = {
-  fieldName: 'documents',
-  singular: 'document',
-  dataUrlHint: 'data:application/pdf;base64,...',
-  localPathDisabledCode: 'LOCAL_DOCUMENT_PATH_DISABLED',
-  unsupportedUrlCode: 'UNSUPPORTED_DOCUMENT_URL',
-  decode: decodeDocumentDataUrl,
-  buildPart: (url) => ({ type: 'file', file: { file_data: url } }),
-};
-
-export function loadInlineOnlyImageParts(images: unknown, options: { validate?: boolean | undefined } = {}): InlineImagePart[] {
-  return loadInlineOnlyAttachmentParts(images, options, INLINE_IMAGE_SPEC);
-}
-
-export function loadInlineOnlyDocumentParts(documents: unknown, options: { validate?: boolean | undefined } = {}): InlineDocumentPart[] {
-  return loadInlineOnlyAttachmentParts(documents, options, INLINE_DOCUMENT_SPEC);
-}

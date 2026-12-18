@@ -25,28 +25,22 @@ export interface McpToolDefinition {
 }
 
 export interface McpToolDefinitionsOptions {
-  allowLocalImagePaths?: boolean | undefined;
-  allowOutputPath?: boolean | undefined;
   models?: readonly string[] | undefined;
   includeYoutube?: boolean | undefined;
 }
 
 export const MCP_THINKING_LEVELS: Readonly<Record<string, number>> = MCP_THINKING_LEVEL_MAP;
 
-export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOutputPath = false, models = Object.keys(MODEL_SPECS), includeYoutube = false }: McpToolDefinitionsOptions = {}): ReadonlyArray<McpToolDefinition> {
+export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), includeYoutube = false }: McpToolDefinitionsOptions = {}): ReadonlyArray<McpToolDefinition> {
   const imageItemProperties = {
     url: {
       type: 'string',
       description: 'data:image/(png|jpeg|webp|gif);base64,... URL.',
     },
-    ...(allowLocalImagePaths
-      ? {
-          path: {
-            type: 'string',
-            description: 'Local PNG/JPEG/WebP/GIF path (max 20 MiB).',
-          },
-        }
-      : {}),
+    path: {
+      type: 'string',
+      description: 'Local PNG/JPEG/WebP/GIF path (max 20 MiB).',
+    },
   };
 
   const documentItemProperties = {
@@ -54,14 +48,10 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
       type: 'string',
       description: 'data:application/pdf;base64,... URL.',
     },
-    ...(allowLocalImagePaths
-      ? {
-          path: {
-            type: 'string',
-            description: 'Local PDF path (max 20 MiB).',
-          },
-        }
-      : {}),
+    path: {
+      type: 'string',
+      description: 'Local PDF path (max 20 MiB).',
+    },
   };
 
   return Object.freeze([
@@ -98,9 +88,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
           images: {
             type: 'array',
             maxItems: MAX_MCP_TOOL_IMAGES,
-            description: allowLocalImagePaths
-              ? 'Optional PNG/JPEG/WebP/GIF files or data URLs (max 16 combined with documents).'
-              : 'Optional inline data:image/... URLs (max 16 combined with documents).',
+            description: 'Optional PNG/JPEG/WebP/GIF files or data URLs (max 16 combined with documents).',
             items: {
               type: 'object',
               additionalProperties: false,
@@ -110,9 +98,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
           documents: {
             type: 'array',
             maxItems: MAX_MCP_TOOL_IMAGES,
-            description: allowLocalImagePaths
-              ? 'Optional PDF files or data:application/pdf;base64,... URLs (max 16 combined with images).'
-              : 'Optional inline data:application/pdf;base64,... URLs (max 16 combined with images).',
+            description: 'Optional PDF files or data:application/pdf;base64,... URLs (max 16 combined with images).',
             items: {
               type: 'object',
               additionalProperties: false,
@@ -200,23 +186,17 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
           images: {
             type: 'array',
             maxItems: MAX_IMAGE_GEN_REFERENCE_IMAGES,
-            description: allowLocalImagePaths
-              ? `Optional reference images for editing (max ${String(MAX_IMAGE_GEN_REFERENCE_IMAGES)}).`
-              : `Optional inline reference data:image/... URLs (max ${String(MAX_IMAGE_GEN_REFERENCE_IMAGES)}).`,
+            description: `Optional reference images for editing (max ${String(MAX_IMAGE_GEN_REFERENCE_IMAGES)}).`,
             items: {
               type: 'object',
               additionalProperties: false,
               properties: imageItemProperties,
             },
           },
-          ...(allowOutputPath
-            ? {
-                output_path: {
-                  type: 'string',
-                  description: 'Optional local path to save the image (default: temp dir).',
-                },
-              }
-            : {}),
+          output_path: {
+            type: 'string',
+            description: 'Optional local path to save the image (default: temp dir).',
+          },
         },
       },
     },
@@ -241,26 +221,20 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
             type: 'boolean',
             description: 'Also download 1024x1024 album cover art.',
           },
-          ...(allowOutputPath
-            ? {
-                output_path: {
-                  type: 'string',
-                  description: 'Optional local path for MP3/MP4 (default: temp dir).',
-                },
-                cover_output_path: {
-                  type: 'string',
-                  description: 'Optional local path for cover art (implies include_cover: true).',
-                },
-              }
-            : {}),
+          output_path: {
+            type: 'string',
+            description: 'Optional local path for MP3/MP4 (default: temp dir).',
+          },
+          cover_output_path: {
+            type: 'string',
+            description: 'Optional local path for cover art (implies include_cover: true).',
+          },
         },
       },
     },
     {
       name: 'gemini_generate_video',
-      description: allowOutputPath
-        ? 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; non-temporary chat with best-effort cleanup).'
-        : 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; non-temporary chat with best-effort cleanup; HTTP /mcp 5.5 MiB inline cap).',
+      description: 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; non-temporary chat with best-effort cleanup).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -283,9 +257,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
           images: {
             type: 'array',
             maxItems: MAX_VIDEO_GEN_REFERENCE_IMAGES,
-            description: allowLocalImagePaths
-              ? `Optional reference images for image-to-video (max ${String(MAX_VIDEO_GEN_REFERENCE_IMAGES)}).`
-              : `Optional inline reference data:image/... URLs for image-to-video (max ${String(MAX_VIDEO_GEN_REFERENCE_IMAGES)}).`,
+            description: `Optional reference images for image-to-video (max ${String(MAX_VIDEO_GEN_REFERENCE_IMAGES)}).`,
             items: {
               type: 'object',
               additionalProperties: false,
@@ -296,18 +268,14 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
             type: 'boolean',
             description: 'Also download the video thumbnail image.',
           },
-          ...(allowOutputPath
-            ? {
-                output_path: {
-                  type: 'string',
-                  description: 'Optional local path for MP4/GIF (default: temp dir).',
-                },
-                thumbnail_output_path: {
-                  type: 'string',
-                  description: 'Optional local path for thumbnail (implies include_thumbnail: true).',
-                },
-              }
-            : {}),
+          output_path: {
+            type: 'string',
+            description: 'Optional local path for MP4/GIF (default: temp dir).',
+          },
+          thumbnail_output_path: {
+            type: 'string',
+            description: 'Optional local path for thumbnail (implies include_thumbnail: true).',
+          },
         },
       },
     },

@@ -12,8 +12,6 @@ export interface McpToolDefinition {
 
 // 输入：上游实现；输出：本地类型视图；预期：运行时函数不变，仅收紧签名并隔离 src 类型演进。
 const buildMcpToolDefinitions = buildMcpToolDefinitionsImpl as (options: {
-  allowLocalImagePaths: boolean;
-  allowOutputPath: boolean;
   includeYoutube: boolean;
   models: readonly string[];
 }) => McpToolDefinition[];
@@ -25,8 +23,6 @@ export const ALLOWED_DIRECT_MODELS = Object.freeze(Object.keys(MODEL_SPECS));
 export function buildMagpieToolDefinitions({ includeYoutube = false }: { includeYoutube?: boolean | undefined } = {}): ReadonlyArray<McpToolDefinition> {
   return Object.freeze(
     buildMcpToolDefinitions({
-      allowLocalImagePaths: true,
-      allowOutputPath: true,
       includeYoutube,
       models: ALLOWED_DIRECT_MODELS,
     }),

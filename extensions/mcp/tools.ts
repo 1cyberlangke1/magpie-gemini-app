@@ -39,7 +39,7 @@ import {
 import { ALLOWED_DIRECT_MODELS, buildMagpieToolDefinitions } from './tool-definitions.ts';
 export { MCP_TOOL_DEFINITIONS } from './tool-definitions.ts';
 import type { McpCredential } from './tool-types.ts';
-import { MAX_INLINE_MCP_IMAGE_BYTES, createAttachmentByteBudget, loadLocalOrInlineDocumentParts, loadLocalOrInlineDocumentPartsAsync, loadLocalOrInlineImageParts, loadLocalOrInlineImagePartsAsync, loadReferenceImagesAsync, preflightGeneratedImageOutputPath, saveGeneratedImageFile, saveGeneratedMediaFile, validateDocumentEntryList, validateImageEntryList } from './media-attachments.ts';
+import { MAX_INLINE_MCP_IMAGE_BYTES, createAttachmentByteBudget, loadLocalOrInlineDocumentPartsAsync, loadLocalOrInlineImagePartsAsync, loadReferenceImagesAsync, preflightGeneratedImageOutputPath, saveGeneratedImageFile, saveGeneratedMediaFile, validateDocumentEntryList, validateImageEntryList } from './media-attachments.ts';
 export { preflightGeneratedImageOutputPath, saveGeneratedImageFile, saveGeneratedMediaFile } from './media-attachments.ts';
 import type { ValidatedImageCache } from './media-attachments.ts';
 
@@ -223,15 +223,15 @@ interface NormalizedMusicGenArgs { outputPath?: string | null | undefined; cover
 interface NormalizedVideoGenArgs { outputPath?: string | null | undefined; thumbnailOutputPath?: string | null | undefined; aspectRatio?: string | undefined; [key: string]: unknown }
 const normalizeGeminiGenerateImageArgs = normalizeGeminiGenerateImageArgsImpl as (
   args: unknown,
-  options: { allowOutputPath?: boolean | undefined; allowAutoModel?: boolean | undefined; defaultModel?: string | undefined; loadReferenceImages?: ((items: unknown) => unknown) | undefined },
+  options: { allowAutoModel?: boolean | undefined; defaultModel?: string | undefined; loadReferenceImages?: ((items: unknown) => unknown) | undefined },
 ) => NormalizedImageGenArgs;
 const normalizeGeminiGenerateMusicArgs = normalizeGeminiGenerateMusicArgsImpl as (
   args: unknown,
-  options: { allowOutputPath?: boolean | undefined; allowModel?: boolean | undefined; allowAutoModel?: boolean | undefined; defaultModel?: string | undefined },
+  options: { allowModel?: boolean | undefined; allowAutoModel?: boolean | undefined; defaultModel?: string | undefined },
 ) => NormalizedMusicGenArgs;
 const normalizeGeminiGenerateVideoArgs = normalizeGeminiGenerateVideoArgsImpl as (
   args: unknown,
-  options: { allowOutputPath?: boolean | undefined; allowModel?: boolean | undefined; defaultModel?: string | undefined; loadReferenceImages?: ((items: unknown) => unknown) | undefined },
+  options: { allowModel?: boolean | undefined; defaultModel?: string | undefined; loadReferenceImages?: ((items: unknown) => unknown) | undefined },
 ) => NormalizedVideoGenArgs;
 const runNativeImageGeneration = runNativeImageGenerationImpl as unknown as (
   accessToken: string,
@@ -846,7 +846,6 @@ export function createMcpToolHandlers({
     const normalized = normalizeGeminiGenerateImageArgs(
       { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
       {
-        allowOutputPath: true,
         allowAutoModel: true,
         defaultModel: requestedModel,
         loadReferenceImages: (items) => items,
@@ -919,7 +918,6 @@ export function createMcpToolHandlers({
     const normalized = normalizeGeminiGenerateMusicArgs(
       args,
       {
-        allowOutputPath: true,
         allowModel,
         allowAutoModel: true,
         defaultModel,
@@ -1014,7 +1012,6 @@ export function createMcpToolHandlers({
     const normalized = normalizeGeminiGenerateVideoArgs(
       { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
       {
-        allowOutputPath: true,
         allowModel,
         defaultModel: 'veo',
         loadReferenceImages: (items) => items,
@@ -1194,9 +1191,7 @@ export function createMcpToolHandlers({
     handleGeminiGenerateImage,
     handleGeminiGenerateMusic,
     handleGeminiGenerateVideo,
-    loadLocalOrInlineImageParts,
     loadLocalOrInlineImagePartsAsync,
-    loadLocalOrInlineDocumentParts,
     loadLocalOrInlineDocumentPartsAsync,
     createAttachmentByteBudget,
     createImageCache: createValidatedImageCache,

@@ -11,8 +11,6 @@ export {
   normalizeGeminiGenerateImageArgs,
   normalizeGeminiGenerateMusicArgs,
   normalizeGeminiGenerateVideoArgs,
-  loadInlineOnlyImageParts,
-  loadInlineOnlyDocumentParts,
 } from './mcp-normalize.ts';
 export type {
   McpMessage,
@@ -20,8 +18,6 @@ export type {
   AskGeminiArgsResult,
   GeminiSearchArgsResult,
   GeminiYoutubeArgsResult,
-  InlineImagePart,
-  InlineDocumentPart,
 } from './mcp-normalize.ts';
 export { formatMcpCitationsMarkdown } from './mcp-formatting.ts';
 

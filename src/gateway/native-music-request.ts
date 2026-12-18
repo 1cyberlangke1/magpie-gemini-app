@@ -9,8 +9,6 @@ import { resolveMediaModelSpec, validateMediaPromptRequest } from './native-medi
 export const MAX_MUSIC_GEN_PROMPT_BYTES = 32 * 1024;
 // Sized so Base64 expansion (~4/3) + JSON-RPC envelope + optional cover stay under the
 // 8 MiB `bin/gemini-gateway mcp` stdio bridge response limit.
-export const MAX_HTTP_MCP_INLINE_MUSIC_BYTES = 5 * 1024 * 1024;
-export const MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES = 8 * 1024 * 1024 - 64 * 1024;
 export const DEFAULT_MUSIC_GEN_TIMEOUT_MS = 180_000;
 
 export const MUSIC_GEN_FORMATS: readonly string[] = Object.freeze(['mp3', 'mp4']);

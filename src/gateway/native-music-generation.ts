@@ -28,7 +28,7 @@ import {
   runDirectNativeMediaTurn,
 } from './native-media-common.ts';
 
-export { MAX_MUSIC_GEN_PROMPT_BYTES, MAX_HTTP_MCP_INLINE_MUSIC_BYTES, MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES, DEFAULT_MUSIC_GEN_TIMEOUT_MS, MUSIC_GEN_FORMATS, MUSIC_GEN_FORMAT_TO_MIME, MUSIC_GEN_MODEL_SPECS, SUPPORTED_MUSIC_GEN_MODELS, resolveMusicGenModelSpec, normalizeMusicGenFormat, sanitizeMusicFilename, normalizeMusicGenerationRequest } from './native-music-request.ts';
+export { MAX_MUSIC_GEN_PROMPT_BYTES, DEFAULT_MUSIC_GEN_TIMEOUT_MS, MUSIC_GEN_FORMATS, MUSIC_GEN_FORMAT_TO_MIME, MUSIC_GEN_MODEL_SPECS, SUPPORTED_MUSIC_GEN_MODELS, resolveMusicGenModelSpec, normalizeMusicGenFormat, sanitizeMusicFilename, normalizeMusicGenerationRequest } from './native-music-request.ts';
 export type { MusicGenModelSpec, NormalizedMusicGenerationRequest, NormalizeMusicGenerationRequestOptions } from './native-music-request.ts';
 export { MAX_GENERATED_MUSIC_AUDIO_BYTES, MAX_GENERATED_MUSIC_VIDEO_BYTES, DEFAULT_GENERATED_MUSIC_DOWNLOAD_TIMEOUT_MS, MAX_SUPPLEMENTAL_COVER_TIMEOUT_MS, downloadGeneratedMusic } from './native-music-download.ts';
 export type { DownloadedGeneratedMusic, DownloadGeneratedMusicOptions } from './native-music-download.ts';

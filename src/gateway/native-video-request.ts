@@ -13,11 +13,8 @@ export const MAX_VIDEO_GEN_REFERENCE_IMAGES = 3;
 // Bounded Base64 JSON delivery ceiling for Gateway POST /v1/videos/generations (keeps peak
 // JSON serialization memory bounded while fitting typical 10s 720p Veo clips ~4.5-10 MiB;
 // standalone stdio MCP and CLI retain the full 100 MiB local-file cap).
-export const MAX_HTTP_JSON_VIDEO_BYTES = 32 * 1024 * 1024;
 // Sized so Base64 expansion (~4/3 = ~7.33 MiB) + JSON-RPC envelope stay under the
 // 8 MiB `bin/gemini-gateway mcp` stdio bridge limit while fitting typical 10s 720p Veo MP4s (~4.5-5.5 MiB).
-export const MAX_HTTP_MCP_INLINE_VIDEO_BYTES = Math.floor(5.5 * 1024 * 1024);
-export const MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES = 8 * 1024 * 1024 - 64 * 1024;
 export const DEFAULT_VIDEO_GEN_TIMEOUT_MS = 300_000;
 
 export const VIDEO_GEN_ASPECT_RATIOS: readonly string[] = Object.freeze(['16:9', '9:16']);

@@ -20,8 +20,7 @@ import type { NormalizedVideoGenerationRequest } from '../src/gateway/native-vid
 import { createImageBlobCache } from '../src/gateway/image-upload.ts';
 import {
   createAttachmentByteBudget,
-  loadLocalOrInlineImageParts,
-  readLocalImageBounded,
+  loadLocalOrInlineImagePartsAsync,
   readLocalImageBoundedAsync,
 } from '../extensions/mcp/media-attachments.ts';
 import type { ValidatedImageCache } from '../extensions/mcp/media-attachments.ts';
@@ -262,16 +261,14 @@ void test('mapNativeSearchAnnotations maintains exact UTF-8 to UTF-16 parity acr
 });
 
 // 4. readLocalImageBoundedAsync exact / shrink / TOCTOU-grow & single inline decode with imageCache
-void test('readLocalImageBounded and readLocalImageBoundedAsync handle exact, shrink, and TOCTOU-grow files', async () => {
+void test('readLocalImageBoundedAsync handles exact, shrink, and TOCTOU-grow files', async () => {
   const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wave3-media-'));
   const filePath = path.join(tmpDir, 'sample.png');
   try {
     await fs.promises.writeFile(filePath, TINY_PNG);
 
-    // Exact size (sync + async)
-    const syncBytes = readLocalImageBounded(filePath, createAttachmentByteBudget(1024));
+    // Exact size
     const asyncBytes = await readLocalImageBoundedAsync(filePath, createAttachmentByteBudget(1024));
-    assert.deepEqual(syncBytes, TINY_PNG);
     assert.deepEqual(asyncBytes, TINY_PNG);
 
     const realStats = await fs.promises.stat(filePath);
@@ -326,7 +323,7 @@ void test('readLocalImageBounded and readLocalImageBoundedAsync handle exact, sh
   }
 });
 
-void test('loadLocalOrInlineImageParts decodes inline data URL once via imageCache and tracks exact byte budget', () => {
+void test('loadLocalOrInlineImagePartsAsync decodes inline data URL once via imageCache and tracks exact byte budget', async () => {
   const realCache = createValidatedImageCache();
   let decodeCalls = 0;
   const spyCache: ValidatedImageCache = {
@@ -345,7 +342,7 @@ void test('loadLocalOrInlineImageParts decodes inline data URL once via imageCac
 
   const dataUrl = `data:image/png;base64,${TINY_PNG.toString('base64')}`;
   const budget = createAttachmentByteBudget(1024);
-  const parts = loadLocalOrInlineImageParts([{ url: dataUrl }], { imageCache: spyCache, byteBudget: budget });
+  const parts = await loadLocalOrInlineImagePartsAsync([{ url: dataUrl }], { imageCache: spyCache, byteBudget: budget });
 
   assert.equal(parts.length, 1);
   assert.equal(decodeCalls, 1);
