@@ -10,7 +10,11 @@ export type { JsonValue };
 
 // Input: unknown. Output: true iff plain object (Object.prototype or null proto).
 // Expected: type predicate narrows to Record<string, unknown> for safe key access.
-export const plainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) && [Object.prototype, null].includes(Reflect.getPrototypeOf(value));
+export const plainObject = (value: unknown): value is Record<string, unknown> => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Reflect.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
 
 export class ProtocolError extends Error {
   code: string;

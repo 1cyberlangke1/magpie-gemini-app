@@ -60,7 +60,7 @@ export function imageDimensions(bytes: Buffer, mimeType: string): [number, numbe
       if (++chunks > 2048) fail('INVALID_IMAGE_BYTES');
       const length = bytes.readUInt32BE(offset), type = bytes.toString('latin1', offset + 4, offset + 8);
       if (!/^[A-Za-z]{4}$/.test(type) || length > bytes.length - offset - 12) fail('INVALID_IMAGE_BYTES');
-      if (['acTL', 'fcTL', 'fdAT'].includes(type)) fail('UNSUPPORTED_ANIMATED_IMAGE');
+      if (type === 'acTL' || type === 'fcTL' || type === 'fdAT') fail('UNSUPPORTED_ANIMATED_IMAGE');
       if ((type === 'IHDR' && offset !== 8) || bytes.readUInt32BE(offset + 8 + length) !== crc32(bytes.subarray(offset + 4, offset + 8 + length))) fail('INVALID_IMAGE_BYTES');
       if (type === 'IDAT' && length) hasData = true;
       offset += length + 12;
@@ -117,7 +117,7 @@ export function imageDimensions(bytes: Buffer, mimeType: string): [number, numbe
         if (!foundMarker || !scanBytes) fail('INVALID_IMAGE_BYTES');
         continue;
       }
-      if ([192, 193, 194, 195, 197, 198, 199, 201, 202, 203, 205, 206, 207].includes(marker)) {
+      if (marker >= 192 && marker <= 207 && marker !== 196 && marker !== 200 && marker !== 204) {
         if (result || length < 8 || !byte(offset + 7) || length !== 8 + 3 * byte(offset + 7)) fail('INVALID_IMAGE_BYTES');
         result = [bytes.readUInt16BE(offset + 5), bytes.readUInt16BE(offset + 3)];
       }

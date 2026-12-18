@@ -162,7 +162,11 @@ function cloneAndFreeze(v: unknown): unknown {
   return Object.freeze(out);
 }
 const own = (o: unknown, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
-const isPlainObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) && [Object.prototype, null].includes(Reflect.getPrototypeOf(v));
+const isPlainObject = (v: unknown): v is Record<string, unknown> => {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Reflect.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
 const SCHEMA_ANNOTATIONS = new Set([
   '$schema', '$id', 'title', 'default', 'examples', 'deprecated', 'readOnly', 'writeOnly', 'format',
 ]);
