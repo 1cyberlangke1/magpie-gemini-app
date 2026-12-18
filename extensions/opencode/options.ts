@@ -142,6 +142,23 @@ function parseBooleanOption(
   return value;
 }
 
+// 输入：已校验键的记录、整数选项键、回落值与解析范围；输出：整数设置；预期：缺省用回落，越界抛错。
+function parseIntOption(
+  record: Record<string, unknown>,
+  key: 'timeoutMs' | 'prefixCacheMaxEntries' | 'pagePort',
+  fallback: number,
+  parse: (value: unknown) => number | undefined,
+  min: number,
+  max: number,
+): number {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return fallback;
+  const parsed = parse(record[key]);
+  if (parsed === undefined) {
+    throw new Error(`Invalid plugin option ${key}: must be an integer between ${String(min)} and ${String(max)}.`);
+  }
+  return parsed;
+}
+
 // 输入：Magpie 传入的插件第二参数与环境变量；输出：白名单校验后的完整设置。
 // 行为：仅接受对象与已知键；defaultModel 只允许 auto 或 MODEL_SPECS 中的模型。
 export function parseMagpiePackageOptions(
@@ -180,44 +197,28 @@ export function parseMagpiePackageOptions(
     }
     defaultModel = trimmed;
   }
-  let timeoutMs = defaults.timeoutMs;
-  if (Object.hasOwn(record, 'timeoutMs') && record.timeoutMs !== undefined) {
-    const parsedTimeout = parseOpenCodeTimeoutMs(record.timeoutMs);
-    if (parsedTimeout === undefined) {
-      throw new Error(
-        `Invalid plugin option timeoutMs: must be an integer between ${String(MIN_OPENCODE_TIMEOUT_MS)} and ${String(MAX_OPENCODE_TIMEOUT_MS)}.`,
-      );
-    }
-    timeoutMs = parsedTimeout;
-  }
-  let prefixCacheMaxEntries = defaults.prefixCacheMaxEntries;
-  if (Object.hasOwn(record, 'prefixCacheMaxEntries') && record.prefixCacheMaxEntries !== undefined) {
-    const parsedMax = parsePrefixCacheMaxEntries(record.prefixCacheMaxEntries);
-    if (parsedMax === undefined) {
-      throw new Error(
-        `Invalid plugin option prefixCacheMaxEntries: must be an integer between ${String(MIN_PREFIX_CACHE_MAX_ENTRIES)} and ${String(MAX_PREFIX_CACHE_MAX_ENTRIES)}.`,
-      );
-    }
-    prefixCacheMaxEntries = parsedMax;
-  }
-  let pagePort = defaults.pagePort;
-  if (Object.hasOwn(record, 'pagePort') && record.pagePort !== undefined) {
-    const parsedPort = parsePagePort(record.pagePort);
-    if (parsedPort === undefined) {
-      throw new Error(
-        `Invalid plugin option pagePort: must be an integer between ${String(MIN_PAGE_PORT)} and ${String(MAX_PAGE_PORT)}.`,
-      );
-    }
-    pagePort = parsedPort;
-  }
   return {
     defaultModel,
     acceptTerms: parseBooleanOption(record, 'acceptTerms', defaults.acceptTerms),
     prefixCache: parseBooleanOption(record, 'prefixCache', defaults.prefixCache),
-    prefixCacheMaxEntries,
-    pagePort,
+    prefixCacheMaxEntries: parseIntOption(
+      record,
+      'prefixCacheMaxEntries',
+      defaults.prefixCacheMaxEntries,
+      parsePrefixCacheMaxEntries,
+      MIN_PREFIX_CACHE_MAX_ENTRIES,
+      MAX_PREFIX_CACHE_MAX_ENTRIES,
+    ),
+    pagePort: parseIntOption(record, 'pagePort', defaults.pagePort, parsePagePort, MIN_PAGE_PORT, MAX_PAGE_PORT),
     streamThoughts: parseBooleanOption(record, 'streamThoughts', defaults.streamThoughts),
-    timeoutMs,
+    timeoutMs: parseIntOption(
+      record,
+      'timeoutMs',
+      defaults.timeoutMs,
+      parseOpenCodeTimeoutMs,
+      MIN_OPENCODE_TIMEOUT_MS,
+      MAX_OPENCODE_TIMEOUT_MS,
+    ),
     tools: parseTools(record.tools),
   };
 }

@@ -2,7 +2,9 @@ import { refreshNativeCredential as defaultRefreshNativeCredential } from '../..
 import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription.ts';
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.ts';
 import {
+  buildStoredOAuthRecord,
   computeExpiresAtMs,
+  probeSubscriptionTier,
   resolveOAuthConfig,
   type OAuthProfile,
   type RefreshNativeCredentialFunction,
@@ -131,22 +133,6 @@ export function createMagpieToolAuth(
     };
   }
 
-  async function detectSubscriptionTier(
-    accessToken: string,
-    signal: AbortSignal | undefined,
-  ): Promise<string> {
-    try {
-      const { payload } = await fetchGoogleSubscription(accessToken, {
-        ...(signal ? { signal } : {}),
-        timeoutMs: 8000,
-      });
-      const sub = decodeSubscription(payload);
-      return typeof sub.tier === 'string' && sub.tier ? sub.tier : 'unknown';
-    } catch {
-      return 'unknown';
-    }
-  }
-
   async function getValidCredential({
     signal,
     forceRefresh = false,
@@ -201,17 +187,17 @@ export function createMagpieToolAuth(
           ? refreshed.refreshToken
           : startRefresh;
       const nextExpires = computeExpiresAtMs(refreshed.expiresInSeconds, now);
-      const detectedTier = await detectSubscriptionTier(refreshed.accessToken, signal);
-      const nextStored: MagpieStoredAuthRecord = {
-        ...stored,
-        type: 'oauth',
-        refresh: nextRefresh,
-        access: refreshed.accessToken,
-        expires: nextExpires,
-        ...(detectedTier !== 'unknown'
-          ? { subscriptionTier: detectedTier, subscriptionRpc: 'GetUserStatus' }
-          : {}),
-      };
+      const detectedTier = await probeSubscriptionTier(
+        refreshed.accessToken,
+        fetchGoogleSubscription,
+        decodeSubscription,
+        signal,
+      );
+      const nextStored: MagpieStoredAuthRecord = buildStoredOAuthRecord(
+        stored,
+        { refresh: nextRefresh, access: refreshed.accessToken, expires: nextExpires },
+        detectedTier,
+      );
       const set = authApi?.set;
       if (typeof set === 'function') {
         await set({ path: { id: PROVIDER_ID }, body: nextStored });

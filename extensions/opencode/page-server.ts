@@ -274,19 +274,21 @@ export async function startPageServer({
   const buildInitialSseFrame = (): Uint8Array =>
     encoder.encode(`retry: 1000\nevent: snapshot\ndata: ${getPayload()}\n\n`);
 
+  const stopCacheFeed = (): void => {
+    cachedPayload = null;
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (unsubscribeCache) {
+      unsubscribeCache();
+      unsubscribeCache = null;
+    }
+  };
+
   const removeSubscriber = (sub: Subscriber): void => {
     subscribers.delete(sub);
-    if (subscribers.size === 0) {
-      cachedPayload = null;
-      if (flushTimer) {
-        clearTimeout(flushTimer);
-        flushTimer = null;
-      }
-      if (unsubscribeCache) {
-        unsubscribeCache();
-        unsubscribeCache = null;
-      }
-    }
+    if (subscribers.size === 0) stopCacheFeed();
   };
 
   const broadcast = (): void => {
@@ -321,15 +323,7 @@ export async function startPageServer({
   };
 
   const closeAllSubscribers = (): void => {
-    cachedPayload = null;
-    if (flushTimer) {
-      clearTimeout(flushTimer);
-      flushTimer = null;
-    }
-    if (unsubscribeCache) {
-      unsubscribeCache();
-      unsubscribeCache = null;
-    }
+    stopCacheFeed();
     for (const sub of [...subscribers]) {
       try {
         sub.close();

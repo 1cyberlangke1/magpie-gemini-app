@@ -207,8 +207,48 @@ export function computeExpiresAtMs(expiresInSeconds: number | null | undefined, 
 
 // 输入：内部订阅档位（free/pro/ultra/plus/ultra_neon）；输出：Magpie 卡片展示的套餐名。
 // 预期：已知档位首字母大写，未知值原样返回，空值返回空串。
-const oauthError = (message: string, code: string): Error =>
-  Object.assign(new Error(message), { code, status: 401 });
+const oauthError = (message: string, code: string, extra?: Record<string, unknown>): Error =>
+  Object.assign(new Error(message), { code, status: 401, ...extra });
+
+export async function probeSubscriptionTier(
+  accessToken: string,
+  fetchSubscription: FetchPayloadFunction,
+  decodeSubscription: DecodeSubscriptionFunction,
+  signal?: AbortSignal,
+): Promise<string> {
+  try {
+    const { payload } = await fetchSubscription(accessToken, {
+      ...(signal ? { signal } : {}),
+      timeoutMs: 8000,
+    });
+    const sub = decodeSubscription(payload);
+    return typeof sub.tier === 'string' && sub.tier ? sub.tier : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export function buildStoredOAuthRecord<T extends Record<string, unknown>>(
+  base: T,
+  creds: { refresh: string; access: string; expires: number },
+  tier?: string,
+): T & {
+  type: 'oauth';
+  refresh: string;
+  access: string;
+  expires: number;
+  subscriptionTier?: string;
+  subscriptionRpc?: string;
+} {
+  return {
+    ...base,
+    type: 'oauth',
+    refresh: creds.refresh,
+    access: creds.access,
+    expires: creds.expires,
+    ...(tier && tier !== 'unknown' ? { subscriptionTier: tier, subscriptionRpc: 'GetUserStatus' } : {}),
+  };
+}
 const loggedOutError = (): Error =>
   oauthError('Google Gemini OAuth session is signed out. Run /connect to sign in again.', 'OAUTH_LOGGED_OUT');
 const accountChangedError = (): Error =>
@@ -275,14 +315,23 @@ export function createOpenCodeAuthHook({
   let displayTierState: { identity: string | null; tier: string } = { identity: null, tier: 'unknown' };
   const knownAccountLabels = new Map<string, string>();
 
-  async function detectSubscriptionTier(accessToken: string, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<string> {
-    try {
-      const { payload } = await subscriptionFetch(accessToken, { signal, timeoutMs: 8000 });
-      const sub = decodeSubscription(payload);
-      return typeof sub.tier === 'string' && sub.tier ? sub.tier : 'unknown';
-    } catch {
-      return 'unknown';
+  const detectSubscriptionTier = (accessToken: string, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<string> =>
+    probeSubscriptionTier(accessToken, subscriptionFetch, decodeSubscription, signal);
+
+  async function refreshTokens(
+    refreshToken: string,
+    extra?: Record<string, unknown>,
+  ): Promise<{ access: string; refresh: string; expires: number }> {
+    const config = resolveOAuthConfig({ defaultProfile, env });
+    const refreshed = await refreshNativeCredential(config, refreshToken);
+    if (!refreshed?.accessToken) {
+      throw oauthError('OAuth refresh did not return an access token', 'OAUTH_REFRESH_FAILED', extra);
     }
+    return {
+      access: refreshed.accessToken,
+      refresh: refreshed.refreshToken || refreshToken,
+      expires: computeExpiresAtMs(refreshed.expiresInSeconds, now),
+    };
   }
 
   async function detectAccountId(accessToken: string): Promise<string | undefined> {
@@ -593,21 +642,12 @@ export function createOpenCodeAuthHook({
       }
 
       const refreshPromise = (async () => {
-        const config = resolveOAuthConfig({ defaultProfile, env });
-        const refreshed = await refreshNativeCredential(config, startRefreshIdentity);
-        if (!refreshed?.accessToken) {
-          throw oauthError('OAuth refresh did not return an access token', 'OAUTH_REFRESH_FAILED');
-        }
+        const nextCred = await refreshTokens(startRefreshIdentity);
         // Probe subscription tier BEFORE mutating live state or writing back, then re-verify
         // auth identity AFTER all network awaits so account switch / logout during tier detection
         // can never overwrite the new account or return a stale token.
-        const tier = await detectSubscriptionTier(refreshed.accessToken);
+        const tier = await detectSubscriptionTier(nextCred.access);
         const current = await verifyIdentityMatches(startDiskRefresh);
-        const nextCred = {
-          refresh: refreshed.refreshToken || startRefreshIdentity,
-          access: refreshed.accessToken,
-          expires: computeExpiresAtMs(refreshed.expiresInSeconds, now),
-        };
         let persistedToDisk = false;
         if (typeof client?.auth?.set === 'function') {
           const trackPendingRotation = nextCred.refresh !== startDiskRefresh;
@@ -618,14 +658,7 @@ export function createOpenCodeAuthHook({
           try {
             await client.auth.set({
               path: { id: PROVIDER_ID },
-              body: {
-                ...current,
-                type: 'oauth',
-                refresh: nextCred.refresh,
-                access: nextCred.access,
-                expires: nextCred.expires,
-                ...(tier !== 'unknown' ? { subscriptionTier: tier, subscriptionRpc: 'GetUserStatus' } : {}),
-              },
+              body: buildStoredOAuthRecord(current, nextCred, tier),
             });
             persistedToDisk = true;
           } catch {
@@ -708,26 +741,9 @@ export function createOpenCodeAuthHook({
 
   async function refresh(auth: StoredAuthRecord | null | undefined): Promise<{ access: string; refresh: string; expires: number }> {
     if (!auth || auth.type !== 'oauth' || typeof auth.refresh !== 'string' || !auth.refresh) {
-      throw Object.assign(new Error('Google Gemini OAuth session is signed out. Sign in again.'), {
-        code: 'OAUTH_LOGGED_OUT',
-        status: 401,
-        signIn: 'expired',
-      });
+      throw oauthError('Google Gemini OAuth session is signed out. Sign in again.', 'OAUTH_LOGGED_OUT', { signIn: 'expired' });
     }
-    const config = resolveOAuthConfig({ defaultProfile, env });
-    const refreshed = await refreshNativeCredential(config, auth.refresh);
-    if (!refreshed?.accessToken) {
-      throw Object.assign(new Error('OAuth refresh did not return an access token'), {
-        code: 'OAUTH_REFRESH_FAILED',
-        status: 401,
-        signIn: 'expired',
-      });
-    }
-    return {
-      access: refreshed.accessToken,
-      refresh: refreshed.refreshToken || auth.refresh,
-      expires: computeExpiresAtMs(refreshed.expiresInSeconds, now),
-    };
+    return refreshTokens(auth.refresh, { signIn: 'expired' });
   }
 
   async function usage(getAuth: GetAuthFunction) {
@@ -744,32 +760,19 @@ export function createOpenCodeAuthHook({
     const expectedRefresh = auth.refresh;
     let refreshedInCall = false;
     const refreshUsageToken = async (): Promise<string> => {
-      const config = resolveOAuthConfig({ defaultProfile, env });
-      const refreshed = await refreshNativeCredential(config, expectedRefresh);
-      if (!refreshed?.accessToken) {
-        throw oauthError('OAuth refresh did not return an access token', 'OAUTH_REFRESH_FAILED');
-      }
-      const nextAccess = refreshed.accessToken;
-      const nextRefresh = refreshed.refreshToken || expectedRefresh;
-      const nextExpires = computeExpiresAtMs(refreshed.expiresInSeconds, now);
+      const nextCred = await refreshTokens(expectedRefresh);
       try {
         const current = await getAuth();
         if (current && current.type === 'oauth' && current.refresh === expectedRefresh) {
           await client?.auth?.set?.({
             path: { id: PROVIDER_ID },
-            body: {
-              ...current,
-              type: 'oauth',
-              access: nextAccess,
-              refresh: nextRefresh,
-              expires: nextExpires,
-            },
+            body: buildStoredOAuthRecord(current, nextCred),
           });
         }
       } catch {
         // Non-fatal: usage can still read with the fresh in-memory access token.
       }
-      return nextAccess;
+      return nextCred.access;
     };
     let accessToken = typeof auth.access === 'string' ? auth.access : '';
     if (!accessToken || typeof auth.expires !== 'number' || !Number.isFinite(auth.expires) || auth.expires <= now() + 5_000) {
