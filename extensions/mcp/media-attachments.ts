@@ -54,7 +54,7 @@ interface MediaPartAdapter {
 // 输入：上游实现；输出：本地类型视图；预期：运行时函数不变，仅收紧签名并隔离 src 类型演进。
 const decodeImageDataUrl = decodeImageDataUrlImpl as (url: string) => { data: Buffer; url: string };
 const decodeDocumentDataUrl = decodeDocumentDataUrlImpl as (url: string, cache?: unknown) => { data: Buffer; url: string };
-const decodeImageBytes = decodeImageBytesImpl as (bytes: Buffer, mimeType: string) => unknown;
+const decodeImageBytes = decodeImageBytesImpl as (bytes: Buffer, mimeType: string) => { data: Buffer };
 const decodeMediaBytes = decodeMediaBytesImpl as (bytes: Buffer, mimeType: string) => unknown;
 
 // Use O_NONBLOCK alongside O_NOFOLLOW so a FIFO path cannot stall the event loop before fstat rejects it.
@@ -326,7 +326,7 @@ const IMAGE_PART_ADAPTER: MediaPartAdapter = {
     const mimeType = detectImageMime(bytes, filePath);
     const url = imageCache
       ? imageCache.encodeBytes(bytes, mimeType).url
-      : (decodeImageBytes(bytes, mimeType), `data:${mimeType};base64,${bytes.toString('base64')}`);
+      : `data:${mimeType};base64,${decodeImageBytes(bytes, mimeType).data.toString('base64')}`;
     return { type: 'image_url', image_url: { url, detail: 'auto' } };
   },
 };

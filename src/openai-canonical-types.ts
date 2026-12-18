@@ -2,6 +2,7 @@ import type { NormalizedResponseFormat } from './gateway/structured-output.ts';
 import type { ToolPolicy, SplitterToolCall } from './tool-protocol.ts';
 import type { CollectedImage, CollectInputMessage } from './image-input.ts';
 import type { RESPONSE_TOOL_IDENTITIES, ResponsesToolIdentity } from './responses-tool-namespaces.ts';
+import type { PromptToolLimits } from './prompt-tool-schema.ts';
 
 export type RequestRecord = Record<string, unknown>;
 export type ChatRequestPayload = Record<string, unknown> & { [RESPONSE_TOOL_IDENTITIES]?: Map<string, ResponsesToolIdentity> | undefined };
@@ -35,6 +36,8 @@ export interface CanonicalBuilt {
   messages: CollectInputMessage[];
   images: CollectedImage[];
   toolCount: number;
+  nativeSearchMaxPromptBytes?: number | undefined;
+  toolLimits?: PromptToolLimits | undefined;
   allowAutoModel: boolean;
   policy: ToolPolicy;
 }
@@ -42,7 +45,7 @@ export type CanonicalBody = {
   model?: string | undefined;
   thinking_level?: number | undefined;
   stream?: boolean | undefined;
-  native_search?: boolean | undefined;
+  native_search?: boolean | 'auto' | undefined;
   native_youtube?: boolean | undefined;
   messages: CollectInputMessage[];
   tools: unknown[];
@@ -71,6 +74,7 @@ export interface ProviderResult {
   outputError?: unknown;
   nativeSearch?: unknown;
   nativeYoutube?: unknown;
+  reasoning_content?: string | undefined;
   content: string;
   calls: SplitterToolCall[];
   annotations?: UrlCitationAnnotation[] | undefined;

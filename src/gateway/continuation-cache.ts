@@ -8,9 +8,22 @@ import type { ContinuationStore, PersistedContinuationEntry } from "./continuati
 
 export const DEFAULT_MAX_CONTINUATION_ENTRIES = 512;
 export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 256;
-export const DEFAULT_CONTINUATION_IDLE_TTL_MS = 6 * 60 * 60 * 1000;
-export const DEFAULT_CONTINUATION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// Empirical probes show temporaryChat continuation handles remain resumable for 17h+;
+// default to pure LRU eviction (no wall-clock expiry) while keeping explicit TTL options supported.
+export const DEFAULT_CONTINUATION_IDLE_TTL_MS = Number.POSITIVE_INFINITY;
+export const DEFAULT_CONTINUATION_MAX_AGE_MS = Number.POSITIVE_INFINITY;
 export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 512;
+export const PREFIX_CACHE_BYPASS_REASONS = Object.freeze([
+  "invalid_request",
+  "native_search",
+  "native_youtube",
+  "response_format",
+  "unsupported_model",
+  "media",
+  "tool_id_collision",
+  "trailing_assistant",
+] as const);
+export type PrefixCacheBypassReason = (typeof PREFIX_CACHE_BYPASS_REASONS)[number];
 export { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH };
 
 export interface ContinuationToolCallView {
@@ -48,6 +61,7 @@ export interface ContinuationBodyView {
 
 export interface ContinuationPlan {
   eligible: boolean;
+  bypassReason: PrefixCacheBypassReason | null;
   canHit: boolean;
   canSeed: boolean;
   lastAssistantIdx: number;
@@ -209,21 +223,25 @@ export function buildContinuationPlan(
   body: ContinuationBodyView | null | undefined,
   { compiledPolicy }: { compiledPolicy?: unknown } = {},
 ): ContinuationPlan {
-  const ineligible: ContinuationPlan = {
-    eligible: false, canHit: false, canSeed: false, lastAssistantIdx: -1, prefixHash: null,
+  const makeIneligible = (bypassReason: PrefixCacheBypassReason): ContinuationPlan => ({
+    eligible: false, bypassReason, canHit: false, canSeed: false, lastAssistantIdx: -1, prefixHash: null,
     deltaMessages: null, deltaPrompt: null, fullPromptChars: 0, deltaPromptChars: 0,
     deltaImageOffset: 0, deltaImageCount: 0, renderDeltaMessages: () => [], computeNextPrefixHash: () => null,
-  };
-  if (!body || typeof body !== "object") return ineligible;
-  if (body.store === false || body.native_search || body.native_youtube || body.response_format) return ineligible;
+  });
+  if (!body || typeof body !== "object") return makeIneligible("invalid_request");
+  // `store: false` only declines OpenAI-style stored responses (which this plugin never
+  // offers); it does not opt out of the ephemeral RAM continuation cursor.
+  if (body.native_search) return makeIneligible("native_search");
+  if (body.native_youtube) return makeIneligible("native_youtube");
+  if (body.response_format) return makeIneligible("response_format");
   const resolvedModel = canonicalModel(body.model);
-  if (resolvedModel === "gemini-auto" || !NATIVE_MODEL_IDS.includes(resolvedModel)) return ineligible;
-  if (!Array.isArray(body.messages) || body.messages.length === 0) return ineligible;
+  if (resolvedModel === "gemini-auto" || !NATIVE_MODEL_IDS.includes(resolvedModel)) return makeIneligible("unsupported_model");
+  if (!Array.isArray(body.messages) || body.messages.length === 0) return makeIneligible("invalid_request");
   const built = body[CANONICAL_BUILT] ?? null;
   const builtImages = built?.images ?? [];
   const mediaCounts = body.messages.map((msg) => countMediaParts(msg.content));
   const totalMediaParts = mediaCounts.reduce((sum, count) => sum + count, 0);
-  if (builtImages.length !== totalMediaParts) return ineligible;
+  if (builtImages.length !== totalMediaParts) return makeIneligible("media");
   const seenNormalizedCallIds = new Map<string, string>();
   for (const msg of body.messages) {
     if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
@@ -232,7 +250,7 @@ export function buildContinuationPlan(
         if (typeof rawId !== "string") continue;
         const normId = normalizeToolCallIdForPrefixKey(rawId);
         const prior = seenNormalizedCallIds.get(normId);
-        if (prior !== undefined && prior !== rawId) return ineligible;
+        if (prior !== undefined && prior !== rawId) return makeIneligible("tool_id_collision");
         seenNormalizedCallIds.set(normId, rawId);
       }
     }
@@ -245,7 +263,7 @@ export function buildContinuationPlan(
       break;
     }
   }
-  if (lastAssistantIdx === body.messages.length - 1) return ineligible;
+  if (lastAssistantIdx === body.messages.length - 1) return makeIneligible("trailing_assistant");
 
   const policy = isCompiledToolPolicy(compiledPolicy)
     ? compiledPolicy
@@ -340,6 +358,7 @@ export function buildContinuationPlan(
 
   return {
     eligible: true,
+    bypassReason: null,
     canHit,
     canSeed: true,
     lastAssistantIdx,

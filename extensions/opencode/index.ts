@@ -28,6 +28,8 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
       ...authDeps,
       acceptTerms: authDeps.acceptTerms ?? parsedOptions.acceptTerms,
       prefixCache: authDeps.prefixCache ?? parsedOptions.prefixCache,
+      streamThoughts: authDeps.streamThoughts ?? parsedOptions.streamThoughts,
+      timeoutMs: authDeps.timeoutMs ?? parsedOptions.timeoutMs,
     });
     const tool = createMagpiePluginToolHook({
       client: input?.client,

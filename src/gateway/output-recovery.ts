@@ -46,7 +46,73 @@ const MODEL_MODE_BY_ID: Readonly<Record<string, number>> = MODEL_MODES;
 const EMPTY_REASON_VALUES: readonly unknown[] = ['no_text', 'whitespace_only', 'thoughts_only'];
 
 export const EMPTY_RESPONSE_REASONS = Object.freeze(['no_text', 'whitespace_only', 'thoughts_only', 'post_parse_empty']);
-export function inspectNativeOutput(fields: ProtoField[], preParsedModelFields: ProtoField[] | null = null): NativeOutputInspection {
+const thoughtUtf8 = new TextDecoder('utf-8', { fatal: true });
+function hasDisallowedThoughtControl(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+function decodePlainThoughtUtf8(bytes: Uint8Array): string | null {
+  try {
+    const text = thoughtUtf8.decode(bytes);
+    return hasDisallowedThoughtControl(text) ? null : text;
+  } catch {
+    return null;
+  }
+}
+function decodeWrappedThought12_1_1(payload: Buffer): string | null {
+  try {
+    const inner = parse(payload);
+    const first = inner[0];
+    if (inner.length === 1 && first !== undefined && first.number === 1 && first.wire === 2 && first.payload.length > 0) {
+      return decodePlainThoughtUtf8(first.payload);
+    }
+  } catch {
+    // ignore malformed wrapper
+  }
+  return null;
+}
+function decodeThoughtPayloadWithMeta(
+  payload: unknown,
+  { preferWrapped = false }: { preferWrapped?: boolean | undefined } = {},
+): { text: string; wrapped: boolean } | null {
+  if (!Buffer.isBuffer(payload) || payload.length === 0) return null;
+  if (preferWrapped) {
+    const wrapped = decodeWrappedThought12_1_1(payload);
+    if (wrapped !== null) return { text: wrapped, wrapped: true };
+    const direct = decodePlainThoughtUtf8(payload);
+    return direct !== null ? { text: direct, wrapped: false } : null;
+  }
+  const direct = decodePlainThoughtUtf8(payload);
+  if (direct !== null) return { text: direct, wrapped: false };
+  const wrapped = decodeWrappedThought12_1_1(payload);
+  return wrapped !== null ? { text: wrapped, wrapped: true } : null;
+}
+// Decode cumulative thought snapshot (ModelResponse field 12.1).
+// Always test direct UTF-8 plaintext first (never unwrap leading 0x0a/\n heuristically);
+// only fall back to a single-field 12.1.1 protobuf wrapper when direct UTF-8 fails or
+// contains disallowed C0/DEL control bytes (unless preferWrapped is set after a prior
+// frame in the same turn already proved 12.1.1 wrapping).
+export function decodeThoughtPayload(
+  payload: unknown,
+  options?: { preferWrapped?: boolean | undefined },
+): string | null {
+  return decodeThoughtPayloadWithMeta(payload, options)?.text ?? null;
+}
+export interface InspectNativeOutputOptions {
+  includeThoughts?: boolean | undefined;
+  preferWrappedThought?: boolean | undefined;
+  onThoughtText?: ((value: string, meta: { wrapped: boolean }) => void) | null | undefined;
+}
+export function inspectNativeOutput(
+  fields: ProtoField[],
+  preParsedModelFields: ProtoField[] | null = null,
+  { includeThoughts = false, preferWrappedThought = false, onThoughtText = null }: InspectNativeOutputOptions = {},
+): NativeOutputInspection {
   const singular = (list: ProtoField[], number: number, wire = 2): ProtoField | undefined => {
     const found = list.filter(field => field.number === number);
     if (found.length > 1 || found.some(field => field.wire !== wire)) throw protocolError('INVALID_NATIVE_RESPONSE', 502);
@@ -61,6 +127,10 @@ export function inspectNativeOutput(fields: ProtoField[], preParsedModelFields: 
   const shareable = singular(mf, 7), thoughts = singular(mf, 12);
   const tf = thoughts ? safeParse(thoughts.payload) : [];
   const thoughtText = singular(tf, 1);
+  if (includeThoughts && typeof onThoughtText === 'function' && thoughtText?.payload.length) {
+    const decodedThought = decodeThoughtPayloadWithMeta(thoughtText.payload, { preferWrapped: preferWrappedThought });
+    if (decodedThought !== null) onThoughtText(decodedThought.text, { wrapped: decodedThought.wrapped });
+  }
   let thoughtBytes = thoughtText?.payload.length ?? 0;
   for (const field of tf) {
     if (field.number === 3 && field.wire === 2 && field.payload.length > 0) thoughtBytes += field.payload.length;

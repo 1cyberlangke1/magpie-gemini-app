@@ -19,12 +19,51 @@ declare global {
 
 export const fail = (code: string, status: number = 400, param: string | null = null): never => { throw protocolError(code, status, param); };
 export const PROMPT_MAX_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES = 16 * 1024;
+export const NATIVE_YOUTUBE_PROMPT_MAX_BYTES = 16 * 1024;
+export function resolveNativeSearchMaxPromptBytes(value: unknown = process.env.GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES): number {
+  if (value === undefined || value === null) return DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES;
+  let parsed: number;
+  if (typeof value === 'number') {
+    parsed = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES;
+    if (!/^\d+$/.test(trimmed)) {
+      throw Object.assign(
+        new RangeError(
+          `Invalid GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES: expected integer in [${String(DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES)}, ${String(PROMPT_MAX_BYTES)}]`,
+        ),
+        { code: 'INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES', status: 400 },
+      );
+    }
+    parsed = Number(trimmed);
+  } else {
+    throw Object.assign(
+      new RangeError(
+        `Invalid GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES: expected integer in [${String(DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES)}, ${String(PROMPT_MAX_BYTES)}]`,
+      ),
+      { code: 'INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES', status: 400 },
+    );
+  }
+  if (!Number.isSafeInteger(parsed) || parsed < DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES || parsed > PROMPT_MAX_BYTES) {
+    throw Object.assign(
+      new RangeError(
+        `Invalid GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES: expected integer in [${String(DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES)}, ${String(PROMPT_MAX_BYTES)}]`,
+      ),
+      { code: 'INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES', status: 400 },
+    );
+  }
+  return parsed;
+}
 export const REQUEST_MAX_NON_IMAGE_BYTES = PROMPT_MAX_BYTES;
 export const MAX_STRIPPED_REASONING_BYTES = 16 * 1024 * 1024;
 export const MAX_MESSAGES = 8192;
 const REQUEST_MAX_NODES = 131072;
-const configured = Number(process.env.GEMINI_PROMPT_MAX_CHARS);
-export const MAX_CHARS = Number.isSafeInteger(configured) && configured > 0 ? Math.min(configured, PROMPT_MAX_BYTES) : PROMPT_MAX_BYTES;
+export function resolveMaxPromptChars(env: NodeJS.ProcessEnv | null | undefined = process.env): number {
+  const configured = Number(env?.GEMINI_PROMPT_MAX_CHARS);
+  return Number.isSafeInteger(configured) && configured > 0 ? Math.min(configured, PROMPT_MAX_BYTES) : PROMPT_MAX_BYTES;
+}
 function thinkingSettings(body: RequestRecord): number {
   const controls: number[] = [];
   for (const effort of [body.reasoning_effort, (body.reasoning as Record<string, unknown> | undefined)?.effort]) {
@@ -56,9 +95,17 @@ export function keys(value: unknown, allowed: readonly string[], prefix: string 
 export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxImages?: number | null } = {}): void {
   const imageLimit = resolveMaxImages(maxImages);
   let nodes = 0, bytes = 0, imageBytes = 0, strippedReasoningBytes = 0, imageCount = 0;
-  // Only declared user-image URL slots and stripped reasoning ciphertext get separate budgets.
+  // Only declared user-image URL slots and stripped reasoning fields get separate budgets.
   const imageSlots = new WeakMap<object, { key: string; kind: string }>();
-  const strippedSlots = new WeakMap<object, string>();
+  const strippedSlots = new WeakMap<object, Set<string>>();
+  const markStripped = (obj: object, key: string): void => {
+    let keySet = strippedSlots.get(obj);
+    if (!keySet) {
+      keySet = new Set<string>();
+      strippedSlots.set(obj, keySet);
+    }
+    keySet.add(key);
+  };
   const mark = (part: unknown, responses: boolean = false): void => {
     if (!plainObject(part)) return;
     if ((responses && part.type === 'input_image') || (!responses && part.type === 'image_url')) {
@@ -83,10 +130,14 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
   for (const message of Array.isArray(rootRecord.messages) ? (rootRecord.messages as unknown[]).slice(0, MAX_MESSAGES) : []) {
     if (!plainObject(message)) continue;
     if (message.role === 'user' && Array.isArray(message.content) && message.content.length <= 1024) for (const part of message.content) mark(part);
-    if (message.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length <= 32) {
-      for (const call of message.tool_calls) {
-        if (plainObject(call) && plainObject(call.extra_content) && plainObject(call.extra_content.google)) {
-          strippedSlots.set(call.extra_content.google, 'thought_signature');
+    if (message.role === 'assistant') {
+      markStripped(message, 'reasoning_content');
+      markStripped(message, 'reasoning');
+      if (Array.isArray(message.tool_calls) && message.tool_calls.length <= 32) {
+        for (const call of message.tool_calls) {
+          if (plainObject(call) && plainObject(call.extra_content) && plainObject(call.extra_content.google)) {
+            markStripped(call.extra_content.google, 'thought_signature');
+          }
         }
       }
     }
@@ -96,7 +147,7 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
     if (item.type === 'input_image' || item.type === 'input_file') mark(item, true);
     if (item.role === 'user' && Array.isArray(item.content) && item.content.length <= 1024) for (const part of item.content) mark(part, true);
     if ((item.type === 'function_call_output' || item.type === 'custom_tool_call_output') && Array.isArray(item.output) && item.output.length <= 1024) for (const part of item.output) mark(part, true);
-    if (item.type === 'reasoning') strippedSlots.set(item, 'encrypted_content');
+    if (item.type === 'reasoning') markStripped(item, 'encrypted_content');
   }
   const ancestors = new Set<unknown>();
   const visit = (value: unknown, depth: number, slot: string | null = null): void => {
@@ -128,7 +179,7 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
         for (const [key, child] of entries) {
           bytes += Buffer.byteLength(key);
           const attachmentSlot = imageSlots.get(value);
-          const childSlot = attachmentSlot?.key === key ? attachmentSlot.kind : strippedSlots.get(value) === key ? 'stripped' : null;
+          const childSlot = attachmentSlot?.key === key ? attachmentSlot.kind : strippedSlots.get(value)?.has(key) ? 'stripped' : null;
           visit(child, depth + 1, childSlot);
         }
       }
@@ -145,7 +196,7 @@ export function text(value: unknown, { nullable = false }: { nullable?: boolean 
   if (nullable && value === null) return null;
   if (typeof value !== 'string' || !value.isWellFormed()) fail('INVALID_TEXT');
   const textValue = value as string;
-  if (textValue.length > MAX_CHARS || Buffer.byteLength(textValue) > PROMPT_MAX_BYTES) fail('PROMPT_TOO_LARGE', 413);
+  if (textValue.length > resolveMaxPromptChars() || Buffer.byteLength(textValue) > PROMPT_MAX_BYTES) fail('PROMPT_TOO_LARGE', 413);
   return textValue;
 }
 // Validate UTF-8 and hard byte bounds for stripped replay scratchpad fields
@@ -257,7 +308,7 @@ export interface CanonicalSettings {
   model: string;
   thinking_level: number;
   stream: boolean;
-  native_search?: true | undefined;
+  native_search?: true | 'auto' | undefined;
   native_youtube?: true | undefined;
   [key: string]: unknown;
 }
@@ -269,13 +320,13 @@ export function settings(body: RequestRecord, { allowAutoModel = false }: { allo
   if (!allowedModels.includes(alias)) fail('UNSUPPORTED_MODEL', 400, 'model');
   const thinking = thinkingSettings(body);
   if (body.stream !== undefined && typeof body.stream !== 'boolean') fail('INVALID_STREAM', 400, 'stream');
-  if (body.native_search !== undefined && typeof body.native_search !== 'boolean') fail('INVALID_NATIVE_SEARCH', 400, 'native_search');
+  if (body.native_search !== undefined && typeof body.native_search !== 'boolean' && body.native_search !== 'auto') fail('INVALID_NATIVE_SEARCH', 400, 'native_search');
   if (body.native_youtube !== undefined && typeof body.native_youtube !== 'boolean') fail('INVALID_NATIVE_YOUTUBE', 400, 'native_youtube');
   return {
     model: alias,
     thinking_level: thinking,
     stream: (body.stream as boolean | undefined) ?? false,
-    ...(body.native_search === true ? { native_search: true as const } : {}),
+    ...(body.native_search === true || body.native_search === 'auto' ? { native_search: body.native_search } : {}),
     ...(body.native_youtube === true ? { native_youtube: true as const } : {}),
   };
 }

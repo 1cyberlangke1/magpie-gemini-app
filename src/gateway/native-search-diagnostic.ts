@@ -5,6 +5,10 @@ import { NativeDirectProvider, EXECUTE_NATIVE_TURN } from "../native-provider.ts
 import {
   CANONICAL_BUILT,
   MODEL_MODES,
+  PROMPT_MAX_BYTES,
+  DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES,
+  NATIVE_YOUTUBE_PROMPT_MAX_BYTES,
+  resolveNativeSearchMaxPromptBytes,
   isNativeSearchModeAllowed,
   isNativeYoutubeModeAllowed,
   isNativeToolThinkingPromotionAllowed,
@@ -87,6 +91,7 @@ export interface NativeSearchDiagnosticSuccess {
   excludedUrls: string[];
   citationCount: number;
   webSourceCount: number;
+  rawSourceCount?: number;
   quotaObservation: unknown;
   conversationCleanedUp?: boolean | null;
   [INTERNAL_ATTRIBUTION]?: unknown;
@@ -188,6 +193,7 @@ export interface RunNativeSearchDiagnosticOptions {
   deleteConversation?: ((...args: never[]) => unknown) | undefined;
   signal?: AbortSignal | null | undefined;
   timeoutMs?: number | undefined;
+  maxPromptBytes?: number | undefined;
   allowNativeTools?: boolean | undefined;
   timing?: NativeTurnContext['timing'];
   executeTurn?: ((context: NativeSearchDiagnosticExecuteContext) => Promise<NativeTurnResult>) | undefined;
@@ -202,20 +208,32 @@ export async function runNativeSearchDiagnostic({
   deleteConversation = deleteNativeConversation,
   signal,
   timeoutMs = 180000,
+  maxPromptBytes,
   allowNativeTools = false,
   timing,
   executeTurn,
 }: RunNativeSearchDiagnosticOptions = {}): Promise<NativeSearchDiagnosticReport> {
+  const isYoutubeMode = toolMode === "youtube_tool";
+  const effectiveMaxPromptBytes =
+    maxPromptBytes === undefined
+      ? (isYoutubeMode ? NATIVE_YOUTUBE_PROMPT_MAX_BYTES : DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES)
+      : maxPromptBytes;
+  const maxPromptBytesValid = isYoutubeMode
+    ? effectiveMaxPromptBytes === NATIVE_YOUTUBE_PROMPT_MAX_BYTES
+    : Number.isSafeInteger(effectiveMaxPromptBytes) &&
+      effectiveMaxPromptBytes >= DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES &&
+      effectiveMaxPromptBytes <= PROMPT_MAX_BYTES;
   if (
     typeof getAccessToken !== "function" ||
     typeof openTurn !== "function" ||
     typeof deleteConversation !== "function" ||
     (executeTurn !== undefined && typeof executeTurn !== "function") ||
     (toolMode !== "google" && toolMode !== "youtube_tool") ||
+    !maxPromptBytesValid ||
     typeof query !== "string" ||
     !query.trim() ||
     !validUtf8Query(query) ||
-    Buffer.byteLength(query, "utf8") > 16 * 1024 ||
+    Buffer.byteLength(query, "utf8") > effectiveMaxPromptBytes ||
     !(toolMode === "youtube_tool"
       ? isNativeYoutubeModeAllowed(model, thinkingLevel)
       : isNativeSearchModeAllowed(model, thinkingLevel)) ||
@@ -227,7 +245,6 @@ export async function runNativeSearchDiagnostic({
     return fail("INVALID_DIAGNOSTIC_INPUT");
   if (signal?.aborted) return fail("NATIVE_TURN_ABORTED");
 
-  const isYoutubeMode = toolMode === "youtube_tool";
   const expectedToolId = isYoutubeMode ? "youtube_tool" : "google";
   interface MetadataFrameRecord {
     frameIndex: number;
@@ -245,6 +262,7 @@ export async function runNativeSearchDiagnostic({
   let totalBytes = 0;
   let citationCount = 0;
   let sourceCount = 0;
+  let rawSourceCount = 0;
   let wrapperFailure: string | null = null;
   let capturedToken: string | null = null;
   let observedQuery = query;
@@ -274,6 +292,7 @@ export async function runNativeSearchDiagnostic({
     totalBytes = 0;
     citationCount = 0;
     sourceCount = 0;
+    rawSourceCount = 0;
     wrapperFailure = null;
     observedConversationId = null;
     conversationIdAmbiguous = false;
@@ -292,7 +311,7 @@ export async function runNativeSearchDiagnostic({
       if (typeof wireText !== "string" || !wireText.trim() || !validUtf8Query(wireText)) {
         throw protocolError("INVALID_DIAGNOSTIC_INPUT", 400);
       }
-      if (Buffer.byteLength(wireText, "utf8") > 16 * 1024) {
+      if (Buffer.byteLength(wireText, "utf8") > effectiveMaxPromptBytes) {
         throw protocolError(isYoutubeMode ? "NATIVE_YOUTUBE_PROMPT_TOO_LARGE" : "NATIVE_SEARCH_PROMPT_TOO_LARGE", 413);
       }
       observedQuery = wireText;
@@ -429,6 +448,7 @@ export async function runNativeSearchDiagnostic({
                   }
                   if (!isYoutubeMode) {
                     const metadata = decodeNativeSearchMetadata(model.payload);
+                    rawSourceCount += metadata.counts.totalRawSources;
                     const excludedUrls = Array.isArray(metadata.excludedUrls) ? metadata.excludedUrls : [];
                     if (metadata.citations.length || metadata.webSources.length || excludedUrls.length) {
                       if (metadataFrames.length >= MAX_METADATA_FRAMES)
@@ -546,6 +566,7 @@ export async function runNativeSearchDiagnostic({
           (n, item) => n + item.webSources.length,
           0,
         ),
+        rawSourceCount,
         quotaObservation: result.quotaObservation,
       };
       const rawTextPayload = getLastRawTextPayload();
@@ -637,7 +658,10 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
   const timeoutMs = context.timeoutMs ?? provider.timeoutMs;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) throw protocolError("INVALID_TIMEOUT", 400);
   const isYoutube = body.native_youtube === true;
-  const built = body[CANONICAL_BUILT] ?? buildCanonicalPrompt(body);
+  const effectiveMaxPromptBytes = isYoutube
+    ? NATIVE_YOUTUBE_PROMPT_MAX_BYTES
+    : resolveNativeSearchMaxPromptBytes(context.nativeSearchMaxPromptBytes ?? body[CANONICAL_BUILT]?.nativeSearchMaxPromptBytes);
+  const built = body[CANONICAL_BUILT] ?? buildCanonicalPrompt(body, undefined, undefined, undefined, undefined, effectiveMaxPromptBytes);
   const { messages, images } = built;
   const firstBuiltMessage = messages[0] as { content: unknown };
   if (isYoutube && images.length) throw protocolError("NATIVE_YOUTUBE_IMAGES_UNSUPPORTED", 400);
@@ -652,6 +676,7 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
     model: body.model,
     thinkingLevel: body.thinking_level,
     toolMode: isYoutube ? "youtube_tool" : "google",
+    maxPromptBytes: effectiveMaxPromptBytes,
     ...(provider.deleteConversation ? { deleteConversation: provider.deleteConversation } : {}),
     allowNativeTools: true,
     timeoutMs: effectiveTimeoutMs,
@@ -661,6 +686,7 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
       provider[EXECUTE_NATIVE_TURN](accountId, body, () => {}, {
         timeoutMs: turnTimeoutMs,
         signal,
+        nativeSearchMaxPromptBytes: effectiveMaxPromptBytes,
         ...(timing ? { timing } : {}),
         ...(context.nativeDiagnostic ? { nativeDiagnostic: context.nativeDiagnostic } : {}),
         ...(context.accountTest === true ? { accountTest: true } : {}),
@@ -685,13 +711,21 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
     throw error;
   }
   if (report.otherToolStatusCount) throw protocolError("UNSUPPORTED_NATIVE_TOOL_REPORT", 502);
+  const isAutoSearch = !isYoutube && body.native_search === "auto";
+  const hasAmbiguousGoogleTrace =
+    report.googleToolStatusCount > 0 ||
+    report.citationCount > 0 ||
+    report.webSourceCount > 0 ||
+    (report.rawSourceCount ?? 0) > 0 ||
+    (Array.isArray(report.excludedUrls) && report.excludedUrls.length > 0);
   if (isYoutube) {
     if (!report.youtubeToolReported) throw protocolError("NATIVE_YOUTUBE_NOT_OBSERVED", 502);
-  } else if (!report.googleToolReported) {
+  } else if (!report.googleToolReported && (!isAutoSearch || hasAmbiguousGoogleTrace)) {
     throw protocolError("NATIVE_SEARCH_NOT_OBSERVED", 502);
   }
-  const annotations = isYoutube ? [] : mapNativeSearchAnnotations(report.answer, report);
-  const sources = isYoutube ? [] : extractNativeSearchSources(report);
+  const searchObserved = !isYoutube && report.googleToolReported;
+  const annotations = searchObserved ? mapNativeSearchAnnotations(report.answer, report) : [];
+  const sources = searchObserved ? extractNativeSearchSources(report) : [];
   interface NativeToolTurnResultAccumulator {
     id: string;
     created: number;
@@ -737,16 +771,21 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
       : {
           nativeSearch: {
             provider: "gemini",
-            evidence: "upstream_final_tool_invocation",
-            googleToolReported: true,
+            mode: isAutoSearch ? "auto" : "required",
+            evidence: searchObserved ? "upstream_final_tool_invocation" : "google_final_invocation_not_reported",
+            googleToolReported: searchObserved,
             googleToolStatusCount: report.googleToolStatusCount,
             googleFinalInvocationCount: report.googleFinalInvocationCount,
             revisionCount: report.revisionCount,
-            structuredCitationCount: report.citationCount,
-            structuredSourceCount: report.webSourceCount,
+            structuredCitationCount: searchObserved ? report.citationCount : 0,
+            structuredSourceCount: searchObserved ? report.webSourceCount : 0,
             mappedAnnotationCount: annotations.length,
             sources,
-            sourceFormat: annotations.length ? "url_citation_annotations" : "answer_text; no_public_web_annotations",
+            sourceFormat: !searchObserved
+              ? "answer_text; search_not_invoked"
+              : annotations.length
+                ? "url_citation_annotations"
+                : "answer_text; no_public_web_annotations",
           },
         }),
   };

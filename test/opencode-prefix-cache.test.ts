@@ -168,10 +168,32 @@ void test('prefix cache falls back to full replay on a stale continuation handle
   assert.match(JSON.stringify(seen[2]?.messages), /after stale/);
 });
 
-void test('prefix cache bypasses store:false requests and stays off when disabled', async () => {
+void test('prefix cache reuses cursors for store:false requests, exposes bypass reason, and stays off when disabled', async () => {
   const seen: TurnOpts[] = [];
+  let turn = 0;
   const fetchFn = makeFetch((_token, opts) => {
     seen.push(opts);
+    turn++;
+    if (turn === 1) {
+      return {
+        cancel() {},
+        events: asyncFromSync((function* () {
+          yield { type: 'frame', bytes: contFrame('conv-store-false') };
+          yield { type: 'frame', bytes: makeFrame('Seed reply', { convId: 'conv-store-false' }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })()),
+      };
+    }
+    if (turn === 2) {
+      return {
+        cancel() {},
+        events: asyncFromSync((function* () {
+          yield { type: 'frame', bytes: contFrame('conv-store-false') };
+          yield { type: 'frame', bytes: makeFrame('Delta reply', { convId: 'conv-store-false' }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })()),
+      };
+    }
     return {
       cancel() {},
       events: asyncFromSync((function* () {
@@ -180,15 +202,39 @@ void test('prefix cache bypasses store:false requests and stays off when disable
       })()),
     };
   });
-  const res = await request(fetchFn, {
+  const seed = await request(fetchFn, {
     model: 'gemini-neon',
     stream: false,
     store: false,
-    messages: [{ role: 'user', content: 'no cache please' }],
+    messages: [{ role: 'user', content: 'cache with store false' }],
   });
-  assert.equal(res.status, 200);
-  assert.equal(res.headers.get('x-gemini-prefix-cache'), 'bypass');
-  assert.equal(seen[0]?.continuation, undefined);
+  assert.equal(seed.status, 200);
+  assert.equal(seed.headers.get('x-gemini-prefix-cache'), 'seed');
+  assert.equal(seed.headers.get('x-gemini-prefix-cache-reason'), null);
+
+  const hit = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    store: false,
+    messages: [
+      { role: 'user', content: 'cache with store false' },
+      { role: 'assistant', content: 'Seed reply' },
+      { role: 'user', content: 'follow-up turn' },
+    ],
+  });
+  assert.equal(hit.status, 200);
+  assert.equal(hit.headers.get('x-gemini-prefix-cache'), 'hit');
+  assert.equal(hit.headers.get('x-gemini-prefix-cache-reason'), null);
+  assert.ok(Buffer.isBuffer(seen[1]?.continuation));
+
+  const bypassed = await request(fetchFn, {
+    model: 'gemini-auto',
+    stream: false,
+    messages: [{ role: 'user', content: 'auto bypass' }],
+  });
+  assert.equal(bypassed.status, 200);
+  assert.equal(bypassed.headers.get('x-gemini-prefix-cache'), 'bypass');
+  assert.equal(bypassed.headers.get('x-gemini-prefix-cache-reason'), 'unsupported_model');
 
   const disabledSeen: TurnOpts[] = [];
   const disabledFetch = makeFetch((_token, opts) => {
@@ -208,6 +254,7 @@ void test('prefix cache bypasses store:false requests and stays off when disable
   });
   assert.equal(off.status, 200);
   assert.equal(off.headers.get('x-gemini-prefix-cache'), null);
+  assert.equal(off.headers.get('x-gemini-prefix-cache-reason'), null);
   assert.equal(disabledSeen.length, 1);
 });
 

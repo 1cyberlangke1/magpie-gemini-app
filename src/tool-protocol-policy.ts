@@ -1,5 +1,5 @@
 import { compilePromptTools, validatePromptToolArguments, errorCode } from './prompt-tool-schema.ts';
-import type { CompiledTool } from './prompt-tool-schema.ts';
+import type { CompiledTool, PromptToolLimits, PromptToolLimitsInput } from './prompt-tool-schema.ts';
 import { plainObject, protocolError, errorParam, fail } from './tool-protocol-errors.ts';
 
 const compiledPolicyMeta = new WeakMap<object, { serializedTools: string }>();
@@ -37,9 +37,9 @@ function readOnlyRegistry(map: Map<string, CompiledTool>): ToolRegistry {
  * PI unions, lengths, arrays, free objects and local definition refs are supported.
  * Strict is an inert client hint; caller execution and tool-choice checks remain.
  */
-export function compileToolPolicy(tools: unknown = [], choice: unknown = 'auto'): ToolPolicy {
+export function compileToolPolicy(tools: unknown = [], choice: unknown = 'auto', toolLimits?: PromptToolLimitsInput | PromptToolLimits | null): ToolPolicy {
   let registry: Map<string, CompiledTool>;
-  try { registry = compilePromptTools(tools); }
+  try { registry = compilePromptTools(tools, toolLimits); }
   catch (error) { throw protocolError(errorCode(error) || 'INVALID_TOOLS', 400, errorParam(error)); }
   let forced: string | null = null;
   if (plainObject(choice)) {

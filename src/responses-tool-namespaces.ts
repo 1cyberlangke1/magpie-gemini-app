@@ -2,7 +2,8 @@
 // Codex 0.148.0 ResponseItem uses function_call { namespace?, name, ... }.
 // Internal aliases never appear on the Responses wire. Symbols cannot be supplied
 // by JSON clients and survive canonical-body/result object spreads, not JSON output.
-import { PROMPT_TOOL_LIMITS } from './prompt-tool-schema.ts';
+import { PROMPT_TOOL_LIMITS, resolvePromptToolLimits } from './prompt-tool-schema.ts';
+import type { PromptToolLimits, PromptToolLimitsInput } from './prompt-tool-schema.ts';
 import { plainObject, protocolError } from './tool-protocol.ts';
 export const RESPONSE_TOOL_IDENTITIES = Symbol('responseToolIdentities');
 export interface ResponsesToolIdentity {
@@ -29,12 +30,13 @@ const name = (value: unknown): string => {
   return value as string;
 };
 
-export function normalizeResponsesTools(payload: Record<string, unknown>): NormalizedResponsesTools {
+export function normalizeResponsesTools(payload: Record<string, unknown>, toolLimits?: PromptToolLimitsInput | PromptToolLimits | null): NormalizedResponsesTools {
+  const limits = toolLimits === undefined ? PROMPT_TOOL_LIMITS : resolvePromptToolLimits(toolLimits);
   const sourceRaw = payload.tools === undefined ? [] : payload.tools;
   if (!Array.isArray(sourceRaw)) fail('INVALID_TOOL_DECLARATION');
   const source = sourceRaw as unknown[];
-  if (source.length > PROMPT_TOOL_LIMITS.tools) fail('TOOL_SIZE_LIMIT', 'tools.count');
-  if (Buffer.byteLength(JSON.stringify(source)) > PROMPT_TOOL_LIMITS.declarationBytes) fail('TOOL_SIZE_LIMIT', 'tools.bytes');
+  if (source.length > limits.tools) fail('TOOL_SIZE_LIMIT', 'tools.count');
+  if (Buffer.byteLength(JSON.stringify(source)) > limits.declarationBytes) fail('TOOL_SIZE_LIMIT', 'tools.bytes');
   const declarations: Array<{ tool: Record<string, unknown>; namespace: string | undefined; description: string }> = [], namespaces = new Set<string>(), reserved = new Set<string>(), identities = new Map<string, ResponsesToolIdentity>(), aliases = new Map<string, string>();
   const add = (toolRaw: unknown, namespace?: string, description?: string): void => {
     if (!plainObject(toolRaw)) fail('INVALID_TOOL_DECLARATION');
@@ -43,7 +45,7 @@ export function normalizeResponsesTools(payload: Record<string, unknown>): Norma
     keys(tool, ['type', 'name', 'description', 'parameters', 'strict']);
     const validatedName = name(tool.name);
     if (tool.description !== undefined && typeof tool.description !== 'string') fail('INVALID_TOOL_DECLARATION');
-    if (declarations.length >= PROMPT_TOOL_LIMITS.tools) fail('TOOL_SIZE_LIMIT', 'tools.count');
+    if (declarations.length >= limits.tools) fail('TOOL_SIZE_LIMIT', 'tools.count');
     declarations.push({ tool, namespace, description: description ?? '' });
     if (namespace === undefined) reserved.add(validatedName);
   };

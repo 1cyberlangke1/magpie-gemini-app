@@ -56,6 +56,7 @@ function createMockPrefixCacheHarness(accountId = 'acct-1') {
 
   const plan: ContinuationPlan = {
     eligible: true,
+    bypassReason: null,
     canHit: true,
     canSeed: true,
     lastAssistantIdx: 1,

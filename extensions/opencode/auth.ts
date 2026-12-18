@@ -15,11 +15,27 @@ import { bestEffort } from '../../src/best-effort.ts';
 import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
 import type { ContinuationStore } from '../../src/gateway/continuation-store.ts';
 import {
+  DEFAULT_OPENCODE_TIMEOUT_MS,
+  MIN_OPENCODE_TIMEOUT_MS,
+  MAX_OPENCODE_TIMEOUT_MS,
+  OPENCODE_TIMEOUT_MS_ENV,
+  parseOpenCodeTimeoutMs,
   resolveOpenCodeAcceptTerms,
+  resolveOpenCodeStreamThoughts,
+  resolveOpenCodeTimeoutMs,
   resolvePrefixCacheEnabled,
 } from './options.ts';
 
-export { resolveOpenCodeAcceptTerms } from './options.ts';
+export {
+  DEFAULT_OPENCODE_TIMEOUT_MS,
+  MIN_OPENCODE_TIMEOUT_MS,
+  MAX_OPENCODE_TIMEOUT_MS,
+  OPENCODE_TIMEOUT_MS_ENV,
+  parseOpenCodeTimeoutMs,
+  resolveOpenCodeAcceptTerms,
+  resolveOpenCodeStreamThoughts,
+  resolveOpenCodeTimeoutMs,
+};
 
 // 输入：OAuth 客户端默认配置；输出：解析配置时读取的字段视图；预期：未知字段忽略。
 export interface OAuthProfile {
@@ -115,6 +131,8 @@ export interface OpenCodeAuthHookDeps {
   env?: NodeJS.ProcessEnv | undefined;
   acceptTerms?: boolean | undefined;
   prefixCache?: boolean | undefined;
+  streamThoughts?: boolean | undefined;
+  timeoutMs?: number | string | undefined;
   prefixCacheStore?: ContinuationStore | null | undefined;
   prefixCachePersist?: boolean | string | null | undefined;
   startLoopbackLogin?: StartLoopbackLoginFunction | undefined;
@@ -232,6 +250,8 @@ export function createOpenCodeAuthHook({
   env = process.env,
   acceptTerms,
   prefixCache,
+  streamThoughts,
+  timeoutMs,
   prefixCacheStore,
   prefixCachePersist,
   startLoopbackLogin = defaultStartLoopbackLoginTyped,
@@ -366,7 +386,10 @@ export function createOpenCodeAuthHook({
     };
   }
 
-  async function loader(getAuth: GetAuthFunction) {
+  async function loader(
+    getAuth: GetAuthFunction,
+    provider?: { options?: Record<string, unknown> | undefined } | null,
+  ) {
     const initial = await getAuth();
     if (!initial || initial.type !== 'oauth' || !initial.refresh) {
       return {};
@@ -641,13 +664,29 @@ export function createOpenCodeAuthHook({
       return await raceWithSignal(refreshPromise, signal);
     };
 
+    const providerOptions = provider?.options;
+    const effectiveStreamThoughts =
+      typeof providerOptions?.streamThoughts === 'boolean'
+        ? providerOptions.streamThoughts
+        : (streamThoughts ?? resolveOpenCodeStreamThoughts(env));
+    const effectivePrefixCache =
+      typeof providerOptions?.prefixCache === 'boolean'
+        ? () => providerOptions.prefixCache as boolean
+        : () => prefixCache ?? resolvePrefixCacheEnabled(env);
+    const effectiveTimeoutMs =
+      parseOpenCodeTimeoutMs(providerOptions?.timeoutMs) ??
+      parseOpenCodeTimeoutMs(timeoutMs) ??
+      resolveOpenCodeTimeoutMs(env);
+
     return {
       apiKey: 'gemini-app-oauth',
       baseURL: VIRTUAL_BASE_URL,
       fetch: createOpenCodeFetch({
         resolveAccessToken,
         getSubscriptionTier: () => tierState.tier,
-        prefixCacheEnabled: () => prefixCache ?? resolvePrefixCacheEnabled(env),
+        prefixCacheEnabled: effectivePrefixCache,
+        streamThoughts: effectiveStreamThoughts,
+        timeoutMs: effectiveTimeoutMs,
         ...(prefixCacheStore !== undefined ? { prefixCacheStore } : {}),
         ...(prefixCachePersist !== undefined ? { prefixCachePersist } : {}),
         ...(openTurn ? { openTurn } : {}),

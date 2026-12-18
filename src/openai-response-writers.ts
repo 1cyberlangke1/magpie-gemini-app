@@ -26,7 +26,8 @@ export function writeChatResponse(res: ResponseWriterLike, result: ProviderResul
   const finish: string | null = result.incomplete ? null : result.calls.length ? 'tool_calls' : 'stop';
   const chatAnnotations = !result.incomplete && Array.isArray(result.annotations) && result.annotations.length ? toChatAnnotations(result.annotations) : null;
   if (!stream) {
-    const message: { role: string; content: string | null; tool_calls?: SplitterToolCall[] | undefined; annotations?: ReturnType<typeof toChatAnnotations> | undefined } = { role: 'assistant', content: result.calls.length && !result.content.length ? null : result.content };
+    const message: { role: string; content: string | null; reasoning_content?: string | undefined; tool_calls?: SplitterToolCall[] | undefined; annotations?: ReturnType<typeof toChatAnnotations> | undefined } = { role: 'assistant', content: result.calls.length && !result.content.length ? null : result.content };
+    if (typeof result.reasoning_content === 'string' && result.reasoning_content.length) message.reasoning_content = result.reasoning_content;
     if (result.calls.length) message.tool_calls = result.calls;
     if (chatAnnotations) message.annotations = chatAnnotations;
     res.writeHead(200, jsonHeaders(result));
@@ -36,6 +37,7 @@ export function writeChatResponse(res: ResponseWriterLike, result: ProviderResul
   res.writeHead(200, { ...streamHeaders, ...thinkingHeaders(result) });
   const send = (delta: unknown, finish_reason: string | null = null): unknown => res.write('data: ' + JSON.stringify({ ...base, ...(finish_reason && result.nativeSearch ? {native_search: result.nativeSearch} : {}), ...(finish_reason && result.nativeYoutube ? {native_youtube: result.nativeYoutube} : {}), choices: [{ index: 0, delta, finish_reason }], ...(includeUsage ? { usage: null } : {}) }) + '\n\n');
   send({ role: 'assistant' });
+  if (typeof result.reasoning_content === 'string' && result.reasoning_content.length) send({ reasoning_content: result.reasoning_content });
   if (result.content) send({ content: result.content });
   result.calls.forEach((call: SplitterToolCall, index: number) => { send({ tool_calls: [{ index, ...call }] }); });
   if (result.incomplete) { res.end('data: ' + JSON.stringify({ error: result.outputError, incomplete: true }) + '\n\n'); return; }

@@ -60,6 +60,7 @@ export type ValidatedCacheRecord = {
   width?: number;
   height?: number;
   url: string;
+  rawUrl?: string;
 };
 export type ValidatedCacheLookup = {
   kind: ValidatedCacheKind;
@@ -86,7 +87,7 @@ function lookupValidatedCache(cacheHandle: unknown, url: unknown, expectedKind: 
   if (!rec) return null;
   const recKind: ValidatedCacheKind = rec.kind ?? 'image';
   if (recKind !== expectedKind) return null;
-  if (rec.url === url) return { kind: recKind, mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
+  if (rec.url === url || rec.rawUrl === url) return { kind: recKind, mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
   const comma = rec.url.indexOf(',');
   if (
     comma > 0 &&
@@ -98,6 +99,24 @@ function lookupValidatedCache(cacheHandle: unknown, url: unknown, expectedKind: 
     return { kind: recKind, mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
   }
   return null;
+}
+
+function storeValidatedImageRecord(
+  store: Map<string, ValidatedCacheRecord>,
+  rawUrl: string,
+  decoded: DecodedImageDataUrl,
+): ValidatedCacheRecord {
+  const record: ValidatedCacheRecord = Object.freeze({
+    mimeType: decoded.mimeType,
+    data: decoded.data,
+    width: decoded.width,
+    height: decoded.height,
+    url: decoded.url,
+    ...(rawUrl !== decoded.url ? { rawUrl } : {}),
+  });
+  store.set(rawUrl, record);
+  store.set(record.url, record);
+  return record;
 }
 
 /**
@@ -114,16 +133,7 @@ export function createValidatedImageCache(): ValidatedImageCache {
       if (existing) {
         return { mimeType: existing.mimeType, width: existing.width as number, height: existing.height as number, url: existing.url };
       }
-      const decoded = decodeImageDataUrl(url);
-      const record: ValidatedCacheRecord = Object.freeze({
-        mimeType: decoded.mimeType,
-        data: decoded.data,
-        width: decoded.width,
-        height: decoded.height,
-        url: decoded.url,
-      });
-      store.set(url as string, record);
-      store.set(record.url, record);
+      const record = storeValidatedImageRecord(store, url as string, decodeImageDataUrl(url));
       return { mimeType: record.mimeType, width: record.width as number, height: record.height as number, url: record.url };
     },
     encodeBytes(data: Buffer, mimeType: string) {
@@ -131,11 +141,12 @@ export function createValidatedImageCache(): ValidatedImageCache {
       // Copy caller Buffer before validating so later caller mutations cannot alter stored bytes.
       const ownBytes = Buffer.from(data);
       const decoded = decodeImageBytes(ownBytes, mimeType);
-      const url = `data:${decoded.mimeType};base64,${ownBytes.toString('base64')}`;
+      const canonicalBytes = decoded.data;
+      const url = `data:${decoded.mimeType};base64,${canonicalBytes.toString('base64')}`;
       if (Buffer.byteLength(url) > MAX_IMAGE_URL_BYTES) fail('IMAGE_TOO_LARGE', 413);
       const record = Object.freeze({
         mimeType: decoded.mimeType,
-        data: ownBytes,
+        data: canonicalBytes,
         width: decoded.width,
         height: decoded.height,
         url,
@@ -185,15 +196,18 @@ export function decodeImageDataUrl(urlInput: unknown): DecodedImageDataUrl {
   const pad = b64.charCodeAt(b64.length - 1) === 61 ? (b64.charCodeAt(b64.length - 2) === 61 ? 2 : 1) : 0;
   const mimeType = (mimeRaw as string).toLowerCase(), data = Buffer.from(b64, 'base64');
   if (!data.length || data.length !== (b64.length / 4) * 3 - pad) fail('INVALID_IMAGE_DATA_URL');
-  return { ...decodeImageBytes(data, mimeType), url: `data:${mimeType};base64,${b64}` };
+  const decoded = decodeImageBytes(data, mimeType);
+  const canonicalB64 = decoded.data.length === data.length ? b64 : decoded.data.toString('base64');
+  return { ...decoded, url: `data:${mimeType};base64,${canonicalB64}` };
 }
 export function decodeImageBytes(data: Buffer, mimeType: string, maxBytes: number = MAX_IMAGE_BYTES): DecodedImageBytes {
   if (!Buffer.isBuffer(data) || !data.length) fail('INVALID_IMAGE_BYTES');
   const limit = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0 ? Math.max(1, Math.floor(maxBytes)) : MAX_IMAGE_BYTES;
   if (data.length > limit) fail('IMAGE_TOO_LARGE', 413);
-  const [width, height] = imageDimensions(data, mimeType);
+  const [width, height, canonicalEnd] = imageDimensions(data, mimeType);
   if (!width || !height || width > 32768 || height > 32768 || width * height > MAX_PIXELS) fail('IMAGE_DIMENSIONS_TOO_LARGE', 413);
-  return { kind: 'image', mimeType, data, width, height };
+  const canonicalData = canonicalEnd < data.length ? Buffer.from(data.subarray(0, canonicalEnd)) : data;
+  return { kind: 'image', mimeType, data: canonicalData, width, height };
 }
 export function decodeMediaBytes(data: Buffer, mimeType: string): DecodedMediaBytes {
   if (!Buffer.isBuffer(data) || !data.length) fail('INVALID_MEDIA_BYTES');
@@ -311,24 +325,18 @@ export function normalizeDocumentFile(file: unknown, decodedCache?: unknown): { 
   }
   return { file_data: decoded.url, ...(filename ? { filename } : {}) };
 }
+const SUPPORTED_IMAGE_DETAIL_SET = new Set(['auto', 'high', 'low']);
+export function isSupportedImageDetail(detail: unknown): boolean {
+  return detail === undefined || (typeof detail === 'string' && SUPPORTED_IMAGE_DETAIL_SET.has(detail));
+}
 export function normalizeImageUrl(url: unknown, detail: unknown, decodedCache?: unknown): string {
-  if (detail !== undefined && detail !== 'auto') fail('UNSUPPORTED_IMAGE_DETAIL');
+  if (!isSupportedImageDetail(detail)) fail('UNSUPPORTED_IMAGE_DETAIL');
   if (typeof url === 'string' && /^https?:/i.test(url)) return parseRemoteImageUrl(url).href;
   const cached = lookupValidatedCache(decodedCache, url);
   if (cached) return cached.url;
   const store = decodedCache && typeof decodedCache === 'object' ? validatedImageCaches.get(decodedCache) : undefined;
   const decoded = decodeImageDataUrl(url);
-  if (store) {
-    const record = Object.freeze({
-      mimeType: decoded.mimeType,
-      data: decoded.data,
-      width: decoded.width,
-      height: decoded.height,
-      url: decoded.url,
-    });
-    store.set(url as string, record);
-    store.set(record.url, record);
-  }
+  if (store) storeValidatedImageRecord(store, url as string, decoded);
   return decoded.url;
 }
 export function resolveMaxImages(maxImages: number | null | undefined): number {

@@ -36,10 +36,15 @@ export function extractContinuationHandle(bytes: unknown): { conversationId: str
 export interface NativeFrameInfo extends DecodedClientGenerateResponse {
   text: string | null;
   responseId: string | null;
+  thoughtText?: string | undefined;
+  thoughtWrapped?: boolean | undefined;
   outputShape: NativeOutputInspection;
   quotaObservation: PassiveQuotaObservation | null;
 }
-export function frameInfo(bytes: unknown): NativeFrameInfo | null {
+export function frameInfo(
+  bytes: unknown,
+  { includeThoughts = false, preferWrappedThought = false }: { includeThoughts?: boolean | undefined; preferWrappedThought?: boolean | undefined } = {},
+): NativeFrameInfo | null {
   if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) fail('INVALID_NATIVE_RESPONSE');
   const wrapper = one(safeParse(bytes as Buffer), 1003);
   if (!wrapper) return null; // Opaque continuation handles deliberately ignored.
@@ -84,7 +89,25 @@ export function frameInfo(bytes: unknown): NativeFrameInfo | null {
     }
     info.models = [{ responseId: info.responseId, text: info.text }];
   }
-  info.outputShape = inspectNativeOutput(fields, modelFields);
+  const thoughtState: { text: string | null; wrapped: boolean } = { text: null, wrapped: false };
+  info.outputShape = inspectNativeOutput(
+    fields,
+    modelFields,
+    includeThoughts
+      ? {
+          includeThoughts: true,
+          preferWrappedThought,
+          onThoughtText: (value: string, meta: { wrapped: boolean }) => {
+            thoughtState.text = value;
+            if (meta.wrapped) thoughtState.wrapped = true;
+          },
+        }
+      : undefined,
+  );
+  if (thoughtState.text !== null) {
+    info.thoughtText = thoughtState.text;
+    if (thoughtState.wrapped) info.thoughtWrapped = true;
+  }
   info.quotaObservation = decodePassiveQuota(client.payload, undefined, fields);
   return info;
 }

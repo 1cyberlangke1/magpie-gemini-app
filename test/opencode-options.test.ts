@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 import {
+  DEFAULT_OPENCODE_TIMEOUT_MS,
   parseMagpiePackageOptions,
+  parseOpenCodeTimeoutMs,
   resolveOpenCodeAcceptTerms,
+  resolveOpenCodeStreamThoughts,
+  resolveOpenCodeTimeoutMs,
   resolvePrefixCacheEnabled,
 } from '../extensions/opencode/options.ts';
 import { asParam } from './gateway-fixture-types.ts';
@@ -27,44 +31,85 @@ void test('package options parse defaults, env fallback, tools and validation', 
   assert.equal(resolvePrefixCacheEnabled({ GATEWAY_PREFIX_CACHE: '1' }), true);
   assert.equal(resolvePrefixCacheEnabled({ GATEWAY_PREFIX_CACHE: '0' }), false);
   assert.equal(resolvePrefixCacheEnabled({ GATEWAY_PREFIX_CACHE: 'false' }), false);
+  assert.equal(resolveOpenCodeStreamThoughts({}), false);
+  assert.equal(resolveOpenCodeStreamThoughts({ GEMINI_OPENCODE_STREAM_THOUGHTS: '1' }), true);
+  assert.equal(resolveOpenCodeStreamThoughts({ GEMINI_OPENCODE_STREAM_THOUGHTS: 'true' }), true);
+  assert.equal(resolveOpenCodeStreamThoughts({ GEMINI_OPENCODE_STREAM_THOUGHTS: '0' }), false);
+  assert.equal(parseOpenCodeTimeoutMs(10_000), 10_000);
+  assert.equal(parseOpenCodeTimeoutMs('600000'), 600_000);
+  assert.equal(parseOpenCodeTimeoutMs(9_999), undefined);
+  assert.equal(parseOpenCodeTimeoutMs(600_001), undefined);
+  assert.equal(parseOpenCodeTimeoutMs('not-a-number'), undefined);
+  assert.equal(resolveOpenCodeTimeoutMs({}), DEFAULT_OPENCODE_TIMEOUT_MS);
+  assert.equal(resolveOpenCodeTimeoutMs({ GEMINI_OPENCODE_TIMEOUT_MS: '45000' }), 45_000);
+  assert.equal(resolveOpenCodeTimeoutMs({ GEMINI_OPENCODE_TIMEOUT_MS: '9999999' }), DEFAULT_OPENCODE_TIMEOUT_MS);
 
   assert.deepEqual(parseMagpiePackageOptions(undefined, {}), {
     defaultModel: 'auto',
     acceptTerms: true,
     prefixCache: true,
+    streamThoughts: false,
+    timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
   });
   assert.deepEqual(
-    parseMagpiePackageOptions(undefined, { GEMINI_OPENCODE_ACCEPT_TERMS: '0', GATEWAY_PREFIX_CACHE: '0' }),
-    { defaultModel: 'auto', acceptTerms: false, prefixCache: false, tools: ALL_TOOLS_ON },
+    parseMagpiePackageOptions(undefined, {
+      GEMINI_OPENCODE_ACCEPT_TERMS: '0',
+      GATEWAY_PREFIX_CACHE: '0',
+      GEMINI_OPENCODE_STREAM_THOUGHTS: 'true',
+      GEMINI_OPENCODE_TIMEOUT_MS: '60000',
+    }),
+    {
+      defaultModel: 'auto',
+      acceptTerms: false,
+      prefixCache: false,
+      streamThoughts: true,
+      timeoutMs: 60_000,
+      tools: ALL_TOOLS_ON,
+    },
   );
   assert.deepEqual(parseMagpiePackageOptions({}, {}), {
     defaultModel: 'auto',
     acceptTerms: true,
     prefixCache: true,
+    streamThoughts: false,
+    timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
   });
   assert.deepEqual(parseMagpiePackageOptions({ defaultModel: 'gemini-carbon' }, {}), {
     defaultModel: 'gemini-carbon',
     acceptTerms: true,
     prefixCache: true,
+    streamThoughts: false,
+    timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
   });
   assert.deepEqual(parseMagpiePackageOptions({ defaultModel: ' auto ' }, {}), {
     defaultModel: 'auto',
     acceptTerms: true,
     prefixCache: true,
+    streamThoughts: false,
+    timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
   });
   assert.deepEqual(
     parseMagpiePackageOptions(
-      { defaultModel: 'gemini-hydrogen', acceptTerms: false, prefixCache: false, tools: { gemini_search: false, gemini_youtube: false } },
+      {
+        defaultModel: 'gemini-hydrogen',
+        acceptTerms: false,
+        prefixCache: false,
+        streamThoughts: true,
+        timeoutMs: 90_000,
+        tools: { gemini_search: false, gemini_youtube: false },
+      },
       {},
     ),
     {
       defaultModel: 'gemini-hydrogen',
       acceptTerms: false,
       prefixCache: false,
+      streamThoughts: true,
+      timeoutMs: 90_000,
       tools: { ...ALL_TOOLS_ON, gemini_search: false, gemini_youtube: false },
     },
   );
@@ -75,6 +120,9 @@ void test('package options parse defaults, env fallback, tools and validation', 
   assert.throws(() => parseMagpiePackageOptions({ defaultModel: 'not-a-model' }, {}), /Unsupported defaultModel/);
   assert.throws(() => parseMagpiePackageOptions({ acceptTerms: 'yes' }, {}), /acceptTerms.*boolean/i);
   assert.throws(() => parseMagpiePackageOptions({ prefixCache: 1 }, {}), /prefixCache.*boolean/i);
+  assert.throws(() => parseMagpiePackageOptions({ streamThoughts: 'true' }, {}), /streamThoughts.*boolean/i);
+  assert.throws(() => parseMagpiePackageOptions({ timeoutMs: 5_000 }, {}), /timeoutMs.*between/i);
+  assert.throws(() => parseMagpiePackageOptions({ timeoutMs: 700_000 }, {}), /timeoutMs.*between/i);
   assert.throws(() => parseMagpiePackageOptions({ tools: [] }, {}), /tools.*object/i);
   assert.throws(() => parseMagpiePackageOptions({ tools: { unknown_tool: true } }, {}), /Unknown plugin tool option: unknown_tool/);
   assert.throws(() => parseMagpiePackageOptions({ tools: { ask_gemini: 'on' } }, {}), /tools\.ask_gemini.*boolean/i);

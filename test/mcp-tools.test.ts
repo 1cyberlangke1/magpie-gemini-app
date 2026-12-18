@@ -53,7 +53,17 @@ void test('ask_gemini and gemini_search work in direct mode and free-tier auto m
   const imgPath = path.join(tmpDir, 'sample.png');
   fs.writeFileSync(imgPath, TINY_PNG);
   const symImgPath = path.join(tmpDir, 'link.png');
-  fs.symlinkSync(imgPath, symImgPath);
+  let hasSymlink = false;
+  try {
+    fs.symlinkSync(imgPath, symImgPath);
+    hasSymlink = true;
+  } catch (err) {
+    if (process.platform === 'win32' && (err as NodeJS.ErrnoException).code === 'EPERM') {
+      t.diagnostic('Skipping symlink assertion on Windows without Developer Mode / symlink privilege (EPERM)');
+    } else {
+      throw err;
+    }
+  }
 
   const makeFrame = (text: string, { mode = 3, thinking = 2, attribution = 'Used 4 Neon High model', search = false }: { mode?: number; thinking?: number; attribution?: string; search?: boolean } = {}) => {
     const str = (n: number, value: string) => m(n, Buffer.from(value));
@@ -155,9 +165,11 @@ void test('ask_gemini and gemini_search work in direct mode and free-tier auto m
   );
 
   // 2. Symlinked image path is rejected safely
-  const symRes = await handlers.callTool('ask_gemini', { prompt: 'x', images: [{ path: symImgPath }] });
-  assert.equal(symRes.isError, true);
-  assert.match(must(symRes.content[0]).text, /INVALID_IMAGE_PATH/);
+  if (hasSymlink) {
+    const symRes = await handlers.callTool('ask_gemini', { prompt: 'x', images: [{ path: symImgPath }] });
+    assert.equal(symRes.isError, true);
+    assert.match(must(symRes.content[0]).text, /INVALID_IMAGE_PATH/);
+  }
 
   // 3. Free tier auto-routes ask_gemini to gemini-auto
   tier = 'free';

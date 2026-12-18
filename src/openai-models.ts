@@ -79,10 +79,10 @@ export interface ModelSpec {
 }
 // Shared model metadata source of truth across Gateway (/v1/models), Pi, and OpenClaw.
 export const MODEL_SPECS: Readonly<Record<string, ModelSpec>> = Object.freeze({
-  'gemini-neon': Object.freeze({ name: 'Gemini Neon', contextWindow: 512000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
+  'gemini-neon': Object.freeze({ name: 'Gemini Neon', contextWindow: 256000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
   // Same advisory window as Neon (same app path); not measured with a needle test for Carbon.
-  'gemini-carbon': Object.freeze({ name: 'Gemini Carbon', contextWindow: 512000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
-  'gemini-hydrogen': Object.freeze({ name: 'Gemini Hydrogen', contextWindow: 512000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
+  'gemini-carbon': Object.freeze({ name: 'Gemini Carbon', contextWindow: 256000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
+  'gemini-hydrogen': Object.freeze({ name: 'Gemini Hydrogen', contextWindow: 256000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
   'gemini-flash-lite': Object.freeze({ name: 'Gemini Flash Lite', contextWindow: 128000, maxTokens: 8192, reasoning: true, advertiseContextWindow: false }),
   'gemini-auto': Object.freeze({ name: 'Gemini Auto', contextWindow: 128000, maxTokens: 8192, reasoning: false, advertiseContextWindow: false }),
 });
