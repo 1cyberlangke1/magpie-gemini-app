@@ -481,16 +481,18 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
             return (idleErrorSnap = { kind: 'none' });
           }
         }
-        if (idleSplitter.state === 'tool_fence') {
-          if (trailingLine && CLOSING_FENCE_LINE_RE.test(trailingLine)) return probeFullRawText();
-          return { kind: 'streaming_tool' };
-        }
-        if (idleSplitter.state === 'text' && trailingLine && PENDING_TOOL_OPEN_RE.test(trailingLine)) {
-          return { kind: 'streaming_tool' };
-        }
-        if (idleSplitter.toolCallCount > 0 || policy.choice === 'required' || policy.forced) {
-          return probeFullRawText();
-        }
+      }
+      const splitter = liveSplitter ?? idleSplitter;
+      if (!splitter) return { kind: 'none' };
+      if (splitter.state === 'tool_fence') {
+        if (trailingLine && CLOSING_FENCE_LINE_RE.test(trailingLine)) return probeFullRawText();
+        return { kind: 'streaming_tool' };
+      }
+      if (splitter.state === 'text' && trailingLine && PENDING_TOOL_OPEN_RE.test(trailingLine)) {
+        return { kind: 'streaming_tool' };
+      }
+      if (!liveSplitter) {
+        if (splitter.toolCallCount > 0 || policy.choice === 'required' || policy.forced) return probeFullRawText();
         if (body.response_format) {
           if (!modelComplete) {
             const tail = (trailingLine || rawText).trimEnd();
@@ -502,27 +504,14 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           }
           return probeFullRawText();
         }
-        if (idleHasNonWs && idleContent.length > 1024) return { kind: 'clean_output', hasCalls: false };
-        const candidateText = idleContent + idleSplitter.preview();
-        if (!idleHasNonWs && !NON_WHITESPACE_RE.test(candidateText)) return { kind: 'none' };
-        if (!outputShape.nativeStructuredOutputPresent && softErrorReason(candidateText, body, 0)) return { kind: 'none' };
-        return { kind: 'clean_output', hasCalls: false };
+      } else {
+        if (liveCalls.length > 0 || policy.choice === 'required' || policy.forced) return { kind: 'none' };
       }
-      const state = liveSplitter.state;
-      if (state === 'tool_fence') {
-        if (trailingLine && CLOSING_FENCE_LINE_RE.test(trailingLine)) return probeFullRawText();
-        return { kind: 'streaming_tool' };
-      }
-      if (state === 'text' && trailingLine && PENDING_TOOL_OPEN_RE.test(trailingLine)) {
-        return { kind: 'streaming_tool' };
-      }
-      if (liveCalls.length > 0) return { kind: 'none' };
-      if (policy.choice === 'required' || policy.forced) return { kind: 'none' };
-      if (hasNonWhitespaceLiveContent && liveContent.length > 1024) {
-        return { kind: 'clean_output', hasCalls: false };
-      }
-      const candidateText = liveContent + liveSplitter.preview();
-      if (!hasNonWhitespaceLiveContent && !NON_WHITESPACE_RE.test(candidateText)) return { kind: 'none' };
+      const contentStr = liveSplitter ? liveContent : idleContent;
+      const hasNonWs = liveSplitter ? hasNonWhitespaceLiveContent : idleHasNonWs;
+      if (hasNonWs && contentStr.length > 1024) return { kind: 'clean_output', hasCalls: false };
+      const candidateText = contentStr + splitter.preview();
+      if (!hasNonWs && !NON_WHITESPACE_RE.test(candidateText)) return { kind: 'none' };
       if (!outputShape.nativeStructuredOutputPresent && softErrorReason(candidateText, body, 0)) return { kind: 'none' };
       return { kind: 'clean_output', hasCalls: false };
     };
@@ -621,35 +610,27 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           fail('NATIVE_RESPONSE_LIMIT');
         }
         phase = 'decode';
+        const verifyContinuationConvId = (convId: string): void => {
+          if (!continuationRequest) return;
+          if (convId !== continuationRequest.expectedConvId) {
+            bestEffort(() => { turn?.cancel?.(); });
+            fail('CONTINUATION_STALE_HANDLE', 502);
+          }
+          continuationVerified = true;
+        };
         if (captureContinuation) {
           const ext1014 = extractContinuationHandle(event.bytes);
           if (ext1014) {
-            if (continuationRequest) {
-              if (ext1014.conversationId !== continuationRequest.expectedConvId) {
-                bestEffort(() => { turn?.cancel?.(); });
-                fail('CONTINUATION_STALE_HANDLE', 502);
-              }
-              continuationVerified = true;
-            }
-            if (capturedContinuation && capturedContinuation.conversationId !== ext1014.conversationId) {
-              convIdConflict = true;
-            }
+            verifyContinuationConvId(ext1014.conversationId);
+            if (capturedContinuation && capturedContinuation.conversationId !== ext1014.conversationId) convIdConflict = true;
             capturedContinuation = ext1014;
           }
         }
         const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1 });
         if (info?.thoughtWrapped) thoughtWrapped12_1_1 = true;
         if (captureContinuation && info?.conversationId) {
-          if (continuationRequest) {
-            if (info.conversationId !== continuationRequest.expectedConvId) {
-              bestEffort(() => { turn?.cancel?.(); });
-              fail('CONTINUATION_STALE_HANDLE', 502);
-            }
-            continuationVerified = true;
-          }
-          if (observed1003ConvId && observed1003ConvId !== info.conversationId) {
-            convIdConflict = true;
-          }
+          verifyContinuationConvId(info.conversationId);
+          if (observed1003ConvId && observed1003ConvId !== info.conversationId) convIdConflict = true;
           observed1003ConvId = info.conversationId;
         }
         if (continuationRequest && !continuationVerified && info && ((info.text !== null && info.text.length > 0) || info.completed)) {
@@ -1032,9 +1013,6 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       continued: Boolean(continuationRequest),
       ...(cleanWireComplete ? { continuationHandle: { conversationId: (capturedContinuation as { conversationId: string }).conversationId, bytes: Buffer.from((capturedContinuation as { bytes: Buffer }).bytes) } } : {}),
     };
-    const effort = (body.reasoning_effort ?? body.reasoning?.effort) as string | undefined;
-    if (effort !== undefined) result.requestedReasoningEffort = effort;
-    result.ignoredTokenParameters = ['max_tokens', 'max_completion_tokens'].filter((key: string) => body[key] !== undefined);
     if (quotaObservation) result.quotaObservation = { ...quotaObservation, observedModel: body.model as string };
     if (snapshotId !== null) { result.revisionCount = revisionCount; result.textSnapshotPolicy = 'same-id-whole-text-replacement'; }
     result.nativeEvidence = safeNativeEvidence({ phase: 'validate', upstreamHttpStatus: httpStatus, grpcStatus: grpc,
@@ -1119,9 +1097,10 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       ...(outputFailureReason ? { outputFailureReason, outputFailureSource: 'exact_text_signature', outputToolCalls: 0 } : {}),
       ...(emptyResponseReason ? { emptyResponseReason } : {}),
     });
-    if (incremental && modeVerified && (publishedContent.length || publishedCalls)) safe.partialResult = { ...identity, content: publishedContent, calls: liveCalls.slice(0, publishedCalls),
-      thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };
-    else if (nonIncrementalDelivered) safe.partialResult = { ...identity, content: nonIncrementalDelivered.content, calls: nonIncrementalDelivered.calls,
+    const partial = (incremental && modeVerified && (publishedContent.length || publishedCalls))
+      ? { content: publishedContent, calls: liveCalls.slice(0, publishedCalls) }
+      : nonIncrementalDelivered;
+    if (partial) safe.partialResult = { ...identity, content: partial.content, calls: partial.calls,
       thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };
     throw safe;
   }

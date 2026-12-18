@@ -14,8 +14,6 @@ const utf8 = new TextDecoder('utf-8', { fatal: true });
 const safeParse = (bytes: Buffer): ProtoField[] => { try { return parse(bytes); } catch { return fail('INVALID_NATIVE_RESPONSE'); } };
 const safeUtf8 = (bytes: Buffer): string => { try { return utf8.decode(bytes); } catch { return fail('INVALID_NATIVE_RESPONSE'); } };
 
-const UNIQUE_FRAME_FIELDS = new Set([1, 9, 11, 30, 31, 41, 42]);
-
 const one = (fields: readonly ProtoField[], number: number): ProtoField | undefined =>
   findUniqueField(fields, number, () => fail('INVALID_NATIVE_RESPONSE'));
 export function extractContinuationHandle(bytes: unknown): { conversationId: string; bytes: Buffer } | null {
@@ -53,52 +51,32 @@ export function frameInfo(
   if (client.wire !== 2) fail('INVALID_NATIVE_RESPONSE');
   const fields = safeParse(client.payload);
   // Ambiguous evidence must not be resolved by a decoder's first/last field rule.
+  // Fields 9/11/30/31/41/42 uniqueness and UTF-8 are enforced by decodeClientGenerateResponseFields.
   let model: ProtoField | undefined;
   let flag9: ProtoField | undefined;
   let flag11: ProtoField | undefined;
-  let attribution: ProtoField | undefined;
-  let seen31 = false;
-  let seen41 = false;
-  let seen42 = false;
   for (let i = 0; i < fields.length; i++) {
     const entry = fields[i];
-    if (entry === undefined || !UNIQUE_FRAME_FIELDS.has(entry.number)) continue;
-    switch (entry.number) {
-      case 1:
-        if (model !== undefined) fail('INVALID_NATIVE_RESPONSE');
-        model = entry;
-        break;
-      case 9:
-        if (flag9 !== undefined) fail('INVALID_NATIVE_RESPONSE');
-        flag9 = entry;
-        break;
-      case 11:
-        if (flag11 !== undefined) fail('INVALID_NATIVE_RESPONSE');
-        flag11 = entry;
-        break;
-      case 30:
-        if (attribution !== undefined) fail('INVALID_NATIVE_RESPONSE');
-        attribution = entry;
-        break;
-      case 31:
-        if (seen31) fail('INVALID_NATIVE_RESPONSE');
-        seen31 = true;
-        break;
-      case 41:
-        if (seen41) fail('INVALID_NATIVE_RESPONSE');
-        seen41 = true;
-        break;
-      case 42:
-        if (seen42) fail('INVALID_NATIVE_RESPONSE');
-        seen42 = true;
-        break;
+    if (entry === undefined) continue;
+    if (entry.number === 1) {
+      if (model !== undefined) fail('INVALID_NATIVE_RESPONSE');
+      model = entry;
+    } else if (entry.number === 9) {
+      if (flag9 !== undefined) fail('INVALID_NATIVE_RESPONSE');
+      flag9 = entry;
+    } else if (entry.number === 11) {
+      if (flag11 !== undefined) fail('INVALID_NATIVE_RESPONSE');
+      flag11 = entry;
+    } else if (entry.number === 30) {
+      if (entry.wire !== 2 || entry.payload.length > 4096) fail('INVALID_NATIVE_RESPONSE');
     }
   }
-  if (attribution) {
-    if (attribution.wire !== 2 || attribution.payload.length > 4096) fail('INVALID_NATIVE_RESPONSE');
-    safeUtf8(attribution.payload);
+  let info!: NativeFrameInfo;
+  try {
+    info = decodeClientGenerateResponseFields(fields, { includeModels: false }) as NativeFrameInfo;
+  } catch {
+    fail('INVALID_NATIVE_RESPONSE');
   }
-  const info = decodeClientGenerateResponseFields(fields, { includeModels: false }) as NativeFrameInfo;
   if (info.hasToolOperations) fail('UNSUPPORTED_NATIVE_TOOL_EVENT');
   if (flag9 && (flag9.wire !== 0 || flag9.payload.length !== 1 || (flag9.payload[0] ?? 0) > 1)) fail('INVALID_NATIVE_RESPONSE');
   if (flag11 && (flag11.wire !== 0 || flag11.payload.length !== 1 || (flag11.payload[0] ?? 0) > 1)) fail('INVALID_NATIVE_RESPONSE');

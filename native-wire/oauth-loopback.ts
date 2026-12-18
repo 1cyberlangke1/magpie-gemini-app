@@ -160,18 +160,13 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
         used = consumed = true;
         res.writeHead(400, { Connection: 'close' });
         res.end('Login was not completed.');
-        clearTimeout(timer);
-        closePeers(req.socket);
-        if (res.destroyed || req.socket.destroyed || res.writableFinished) closePeers();
-        server.close();
+        stopServer(req.socket, res.destroyed || req.socket.destroyed || res.writableFinished);
         rejectDone(codedError('User login not completed', 'LOGIN_DECLINED'));
         return;
       }
       used = consumed = true;
       try {
-        const body = new URLSearchParams({ grant_type: 'authorization_code', client_id: clientId, redirect_uri: redirectUri, code, code_verifier: verifier });
-        if (config.clientSecret) body.set('client_secret', config.clientSecret);
-        const tokens = await tokenRequest(body, config, tokenDependencies);
+        const tokens = await exchangeAuthCode(code);
         if (tokenController.signal.aborted) return;
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
@@ -183,10 +178,7 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
         console.error(`[gemini-app] OAuth token exchange failed: ${detail}`);
         if (!res.destroyed) { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' }); res.end(`Token exchange was rejected (${detail}); no credentials were saved.`); } rejectDone(error);
       } finally {
-        clearTimeout(timer);
-        closePeers(req.socket);
-        if (res.destroyed || req.socket.destroyed || res.writableFinished || !res.writableEnded) closePeers();
-        server.close();
+        stopServer(req.socket, res.destroyed || req.socket.destroyed || res.writableFinished || !res.writableEnded);
       }
     } catch {
       // Invalid requests must neither escape this async listener nor cancel
@@ -219,8 +211,19 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
   const url = new URL(AUTH);
   url.search = new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, response_type: 'code', scope: config.scopes.join(' '), access_type: 'offline', state, code_challenge: challenge, code_challenge_method: 'S256' }).toString();
   if (config.forceConsent) url.searchParams.set('prompt', 'consent');
+  const stopServer = (keepSocket?: net.Socket, closeAll = true): void => {
+    clearTimeout(timer);
+    closePeers(keepSocket);
+    if (closeAll) closePeers();
+    server.close();
+  };
+  const exchangeAuthCode = (code: string): Promise<OAuthTokens> => {
+    const body = new URLSearchParams({ grant_type: 'authorization_code', client_id: clientId, redirect_uri: redirectUri, code, code_verifier: verifier });
+    if (config.clientSecret) body.set('client_secret', config.clientSecret);
+    return tokenRequest(body, config, tokenDependencies);
+  };
   function close(code = 'LOGIN_CLOSED'): void {
-    used = true; tokenController.abort(); clearTimeout(timer); closePeers(); server.close();
+    used = true; tokenController.abort(); stopServer();
     rejectDone(codedError('Login closed or timed out', code));
   }
   async function completeCallbackUrl(rawInput: unknown): Promise<OAuthTokens> {
@@ -249,9 +252,7 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
     }
     const code = parsed.searchParams.get('code');
     if (parsed.searchParams.has('error')) {
-      used = true; clearTimeout(timer);
-      closePeers();
-      server.close();
+      used = true; stopServer();
       const declError = codedError('User login not completed', 'LOGIN_DECLINED');
       rejectDone(declError);
       throw declError;
@@ -261,21 +262,15 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
     }
     used = true;
     try {
-      const body = new URLSearchParams({ grant_type: 'authorization_code', client_id: clientId, redirect_uri: redirectUri, code, code_verifier: verifier });
-      if (config.clientSecret) body.set('client_secret', config.clientSecret);
-      const tokens = await tokenRequest(body, config, tokenDependencies);
+      const tokens = await exchangeAuthCode(code);
       if (tokenController.signal.aborted) throw codedError('Login aborted', 'LOGIN_ABORTED');
-      clearTimeout(timer);
-      closePeers();
-      server.close();
       resolveDone(tokens);
       return tokens;
     } catch (error) {
-      clearTimeout(timer);
-      closePeers();
-      server.close();
       rejectDone(error);
       throw error;
+    } finally {
+      stopServer();
     }
   }
   const abort = () => { close(); };

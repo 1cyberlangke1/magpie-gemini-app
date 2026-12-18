@@ -7,14 +7,6 @@ import { hasControlChars } from '../src/text-guards.ts';
 
 export const NATIVE_VERSION = '1.135.1.1291';
 const utf8 = new TextDecoder('utf-8', { fatal: true });
-/**
- * 输入：未知值；输出：UTF-8 Buffer；预期：非字符串抛 TypeError、超限抛 RangeError。
- * well-formed 检查：输入字符串须无孤立代理对，孤立代理返回 false、合法字符串返回 true。
- */
-export function isWellFormedString(value: string): boolean {
-  return value.isWellFormed();
-}
-
 function text(value: unknown): Buffer {
   if (typeof value !== 'string') throw new TypeError('Expected string');
   const bytes = Buffer.from(value);
@@ -138,7 +130,7 @@ function imageAttachments(images: readonly unknown[]): Buffer[] {
     const extension = typeof mimeType === 'string' && Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType) ? NATIVE_ATTACHMENT_EXTENSIONS[mimeType] : null;
     const kind = attachmentKindForMime(mimeType);
     const id = record.blobId;
-    if (!extension || !kind || Object.hasOwn(record, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s/.test(id) || hasControlChars(id) || !isWellFormedString(id)) throw new TypeError('Invalid native image');
+    if (!extension || !kind || Object.hasOwn(record, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s/.test(id) || hasControlChars(id) || !id.isWellFormed()) throw new TypeError('Invalid native image');
     // Verified UserQueryAttachment.Blob.FileType: image=1, video=2, audio=4, PDF=11.
     const fileType = kind === 'image' ? 1 : kind === 'video' ? 2 : kind === 'audio' ? 4 : 11;
     const blob = Buffer.concat([string(1, id), varintField(2, fileType), string(3, mimeType), varintField(4, 1)]);
@@ -411,6 +403,25 @@ export interface GeneratedImage {
 }
 
 /** Traverse ModelResponse(1) -> message_tree(5) -> MessageNode(1) with strict malformed tracking. */
+export const isPositiveSafeInt = (v: number | null): v is number =>
+  v !== null && Number.isSafeInteger(v) && v > 0;
+
+export function forEachSubMessage(
+  fields: readonly ProtoField[],
+  number: number,
+  onFields: (subFields: readonly ProtoField[]) => void,
+): boolean {
+  let malformed = false;
+  for (const f of fields) {
+    if (f.number !== number) continue;
+    if (f.wire !== 2) { malformed = true; continue; }
+    const parsed = parseMessageStrict(f.payload);
+    if (parsed.malformed) { malformed = true; continue; }
+    onFields(parsed.fields);
+  }
+  return malformed;
+}
+
 export function forEachMessageNode(
   fields: readonly ProtoField[],
   onNode: (nodeFields: readonly ProtoField[]) => void,
@@ -502,9 +513,9 @@ export function decodeGeneratedImagesDetailed(fields: readonly ProtoField[]): De
               imageId ||
               generator ||
               mimeType ||
-              (width !== null && Number.isSafeInteger(width) && width > 0) ||
-              (height !== null && Number.isSafeInteger(height) && height > 0) ||
-              (fileSize !== null && Number.isSafeInteger(fileSize) && fileSize > 0)
+              isPositiveSafeInt(width) ||
+              isPositiveSafeInt(height) ||
+              isPositiveSafeInt(fileSize)
             ) {
               hasGeneratedImageEvidence = true;
             }
@@ -515,9 +526,9 @@ export function decodeGeneratedImagesDetailed(fields: readonly ProtoField[]): De
               ...(mimeType ? { mimeType } : {}),
               ...(imageId ? { imageId } : {}),
               ...(generator ? { generator } : {}),
-              ...(width !== null && Number.isSafeInteger(width) && width > 0 ? { width } : {}),
-              ...(height !== null && Number.isSafeInteger(height) && height > 0 ? { height } : {}),
-              ...(fileSize !== null && Number.isSafeInteger(fileSize) && fileSize > 0 ? { fileSize } : {}),
+              ...(isPositiveSafeInt(width) ? { width } : {}),
+              ...(isPositiveSafeInt(height) ? { height } : {}),
+              ...(isPositiveSafeInt(fileSize) ? { fileSize } : {}),
             });
           }
         }
@@ -562,22 +573,9 @@ export function decodeGeneratedMusicDetailed(fields: readonly ProtoField[]): Dec
   let malformed = false;
   let hasGeneratedTrackEvidence = false;
   if (forEachMessageNode(fields, (nodeFields) => {
-        for (const blockField of nodeFields) {
-          if (blockField.number !== 38) continue;
-          if (blockField.wire !== 2) { malformed = true; continue; }
-          const blockParsed = parseMessageStrict(blockField.payload);
-          if (blockParsed.malformed) { malformed = true; continue; }
-          for (const wrapField of blockParsed.fields) {
-            if (wrapField.number !== 1) continue;
-            if (wrapField.wire !== 2) { malformed = true; continue; }
-            const wrapParsed = parseMessageStrict(wrapField.payload);
-            if (wrapParsed.malformed) { malformed = true; continue; }
-            for (const trackField of wrapParsed.fields) {
-              if (trackField.number !== 1) continue;
-              if (trackField.wire !== 2) { malformed = true; continue; }
-              const trackParsed = parseMessageStrict(trackField.payload);
-              if (trackParsed.malformed) { malformed = true; continue; }
-              const trk = trackParsed.fields;
+        if (forEachSubMessage(nodeFields, 38, (blockFields) => {
+          if (forEachSubMessage(blockFields, 1, (wrapFields) => {
+            if (forEachSubMessage(wrapFields, 1, (trk) => {
               const primaryUrlRes = optionalStringStrict(trk, 1);
               const coverUrlRes = optionalStringStrict(trk, 2);
               const primaryUrl = primaryUrlRes.value;
@@ -598,51 +596,42 @@ export function decodeGeneratedMusicDetailed(fields: readonly ProtoField[]): Dec
               const trackHasRecognizedFields = Boolean(
                 primaryUrl ||
                 coverUrl ||
-                (durationMs !== null && Number.isSafeInteger(durationMs) && durationMs > 0) ||
-                (coverWidth !== null && Number.isSafeInteger(coverWidth) && coverWidth > 0) ||
-                (coverHeight !== null && Number.isSafeInteger(coverHeight) && coverHeight > 0) ||
+                isPositiveSafeInt(durationMs) ||
+                isPositiveSafeInt(coverWidth) ||
+                isPositiveSafeInt(coverHeight) ||
                 opts8.fields.some(f => f.number === 1),
               );
               if (trackHasRecognizedFields) {
                 hasGeneratedTrackEvidence = true;
               }
 
-              let exactAudio: MusicDownloadOption | null = null;
-              let kindAudio: MusicDownloadOption | null = null;
-              let exactVideo: MusicDownloadOption | null = null;
-              let kindVideo: MusicDownloadOption | null = null;
+              const picked: Record<'exactAudio' | 'kindAudio' | 'exactVideo' | 'kindVideo', MusicDownloadOption | null> = {
+                exactAudio: null, kindAudio: null, exactVideo: null, kindVideo: null,
+              };
 
-              for (const optField of opts8.fields) {
-                if (optField.number !== 1) continue;
-                if (optField.wire !== 2) { malformed = true; continue; }
-                const optParsed = parseMessageStrict(optField.payload);
-                if (optParsed.malformed) { malformed = true; continue; }
-                const opt = optParsed.fields;
+              if (forEachSubMessage(opts8.fields, 1, (opt) => {
                 const optUrlRes = optionalStringStrict(opt, 1);
-                if (optUrlRes.malformed) { malformed = true; continue; }
+                if (optUrlRes.malformed) { malformed = true; return; }
                 const optUrl = optUrlRes.value;
                 const optMime = optionalString(opt, 6);
                 const optKind = optionalScalar(opt, 7);
                 const optFilename = optionalString(opt, 8);
-                if (!optUrl) continue;
+                if (!optUrl) return;
                 const mimeLower = typeof optMime === 'string' ? optMime.trim().toLowerCase() : '';
                 // Exact MIME match always wins; optKind is only a fallback when MIME is absent.
                 // Never let an explicit incompatible MIME (e.g. audio/wav) clobber audio/mpeg.
                 if (mimeLower === 'audio/mpeg') {
-                  if (!exactAudio) exactAudio = { url: optUrl, mimeType: 'audio/mpeg', filename: optFilename };
+                  if (!picked.exactAudio) picked.exactAudio = { url: optUrl, mimeType: 'audio/mpeg', filename: optFilename };
                 } else if (mimeLower === 'video/mp4') {
-                  if (!exactVideo) exactVideo = { url: optUrl, mimeType: 'video/mp4', filename: optFilename };
+                  if (!picked.exactVideo) picked.exactVideo = { url: optUrl, mimeType: 'video/mp4', filename: optFilename };
                 } else if (!mimeLower) {
-                  if (optKind === 2 && !kindAudio) {
-                    kindAudio = { url: optUrl, mimeType: 'audio/mpeg', filename: optFilename };
-                  } else if (optKind === 1 && !kindVideo) {
-                    kindVideo = { url: optUrl, mimeType: 'video/mp4', filename: optFilename };
-                  }
+                  if (optKind === 2 && !picked.kindAudio) picked.kindAudio = { url: optUrl, mimeType: 'audio/mpeg', filename: optFilename };
+                  else if (optKind === 1 && !picked.kindVideo) picked.kindVideo = { url: optUrl, mimeType: 'video/mp4', filename: optFilename };
                 }
-              }
+              })) malformed = true;
 
-              const chosenAudio = exactAudio || kindAudio;
-              const chosenVideo = exactVideo || kindVideo;
+              const chosenAudio = picked.exactAudio || picked.kindAudio;
+              const chosenVideo = picked.exactVideo || picked.kindVideo;
               const audioUrl = chosenAudio?.url || null;
               const audioMimeType = chosenAudio?.mimeType || null;
               const audioFilename = chosenAudio?.filename || null;
@@ -656,7 +645,7 @@ export function decodeGeneratedMusicDetailed(fields: readonly ProtoField[]): Dec
               }
 
               const dedupeKey = audioUrl || videoUrl;
-              if (!dedupeKey || seenKeys.has(dedupeKey)) continue;
+              if (!dedupeKey || seenKeys.has(dedupeKey)) return;
               seenKeys.add(dedupeKey);
               tracks.push({
                 ...(audioUrl ? { audioUrl, audioMimeType: audioMimeType || 'audio/mpeg' } : {}),
@@ -664,13 +653,13 @@ export function decodeGeneratedMusicDetailed(fields: readonly ProtoField[]): Dec
                 ...(videoUrl ? { videoUrl, videoMimeType: videoMimeType || 'video/mp4' } : {}),
                 ...(videoFilename ? { videoFilename } : {}),
                 ...(coverUrl ? { coverUrl } : {}),
-                ...(coverWidth !== null && Number.isSafeInteger(coverWidth) && coverWidth > 0 ? { coverWidth } : {}),
-                ...(coverHeight !== null && Number.isSafeInteger(coverHeight) && coverHeight > 0 ? { coverHeight } : {}),
-                ...(durationMs !== null && Number.isSafeInteger(durationMs) && durationMs > 0 ? { durationMs } : {}),
+                ...(isPositiveSafeInt(coverWidth) ? { coverWidth } : {}),
+                ...(isPositiveSafeInt(coverHeight) ? { coverHeight } : {}),
+                ...(isPositiveSafeInt(durationMs) ? { durationMs } : {}),
               });
-            }
-          }
-        }
+            })) malformed = true;
+          })) malformed = true;
+        })) malformed = true;
   })) malformed = true;
   return { tracks, malformed, hasGeneratedTrackEvidence };
 }

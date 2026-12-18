@@ -10,7 +10,8 @@ import {
   decodeDurationMs,
   firstMessageFieldsStrict,
   forEachMessageNode,
-  isWellFormedString,
+  forEachSubMessage,
+  isPositiveSafeInt,
   optionalScalar,
   optionalString,
   optionalStringStrict,
@@ -30,7 +31,7 @@ export const VIDEO_ERROR_TYPES: Readonly<Record<number, string>> = Object.freeze
 
 function string(number: number, value: unknown): Buffer {
   if (typeof value !== 'string') throw new TypeError('Expected string');
-  if (!isWellFormedString(value)) throw new Error('Invalid UTF-16');
+  if (!value.isWellFormed()) throw new Error('Invalid UTF-16');
   return message(number, Buffer.from(value, 'utf8'));
 }
 
@@ -145,12 +146,7 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
             if (blockField.wire !== 2) { malformed = true; continue; }
             const imgBlockParsed = parseMessageStrict(blockField.payload);
             if (imgBlockParsed.malformed) { malformed = true; continue; }
-            for (const imgField of imgBlockParsed.fields) {
-              if (imgField.number !== 1) continue;
-              if (imgField.wire !== 2) { malformed = true; continue; }
-              const imgParsed = parseMessageStrict(imgField.payload);
-              if (imgParsed.malformed) { malformed = true; continue; }
-              const gf = imgParsed.fields;
+            if (forEachSubMessage(imgBlockParsed.fields, 1, (gf) => {
               const previewRes = optionalStringStrict(gf, 1);
               const downloadRes = optionalStringStrict(gf, 2);
               const att8 = firstMessageFieldsStrict(gf, 8);
@@ -182,11 +178,11 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
                 mimeRaw === 'image/gif' ||
                 contentUri.startsWith('http://googleusercontent.com/generated_animated_image/') ||
                 contentUri.startsWith('https://googleusercontent.com/generated_animated_image/');
-              if (!isGifArtifact) continue;
+              if (!isGifArtifact) return;
               sawVideoBlock = true;
               hasGeneratedVideoEvidence = true;
               const gifUrl = downloadRes.value || att8UrlRes.value || att1324UrlRes.value || previewRes.value;
-              if (!gifUrl || seenGifUrls.has(gifUrl)) continue;
+              if (!gifUrl || seenGifUrls.has(gifUrl)) return;
               seenGifUrls.add(gifUrl);
               const width = optionalScalar(size14.fields, 1);
               const height = optionalScalar(size14.fields, 2);
@@ -195,10 +191,10 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
                 url: gifUrl,
                 mimeType: 'image/gif',
                 ...(gifFilename ? { filename: gifFilename } : {}),
-                ...(width !== null && Number.isSafeInteger(width) && width > 0 ? { width } : {}),
-                ...(height !== null && Number.isSafeInteger(height) && height > 0 ? { height } : {}),
+                ...(isPositiveSafeInt(width) ? { width } : {}),
+                ...(isPositiveSafeInt(height) ? { height } : {}),
               });
-            }
+            })) malformed = true;
             continue;
           }
           if (blockField.number !== 38) continue;
@@ -206,12 +202,8 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
           if (blockField.wire !== 2) { malformed = true; continue; }
           const blockParsed = parseMessageStrict(blockField.payload);
           if (blockParsed.malformed) { malformed = true; continue; }
-          for (const vidField of blockParsed.fields) {
-            if (vidField.number !== 1) continue;
-            if (vidField.wire !== 2) { malformed = true; continue; }
-            const vidParsed = parseMessageStrict(vidField.payload);
-            if (vidParsed.malformed) { malformed = true; continue; }
-            for (const stateField of vidParsed.fields) {
+          if (forEachSubMessage(blockParsed.fields, 1, (vidFields) => {
+            for (const stateField of vidFields) {
               if (stateField.number === 1) {
                 if (stateField.wire !== 2) { malformed = true; continue; }
                 const availParsed = parseMessageStrict(stateField.payload);
@@ -247,9 +239,9 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
                   servingUrl ||
                   thumbnailUrl ||
                   animUrl ||
-                  (durationMs !== null && Number.isSafeInteger(durationMs) && durationMs > 0) ||
-                  (width !== null && Number.isSafeInteger(width) && width > 0) ||
-                  (height !== null && Number.isSafeInteger(height) && height > 0),
+                  isPositiveSafeInt(durationMs) ||
+                  isPositiveSafeInt(width) ||
+                  isPositiveSafeInt(height),
                 );
                 if (hasRecognized) hasGeneratedVideoEvidence = true;
                 if (animUrl && (!animMime || animMime === 'image/gif') && !seenGifUrls.has(animUrl)) {
@@ -259,9 +251,9 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
                     mimeType: 'image/gif',
                     ...(animNameRes.value ? { filename: animNameRes.value } : {}),
                     ...(thumbnailUrl ? { thumbnailUrl } : {}),
-                    ...(width !== null && Number.isSafeInteger(width) && width > 0 ? { width } : {}),
-                    ...(height !== null && Number.isSafeInteger(height) && height > 0 ? { height } : {}),
-                    ...(durationMs !== null && Number.isSafeInteger(durationMs) && durationMs > 0 ? { durationMs } : {}),
+                    ...(isPositiveSafeInt(width) ? { width } : {}),
+                    ...(isPositiveSafeInt(height) ? { height } : {}),
+                    ...(isPositiveSafeInt(durationMs) ? { durationMs } : {}),
                   });
                 }
                 if (!servingUrl || seenUrls.has(servingUrl)) continue;
@@ -270,10 +262,10 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
                   url: servingUrl,
                   mimeType: 'video/mp4',
                   ...(thumbnailUrl ? { thumbnailUrl } : {}),
-                  ...(width !== null && Number.isSafeInteger(width) && width > 0 ? { width } : {}),
-                  ...(height !== null && Number.isSafeInteger(height) && height > 0 ? { height } : {}),
-                  ...(durationMs !== null && Number.isSafeInteger(durationMs) && durationMs > 0 ? { durationMs } : {}),
-                  ...(veoMode !== null && Number.isSafeInteger(veoMode) && veoMode > 0 ? { veoMode } : {}),
+                  ...(isPositiveSafeInt(width) ? { width } : {}),
+                  ...(isPositiveSafeInt(height) ? { height } : {}),
+                  ...(isPositiveSafeInt(durationMs) ? { durationMs } : {}),
+                  ...(isPositiveSafeInt(veoMode) ? { veoMode } : {}),
                 });
               } else if (stateField.number === 2) {
                 if (stateField.wire !== 2) { malformed = true; continue; }
@@ -306,7 +298,7 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
                 }
               }
             }
-          }
+          })) malformed = true;
         }
   })) malformed = true;
 
@@ -334,12 +326,11 @@ export function decodeConversationTurnVideosDetailed(bytes: Buffer): DecodedConv
   const resp = firstMessageFieldsStrict(turn.fields, 4);
   if (resp.malformed) return empty(true);
   if (!resp.fields.length) return empty(false);
-  const respParsed = { fields: resp.fields };
-  const detailed = decodeGeneratedVideosDetailed(respParsed.fields);
-  const attribution = optionalString(respParsed.fields, 17);
-  const modelDisplayName = optionalString(respParsed.fields, 30);
+  const detailed = decodeGeneratedVideosDetailed(resp.fields);
+  const attribution = optionalString(resp.fields, 17);
+  const modelDisplayName = optionalString(resp.fields, 30);
   let text = '';
-  const mr = firstMessageFieldsStrict(respParsed.fields, 1);
+  const mr = firstMessageFieldsStrict(resp.fields, 1);
   if (!mr.malformed) {
     const display = firstMessageFieldsStrict(mr.fields, 2);
     if (!display.malformed) {

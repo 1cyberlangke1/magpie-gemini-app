@@ -3,18 +3,11 @@
  * Tool-call blocks outside quoted/ordinary code request execution, including examples.
  * Inline code references are text; legacy prose-prefixed opening blocks are supported.
  */
-import { errorCode } from './prompt-tool-schema.ts';
+import { errorCode, plainObject } from './prompt-tool-schema.ts';
 import type { JsonValue } from './prompt-tool-schema.ts';
 
+export { plainObject };
 export type { JsonValue };
-
-// Input: unknown. Output: true iff plain object (Object.prototype or null proto).
-// Expected: type predicate narrows to Record<string, unknown> for safe key access.
-export const plainObject = (value: unknown): value is Record<string, unknown> => {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Reflect.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-};
 
 export class ProtocolError extends Error {
   code: string;

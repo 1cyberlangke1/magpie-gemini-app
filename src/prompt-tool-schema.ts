@@ -181,7 +181,7 @@ function cloneAndFreeze(v: unknown): unknown {
   return Object.freeze(out);
 }
 const own = (o: unknown, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
-const isPlainObject = (v: unknown): v is Record<string, unknown> => {
+export const plainObject = (v: unknown): v is Record<string, unknown> => {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
   const proto = Reflect.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
@@ -196,7 +196,7 @@ const STRIP_DIRECT_SCHEMA_KEYS = new Set(['items', 'additionalProperties', 'addi
 const MAX_STRIP_SCHEMA_DEPTH = LIMITS.depth * 3 + 4;
 export function stripSchemaAnnotations(value: unknown, seen: Map<unknown, unknown> = new Map(), depth: number = 0): unknown {
   if (depth > MAX_STRIP_SCHEMA_DEPTH) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.depth');
-  if (!isPlainObject(value)) return value;
+  if (!plainObject(value)) return value;
   if (seen.has(value)) return seen.get(value);
   const out: Record<string, unknown> = {};
   seen.set(value, out);
@@ -206,7 +206,7 @@ export function stripSchemaAnnotations(value: unknown, seen: Map<unknown, unknow
     if (SCHEMA_ANNOTATIONS.has(key)) continue;
     const child = value[key];
     let nextValue: unknown;
-    if (MAPPED_SCHEMA_STEP_KEYS.has(key) && isPlainObject(child)) {
+    if (MAPPED_SCHEMA_STEP_KEYS.has(key) && plainObject(child)) {
       const mapped: Record<string, unknown> = {};
       const childKeys = Object.keys(child);
       for (let j = 0; j < childKeys.length; j++) {
@@ -490,7 +490,7 @@ export function compileOutputSchema(schema: unknown): SchemaValue {
   if (schema && typeof schema === 'object' && compiledOutputSchemas.has(schema)) {
     return schema as SchemaValue;
   }
-  if (!isPlainObject(schema)) throw error('INVALID_RESPONSE_FORMAT', 'Output schema must be a plain JSON object', 400);
+  if (!plainObject(schema)) throw error('INVALID_RESPONSE_FORMAT', 'Output schema must be a plain JSON object', 400);
   try {
     jsonTree(schema, { nodes: 0 }, 0, new Set(), LIMITS.depth * 3 + 4);
   } catch (e) {

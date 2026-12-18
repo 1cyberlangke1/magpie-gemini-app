@@ -170,6 +170,8 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
   let pending = '', pendingBytes = 0, pendingEndsHighSurrogate = false, pendingHasNonWs = false, scanned = 0, seen = 0, closed = false, suppressed = false, bytes = 0, consumedChars = 0;
   let mode: 'text' | 'tool' | 'ordinary' = 'text', marker = '`', fenceLength = 3, toolBody = '', toolBytes = 0, headerBytes = 0, inlineTicks = 0;
   let hasVisibleContent = false, leadingWhitespace = '', heldMarkerLine: string | null = null, heldMarkerOffset = 0;
+  const clearPending = (): void => { pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0; };
+  const clearHeldMarker = (): void => { heldMarkerLine = null; heldMarkerOffset = 0; };
   const ids = new Set<string>();
   const pushContent = (events: SplitterEvent[], chunk: string): void => {
     if (!chunk) return;
@@ -332,8 +334,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         return;
       }
       pushContent(events, heldMarkerLine);
-      heldMarkerLine = null;
-      heldMarkerOffset = 0;
+      clearHeldMarker();
     }
     // Prefix-only matching avoids backtracking across long untrusted lines.
     const c0 = text.charCodeAt(0);
@@ -409,7 +410,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       const lineStartOffset = consumedChars + consumed;
       runLine(pending.slice(consumed, end + 1), false, lineStartOffset);
       consumed = end + 1; from = consumed;
-      if (suppressed) { consumedChars += consumed; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0; return events; }
+      if (suppressed) { consumedChars += consumed; clearPending(); return events; }
     }
     if (consumed) { consumedChars += consumed; pendingBytes -= Buffer.byteLength(pending.slice(0, consumed)); pending = pending.slice(consumed); if (!pending) { pendingEndsHighSurrogate = false; pendingHasNonWs = false; } else { pendingHasNonWs = pending.trim().length > 0; } }
     scanned = pending.length;
@@ -417,17 +418,16 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       if (heldMarkerLine !== null) {
         if (classifyCallerResultWire(pending, { jsonOnly: true }) === 'match') {
           handleZeroCallHallucination(heldMarkerOffset);
-          consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0; return events;
+          consumedChars += pending.length; clearPending(); return events;
         } else if (classifyCallerResultWire(pending) === 'match') {
           pushContent(events, heldMarkerLine);
-          heldMarkerLine = null;
-          heldMarkerOffset = 0;
+          clearHeldMarker();
           handleZeroCallHallucination(consumedChars);
-          consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0; return events;
+          consumedChars += pending.length; clearPending(); return events;
         }
       } else if (classifyCallerResultWire(pending) === 'match') {
         handleZeroCallHallucination(consumedChars);
-        consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0; return events;
+        consumedChars += pending.length; clearPending(); return events;
       }
     }
     if (final && pending) {
@@ -437,21 +437,19 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       if (interrupted && mode === 'text' && !inlineTicks && seen === 0) {
         if (heldMarkerLine !== null) {
           if (classifyCallerResultWire(pending, { jsonOnly: true }) !== 'none') {
-            heldMarkerLine = null;
-            heldMarkerOffset = 0;
-            pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0;
+            clearHeldMarker();
+            clearPending();
             return events;
           }
           // heldMarkerLine is confirmed prose; still guard pending if it starts a new wire prefix.
           if (classifyCallerResultWire(pending) !== 'none') {
             pushContent(events, heldMarkerLine);
-            heldMarkerLine = null;
-            heldMarkerOffset = 0;
-            pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0;
+            clearHeldMarker();
+            clearPending();
             return events;
           }
         } else if (classifyCallerResultWire(pending) !== 'none') {
-          pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0;
+          clearPending();
           return events;
         }
       }
@@ -459,14 +457,13 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         const lineStartOffset = consumedChars;
         runLine(pending, true, lineStartOffset, interrupted);
         consumedChars += pending.length;
-        pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0;
+        clearPending();
         if (suppressed) return events;
       }
     }
     if (final && heldMarkerLine !== null) {
       if (!interrupted) pushContent(events, heldMarkerLine);
-      heldMarkerLine = null;
-      heldMarkerOffset = 0;
+      clearHeldMarker();
     }
     if (final && leadingWhitespace) {
       if (!interrupted) events.push({ type: 'content', text: leadingWhitespace });
@@ -546,28 +543,15 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       if (pIdx === str.length) return pOut;
       pEscTicks = false;
     }
-    if (pRunStart >= 0) {
-      while (pIdx < str.length && str[pIdx] === '`') pIdx++;
-      const length = pIdx - pRunStart;
-      const atLineOpen = pRunStart <= 3 && /^ *$/.test(str.slice(0, pRunStart));
-      if (length >= 3 && (atLineOpen || !pTicks)) {
-        pHoldOut = atLineOpen ? 0 : pOut.length;
-        pRunStart = -1;
-        return pOut.slice(0, pHoldOut);
-      }
-      if (pIdx === str.length) {
-        if (pTickHoldOut >= 0) return pOut.slice(0, pTickHoldOut);
-        if (atLineOpen) return '';
-        if (!pTicks) return pOut;
-        return pOut + str.slice(pRunStart, pIdx);
-      }
-      pOut += str.slice(pRunStart, pIdx);
-      if (!pTicks) pTicks = length;
-      else if (pTicks === length) { pTicks = 0; pTickHoldOut = -1; }
-      pRunStart = -1;
-    }
     let i = pIdx;
     let copyFrom = i;
+    let resumeEnd = -1;
+    if (pRunStart >= 0) {
+      i = pRunStart;
+      copyFrom = pRunStart;
+      resumeEnd = pIdx;
+      pRunStart = -1;
+    }
     const flushClean = (endIdx: number): void => {
       if (endIdx > copyFrom) {
         pOut += str.slice(copyFrom, endIdx);
@@ -629,7 +613,8 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         i++;
         continue;
       }
-      let end = i;
+      let end = resumeEnd >= 0 ? resumeEnd : i;
+      resumeEnd = -1;
       while (end < str.length && str[end] === '`') end++;
       const length = end - i;
       const atLineOpen = i <= 3 && /^ *$/.test(str.slice(0, i));

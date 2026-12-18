@@ -4,14 +4,7 @@ import { parseRemoteImageUrl } from './image-url.ts';
 import { protocolError } from './tool-protocol.ts';
 import { imageDimensions, hasCanonicalBase64Tail, validateMediaContainer } from './image-media-validation.ts';
 import { hasControlChars } from './text-guards.ts';
-export { jsCrc32, createCrc32, hasCanonicalBase64Tail, validateMediaContainer, MAX_GIF_BLOCKS, MAX_GIF_SUBBLOCKS } from './image-media-validation.ts';
-
-// Lib ES2023 lacks String.prototype.isWellFormed (ES2024); Node 24 provides it at runtime.
-declare global {
-  interface String {
-    isWellFormed(): boolean;
-  }
-}
+export { validateMediaContainer } from './image-media-validation.ts';
 
 export const MAX_IMAGES = 256;
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
