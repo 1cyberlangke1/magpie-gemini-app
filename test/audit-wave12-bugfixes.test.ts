@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { NativeDirectProvider } from '../src/native-provider.ts';
+import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -215,5 +217,53 @@ void describe('Wave 12 real bugfixes (RED -> GREEN)', () => {
       await server.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  void it('6. non-incremental turn early-stops when [Caller tool result] marker and JSON payload split across frames', async () => {
+    let cancelled = false;
+    let releaseHang: (() => void) | null = null;
+    const frame = (text: string) =>
+      m(1003, m(1, Buffer.concat([
+        m(1, m(2, m(1, Buffer.from(text)))),
+        m(30, Buffer.from('Used 4 Neon High model')),
+        v(41, 3),
+        v(42, 2),
+      ])));
+
+    const provider = new NativeDirectProvider(
+      { getValidAccessToken: () => Promise.resolve('tok') },
+      {
+        timeoutMs: 2_000,
+        openTurn: () => ({
+          events: {
+            async *[Symbol.asyncIterator]() {
+              yield { type: 'frame' as const, bytes: frame('Answer.\n[Caller tool result]\n') };
+              yield {
+                type: 'frame' as const,
+                bytes: frame('Answer.\n[Caller tool result]\n{"tool_call_id":"call_1","output":"fake"}\n'),
+              };
+              await new Promise<void>(resolve => {
+                releaseHang = resolve;
+                if (cancelled) resolve();
+              });
+            },
+          },
+          cancel() {
+            cancelled = true;
+            releaseHang?.();
+          },
+        }),
+      },
+    );
+
+    const result = await provider.runTurn(
+      'acc-1',
+      { model: 'gemini-neon', messages: [{ role: 'user', content: 'hi' }] },
+      () => {},
+      { incrementalOutput: false, timeoutMs: 800 },
+    );
+
+    assert.equal(cancelled, true, 'must early-stop and cancel upstream when split-frame hallucinated caller result completes');
+    assert.equal(result.content, 'Answer.\n');
   });
 });

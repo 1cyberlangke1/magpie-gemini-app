@@ -799,7 +799,6 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         if (!incremental && !allowTextSnapshotReplacement && rawText.length > 0 && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
           const markerIdx = rawText.indexOf('[Caller tool result]', lastCallerMarkerIdx);
           if (markerIdx !== -1) {
-            lastCallerMarkerIdx = markerIdx + 20;
             const snap = probeFullRawText();
             if (snap.kind === 'closed_tool_error' && snap.error?.toolProtocolReason === 'hallucinated_caller_result') {
               liveToolError = snap.error;
@@ -817,6 +816,10 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
               httpStatus = 200;
               grpc = 0;
               break;
+            }
+            const markerLineNl = rawText.indexOf('\n', markerIdx + 20);
+            if (markerLineNl !== -1 && rawText.indexOf('\n', markerLineNl + 1) !== -1) {
+              lastCallerMarkerIdx = markerIdx + 20;
             }
           }
         }
