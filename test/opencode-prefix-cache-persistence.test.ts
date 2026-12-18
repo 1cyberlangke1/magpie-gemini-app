@@ -40,7 +40,7 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   try {
     return await fn(dir);
   } finally {
-    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
   }
 }
 
@@ -231,6 +231,7 @@ void test('ContinuationCache gracefully handles corrupted JSON on disk and skips
       assert.ok(freshLease !== null);
       assert.equal(freshLease.convId, 'conv-fresh');
       freshLease.releaseWithoutCommit();
+      await reader.flushPersistence();
     } finally {
       writeStore.dispose();
       readStore.dispose();
