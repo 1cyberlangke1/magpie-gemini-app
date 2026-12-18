@@ -553,7 +553,8 @@ function validateValueAgainstSchema(value: unknown, schema: SchemaValue, mismatc
     if(s.enum&&!(s.enum as unknown[]).some((x: unknown)=>equal(v,x)))mismatch();
     if(s.allOf)for(const x of s.allOf as SchemaValue[])visit(v,x,depth+1);
     if(own(s,'not')){let matched=true;try{visit(v,s.not as SchemaValue,depth+1);}catch(e){if(errorCode(e)!==mismatchCode||exhausted)throw e;matched=false;}if(matched)mismatch();}
-    for(const k of ['anyOf','oneOf'])if(s[k]){let n=0;for(const x of s[k] as SchemaValue[]){try{visit(v,x,depth+1);n++;if(k==='anyOf')break;}catch(e){if(errorCode(e)!==mismatchCode||exhausted)throw e;}}if(k==='anyOf'?n<1:n!==1)mismatch();}
+    if(s.anyOf){let n=0;for(const x of s.anyOf as SchemaValue[]){try{visit(v,x,depth+1);n++;break;}catch(e){if(errorCode(e)!==mismatchCode||exhausted)throw e;}}if(n<1)mismatch();}
+    if(s.oneOf){let n=0;for(const x of s.oneOf as SchemaValue[]){try{visit(v,x,depth+1);n++;}catch(e){if(errorCode(e)!==mismatchCode||exhausted)throw e;}}if(n!==1)mismatch();}
     const match=(t: string): boolean=>t==='null'?v===null:t==='boolean'?typeof v==='boolean':t==='string'?typeof v==='string':t==='number'?typeof v==='number'&&Number.isFinite(v):t==='integer'?Number.isSafeInteger(v):t==='array'?Array.isArray(v):t==='object'?v!==null&&typeof v==='object'&&!Array.isArray(v):false;
     if (typeof s.type === 'string') {
       if (!types.has(s.type)) throw badSchema('Unsupported schema type');
@@ -574,13 +575,26 @@ function validateValueAgainstSchema(value: unknown, schema: SchemaValue, mismatc
       if(rest!==undefined)for(let i=prefix.length;i<v.length;i++)visit(v[i],rest as SchemaValue,depth+1);
     }
     if(v&&typeof v==='object'&&!Array.isArray(v)){
-      const keys=Object.keys(v);if(s.minProperties!==undefined&&keys.length<(s.minProperties as number)||s.maxProperties!==undefined&&keys.length>(s.maxProperties as number))mismatch();
-      for(const r of (s.required as string[]|undefined)||[])if(!own(v,r))mismatch();
-      for(const[k,x]of Object.entries(v as Record<string, unknown>)){
-        let covered=false;
-        if(s.properties&&own(s.properties,k)){visit(x,(s.properties as Record<string, SchemaValue>)[k] as SchemaValue,depth+1);covered=true;}
-        if(s.patternProperties){for(const[p,ps]of Object.entries(s.patternProperties as Record<string, SchemaValue>))if(p==='^(.*)$'||p==='^.*$'){visit(x,ps,depth+1);covered=true;}}
-        if(!covered&&s.additionalProperties!==undefined)visit(x,s.additionalProperties as SchemaValue,depth+1);
+      const reqList = s.required as string[] | undefined;
+      if(reqList)for(let i=0;i<reqList.length;i++)if(!own(v,reqList[i] as string))mismatch();
+      const checkProps = Boolean(s.properties || s.patternProperties || s.additionalProperties !== undefined);
+      if(s.minProperties!==undefined||s.maxProperties!==undefined||checkProps){
+        const vRec = v as Record<string, unknown>;
+        const keys=Object.keys(vRec);
+        if(s.minProperties!==undefined&&keys.length<(s.minProperties as number)||s.maxProperties!==undefined&&keys.length>(s.maxProperties as number))mismatch();
+        if(checkProps){
+          const props = s.properties as Record<string, SchemaValue> | undefined;
+          const patProps = s.patternProperties as Record<string, SchemaValue> | undefined;
+          const patKeys = patProps ? Object.keys(patProps) : null;
+          for(let i=0;i<keys.length;i++){
+            const k = keys[i] as string;
+            const x = vRec[k];
+            let covered=false;
+            if(props&&own(props,k)){visit(x,props[k] as SchemaValue,depth+1);covered=true;}
+            if(patProps&&patKeys){for(let j=0;j<patKeys.length;j++){const p=patKeys[j] as string;if(p==='^(.*)$'||p==='^.*$'){visit(x,patProps[p] as SchemaValue,depth+1);covered=true;}}}
+            if(!covered&&s.additionalProperties!==undefined)visit(x,s.additionalProperties as SchemaValue,depth+1);
+          }
+        }
       }
     }
   }

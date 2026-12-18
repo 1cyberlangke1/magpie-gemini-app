@@ -196,18 +196,22 @@ function countMediaParts(content: unknown): number {
   return count;
 }
 
-function normalizeMessageForPrefixKey(message: ContinuationMessageView): NormalizedMessage {
+function normalizeMessageForPrefixKey(message: ContinuationMessageView, prevalidatedArgs = false): NormalizedMessage {
   const role = message.role;
   const content = normalizeContentForPrefixKey(message.content);
   if (role === "tool") {
     return { role, tool_call_id: normalizeToolCallIdForPrefixKey(message.tool_call_id), content };
   }
   if (role === "assistant") {
-    const calls = (message.tool_calls ?? []).map((call) => ({
-      id: normalizeToolCallIdForPrefixKey(call.id),
-      name: call.function?.name,
-      arguments: canonicalJsonValue(parseBoundedJson(call.function?.arguments)),
-    }));
+    const calls = (message.tool_calls ?? []).map((call) => {
+      const rawArgs = call.function?.arguments;
+      const parsedArgs: unknown = prevalidatedArgs && typeof rawArgs === "string" ? (JSON.parse(rawArgs) as unknown) : parseBoundedJson(rawArgs);
+      return {
+        id: normalizeToolCallIdForPrefixKey(call.id),
+        name: call.function?.name,
+        arguments: canonicalJsonValue(parsedArgs),
+      };
+    });
     const contentEmpty = typeof content === "string" ? !content.trim() : content.length === 0;
     const normalizedContent = calls.length && contentEmpty ? "" : content;
     return calls.length ? { role, content: normalizedContent, tool_calls: calls } : { role, content };
@@ -250,31 +254,33 @@ export function buildContinuationPlan(
   if (resolvedModel === "gemini-auto" || !NATIVE_MODEL_IDS.includes(resolvedModel)) return makeIneligible("unsupported_model");
   if (!Array.isArray(body.messages) || body.messages.length === 0) return makeIneligible("invalid_request");
   const built = body[CANONICAL_BUILT] ?? null;
+  const prevalidatedArgs = built !== null;
   const builtImages = built?.images ?? [];
-  const mediaCounts = body.messages.map((msg) => countMediaParts(msg.content));
-  const totalMediaParts = mediaCounts.reduce((sum, count) => sum + count, 0);
-  if (builtImages.length !== totalMediaParts) return makeIneligible("media");
+  let totalMediaParts = 0;
+  let lastAssistantIdx = -1;
+  let deltaImageOffset = 0;
+  let hasToolIdCollision = false;
   const seenNormalizedCallIds = new Map<string, string>();
-  for (const msg of body.messages) {
-    if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
-      for (const call of msg.tool_calls) {
-        const rawId = call.id;
-        if (typeof rawId !== "string") continue;
-        const normId = normalizeToolCallIdForPrefixKey(rawId);
-        const prior = seenNormalizedCallIds.get(normId);
-        if (prior !== undefined && prior !== rawId) return makeIneligible("tool_id_collision");
-        seenNormalizedCallIds.set(normId, rawId);
+  for (let i = 0; i < body.messages.length; i++) {
+    const msg = body.messages[i] as ContinuationMessageView;
+    totalMediaParts += countMediaParts(msg.content);
+    if (msg.role === "assistant") {
+      lastAssistantIdx = i;
+      deltaImageOffset = totalMediaParts;
+      if (!hasToolIdCollision && Array.isArray(msg.tool_calls)) {
+        for (const call of msg.tool_calls) {
+          const rawId = call.id;
+          if (typeof rawId !== "string") continue;
+          const normId = normalizeToolCallIdForPrefixKey(rawId);
+          const prior = seenNormalizedCallIds.get(normId);
+          if (prior !== undefined && prior !== rawId) { hasToolIdCollision = true; break; }
+          seenNormalizedCallIds.set(normId, rawId);
+        }
       }
     }
   }
-
-  let lastAssistantIdx = -1;
-  for (let i = body.messages.length - 1; i >= 0; i--) {
-    if (body.messages[i]?.role === "assistant") {
-      lastAssistantIdx = i;
-      break;
-    }
-  }
+  if (builtImages.length !== totalMediaParts) return makeIneligible("media");
+  if (hasToolIdCollision) return makeIneligible("tool_id_collision");
   if (lastAssistantIdx === body.messages.length - 1) return makeIneligible("trailing_assistant");
 
   const candidatePolicy = compiledPolicy ?? built?.policy;
@@ -295,18 +301,16 @@ export function buildContinuationPlan(
 
   const fullPromptChars = built?.messages?.[0]?.content?.length ?? 0;
 
-  let deltaImageOffset = 0;
-  if (lastAssistantIdx >= 0) {
-    for (let i = 0; i <= lastAssistantIdx; i++) {
-      deltaImageOffset += mediaCounts[i] ?? 0;
-    }
-  }
   const deltaImageCount = Math.max(0, totalMediaParts - deltaImageOffset);
 
   const runningHash = createContinuationPrefixHash(policyHash);
   const prefixEnd = lastAssistantIdx >= 0 ? lastAssistantIdx + 1 : 0;
-  for (let i = 0; i < prefixEnd; i++) {
-    appendNormalizedMessageToHash(runningHash, normalizeMessageForPrefixKey(body.messages[i] as ContinuationMessageView));
+  if (prefixEnd > 0) {
+    const prefixChunks = new Array<string>(prefixEnd);
+    for (let i = 0; i < prefixEnd; i++) {
+      prefixChunks[i] = JSON.stringify(normalizeMessageForPrefixKey(body.messages[i] as ContinuationMessageView, prevalidatedArgs));
+    }
+    runningHash.update("\0" + prefixChunks.join("\0"));
   }
 
   let canHit = false;
@@ -375,8 +379,12 @@ export function buildContinuationPlan(
     }
   }
 
-  for (let i = prefixEnd; i < body.messages.length; i++) {
-    appendNormalizedMessageToHash(runningHash, normalizeMessageForPrefixKey(body.messages[i] as ContinuationMessageView));
+  if (prefixEnd < body.messages.length) {
+    const tailChunks = new Array<string>(body.messages.length - prefixEnd);
+    for (let i = prefixEnd; i < body.messages.length; i++) {
+      tailChunks[i - prefixEnd] = JSON.stringify(normalizeMessageForPrefixKey(body.messages[i] as ContinuationMessageView, prevalidatedArgs));
+    }
+    runningHash.update("\0" + tailChunks.join("\0"));
   }
 
   return {
