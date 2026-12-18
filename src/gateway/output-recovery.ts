@@ -45,7 +45,6 @@ export interface NativeOutputInspection {
 const MODEL_MODE_BY_ID: Readonly<Record<string, number>> = MODEL_MODES;
 const EMPTY_REASON_VALUES: readonly unknown[] = ['no_text', 'whitespace_only', 'thoughts_only'];
 
-export const EMPTY_RESPONSE_REASONS = Object.freeze(['no_text', 'whitespace_only', 'thoughts_only', 'post_parse_empty']);
 const thoughtUtf8 = new TextDecoder('utf-8', { fatal: true });
 function hasDisallowedThoughtControl(text: string): boolean {
   for (let i = 0; i < text.length; i++) {

@@ -29,7 +29,6 @@ export interface MagpieToolHandlerSource {
 
 export type MagpieToolHandlerDeps = Omit<McpToolHandlersDeps, 'authManager'>;
 
-export const MAGPIE_RETAINED_TOOL_NAMES = MAGPIE_TOOL_NAMES;
 
 const RETAINED_TOOL_SET: ReadonlySet<string> = new Set(MAGPIE_TOOL_NAMES);
 

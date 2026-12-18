@@ -7,24 +7,24 @@
 import { decodeGeneratedImagesDetailed } from '../../native-wire/robin-current.ts';
 import type { GeneratedImage } from '../../native-wire/robin-current.ts';
 import { openDirectTurn as defaultOpenDirectTurn } from './native-transport.ts';
-import { uploadNativeImages as defaultUploadNativeImages, resolveNativeImageAttachments } from './image-upload.ts';
-import type { ImageBlobCache, ImageBlobCacheEntry } from './image-upload.ts';
+import { uploadNativeImages as defaultUploadNativeImages } from './image-upload.ts';
+import type { ImageBlobCache } from './image-upload.ts';
 import {
   DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
   DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
 } from './native-media-turn.ts';
 import type { MediaDiagnostics } from './native-media-turn.ts';
 import { downloadGeneratedImage, MAX_GENERATED_IMAGE_BYTES, DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS } from './native-image-download.ts';
-import { ensureCommittedError, errorField, reject } from './native-image-errors.ts';
+import { ensureCommittedError } from './native-image-errors.ts';
 import type { NormalizedImageGenerationRequest } from './native-image-request.ts';
 import {
   createSameAccountTokenRefresher,
   downloadCommittedMediaWithAuthRetry,
   initMediaGenerationBudget,
+  prepareMediaReferenceImages,
   resolveMediaDeadlineAt,
   runDirectNativeMediaTurn,
 } from './native-media-common.ts';
-import { bestEffort } from '../best-effort.ts';
 
 export { MAX_IMAGE_GEN_PROMPT_BYTES, MAX_IMAGE_GEN_REFERENCE_IMAGES, IMAGE_GEN_ASPECT_RATIOS, OPENAI_IMAGE_SIZE_TO_ASPECT, IMAGE_GEN_MODEL_SPECS, SUPPORTED_IMAGE_GEN_MODELS, resolveImageGenModelSpec, buildImageGenerationPrompt, normalizeImageGenerationRequest } from './native-image-request.ts';
 export type { ImageGenModelSpec, NormalizedImageGenerationRequest, NormalizeImageGenerationRequestOptions } from './native-image-request.ts';
@@ -35,17 +35,9 @@ export type { DownloadedGeneratedImage, DownloadGeneratedImageOptions } from './
 export { classifyNativeTurnEnd, extractClientGeneratePayload, extractModelDisplayName } from './native-media-common.ts';
 export type { ExtractedClientGeneratePayload } from './native-media-common.ts';
 
-export const MAX_HTTP_MCP_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_IMAGE_GEN_TIMEOUT_MS = 180_000;
 
 const IMAGE_PLACEHOLDER_RE = /https?:\/\/googleusercontent\.com\/(?:generated_image_content|image_generation_content)\/[^\s]+/gi;
-
-const STALE_BLOB_REJECTION_CODES = new Set([
-  'NATIVE_HTTP_REJECTED',
-  'NATIVE_INVALID_STATUS',
-  'NATIVE_PRECONDITION_REQUIRED',
-  'NATIVE_TURN_FAILED',
-]);
 
 /** Phase 1: Upload reference images (if any) and run the native ProcessQuery image-generation turn.
  * Once this resolves, upstream generation is committed and MUST NOT be replayed on download errors.
@@ -100,45 +92,11 @@ export async function generateNativeImageAsset(
     mediaLabel: 'image',
   });
 
-  let uploadedImages: ImageBlobCacheEntry[] = [];
-  let usedCachedKeys: string[] = [];
-  if (Array.isArray(normalizedRequest.images) && normalizedRequest.images.length > 0) {
-    diagnostics?.startUpload();
-    const uploadTimeoutMs = Math.max(1, Math.min(budget.remainingMs(), 60_000));
-    const resolved = await resolveNativeImageAttachments(budget.accessToken, normalizedRequest.images, {
-      accountId,
-      blobCache,
-      uploadImages,
-      ...(signal ? { signal } : {}),
-      timeoutMs: uploadTimeoutMs,
-      maxUploadTimeoutMs: 60_000,
-      now,
-    });
-    uploadedImages = resolved.attachments;
-    usedCachedKeys = resolved.usedCachedKeys;
-    diagnostics?.finishUpload();
-  }
-
-  const turnRemaining = budget.remainingMs();
-  if (turnRemaining <= 0) {
-    reject('NATIVE_TURN_TIMEOUT', 'Image generation deadline expired after uploading reference images.', 504);
-  }
-
-  const evictStaleCachedBlobs = (err: unknown, state: { committed: boolean; observedFrames: number }): void => {
-    const errCode = errorField(err, 'code');
-    if (
-      blobCache &&
-      usedCachedKeys.length > 0 &&
-      !state.committed &&
-      state.observedFrames === 0 &&
-      typeof errCode === 'string' &&
-      STALE_BLOB_REJECTION_CODES.has(errCode)
-    ) {
-      for (const key of usedCachedKeys) {
-        bestEffort(() => { blobCache.delete(key); });
-      }
-    }
-  };
+  const { uploadedImages, turnRemaining, evictStaleCachedBlobs } = await prepareMediaReferenceImages(
+    budget,
+    normalizedRequest.images,
+    { accountId, blobCache, uploadImages, signal, diagnostics, now, mediaTitle: 'Image' },
+  );
 
   return runDirectNativeMediaTurn<GeneratedImage>({
     accessToken: budget.accessToken,

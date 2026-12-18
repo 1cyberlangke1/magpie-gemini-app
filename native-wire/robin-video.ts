@@ -7,7 +7,9 @@
 import { lengthDelimited as message, varintField, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
 import {
   buildRequestMetadata,
+  decodeDurationMs,
   firstMessageFieldsStrict,
+  forEachMessageNode,
   isWellFormedString,
   optionalScalar,
   optionalString,
@@ -137,19 +139,8 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
   let sawVideoBlock = false;
   let hasGeneratedVideoEvidence = false;
 
-  for (const model of fields) {
-    if (model.number !== 1 || model.wire !== 2) continue;
-    const modelParsed = parseMessageStrict(model.payload);
-    if (modelParsed.malformed) { malformed = true; continue; }
-    for (const treeField of modelParsed.fields) {
-      if (treeField.number !== 5 || treeField.wire !== 2) continue;
-      const treeParsed = parseMessageStrict(treeField.payload);
-      if (treeParsed.malformed) { malformed = true; continue; }
-      for (const nodeField of treeParsed.fields) {
-        if (nodeField.number !== 1 || nodeField.wire !== 2) continue;
-        const nodeParsed = parseMessageStrict(nodeField.payload);
-        if (nodeParsed.malformed) { malformed = true; continue; }
-        for (const blockField of nodeParsed.fields) {
+  if (forEachMessageNode(fields, (nodeFields) => {
+        for (const blockField of nodeFields) {
           if (blockField.number === 21) {
             if (blockField.wire !== 2) { malformed = true; continue; }
             const imgBlockParsed = parseMessageStrict(blockField.payload);
@@ -231,12 +222,7 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
                 if (urlRes.malformed || thumbRes.malformed) malformed = true;
                 const servingUrl = urlRes.value;
                 const thumbnailUrl = thumbRes.value;
-                const meta3Field = av.find(f => f.number === 3);
-                const meta3 = !meta3Field
-                  ? { fields: [], malformed: false }
-                  : meta3Field.wire === 2
-                    ? parseMessageStrict(meta3Field.payload)
-                    : { fields: [], malformed: true };
+                const meta3 = firstMessageFieldsStrict(av, 3);
                 const dur31 = firstMessageFieldsStrict(meta3.fields, 1);
                 const genMeta4 = firstMessageFieldsStrict(av, 4);
                 const animImg9 = firstMessageFieldsStrict(av, 9);
@@ -251,13 +237,7 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
                 ) {
                   malformed = true;
                 }
-                const durationSec = optionalScalar(dur31.fields, 1);
-                const durationNanos = optionalScalar(dur31.fields, 2);
-                const hasValidSec = durationSec !== null && Number.isSafeInteger(durationSec) && durationSec >= 0;
-                const hasValidNanos = durationNanos !== null && Number.isSafeInteger(durationNanos) && durationNanos >= 0;
-                const durationMs = hasValidSec || hasValidNanos
-                  ? Math.round((hasValidSec ? durationSec : 0) * 1000 + (hasValidNanos ? durationNanos / 1e6 : 0))
-                  : null;
+                const durationMs = decodeDurationMs(dur31.fields);
                 const width = optionalScalar(meta3.fields, 2);
                 const height = optionalScalar(meta3.fields, 3);
                 const veoMode = optionalScalar(genMeta4.fields, 2);
@@ -328,9 +308,7 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
             }
           }
         }
-      }
-    }
-  }
+  })) malformed = true;
 
   return { videos, gifs, pending, errors, malformed, sawVideoBlock, hasGeneratedVideoEvidence };
 }

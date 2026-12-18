@@ -83,37 +83,20 @@ export async function downloadGeneratedGif(
       fetchImpl,
     });
   } catch (err) {
-    if (errorField(err, 'code') === 'GENERATED_IMAGE_DOWNLOAD_AUTH') {
-      reject('GENERATED_VIDEO_DOWNLOAD_AUTH', 'Google rejected OAuth authorization while downloading the generated GIF.', 502, {
-        generationCommitted: true,
-      });
-    }
-    if (errorField(err, 'code') === 'GENERATED_IMAGE_DOWNLOAD_TIMEOUT') {
-      reject('GENERATED_VIDEO_DOWNLOAD_TIMEOUT', 'Timed out downloading generated GIF from Google.', 504, {
-        generationCommitted: true,
-      });
-    }
-    if (errorField(err, 'code') === 'GENERATED_IMAGE_TOO_LARGE') {
-      reject('GENERATED_VIDEO_TOO_LARGE', errorPublicMessage(err, `Generated GIF exceeds the ${String(boundedMaxBytes)}-byte safety limit.`), 502, {
-        generationCommitted: true,
-      });
-    }
-    if (errorField(err, 'code') === 'UNSUPPORTED_IMAGE_FORMAT') {
-      reject('UNSUPPORTED_VIDEO_FORMAT', errorPublicMessage(err, 'Downloaded generated GIF failed GIF87a/GIF89a validation.'), 502, {
-        generationCommitted: true,
-      });
-    }
-    if (errorField(err, 'code') === 'UNSAFE_GENERATED_IMAGE_URL') {
-      reject('UNSAFE_GENERATED_VIDEO_URL', errorPublicMessage(err, 'Generated GIF URL failed origin validation.'), 502, {
-        generationCommitted: true,
-      });
-    }
-    if (errorField(err, 'code') === 'REQUEST_CANCELLED' || errorField(err, 'code') === 'NATIVE_CREDENTIAL_REQUIRED') {
+    const code = errorField(err, 'code');
+    if (code === 'REQUEST_CANCELLED' || code === 'NATIVE_CREDENTIAL_REQUIRED') {
       throw ensureCommittedError(err);
     }
-    return reject('GENERATED_VIDEO_DOWNLOAD_FAILED', errorPublicMessage(err, 'Failed to download generated GIF from Google.'), 502, {
-      generationCommitted: true,
-    });
+    const mapped: Record<string, [string, string, number]> = {
+      GENERATED_IMAGE_DOWNLOAD_AUTH: ['GENERATED_VIDEO_DOWNLOAD_AUTH', 'Google rejected OAuth authorization while downloading the generated GIF.', 502],
+      GENERATED_IMAGE_DOWNLOAD_TIMEOUT: ['GENERATED_VIDEO_DOWNLOAD_TIMEOUT', 'Timed out downloading generated GIF from Google.', 504],
+      GENERATED_IMAGE_TOO_LARGE: ['GENERATED_VIDEO_TOO_LARGE', errorPublicMessage(err, `Generated GIF exceeds the ${String(boundedMaxBytes)}-byte safety limit.`), 502],
+      UNSUPPORTED_IMAGE_FORMAT: ['UNSUPPORTED_VIDEO_FORMAT', errorPublicMessage(err, 'Downloaded generated GIF failed GIF87a/GIF89a validation.'), 502],
+      UNSAFE_GENERATED_IMAGE_URL: ['UNSAFE_GENERATED_VIDEO_URL', errorPublicMessage(err, 'Generated GIF URL failed origin validation.'), 502],
+    };
+    const [outCode, outMsg, outStatus] = (typeof code === 'string' && mapped[code])
+      || ['GENERATED_VIDEO_DOWNLOAD_FAILED', errorPublicMessage(err, 'Failed to download generated GIF from Google.'), 502];
+    return reject(outCode, outMsg, outStatus, { generationCommitted: true });
   }
   if (downloaded.mimeType !== 'image/gif') {
     reject('UNSUPPORTED_VIDEO_FORMAT', `Expected image/gif from upstream GIF generation, got ${downloaded.mimeType || 'unknown'}.`, 502, {

@@ -19,6 +19,9 @@ import type { downloadGeneratedImage, DownloadedGeneratedImage } from './native-
 import { errorField, rejectMediaError } from './native-media-errors.ts';
 import type { MediaGenerationError } from './native-media-errors.ts';
 import { bestEffort } from '../best-effort.ts';
+import { resolveNativeImageAttachments } from './image-upload.ts';
+import type { ImageBlobCache, uploadNativeImages } from './image-upload.ts';
+import type { NormalizedReferenceImage } from './native-image-reference.ts';
 
 type ProtoFieldList = ReturnType<typeof parse>;
 type MediaLabel = 'image' | 'music' | 'video';
@@ -535,4 +538,75 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
     exitReason: turnResult.exitReason,
     wireEnded: turnResult.wireEnded,
   };
+}
+
+const STALE_BLOB_REJECTION_CODES = new Set([
+  'NATIVE_HTTP_REJECTED',
+  'NATIVE_INVALID_STATUS',
+  'NATIVE_PRECONDITION_REQUIRED',
+  'NATIVE_TURN_FAILED',
+]);
+
+/** Upload reference images (if any) and return a pre-commit stale-blob eviction helper. */
+export async function prepareMediaReferenceImages(
+  budget: MediaGenerationBudget,
+  images: readonly NormalizedReferenceImage[] | null | undefined,
+  {
+    accountId = null,
+    blobCache = null,
+    uploadImages,
+    signal,
+    diagnostics,
+    now = Date.now,
+    mediaTitle,
+  }: {
+    accountId?: string | null | undefined;
+    blobCache?: ImageBlobCache | null | undefined;
+    uploadImages: typeof uploadNativeImages;
+    signal?: AbortSignal | null | undefined;
+    diagnostics?: MediaDiagnostics | null | undefined;
+    now?: (() => number) | undefined;
+    mediaTitle: string;
+  },
+): Promise<{
+  uploadedImages: ImageBlobCacheEntry[];
+  turnRemaining: number;
+  evictStaleCachedBlobs: (err: unknown, state: { committed: boolean; observedFrames: number }) => void;
+}> {
+  let uploadedImages: ImageBlobCacheEntry[] = [];
+  let usedCachedKeys: string[] = [];
+  if (images && images.length > 0) {
+    diagnostics?.startUpload();
+    const uploadTimeoutMs = Math.max(1, Math.min(budget.remainingMs(), 60_000));
+    const resolved = await resolveNativeImageAttachments(budget.accessToken, [...images], {
+      accountId,
+      blobCache,
+      uploadImages,
+      ...(signal ? { signal } : {}),
+      timeoutMs: uploadTimeoutMs,
+      maxUploadTimeoutMs: 60_000,
+      now,
+    });
+    uploadedImages = resolved.attachments;
+    usedCachedKeys = resolved.usedCachedKeys;
+    diagnostics?.finishUpload();
+  }
+  const turnRemaining = budget.remainingMs();
+  if (!Number.isFinite(turnRemaining) || turnRemaining <= 0) {
+    rejectMediaError('NATIVE_TURN_TIMEOUT', `${mediaTitle} generation deadline expired after uploading reference images.`, 504);
+  }
+  const evictStaleCachedBlobs = (err: unknown, state: { committed: boolean; observedFrames: number }): void => {
+    const errCode = errorField(err, 'code');
+    if (
+      blobCache &&
+      usedCachedKeys.length > 0 &&
+      !state.committed &&
+      state.observedFrames === 0 &&
+      typeof errCode === 'string' &&
+      STALE_BLOB_REJECTION_CODES.has(errCode)
+    ) {
+      for (const key of usedCachedKeys) bestEffort(() => { blobCache.delete(key); });
+    }
+  };
+  return { uploadedImages, turnRemaining, evictStaleCachedBlobs };
 }

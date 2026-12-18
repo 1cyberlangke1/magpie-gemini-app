@@ -285,20 +285,6 @@ function sequence(value: unknown): Buffer {
   if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > 0x7fffffff) rejectTool('INVALID_TURN_SEQUENCE');
   return v(1, value as number);
 }
-/** PRIVATE common result; names/IDs are copied from a decoded call, never minted. */
-export function encodeClientFunctionCallResult(calls: unknown, contents: unknown): Buffer {
-  if (!Array.isArray(calls) || !calls.length || calls.length > TOOL_LIMITS.calls || !Array.isArray(contents) || contents.length !== calls.length) rejectTool('INVALID_TOOL_RESULTS');
-  const callList: readonly unknown[] = calls;
-  const contentList: readonly unknown[] = contents;
-  const ids = new Set<string>();
-  return cat(...callList.map((call: unknown, i: number): Buffer => {
-    const callRecord: Readonly<Record<string, unknown>> | null = typeof call === 'object' && call !== null ? call as Readonly<Record<string, unknown>> : null;
-    const name = string(callRecord?.name, 64, false), functionId = string(callRecord?.functionId, 4096, false);
-    if (ids.has(functionId)) rejectTool('INVALID_TOOL_RESULTS'); ids.add(functionId);
-    return m(1, cat(s(1, name), s(2, functionId), m(3, m(1, cat(s(1, 'output'), m(2, s(3, string(contentList[i]))))))));
-  }));
-}
-export const encodeConsumerResultsEnd = (turnSequence: unknown): Buffer => cat(sequence(turnSequence), m(1011, m(2, Buffer.alloc(0))));
 export interface ConsumerToolInitialOptions {
   userText?: string | undefined;
   images?: readonly NativeImageAttachmentInput[] | undefined;

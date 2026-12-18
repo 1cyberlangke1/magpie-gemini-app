@@ -83,11 +83,6 @@ export interface SafeNativeEvidence {
   streamCloseCode?: number;
   [key: string]: unknown;
 }
-export interface UpstreamMessageSource {
-  nativeEvidence?: { upstreamMessage?: unknown } | null;
-  upstreamMessage?: unknown;
-  [key: string]: unknown;
-}
 export function sanitizeUpstreamMessage(value: unknown): string | null {
   if (typeof value !== "string" || !value) return null;
   const text = stripControlChars(value

@@ -222,6 +222,13 @@ export function computeExpiresAtMs(expiresInSeconds: number | null | undefined, 
 
 // 输入：内部订阅档位（free/pro/ultra/plus/ultra_neon）；输出：Magpie 卡片展示的套餐名。
 // 预期：已知档位首字母大写，未知值原样返回，空值返回空串。
+const oauthError = (message: string, code: string): Error =>
+  Object.assign(new Error(message), { code, status: 401 });
+const loggedOutError = (): Error =>
+  oauthError('Google Gemini OAuth session is signed out. Run /connect to sign in again.', 'OAUTH_LOGGED_OUT');
+const accountChangedError = (): Error =>
+  oauthError('Google Gemini OAuth account changed during token refresh; retry request.', 'OAUTH_ACCOUNT_CHANGED');
+
 export function formatSubscriptionPlan(tier: string | null | undefined): string {
   const raw = typeof tier === 'string' ? tier.trim() : '';
   if (!raw || raw === 'unknown') return '';
@@ -450,27 +457,25 @@ export function createOpenCodeAuthHook({
       };
     };
 
+    const clearLiveSession = (): void => {
+      liveCred = null;
+      diskRefresh = null;
+      tierState = { identity: null, tier: 'unknown' };
+      accountEpoch++;
+    };
+
     const verifyIdentityMatches = async (expectedRefresh: string): Promise<StoredAuthRecord> => {
       const current = await getAuth();
       if (!current || current.type !== 'oauth' || typeof current.refresh !== 'string' || !current.refresh) {
-        liveCred = null;
-        diskRefresh = null;
-        tierState = { identity: null, tier: 'unknown' };
-        accountEpoch++;
-        throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
-          code: 'OAUTH_LOGGED_OUT',
-          status: 401,
-        });
+        clearLiveSession();
+        throw loggedOutError();
       }
       const isInflightRotation =
         pendingDiskRefresh !== null &&
         current.refresh === pendingDiskRefresh &&
         accountEpoch === pendingDiskRefreshEpoch;
       if (current.refresh !== expectedRefresh && !isInflightRotation) {
-        throw Object.assign(new Error('Google Gemini OAuth account changed during token refresh; retry request.'), {
-          code: 'OAUTH_ACCOUNT_CHANGED',
-          status: 401,
-        });
+        throw accountChangedError();
       }
       return current;
     };
@@ -515,29 +520,17 @@ export function createOpenCodeAuthHook({
         const currentLive = (): { refresh: string; access: string; expires: number } | null => liveCred;
         if (accountEpoch !== startEpoch || !liveCred || !diskRefresh) {
           if (!liveCred) {
-            throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
-              code: 'OAUTH_LOGGED_OUT',
-              status: 401,
-            });
+            throw loggedOutError();
           }
-          throw Object.assign(new Error('Google Gemini OAuth account changed during token refresh; retry request.'), {
-            code: 'OAUTH_ACCOUNT_CHANGED',
-            status: 401,
-          });
+          throw accountChangedError();
         }
         await verifyIdentityMatches(diskRefresh);
         const postVerifyLive = currentLive();
         if (accountEpoch !== startEpoch || !postVerifyLive) {
           if (!postVerifyLive) {
-            throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
-              code: 'OAUTH_LOGGED_OUT',
-              status: 401,
-            });
+            throw loggedOutError();
           }
-          throw Object.assign(new Error('Google Gemini OAuth account changed during token refresh; retry request.'), {
-            code: 'OAUTH_ACCOUNT_CHANGED',
-            status: 401,
-          });
+          throw accountChangedError();
         }
         if (tier !== 'unknown') {
           tierState = { identity: postVerifyLive.refresh, tier };
@@ -561,14 +554,8 @@ export function createOpenCodeAuthHook({
     ): Promise<ResolvedAccessToken> => {
       const latest = await getAuth();
       if (!latest || latest.type !== 'oauth' || typeof latest.refresh !== 'string' || !latest.refresh) {
-        liveCred = null;
-        diskRefresh = null;
-        tierState = { identity: null, tier: 'unknown' };
-        accountEpoch++;
-        throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
-          code: 'OAUTH_LOGGED_OUT',
-          status: 401,
-        });
+        clearLiveSession();
+        throw loggedOutError();
       }
 
       // Account switch detected: replace in-memory state immediately and bump accountEpoch.
@@ -623,10 +610,7 @@ export function createOpenCodeAuthHook({
         const config = resolveOAuthConfig({ defaultProfile, env });
         const refreshed = await refreshNativeCredential(config, startRefreshIdentity);
         if (!refreshed?.accessToken) {
-          throw Object.assign(new Error('OAuth refresh did not return an access token'), {
-            code: 'OAUTH_REFRESH_FAILED',
-            status: 401,
-          });
+          throw oauthError('OAuth refresh did not return an access token', 'OAUTH_REFRESH_FAILED');
         }
         // Probe subscription tier BEFORE mutating live state or writing back, then re-verify
         // auth identity AFTER all network awaits so account switch / logout during tier detection
@@ -669,15 +653,9 @@ export function createOpenCodeAuthHook({
         const isSignedOut = (): boolean => liveCred === null;
         if (accountEpoch !== activeEpoch) {
           if (isSignedOut()) {
-            throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
-              code: 'OAUTH_LOGGED_OUT',
-              status: 401,
-            });
+            throw loggedOutError();
           }
-          throw Object.assign(new Error('Google Gemini OAuth account changed during token refresh; retry request.'), {
-            code: 'OAUTH_ACCOUNT_CHANGED',
-            status: 401,
-          });
+          throw accountChangedError();
         }
         liveCred = nextCred;
         if (persistedToDisk) {
@@ -782,10 +760,7 @@ export function createOpenCodeAuthHook({
       const config = resolveOAuthConfig({ defaultProfile, env });
       const refreshed = await refreshNativeCredential(config, expectedRefresh);
       if (!refreshed?.accessToken) {
-        throw Object.assign(new Error('OAuth refresh did not return an access token'), {
-          code: 'OAUTH_REFRESH_FAILED',
-          status: 401,
-        });
+        throw oauthError('OAuth refresh did not return an access token', 'OAUTH_REFRESH_FAILED');
       }
       const nextAccess = refreshed.accessToken;
       const nextRefresh = refreshed.refreshToken || expectedRefresh;

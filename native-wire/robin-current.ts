@@ -422,17 +422,12 @@ export interface GeneratedImage {
   fileSize?: number | undefined;
 }
 
-export interface DecodedGeneratedImages {
-  images: GeneratedImage[];
-  malformed: boolean;
-  hasGeneratedImageEvidence: boolean;
-}
-
-export function decodeGeneratedImagesDetailed(fields: readonly ProtoField[]): DecodedGeneratedImages {
-  const images: GeneratedImage[] = [];
-  const seenUrls = new Set<string>();
+/** Traverse ModelResponse(1) -> message_tree(5) -> MessageNode(1) with strict malformed tracking. */
+export function forEachMessageNode(
+  fields: readonly ProtoField[],
+  onNode: (nodeFields: readonly ProtoField[]) => void,
+): boolean {
   let malformed = false;
-  let hasGeneratedImageEvidence = false;
   for (const model of fields) {
     if (model.number !== 1 || model.wire !== 2) continue;
     const modelParsed = parseMessageStrict(model.payload);
@@ -445,7 +440,37 @@ export function decodeGeneratedImagesDetailed(fields: readonly ProtoField[]): De
         if (nodeField.number !== 1 || nodeField.wire !== 2) continue;
         const nodeParsed = parseMessageStrict(nodeField.payload);
         if (nodeParsed.malformed) { malformed = true; continue; }
-        for (const blockField of nodeParsed.fields) {
+        onNode(nodeParsed.fields);
+      }
+    }
+  }
+  return malformed;
+}
+
+/** Decode google.protobuf.Duration (seconds=1, nanos=2) into rounded milliseconds. */
+export function decodeDurationMs(durationFields: readonly ProtoField[]): number | null {
+  const durationSec = optionalScalar(durationFields, 1);
+  const durationNanos = optionalScalar(durationFields, 2);
+  const hasValidSec = durationSec !== null && Number.isSafeInteger(durationSec) && durationSec >= 0;
+  const hasValidNanos = durationNanos !== null && Number.isSafeInteger(durationNanos) && durationNanos >= 0;
+  return hasValidSec || hasValidNanos
+    ? Math.round((hasValidSec ? durationSec : 0) * 1000 + (hasValidNanos ? durationNanos / 1e6 : 0))
+    : null;
+}
+
+export interface DecodedGeneratedImages {
+  images: GeneratedImage[];
+  malformed: boolean;
+  hasGeneratedImageEvidence: boolean;
+}
+
+export function decodeGeneratedImagesDetailed(fields: readonly ProtoField[]): DecodedGeneratedImages {
+  const images: GeneratedImage[] = [];
+  const seenUrls = new Set<string>();
+  let malformed = false;
+  let hasGeneratedImageEvidence = false;
+  if (forEachMessageNode(fields, (nodeFields) => {
+        for (const blockField of nodeFields) {
           if (blockField.number !== 21 || blockField.wire !== 2) continue;
           const blockParsed = parseMessageStrict(blockField.payload);
           if (blockParsed.malformed) { malformed = true; continue; }
@@ -508,9 +533,7 @@ export function decodeGeneratedImagesDetailed(fields: readonly ProtoField[]): De
             });
           }
         }
-      }
-    }
-  }
+  })) malformed = true;
   return { images, malformed, hasGeneratedImageEvidence };
 }
 
@@ -553,19 +576,8 @@ export function decodeGeneratedMusicDetailed(fields: readonly ProtoField[]): Dec
   const seenKeys = new Set<string>();
   let malformed = false;
   let hasGeneratedTrackEvidence = false;
-  for (const model of fields) {
-    if (model.number !== 1 || model.wire !== 2) continue;
-    const modelParsed = parseMessageStrict(model.payload);
-    if (modelParsed.malformed) { malformed = true; continue; }
-    for (const treeField of modelParsed.fields) {
-      if (treeField.number !== 5 || treeField.wire !== 2) continue;
-      const treeParsed = parseMessageStrict(treeField.payload);
-      if (treeParsed.malformed) { malformed = true; continue; }
-      for (const nodeField of treeParsed.fields) {
-        if (nodeField.number !== 1 || nodeField.wire !== 2) continue;
-        const nodeParsed = parseMessageStrict(nodeField.payload);
-        if (nodeParsed.malformed) { malformed = true; continue; }
-        for (const blockField of nodeParsed.fields) {
+  if (forEachMessageNode(fields, (nodeFields) => {
+        for (const blockField of nodeFields) {
           if (blockField.number !== 38) continue;
           if (blockField.wire !== 2) { malformed = true; continue; }
           const blockParsed = parseMessageStrict(blockField.payload);
@@ -586,29 +598,13 @@ export function decodeGeneratedMusicDetailed(fields: readonly ProtoField[]): Dec
               const primaryUrl = primaryUrlRes.value;
               const coverUrl = coverUrlRes.value;
               if (primaryUrlRes.malformed || coverUrlRes.malformed) malformed = true;
-              const meta3Field = trk.find(f => f.number === 3);
-              const meta3 = !meta3Field
-                ? { fields: [], malformed: false }
-                : meta3Field.wire === 2
-                  ? parseMessageStrict(meta3Field.payload)
-                  : { fields: [], malformed: true };
+              const meta3 = firstMessageFieldsStrict(trk, 3);
               const dur31 = firstMessageFieldsStrict(meta3.fields, 1);
-              const opts8Field = trk.find(f => f.number === 8);
-              const opts8 = !opts8Field
-                ? { fields: [], malformed: false }
-                : opts8Field.wire === 2
-                  ? parseMessageStrict(opts8Field.payload)
-                  : { fields: [], malformed: true };
+              const opts8 = firstMessageFieldsStrict(trk, 8);
               if (meta3.malformed || dur31.malformed || opts8.malformed) {
                 malformed = true;
               }
-              const durationSec = optionalScalar(dur31.fields, 1);
-              const durationNanos = optionalScalar(dur31.fields, 2);
-              const hasValidSec = durationSec !== null && Number.isSafeInteger(durationSec) && durationSec >= 0;
-              const hasValidNanos = durationNanos !== null && Number.isSafeInteger(durationNanos) && durationNanos >= 0;
-              const durationMs = hasValidSec || hasValidNanos
-                ? Math.round((hasValidSec ? durationSec : 0) * 1000 + (hasValidNanos ? durationNanos / 1e6 : 0))
-                : null;
+              const durationMs = decodeDurationMs(dur31.fields);
               const coverWidth = optionalScalar(meta3.fields, 2);
               const coverHeight = optionalScalar(meta3.fields, 3);
 
@@ -690,9 +686,7 @@ export function decodeGeneratedMusicDetailed(fields: readonly ProtoField[]): Dec
             }
           }
         }
-      }
-    }
-  }
+  })) malformed = true;
   return { tracks, malformed, hasGeneratedTrackEvidence };
 }
 

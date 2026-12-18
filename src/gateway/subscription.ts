@@ -5,7 +5,6 @@ import { parse, lengthDelimited } from '../../native-wire/protobuf.ts';
 import { buildRequestMetadata } from '../../native-wire/robin-current.ts';
 import { fault } from './oauth-client-defaults.ts';
 export const SUBSCRIPTION_FIELDS = Object.freeze({ nativeTier: 21, isForced: 29 });
-export const SUBSCRIPTION_CAPABILITY_USER_TIER = 529;
 const TIERS: Readonly<Record<number, string>> = Object.freeze({ 1: 'free', 2: 'pro', 3: 'ultra', 4: 'plus', 5: 'ultra_neon' });
 // Confirmed Free and Plus accounts are excluded from Neon and Carbon by default;
 // Pro and Ultra accounts are eligible (actual entitlement is still verified upstream per account).

@@ -9,12 +9,10 @@ import { validateMediaContainer } from '../image-input.ts';
 import { fetchWithProxy } from './outbound-proxy.ts';
 import type { ProxyFetchImpl } from './outbound-proxy.ts';
 import { errorField, rejectMediaError } from './native-media-errors.ts';
-import type { MediaGenerationError } from './native-media-errors.ts';
 import { bestEffort } from '../best-effort.ts';
 import { hasControlChars } from '../text-guards.ts';
 
 /** 输入：错误码/消息/状态/附加字段；输出：永不返回；行为：附加安全公开字段后抛错。 */
-export type ContributionDownloadError = MediaGenerationError;
 function rejectDownload(code: string, message: string, status: number = 502, extra: Record<string, unknown> = {}): never {
   rejectMediaError(code, message, status, { generationCommitted: true, ...extra });
 }

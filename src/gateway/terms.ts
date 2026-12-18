@@ -30,12 +30,6 @@ export interface TermsRpcOptions {
 export type TermsRpcFunction = (accessToken: string, rpc: string, payload: Buffer, options?: TermsRpcOptions) => Promise<Buffer>;
 const fail = (code: string, status: number = 502): TermsFailure => Object.assign(new Error(code), { code, status });
 const SAFE = new Set(["TOS_CREDENTIAL_REQUIRED", "TOS_CANCELLED", "TOS_TIMEOUT", "TOS_RATE_LIMITED", "TOS_AUTH_REJECTED", "TOS_HTTP_REJECTED", "TOS_INVALID_STATUS", "TOS_PRECONDITION_REQUIRED", "TOS_UPSTREAM_REJECTED", "TOS_CONNECTION_FAILED", "TOS_STREAM_RESET", "TOS_STREAM_FAILED", "TOS_STREAM_CLOSED_EARLY", "TOS_RESPONSE_TOO_LARGE", "TOS_INVALID_RESPONSE", "TOS_INCOMPLETE_RESPONSE", "TOS_VERSION_MISSING", "TOS_COMPLETION_FAILED"]);
-/** 输入：任意错误；输出：安全错误码；行为：未知一律归一为完成失败。 */
-export const termsFailureCode = (error: unknown): string => {
-  if (typeof error !== "object" || error === null) return "TOS_COMPLETION_FAILED";
-  const code = (error as { code?: unknown }).code;
-  return typeof code === "string" && SAFE.has(code) ? code : "TOS_COMPLETION_FAILED";
-};
 export async function termsRpc(accessToken: string, rpc: string, payload: Buffer, { signal, timeoutMs = 10000, connect = connectHttp2, userAgent = resolveOutboundUserAgent() }: TermsRpcOptions = {}): Promise<Buffer> {
   if (![TERMS_VERSION_RPC, TERMS_ACCEPT_RPC].includes(rpc) || !Buffer.isBuffer(payload) || payload.length > 4096) throw fail("TOS_INVALID_RESPONSE");
   if (typeof accessToken !== "string" || !accessToken || accessToken.length > 65536 || /\s/.test(accessToken)) throw fail("TOS_CREDENTIAL_REQUIRED", 401);

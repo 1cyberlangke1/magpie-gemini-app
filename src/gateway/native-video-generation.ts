@@ -22,8 +22,8 @@ import type { DecodedGeneratedVideos, GeneratedGif, GeneratedVideo, PendingVideo
 import { fault } from './oauth-client-defaults.ts';
 import { openDirectTurn as defaultOpenDirectTurn } from './native-transport.ts';
 import type { NativeTransportEvent } from './native-transport.ts';
-import { uploadNativeImages as defaultUploadNativeImages, resolveNativeImageAttachments } from './image-upload.ts';
-import type { ImageBlobCache, ImageBlobCacheEntry } from './image-upload.ts';
+import { uploadNativeImages as defaultUploadNativeImages } from './image-upload.ts';
+import type { ImageBlobCache } from './image-upload.ts';
 import { isThoughtSummaryStatus, sanitizeUpstreamMessage } from './native-evidence.ts';
 import {
   deleteNativeConversation as defaultDeleteNativeConversation,
@@ -38,6 +38,7 @@ import {
   extractClientGeneratePayload,
   extractModelDisplayName,
   initMediaGenerationBudget,
+  prepareMediaReferenceImages,
   resolveMediaDeadlineAt,
 } from './native-media-common.ts';
 import { ensureCommittedError, errorField, reject } from './native-video-errors.ts';
@@ -56,12 +57,6 @@ export { MAX_VIDEO_POLL_RESPONSE_BYTES, DEFAULT_VIDEO_POLL_INTERVAL_MS, pollNati
 export type { PollNativeVideoTurnIdentifiers, PollNativeVideoTurnOptions } from './native-video-poll.ts';
 
 const ALLOWED_VIDEO_TOOL_IDS = new Set(['video_generation', 'veo', 'veo_tool', 'generate_video']);
-const STALE_BLOB_REJECTION_CODES = new Set([
-  'NATIVE_HTTP_REJECTED',
-  'NATIVE_INVALID_STATUS',
-  'NATIVE_PRECONDITION_REQUIRED',
-  'NATIVE_TURN_FAILED',
-]);
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 type ProtoFieldList = ReturnType<typeof parse>;
@@ -318,27 +313,11 @@ export async function startNativeVideoGeneration(
   });
   const targetFormat = normalizedRequest.format === 'gif' ? 'gif' : 'mp4';
 
-  let uploadedImages: ImageBlobCacheEntry[] = [];
-  let usedCachedKeys: string[] = [];
-  if (Array.isArray(normalizedRequest.images) && normalizedRequest.images.length > 0) {
-    const uploadTimeoutMs = Math.max(1, Math.min(budget.remainingMs(), 60_000));
-    const resolved = await resolveNativeImageAttachments(budget.accessToken, normalizedRequest.images, {
-      accountId,
-      blobCache,
-      uploadImages,
-      ...(signal ? { signal } : {}),
-      timeoutMs: uploadTimeoutMs,
-      maxUploadTimeoutMs: 60_000,
-      now,
-    });
-    uploadedImages = resolved.attachments;
-    usedCachedKeys = resolved.usedCachedKeys;
-  }
-
-  const turnRemaining = budget.remainingMs();
-  if (!Number.isFinite(turnRemaining) || turnRemaining <= 0) {
-    reject('NATIVE_TURN_TIMEOUT', 'Video generation deadline expired after uploading reference images.', 504);
-  }
+  const { uploadedImages, turnRemaining, evictStaleCachedBlobs: evictStaleBlobs } = await prepareMediaReferenceImages(
+    budget,
+    normalizedRequest.images,
+    { accountId, blobCache, uploadImages, signal, now, mediaTitle: 'Video' },
+  );
 
   const { modeCategory, thinkingLevel, smartModelSelection } = normalizedRequest.modelSpec;
   const turn = openTurn(budget.accessToken, {
@@ -371,19 +350,7 @@ export async function startNativeVideoGeneration(
   const isCommitted = (): boolean => committed;
 
   const evictStaleCachedBlobs = (err: unknown): void => {
-    const errCode = errorField(err, 'code');
-    if (
-      blobCache &&
-      usedCachedKeys.length > 0 &&
-      !isCommitted() &&
-      observedFrames === 0 &&
-      typeof errCode === 'string' &&
-      STALE_BLOB_REJECTION_CODES.has(errCode)
-    ) {
-      for (const key of usedCachedKeys) {
-        bestEffort(() => { blobCache.delete(key); });
-      }
-    }
+    evictStaleBlobs(err, { committed: isCommitted(), observedFrames });
   };
 
   const markCommitted = (): void => {
