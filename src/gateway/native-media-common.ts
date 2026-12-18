@@ -252,6 +252,8 @@ export async function downloadCommittedMediaWithAuthRetry<T>(opts: {
     if (!isDownloadAuthError(err) || (opts.rethrowAuthWhenAborted === true && opts.signal?.aborted)) {
       throw opts.ensureCommittedError(err);
     }
+    // Check deadline before burning an OAuth refresh or misclassifying expiry as 502.
+    computeDownloadBudget();
     const couldRefresh = opts.tokenRefresher.canRefresh();
     const freshToken = couldRefresh ? await opts.tokenRefresher.refreshOnce() : null;
     if (!freshToken) {

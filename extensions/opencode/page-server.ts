@@ -233,7 +233,10 @@ export async function startPageServer({
   const loadStaticAsset = (fileName: string): Promise<Buffer | null> => {
     let pending = staticAssetCache.get(fileName);
     if (!pending) {
-      pending = fsp.readFile(path.join(pageDir, fileName)).catch(() => null);
+      pending = fsp.readFile(path.join(pageDir, fileName)).catch(() => {
+        staticAssetCache.delete(fileName);
+        return null;
+      });
       staticAssetCache.set(fileName, pending);
     }
     return pending;

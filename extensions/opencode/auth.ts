@@ -638,6 +638,7 @@ export function createOpenCodeAuthHook({
                 refresh: nextCred.refresh,
                 access: nextCred.access,
                 expires: nextCred.expires,
+                ...(tier !== 'unknown' ? { subscriptionTier: tier, subscriptionRpc: 'GetUserStatus' } : {}),
               },
             });
             persistedToDisk = true;

@@ -7,6 +7,7 @@ export interface McpCredential {
   subscriptionTier: string;
   subscriptionRpc?: string | undefined;
   accountKey?: string | undefined;
+  accountId?: string | undefined;
   accountEmail?: string | undefined;
   readOnlyExternal: boolean;
   diskRefresh: string;

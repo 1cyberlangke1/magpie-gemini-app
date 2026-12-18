@@ -215,6 +215,7 @@ export async function runNativeImageGeneration(
       initialToken: accessToken,
       refreshAccessToken,
       signal,
+      remainingMs: () => effectiveDeadlineAt - now(),
       diagnostics,
       ensureCommittedError,
     });

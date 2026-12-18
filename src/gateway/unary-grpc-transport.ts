@@ -100,11 +100,12 @@ export function sendUnaryGrpcRaw({
     let firstFrame: Buffer | null = null;
     let ended = false;
     const reader = new GrpcMessageReader({ maxBytes: maxMessageBytes });
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
     const finish = (failure: UnaryGrpcRawFailureKind | null, cause?: unknown): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       bestEffort(() => {
         if (gracefulClose) {
@@ -203,8 +204,9 @@ export function sendUnaryGrpcRaw({
       finish(null);
     };
 
+    if (signal?.aborted) { finish('CANCELLED'); return; }
     signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => { finish('TIMEOUT'); }, timeoutMs);
+    timer = setTimeout(() => { finish('TIMEOUT'); }, timeoutMs);
     if (unrefTimer) timer.unref();
 
     try {

@@ -224,6 +224,7 @@ export async function runNativeMusicGeneration(
       initialToken: accessToken,
       refreshAccessToken,
       signal,
+      remainingMs: () => effectiveDeadlineAt - now(),
       diagnostics,
       ensureCommittedError,
     });
