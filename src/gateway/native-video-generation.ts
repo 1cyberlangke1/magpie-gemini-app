@@ -10,7 +10,7 @@
  * cleanup in finally (temporaryChat must be false so GetConversationTurn can poll).
  */
 import crypto from 'node:crypto';
-import { parse } from '../../native-wire/protobuf.ts';
+import type { parse } from '../../native-wire/protobuf.ts';
 import {
   decodeClientGenerateResponseFields,
   parseMessageStrict,
@@ -36,9 +36,9 @@ import {
   downloadCommittedMediaWithAuthRetry,
   downloadSupplementalImageBestEffort,
   formatMediaAttribution,
-  extractClientGeneratePayload,
   extractModelDisplayName,
   initMediaGenerationBudget,
+  parseClientGenerateFields,
   prepareMediaReferenceImages,
   resolveMediaDeadlineAt,
 } from './native-media-common.ts';
@@ -53,7 +53,7 @@ import type { NormalizedVideoGenerationRequest } from './native-video-request.ts
 import { downloadGeneratedVideo, downloadGeneratedGif, ensureCommittedVideoError as ensureCommittedError, validateGeneratedGifUrl, validateGeneratedVideoUrl, DEFAULT_GENERATED_VIDEO_DOWNLOAD_TIMEOUT_MS, MAX_SUPPLEMENTAL_THUMBNAIL_TIMEOUT_MS } from './native-video-download.ts';
 import type { DownloadedGeneratedGif } from './native-video-download.ts';
 import { pollNativeVideoTurn, DEFAULT_VIDEO_POLL_INTERVAL_MS } from './native-video-poll.ts';
-import { bestEffort, bestEffortValue } from '../best-effort.ts';
+import { bestEffort } from '../best-effort.ts';
 export { MAX_VIDEO_GEN_REFERENCE_IMAGES, DEFAULT_VIDEO_GEN_TIMEOUT_MS, VIDEO_GEN_ASPECT_RATIOS, VIDEO_GEN_FORMATS, normalizeVideoGenerationRequest } from './native-video-request.ts';
 export { downloadGeneratedGif, downloadGeneratedVideo } from './native-video-download.ts';
 export { pollNativeVideoTurn } from './native-video-poll.ts';
@@ -129,6 +129,12 @@ export interface TurnIdentifiers {
   responseId: string | null;
   invalidConversationId: boolean;
 }
+function decodeValidId(field: ProtoFieldList[number] | undefined): string | null {
+  if (!field || field.payload.length === 0 || field.payload.length > 256) return null;
+  const decoded = decodeStrictUtf8(field.payload);
+  return decoded && isValidConversationId(decoded) ? decoded : null;
+}
+
 function extractTurnIdentifiersStrict(fields: ProtoFieldList): TurnIdentifiers {
   let conversationId: string | null = null;
   let requestId: string | null = null;
@@ -141,24 +147,11 @@ function extractTurnIdentifiersStrict(fields: ProtoFieldList): TurnIdentifiers {
     if (!idsParsed.malformed) {
       const convField = idsParsed.fields.find((f) => f.number === 1 && f.wire === 2);
       if (convField && convField.payload.length > 0) {
-        if (convField.payload.length > 256) {
-          invalidConversationId = true;
-        } else {
-          const decoded = decodeStrictUtf8(convField.payload);
-          if (!decoded || !isValidConversationId(decoded)) {
-            invalidConversationId = true;
-          } else {
-            conversationId = decoded;
-          }
-        }
+        const decoded = decodeValidId(convField);
+        if (decoded) conversationId = decoded;
+        else invalidConversationId = true;
       }
-      const reqField = idsParsed.fields.find((f) => f.number === 2 && f.wire === 2);
-      if (reqField && reqField.payload.length > 0 && reqField.payload.length <= 256) {
-        const decodedReq = decodeStrictUtf8(reqField.payload);
-        if (decodedReq && isValidConversationId(decodedReq)) {
-          requestId = decodedReq;
-        }
-      }
+      requestId = decodeValidId(idsParsed.fields.find((f) => f.number === 2 && f.wire === 2));
     }
   }
 
@@ -166,13 +159,10 @@ function extractTurnIdentifiersStrict(fields: ProtoFieldList): TurnIdentifiers {
     if (modelField.number !== 1 || modelField.wire !== 2) continue;
     const modelParsed = parseMessageStrict(modelField.payload);
     if (modelParsed.malformed) continue;
-    const respField = modelParsed.fields.find((f) => f.number === 1 && f.wire === 2);
-    if (respField && respField.payload.length > 0 && respField.payload.length <= 256) {
-      const decodedResp = decodeStrictUtf8(respField.payload);
-      if (decodedResp && isValidConversationId(decodedResp)) {
-        responseId = decodedResp;
-        break;
-      }
+    const decodedResp = decodeValidId(modelParsed.fields.find((f) => f.number === 1 && f.wire === 2));
+    if (decodedResp) {
+      responseId = decodedResp;
+      break;
     }
   }
 
@@ -191,7 +181,7 @@ export interface VideoBlockState {
 }
 function applyVideoBlockState(currentState: VideoBlockState, detailed: DecodedGeneratedVideos, format: string = 'mp4'): VideoBlockState {
   const firstError = detailed.errors[0];
-  if (detailed.errors.length > 0 && firstError) {
+  if (firstError) {
     return { kind: 'error', videos: [], pending: [], error: firstError };
   }
   const available = format === 'gif' ? detailed.gifs : detailed.videos;
@@ -298,6 +288,7 @@ export async function startNativeVideoGeneration(
     signal,
     deadlineAt,
     timeoutMs,
+    defaultTimeoutMs: DEFAULT_VIDEO_GEN_TIMEOUT_MS,
     now,
     mediaLabel: 'video',
   });
@@ -356,19 +347,13 @@ export async function startNativeVideoGeneration(
     for await (const ev of turn.events) {
       if (ev.type === 'frame') {
         observedFrames++;
-        const extracted = extractClientGeneratePayload(ev.bytes);
-        if (extracted.status === 'malformed') {
+        const parsed = parseClientGenerateFields(ev.bytes);
+        if (parsed.status === 'malformed') {
           hadMalformedFrame = true;
           continue;
         }
-        if (extracted.status !== 'present') continue;
-        let fields!: ProtoFieldList;
-        try {
-          fields = parse(extracted.payload as Buffer);
-        } catch {
-          hadMalformedFrame = true;
-          continue;
-        }
+        if (parsed.status !== 'present') continue;
+        const { fields } = parsed;
 
         // 1. Independently extract & pin conversation/request/response IDs before any
         //    unrelated display-text decoding so malformed display blocks never drop cleanup IDs.
@@ -600,6 +585,17 @@ export async function runNativeVideoGeneration(
     ensureCommittedError,
   });
   let createdConversationId: string | null = null;
+  const runCleanupOnce = async (overrideId?: unknown): Promise<boolean | null> => {
+    const targetId = overrideId ?? createdConversationId;
+    if (!targetId || typeof deleteConversation !== 'function') return null;
+    if (overrideId === undefined) createdConversationId = null;
+    try {
+      const res = await deleteConversation(tokenRefresher.getToken(), targetId, { timeoutMs: 10_000 });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  };
 
   let started!: StartedNativeVideoGeneration;
   try {
@@ -616,25 +612,12 @@ export async function runNativeVideoGeneration(
     });
     createdConversationId = started.conversationId || null;
   } catch (err) {
-    if (errorField(err, 'conversationId') && typeof deleteConversation === 'function') {
-      const cleanupOutcome = bestEffortValue(() => deleteConversation(tokenRefresher.getToken(), errorField(err, 'conversationId'), { timeoutMs: 10_000 }));
-      await (cleanupOutcome ?? Promise.resolve()).catch(() => undefined);
-    }
+    const failedConvId = errorField(err, 'conversationId');
+    if (failedConvId) await runCleanupOnce(failedConvId);
     throw err;
   }
 
   let conversationCleanedUp: boolean | null;
-  const runCleanupOnce = async (): Promise<boolean | null> => {
-    if (!createdConversationId || typeof deleteConversation !== 'function') return null;
-    const targetId = createdConversationId;
-    createdConversationId = null;
-    try {
-      const res = await deleteConversation(tokenRefresher.getToken(), targetId, { timeoutMs: 10_000 });
-      return res.ok;
-    } catch {
-      return false;
-    }
-  };
 
   // Once Phase 1 returned video or pending, generation is irrevocably committed.
   // Wrap both Phase 1b (polling) and Phase 2 (download) in one committed boundary
@@ -663,6 +646,13 @@ export async function runNativeVideoGeneration(
           : DEFAULT_VIDEO_POLL_INTERVAL_MS;
       let skipNextSleep = false;
 
+      const throwPollTimeout = (): never => reject(
+        'NATIVE_TURN_TIMEOUT',
+        'Timed out waiting for Google Veo video generation to finish.',
+        504,
+        { generationCommitted: true },
+      );
+
       while (blockState.kind === 'pending') {
         if (signal?.aborted) {
           reject('REQUEST_CANCELLED', 'Video generation was cancelled while waiting for completion.', 499, {
@@ -670,23 +660,17 @@ export async function runNativeVideoGeneration(
           });
         }
         const remBeforeSleep = remainingMs();
-        if (!Number.isFinite(remBeforeSleep) || remBeforeSleep <= 0) {
-          reject('NATIVE_TURN_TIMEOUT', 'Timed out waiting for Google Veo video generation to finish.', 504, {
-            generationCommitted: true,
-          });
-        }
+        if (!Number.isFinite(remBeforeSleep) || remBeforeSleep <= 0) throwPollTimeout();
 
         if (!skipNextSleep && effectivePollInterval > 0) {
+          const cappedToDeadline = effectivePollInterval >= remBeforeSleep;
           await sleepAbortable(Math.min(effectivePollInterval, remBeforeSleep), signal);
+          if (cappedToDeadline) throwPollTimeout();
         }
         skipNextSleep = false;
 
         const rem = remainingMs();
-        if (!Number.isFinite(rem) || rem <= 0) {
-          reject('NATIVE_TURN_TIMEOUT', 'Timed out waiting for Google Veo video generation to finish.', 504, {
-            generationCommitted: true,
-          });
-        }
+        if (!Number.isFinite(rem) || rem <= 0) throwPollTimeout();
 
         let polled!: Awaited<ReturnType<typeof pollNativeVideoTurn>>;
         try {
@@ -705,12 +689,13 @@ export async function runNativeVideoGeneration(
           );
           consecutiveTransient = 0;
         } catch (pollErr) {
-          if (signal?.aborted || errorField(pollErr, 'code') === 'REQUEST_CANCELLED') {
+          const pollCode = errorField(pollErr, 'code');
+          if (signal?.aborted || pollCode === 'REQUEST_CANCELLED') {
             throw ensureCommittedError(pollErr);
           }
           // Auth expiry during a long Veo render: refresh once and re-enter the main bounded
           // poll loop so deadline & transient retry rules apply uniformly.
-          if (errorField(pollErr, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && !tokenRefresher.isRefreshed()) {
+          if (pollCode === 'NATIVE_PERMISSION_OR_AUTH' && tokenRefresher.canRefresh()) {
             const freshToken = await tokenRefresher.refreshOnce();
             if (freshToken) {
               skipNextSleep = true;
@@ -720,9 +705,7 @@ export async function runNativeVideoGeneration(
           }
           // Allow up to 3 consecutive transient network/single-poll-timeout blips during long Veo renders
           // as long as overall deadline still has remaining time.
-          const isTransient =
-            errorField(pollErr, 'code') === 'NATIVE_UPSTREAM_UNAVAILABLE' ||
-            errorField(pollErr, 'code') === 'NATIVE_TURN_TIMEOUT';
+          const isTransient = pollCode === 'NATIVE_UPSTREAM_UNAVAILABLE' || pollCode === 'NATIVE_TURN_TIMEOUT';
           const remForTransient = remainingMs();
           if (isTransient && consecutiveTransient < 3 && Number.isFinite(remForTransient) && remForTransient > 0) {
             consecutiveTransient++;

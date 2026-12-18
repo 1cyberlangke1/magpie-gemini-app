@@ -129,7 +129,7 @@ export async function runNativeImageGeneration(
   try {
     const selected = generated.assets[0] as GeneratedImage;
     const tokenRefresher = createSameAccountTokenRefresher({
-      initialToken: accessToken,
+      initialToken: budget.accessToken,
       refreshAccessToken,
       signal,
       remainingMs: budget.remainingMs,

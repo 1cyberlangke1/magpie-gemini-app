@@ -8,8 +8,12 @@ import {
 } from '../image-input.ts';
 import type { DecodedImageBytes } from '../image-input.ts';
 import type { ProxyFetchImpl } from './outbound-proxy.ts';
-import { fetchBoundedMediaBytes, parseStrictGoogleHttpsUrl } from './contribution-media-download.ts';
-import { assertAccessToken, clampPositiveInt, errorField, rejectMediaError as reject } from './native-media-errors.ts';
+import { fetchBoundedMediaBytes, parseStrictGoogleHttpsUrl, validateDownloadHttpResponse } from './contribution-media-download.ts';
+import { assertAccessToken, clampPositiveInt, errorField, rejectMediaError } from './native-media-errors.ts';
+
+function rejectDownload(code: string, message: string, status: number = 502, extra: Record<string, unknown> = {}): never {
+  rejectMediaError(code, message, status, { generationCommitted: true, ...extra });
+}
 
 export const MAX_GENERATED_IMAGE_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000;
@@ -28,7 +32,7 @@ export function validateGeneratedImageUrl(rawUrl: unknown, { allowGgPath = false
   });
   const pathRe = allowGgPath ? GENERATED_THUMBNAIL_PATH_RE : GENERATED_IMAGE_PATH_RE;
   if (parsed.search !== '' || !pathRe.test(parsed.pathname)) {
-    reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream generated image URL failed strict Google origin verification.', 502);
+    rejectDownload('UNSAFE_GENERATED_IMAGE_URL', 'Upstream generated image URL failed strict Google origin verification.');
   }
   const fullPath = parsed.pathname.includes('=') ? parsed.pathname : `${parsed.pathname}=s0`;
   return `https://lh3.googleusercontent.com${fullPath}`;
@@ -62,7 +66,7 @@ export async function downloadGeneratedImage(
   assertAccessToken(accessToken, 'Missing OAuth access token for generated image download.');
   const targetUrl = validateGeneratedImageUrl(rawUrl, { allowGgPath });
   if (signal?.aborted) {
-    reject('REQUEST_CANCELLED', 'Image download was cancelled.', 499);
+    rejectDownload('REQUEST_CANCELLED', 'Image download was cancelled.', 499);
   }
   const boundedTimeoutMs = Math.max(1, Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS);
   const boundedMaxBytes = clampPositiveInt(maxBytes, MAX_GENERATED_IMAGE_BYTES);
@@ -78,72 +82,40 @@ export async function downloadGeneratedImage(
     signal,
     fetchImpl,
     validateResponse: response => {
-      if (response.status === 401 || response.status === 403) {
-        reject(
-          'GENERATED_IMAGE_DOWNLOAD_AUTH',
-          'Google rejected OAuth authorization while downloading the generated image.',
-          502,
-          { downloadAuthStatus: response.status, generationCommitted: true },
-        );
-      }
-      if (response.status !== 200) {
-        reject(
-          'GENERATED_IMAGE_DOWNLOAD_FAILED',
-          `Failed to download generated image (upstream HTTP ${String(response.status)}).`,
-          502,
-          { generationCommitted: true },
-        );
-      }
-      rawCt = ((response.headers.get('content-type') || '').split(';')[0] ?? '').trim().toLowerCase();
+      rawCt = validateDownloadHttpResponse(response, {
+        itemLabel: 'image',
+        maxBytes: boundedMaxBytes,
+        authCode: 'GENERATED_IMAGE_DOWNLOAD_AUTH',
+        failedCode: 'GENERATED_IMAGE_DOWNLOAD_FAILED',
+        tooLargeCode: 'GENERATED_IMAGE_TOO_LARGE',
+        trimContentLength: false,
+        invalidContentLengthCode: 'GENERATED_IMAGE_TOO_LARGE',
+      });
       if (rawCt && !ALLOWED_GENERATED_MIMES.has(rawCt)) {
-        reject('UNSUPPORTED_IMAGE_FORMAT', `Upstream returned unsupported image MIME type (${rawCt}).`, 502, {
-          generationCommitted: true,
-        });
-      }
-      const declaredLen = response.headers.get('content-length');
-      if (declaredLen !== null && (!/^\d+$/.test(declaredLen) || Number(declaredLen) > boundedMaxBytes)) {
-        reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(boundedMaxBytes)}-byte safety limit.`, 502, {
-          generationCommitted: true,
-        });
+        rejectDownload('UNSUPPORTED_IMAGE_FORMAT', `Upstream returned unsupported image MIME type (${rawCt}).`);
       }
     },
-    onNoStream: () => reject('GENERATED_IMAGE_DOWNLOAD_FAILED', 'Upstream generated image response did not expose a readable stream.', 502, {
-      generationCommitted: true,
-    }),
-    onTooLarge: () => reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(boundedMaxBytes)}-byte safety limit.`, 502, {
-      generationCommitted: true,
-    }),
+    onNoStream: () => rejectDownload('GENERATED_IMAGE_DOWNLOAD_FAILED', 'Upstream generated image response did not expose a readable stream.'),
+    onTooLarge: () => rejectDownload('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(boundedMaxBytes)}-byte safety limit.`),
     onError: (err, { timedOut }) => {
       if (errorField(err, 'code') && errorField(err, 'status')) throw err;
-      if (signal?.aborted) reject('REQUEST_CANCELLED', 'Image download was cancelled.', 499, { generationCommitted: true });
-      if (timedOut) {
-        reject('GENERATED_IMAGE_DOWNLOAD_TIMEOUT', 'Timed out downloading generated image from Google.', 504, {
-          generationCommitted: true,
-        });
-      }
-      return reject('GENERATED_IMAGE_DOWNLOAD_FAILED', 'Failed to download generated image from Google.', 502, {
-        generationCommitted: true,
-      });
+      if (signal?.aborted) rejectDownload('REQUEST_CANCELLED', 'Image download was cancelled.', 499);
+      if (timedOut) rejectDownload('GENERATED_IMAGE_DOWNLOAD_TIMEOUT', 'Timed out downloading generated image from Google.', 504);
+      return rejectDownload('GENERATED_IMAGE_DOWNLOAD_FAILED', 'Failed to download generated image from Google.');
     },
   });
 
   if (bytes.length === 0) {
-    reject('GENERATED_IMAGE_DOWNLOAD_FAILED', 'Upstream returned an empty generated image payload.', 502, {
-      generationCommitted: true,
-    });
+    rejectDownload('GENERATED_IMAGE_DOWNLOAD_FAILED', 'Upstream returned an empty generated image payload.');
   }
   let decoded!: DecodedImageBytes;
   try {
     decoded = decodeImageBytes(bytes, (rawCt || undefined) as string, boundedMaxBytes);
   } catch (err) {
     if (errorField(err, 'code') === 'IMAGE_TOO_LARGE') {
-      reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(boundedMaxBytes)}-byte safety limit.`, 502, {
-        generationCommitted: true,
-      });
+      rejectDownload('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${String(boundedMaxBytes)}-byte safety limit.`);
     }
-    reject('UNSUPPORTED_IMAGE_FORMAT', 'Downloaded generated image failed magic-byte/header validation.', 502, {
-      generationCommitted: true,
-    });
+    rejectDownload('UNSUPPORTED_IMAGE_FORMAT', 'Downloaded generated image failed magic-byte/header validation.');
   }
   return {
     data: decoded.data,

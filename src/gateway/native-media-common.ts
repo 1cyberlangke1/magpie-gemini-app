@@ -15,7 +15,7 @@ import {
 import { sanitizeUpstreamMessage } from './native-evidence.ts';
 import type { ImageBlobCacheEntry } from './image-upload.ts';
 import type { downloadGeneratedImage, DownloadedGeneratedImage } from './native-image-download.ts';
-import { assertAccessToken, errorField, isValidAccessToken, rejectMediaError } from './native-media-errors.ts';
+import { assertAccessToken, clampPositiveInt, errorField, isValidAccessToken, rejectMediaError } from './native-media-errors.ts';
 import type { MediaGenerationError } from './native-media-errors.ts';
 import { bestEffort } from '../best-effort.ts';
 import { resolveNativeImageAttachments } from './image-upload.ts';
@@ -64,6 +64,7 @@ export function initMediaGenerationBudget(
     signal?: AbortSignal | null | undefined;
     deadlineAt?: number | null | undefined;
     timeoutMs: number;
+    defaultTimeoutMs?: number | undefined;
     now?: (() => number) | undefined;
     mediaLabel: MediaLabel;
   },
@@ -74,7 +75,7 @@ export function initMediaGenerationBudget(
     rejectMediaError('REQUEST_CANCELLED', `${labelCap} generation was cancelled.`, 499);
   }
   const now = opts.now ?? Date.now;
-  const effectiveDeadlineAt = resolveMediaDeadlineAt(opts.deadlineAt, opts.timeoutMs, now);
+  const effectiveDeadlineAt = resolveMediaDeadlineAt(opts.deadlineAt, opts.timeoutMs, now, opts.defaultTimeoutMs);
   const remainingMs = (): number => Math.floor(effectiveDeadlineAt - now());
   const initialRem = remainingMs();
   if (!Number.isFinite(initialRem) || initialRem <= 0) {
@@ -131,6 +132,23 @@ export function extractClientGeneratePayload(frameBytes: Buffer): ExtractedClien
   const inner = wrapper.find((f) => f.number === 1 && f.wire === 2);
   if (!inner || !inner.payload.length) return { status: 'absent', payload: null };
   return { status: 'present', payload: inner.payload };
+}
+
+export type ParsedClientGenerateFields =
+  | { status: 'malformed' }
+  | { status: 'absent' }
+  | { status: 'present'; fields: ProtoFieldList };
+
+export function parseClientGenerateFields(frameBytes: Buffer): ParsedClientGenerateFields {
+  const extracted = extractClientGeneratePayload(frameBytes);
+  if (extracted.status !== 'present' || !extracted.payload) {
+    return { status: extracted.status === 'malformed' ? 'malformed' : 'absent' };
+  }
+  try {
+    return { status: 'present', fields: parse(extracted.payload) };
+  } catch {
+    return { status: 'malformed' };
+  }
 }
 
 export function extractModelDisplayName(fields: readonly ProtoFieldList[number][]): string | null {
@@ -222,10 +240,7 @@ export async function downloadCommittedMediaWithAuthRetry<T>(opts: {
         { generationCommitted: true },
       );
     }
-    const maxDownloadMs =
-      typeof opts.downloadTimeoutMs === 'number' && Number.isFinite(opts.downloadTimeoutMs) && opts.downloadTimeoutMs > 0
-        ? Math.floor(opts.downloadTimeoutMs)
-        : left;
+    const maxDownloadMs = clampPositiveInt(opts.downloadTimeoutMs, left);
     return Math.max(1, Math.min(left, maxDownloadMs));
   };
 
@@ -292,10 +307,7 @@ export async function downloadSupplementalImageBestEffort(opts: {
     const rem = opts.remainingMs();
     if (!Number.isFinite(rem) || !(rem > 500)) return null;
     const halfRem = Math.floor(rem / 2);
-    const maxBudget =
-      typeof opts.maxTimeoutMs === 'number' && Number.isFinite(opts.maxTimeoutMs) && opts.maxTimeoutMs > 0
-        ? Math.floor(opts.maxTimeoutMs)
-        : halfRem;
+    const maxBudget = clampPositiveInt(opts.maxTimeoutMs, halfRem);
     const supplementalBudget = Math.max(500, Math.min(maxBudget, halfRem));
     const subAbort = new AbortController();
     const timer = setTimeout(() => { subAbort.abort(); }, supplementalBudget);
@@ -435,19 +447,13 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
       onCommit: markCommitted,
       onFrame: (frameBytes) => {
         observedFrames++;
-        const extracted = extractClientGeneratePayload(frameBytes);
-        if (extracted.status === 'malformed') {
+        const parsed = parseClientGenerateFields(frameBytes);
+        if (parsed.status === 'malformed') {
           hadMalformedFrame = true;
           return { malformed: true };
         }
-        if (extracted.status !== 'present') return {};
-        let fields!: ProtoFieldList;
-        try {
-          fields = parse(extracted.payload as Buffer);
-        } catch {
-          hadMalformedFrame = true;
-          return { malformed: true };
-        }
+        if (parsed.status !== 'present') return {};
+        const { fields } = parsed;
         let modelCompleted = false;
         let sawTextField = false;
         try {

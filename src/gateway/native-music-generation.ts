@@ -186,7 +186,7 @@ export async function runNativeMusicGeneration(
 
   // Phase 2 is strictly post-commit: once Phase 1 resolved, NO error may ever escape without generationCommitted: true.
   try {
-    const format = normalizedRequest.format;
+    const format = requestedFormat;
     const selected = generated.assets.find((track) => (format === 'mp4' ? Boolean(track.videoUrl) : Boolean(track.audioUrl)));
     if (!selected) {
       reject(
@@ -199,7 +199,7 @@ export async function runNativeMusicGeneration(
     const mediaUrl = format === 'mp4' ? selected.videoUrl : selected.audioUrl;
     const rawFilename = format === 'mp4' ? selected.videoFilename : selected.audioFilename;
     const tokenRefresher = createSameAccountTokenRefresher({
-      initialToken: accessToken,
+      initialToken: budget.accessToken,
       refreshAccessToken,
       signal,
       remainingMs: budget.remainingMs,

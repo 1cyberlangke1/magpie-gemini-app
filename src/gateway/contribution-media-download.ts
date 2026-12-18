@@ -17,6 +17,71 @@ function rejectDownload(code: string, message: string, status: number = 502, ext
   rejectMediaError(code, message, status, { generationCommitted: true, ...extra });
 }
 
+const capitalize = (label: string): string => (label ? `${label.charAt(0).toUpperCase()}${label.slice(1)}` : 'Media');
+
+export function validateDownloadHttpResponse(
+  response: Response,
+  {
+    itemLabel,
+    maxBytes,
+    authCode,
+    failedCode,
+    tooLargeCode,
+    rejectContentRange = false,
+    trimContentLength = true,
+    invalidContentLengthCode = failedCode,
+  }: {
+    itemLabel: string;
+    maxBytes: number;
+    authCode: string;
+    failedCode: string;
+    tooLargeCode: string;
+    rejectContentRange?: boolean;
+    trimContentLength?: boolean;
+    invalidContentLengthCode?: string;
+  },
+): string {
+  if (response.status === 401 || response.status === 403) {
+    rejectDownload(
+      authCode,
+      `Google rejected OAuth authorization while downloading the generated ${itemLabel}.`,
+      502,
+      { downloadAuthStatus: response.status },
+    );
+  }
+  if (response.status !== 200) {
+    rejectDownload(
+      failedCode,
+      `Failed to download generated ${itemLabel} (upstream HTTP ${String(response.status)}).`,
+      502,
+    );
+  }
+  if (rejectContentRange && response.headers.get('content-range')) {
+    rejectDownload(
+      failedCode,
+      `Upstream returned an unexpected Content-Range header for generated ${itemLabel}.`,
+      502,
+    );
+  }
+  const declaredLen = response.headers.get('content-length');
+  if (declaredLen !== null) {
+    const lenStr = trimContentLength ? declaredLen.trim() : declaredLen;
+    if (!/^\d+$/.test(lenStr)) {
+      rejectDownload(
+        invalidContentLengthCode,
+        invalidContentLengthCode === tooLargeCode
+          ? `Generated ${itemLabel} exceeds the ${String(maxBytes)}-byte safety limit.`
+          : `Upstream returned an invalid Content-Length header for generated ${itemLabel}.`,
+        502,
+      );
+    }
+    if (Number(lenStr) > maxBytes) {
+      rejectDownload(tooLargeCode, `Generated ${itemLabel} exceeds the ${String(maxBytes)}-byte safety limit.`, 502);
+    }
+  }
+  return ((response.headers.get('content-type') || '').split(';')[0] ?? '').trim().toLowerCase();
+}
+
 interface BoundedMediaDownloadParams {
   targetUrl: string;
   accessToken: string;
@@ -55,13 +120,11 @@ export async function fetchBoundedMediaBytes({
   }
   const boundedMaxBytes = Math.max(1, Math.floor(maxBytes));
   const boundedTimeoutMs = Math.max(1, Math.min(Math.floor(timeoutMs), 2_147_483_647));
+  if (signal?.aborted) {
+    return onError(signal.reason ?? new Error('Aborted'), { timedOut: false });
+  }
   const controller = new AbortController();
   const onAbort = (): void => { controller.abort(signal?.reason || new Error('Aborted')); };
-  if (signal?.aborted) {
-    const abortReason: unknown = signal.reason ?? new Error('Aborted');
-    controller.abort(abortReason);
-    return onError(abortReason, { timedOut: false });
-  }
   signal?.addEventListener('abort', onAbort, { once: true });
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -241,7 +304,7 @@ export async function downloadContributionMedia(
   assertAccessToken(accessToken, `Missing OAuth access token for generated ${mediaLabel} download.`);
   const targetUrl = validateContributionDownloadUrl(rawUrl, { errorCode: c.unsafeUrl, mediaLabel });
   if (signal?.aborted) {
-    rejectDownload('REQUEST_CANCELLED', `${(mediaLabel[0] as string).toUpperCase()}${mediaLabel.slice(1)} download was cancelled.`, 499);
+    rejectDownload('REQUEST_CANCELLED', `${capitalize(mediaLabel)} download was cancelled.`, 499);
   }
   const boundedTimeoutMs = Math.max(1, typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : 60_000);
 
@@ -255,46 +318,21 @@ export async function downloadContributionMedia(
     signal,
     fetchImpl,
     validateResponse: response => {
-      if (response.status === 401 || response.status === 403) {
-        rejectDownload(
-          c.auth,
-          `Google rejected OAuth authorization while downloading the generated ${itemLabel}.`,
-          502,
-          { downloadAuthStatus: response.status },
-        );
-      }
       // Strictly require HTTP 200: never treat 206 Partial Content or other 2xx codes as a complete media asset.
-      if (response.status !== 200) {
-        rejectDownload(
-          c.failed,
-          `Failed to download generated ${itemLabel} (upstream HTTP ${String(response.status)}).`,
-          502,
-        );
-      }
-      if (response.headers.get('content-range')) {
-        rejectDownload(
-          c.failed,
-          `Upstream returned an unexpected Content-Range header for generated ${itemLabel}.`,
-          502,
-        );
-      }
-      const rawCt = ((response.headers.get('content-type') || '').split(';')[0] ?? '').trim().toLowerCase();
+      const rawCt = validateDownloadHttpResponse(response, {
+        itemLabel,
+        maxBytes: maxBytesLimit,
+        authCode: c.auth,
+        failedCode: c.failed,
+        tooLargeCode: c.tooLarge,
+        rejectContentRange: true,
+      });
       if (rawCt && rawCt !== expectedMime && rawCt !== 'application/octet-stream') {
         rejectDownload(
           c.badMime,
           `Upstream returned unexpected MIME type (${rawCt}) for generated ${itemLabel}.`,
           502,
         );
-      }
-      const declaredLen = response.headers.get('content-length');
-      if (declaredLen !== null) {
-        const trimmedLen = declaredLen.trim();
-        if (!/^\d+$/.test(trimmedLen)) {
-          rejectDownload(c.failed, `Upstream returned an invalid Content-Length header for generated ${itemLabel}.`, 502);
-        }
-        if (Number(trimmedLen) > maxBytesLimit) {
-          rejectDownload(c.tooLarge, `Generated ${itemLabel} exceeds the ${String(maxBytesLimit)}-byte safety limit.`, 502);
-        }
       }
     },
     onNoStream: () => rejectDownload(c.failed, `Upstream generated ${mediaLabel} response did not expose a readable stream.`, 502),
@@ -305,7 +343,7 @@ export async function downloadContributionMedia(
         rejectDownload(c.timeout, `Timed out while downloading generated ${itemLabel}.`, 504);
       }
       if (signal?.aborted) {
-        rejectDownload('REQUEST_CANCELLED', `${(mediaLabel[0] as string).toUpperCase()}${mediaLabel.slice(1)} download was cancelled.`, 499);
+        rejectDownload('REQUEST_CANCELLED', `${capitalize(mediaLabel)} download was cancelled.`, 499);
       }
       return rejectDownload(c.failed, `Failed to download generated ${itemLabel} from Google.`, 502);
     },

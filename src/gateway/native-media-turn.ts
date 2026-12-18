@@ -13,7 +13,7 @@
  * - Emits safe numeric/enum phase diagnostics (zero prompt/image/URL/account data)
  */
 import { fault } from './oauth-client-defaults.ts';
-import type { FaultError } from './oauth-client-defaults.ts';
+import { rejectMediaError } from './native-media-errors.ts';
 import { bestEffort } from '../best-effort.ts';
 
 export const DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS = 2_000;
@@ -103,10 +103,6 @@ export interface ConsumeNativeMediaTurnResult {
   endEvent: NativeMediaTurnEvent | null;
   wireEnded: boolean;
   exitReason: string;
-}
-interface MediaTurnTimeoutError extends FaultError {
-  publicMessage?: string;
-  generationCommitted?: boolean;
 }
 type IdleTimeoutItem = { [IDLE_TIMEOUT_SENTINEL]: string };
 export async function consumeNativeMediaTurn(
@@ -224,10 +220,12 @@ export async function consumeNativeMediaTurn(
         if (kind === 'hard_deadline') {
           const label = mediaLabel || 'media';
           const labelCap = label.charAt(0).toUpperCase() + label.slice(1);
-          const err = fault('NATIVE_TURN_TIMEOUT', 504) as MediaTurnTimeoutError;
-          err.publicMessage = `${labelCap} generation timed out.${isCommitted() ? ' Generation was committed; do not retry automatically.' : ''}`;
-          if (isCommitted()) err.generationCommitted = true;
-          throw err;
+          rejectMediaError(
+            'NATIVE_TURN_TIMEOUT',
+            `${labelCap} generation timed out.${isCommitted() ? ' Generation was committed; do not retry automatically.' : ''}`,
+            504,
+            isCommitted() ? { generationCommitted: true } : null,
+          );
         }
         exitReason = kind;
         wireEnded = false;
