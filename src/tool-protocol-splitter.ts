@@ -64,19 +64,6 @@ function classifyCallerResultWire(str: string, { jsonOnly = false }: { jsonOnly?
   return str[i] === ':' ? 'match' : 'none';
 }
 
-// Returns the safe prefix length before a full or trailing partial CALLER_RESULT_MARKER.
-// Because CALLER_RESULT_MARKER contains '[' only at index 0, any partial prefix at the end
-// of `str` must start at the last '[' within the trailing slice.
-function callerResultPreviewCut(str: string): number {
-  const full = str.indexOf(CALLER_RESULT_MARKER);
-  if (full >= 0) return full;
-  const lastBracket = str.lastIndexOf('[');
-  if (lastBracket >= 0 && CALLER_RESULT_MARKER.startsWith(str.slice(lastBracket))) {
-    return lastBracket;
-  }
-  return -1;
-}
-
 /** Bounded tool-fence splitter. Only complete JSON/name/schema-checked calls
  * become call events; preview exposes ordinary pending text, never a tool body.
  * Once at least one real tool_call has been emitted, any unquoted hallucinated
@@ -180,7 +167,7 @@ export interface CreateToolCallSplitterOptions {
 }
 
 export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBytes(12).toString('hex'), policy = compileToolPolicy([]), onStripSpan = null, stripGroundingSpans = true }: CreateToolCallSplitterOptions = {}): ToolCallSplitter {
-  let pending = '', pendingBytes = 0, pendingEndsHighSurrogate = false, scanned = 0, seen = 0, closed = false, suppressed = false, bytes = 0, consumedChars = 0;
+  let pending = '', pendingBytes = 0, pendingEndsHighSurrogate = false, pendingHasNonWs = false, scanned = 0, seen = 0, closed = false, suppressed = false, bytes = 0, consumedChars = 0;
   let mode: 'text' | 'tool' | 'ordinary' = 'text', marker = '`', fenceLength = 3, toolBody = '', toolBytes = 0, headerBytes = 0, inlineTicks = 0;
   let hasVisibleContent = false, leadingWhitespace = '', heldMarkerLine: string | null = null, heldMarkerOffset = 0;
   const ids = new Set<string>();
@@ -289,7 +276,14 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       const length = end - i;
       // Historical successful responses may append an actual block after prose.
       // It still needs an exact label/newline and cannot be inside inline code.
-      if (allowToolFence && !ticks && length >= 3 && eol && /^[ \t]*tool_call[ \t]*$/.test(text.slice(end))) {
+      if (allowToolFence && !ticks && length >= 3 && eol && (() => {
+        let p = end;
+        while (p < text.length && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p++;
+        if (!text.startsWith('tool_call', p)) return false;
+        p += 9;
+        while (p < text.length && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p++;
+        return p === text.length;
+      })()) {
         const prefix = sliceStripped(i);
         if (prefix) pushContent(events, prefix);
         mode = 'tool'; fenceLength = length; headerBytes = Buffer.byteLength(text.slice(i) + eol);
@@ -415,25 +409,25 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       const lineStartOffset = consumedChars + consumed;
       runLine(pending.slice(consumed, end + 1), false, lineStartOffset);
       consumed = end + 1; from = consumed;
-      if (suppressed) { consumedChars += consumed; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0; return events; }
+      if (suppressed) { consumedChars += consumed; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0; return events; }
     }
-    if (consumed) { consumedChars += consumed; pendingBytes -= Buffer.byteLength(pending.slice(0, consumed)); pending = pending.slice(consumed); if (!pending) pendingEndsHighSurrogate = false; }
+    if (consumed) { consumedChars += consumed; pendingBytes -= Buffer.byteLength(pending.slice(0, consumed)); pending = pending.slice(consumed); if (!pending) { pendingEndsHighSurrogate = false; pendingHasNonWs = false; } else { pendingHasNonWs = pending.trim().length > 0; } }
     scanned = pending.length;
     if (!final && !suppressed && mode === 'text' && !inlineTicks && seen === 0 && pending) {
       if (heldMarkerLine !== null) {
         if (classifyCallerResultWire(pending, { jsonOnly: true }) === 'match') {
           handleZeroCallHallucination(heldMarkerOffset);
-          consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0; return events;
+          consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0; return events;
         } else if (classifyCallerResultWire(pending) === 'match') {
           pushContent(events, heldMarkerLine);
           heldMarkerLine = null;
           heldMarkerOffset = 0;
           handleZeroCallHallucination(consumedChars);
-          consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0; return events;
+          consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0; return events;
         }
       } else if (classifyCallerResultWire(pending) === 'match') {
         handleZeroCallHallucination(consumedChars);
-        consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0; return events;
+        consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0; return events;
       }
     }
     if (final && pending) {
@@ -445,7 +439,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
           if (classifyCallerResultWire(pending, { jsonOnly: true }) !== 'none') {
             heldMarkerLine = null;
             heldMarkerOffset = 0;
-            pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0;
+            pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0;
             return events;
           }
           // heldMarkerLine is confirmed prose; still guard pending if it starts a new wire prefix.
@@ -453,11 +447,11 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
             pushContent(events, heldMarkerLine);
             heldMarkerLine = null;
             heldMarkerOffset = 0;
-            pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0;
+            pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0;
             return events;
           }
         } else if (classifyCallerResultWire(pending) !== 'none') {
-          pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0;
+          pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0;
           return events;
         }
       }
@@ -465,7 +459,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         const lineStartOffset = consumedChars;
         runLine(pending, true, lineStartOffset, interrupted);
         consumedChars += pending.length;
-        pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0;
+        pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; pendingHasNonWs = false; scanned = 0;
         if (suppressed) return events;
       }
     }
@@ -491,6 +485,34 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
   // an unclosed backtick span until a confirmed closing backtick run arrives so preview()
   // agrees with both closed inline code and unclosed interrupted/list-line parsing.
   let pLineOffset = -1, pIdx = 0, pTicks = 0, pHoldOut = -1, pTickHoldOut = -1, pRunStart = -1, pEscTicks = false, pOut = '', pBlockReset = false;
+  let crLineOffset = -1, crSyncedLen = 0, crMarkerAt = -1, crTail = '';
+  const CR_TAIL_MAX = CALLER_RESULT_MARKER.length - 1;
+  const incrementalCallerCut = (str: string): number => {
+    if (crLineOffset !== consumedChars || str.length < crSyncedLen) {
+      crLineOffset = consumedChars;
+      crSyncedLen = 0;
+      crMarkerAt = -1;
+      crTail = '';
+    }
+    if (crMarkerAt >= 0) return crMarkerAt;
+    if (str.length > crSyncedLen) {
+      const delta = str.slice(crSyncedLen);
+      const win = crTail + delta;
+      const hit = win.indexOf(CALLER_RESULT_MARKER);
+      if (hit >= 0) {
+        crMarkerAt = crSyncedLen - crTail.length + hit;
+        crSyncedLen = str.length;
+        return crMarkerAt;
+      }
+      crTail = win.length > CR_TAIL_MAX ? win.slice(win.length - CR_TAIL_MAX) : win;
+      crSyncedLen = str.length;
+    }
+    const lastBracket = crTail.lastIndexOf('[');
+    if (lastBracket >= 0 && CALLER_RESULT_MARKER.startsWith(crTail.slice(lastBracket))) {
+      return str.length - (crTail.length - lastBracket);
+    }
+    return -1;
+  };
   const resetPreview = (ticks: number): void => {
     pLineOffset = consumedChars;
     pIdx = 0;
@@ -646,6 +668,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         pendingBytes += textBytes - (pendingEndsHighSurrogate && firstCode >= 0xdc00 && firstCode <= 0xdfff ? 2 : 0);
         const lastCode = text.charCodeAt(text.length - 1);
         pendingEndsHighSurrogate = lastCode >= 0xd800 && lastCode <= 0xdbff;
+        if (!pendingHasNonWs && text.trim().length > 0) pendingHasNonWs = true;
         pending += text;
       }
       return drain(false);
@@ -664,17 +687,17 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         const safe = (!inlineTicks && classifyCallerResultWire(pending) !== 'none') ? '' : safePendingPreview(pending);
         return (!hasVisibleContent && seen === 0) ? (leadingWhitespace + heldMarkerLine + safe) : (heldMarkerLine + safe);
       }
-      if (!pending.trim() && pending.length <= 3) return '';
-      if (!hasVisibleContent && seen === 0 && !pending.trim()) return '';
+      if (!pendingHasNonWs && pending.length <= 3) return '';
+      if (!hasVisibleContent && seen === 0 && !pendingHasNonWs) return '';
       let safe = safePendingPreview(pending);
       if (seen > 0) {
-        const cut = callerResultPreviewCut(safe);
+        const cut = incrementalCallerCut(safe);
         if (cut >= 0) safe = safe.slice(0, cut);
       } else if (!inlineTicks && classifyCallerResultWire(pending) !== 'none') {
         return '';
       }
       if (!hasVisibleContent && seen === 0) {
-        if (!safe.trim()) return '';
+        if (!pendingHasNonWs || (safe !== pending && !safe.trim())) return '';
         return leadingWhitespace + safe;
       }
       return safe;

@@ -576,6 +576,7 @@ function validateValueAgainstSchema(value: unknown, schema: SchemaValue, mismatc
   try { jsonTree(value,{nodes:0}); } catch { mismatch(); }
   const root=schema;
   const refCache = new Map<string, SchemaValue>();
+  const enumIndexCache = new WeakMap<readonly unknown[], { primitives: Set<unknown>; objects: unknown[] }>();
   function visit(v: unknown,sInput: SchemaValue,depth: number = 0): void {
     take(); if(depth>LIMITS.depth){exhausted=true;mismatch();}
     if(sInput===true)return;if(sInput===false)mismatch();
@@ -592,7 +593,23 @@ function validateValueAgainstSchema(value: unknown, schema: SchemaValue, mismatc
       }
     }
     if(own(s,'const')&&!equal(v,s.const))mismatch();
-    if(s.enum&&!(s.enum as unknown[]).some((x: unknown)=>equal(v,x)))mismatch();
+    if(s.enum){
+      const arr=s.enum as readonly unknown[];
+      let idx=enumIndexCache.get(arr);
+      if(!idx){
+        take(arr.length);
+        const primitives=new Set<unknown>(),objects: unknown[]=[];
+        for(let i=0;i<arr.length;i++){const x=arr[i];if(x!==null&&typeof x==='object')objects.push(x);else primitives.add(x);}
+        idx={primitives,objects};
+        enumIndexCache.set(arr,idx);
+      }
+      if(v!==null&&typeof v==='object'){
+        if(!idx.objects.some((x: unknown)=>equal(v,x)))mismatch();
+      }else{
+        take(1);
+        if(!idx.primitives.has(v))mismatch();
+      }
+    }
     if(s.allOf)for(const x of s.allOf as SchemaValue[])visit(v,x,depth+1);
     if(own(s,'not')){let matched=true;try{visit(v,s.not as SchemaValue,depth+1);}catch(e){if(errorCode(e)!==mismatchCode||exhausted)throw e;matched=false;}if(matched)mismatch();}
     if(s.anyOf){let n=0;for(const x of s.anyOf as SchemaValue[]){try{visit(v,x,depth+1);n++;break;}catch(e){if(errorCode(e)!==mismatchCode||exhausted)throw e;}}if(n<1)mismatch();}

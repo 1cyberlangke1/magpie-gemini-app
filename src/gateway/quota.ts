@@ -165,26 +165,29 @@ export function decodePassiveQuota(clientBytes: unknown, observedModel: unknown,
   try {
     if (!Buffer.isBuffer(clientBytes) || clientBytes.length > MAX) fail();
     const fs: ProtoFieldList = Array.isArray(preParsedFields) ? preParsedFields as ProtoFieldList : fields(clientBytes);
-    if (!fs.some((x) => x.number === 20 || x.number === 29 || x.number === 33)) return null;
+    let f20: ProtoFieldList[number] | null = null, f29: ProtoFieldList[number] | null = null, f33: ProtoFieldList[number] | null = null;
+    for (let i = 0; i < fs.length; i++) {
+      const f = fs[i] as ProtoFieldList[number];
+      if (f.number === 20) { if (f20 || f.wire !== 2) fail(); f20 = f; }
+      else if (f.number === 29) { if (f29 || f.wire !== 2) fail(); f29 = f; }
+      else if (f.number === 33) { if (f33 || f.wire !== 2) fail(); f33 = f; }
+    }
+    if (!f20 && !f29 && !f33) return null;
     const budgets: QuotaBudget[] = [], refills: QuotaRefill[] = [];
-    for (const n of [20, 29, 33]) one(fs, n, 2);
-    for (const f of fs.filter((x) => x.number === 20)) {
-      if (f.wire !== 2) fail();
-      const root = fields(f.payload, 64 * 1024), rows = boundedArray(root.filter((x) => x.number === 1), 32);
+    if (f20) {
+      const root = fields(f20.payload, 64 * 1024), rows = boundedArray(root.filter((x) => x.number === 1), 32);
       rows.forEach((r, i) => { if (r.wire !== 2) fail(); budgets.push(budget(r.payload, `clientGenerateResponse.20.1[${String(i)}]`)); });
     }
-    for (const f of fs.filter((x) => x.number === 29)) {
-      if (f.wire !== 2) fail();
-      const root = fields(f.payload, 64 * 1024), rows = boundedArray(root.filter((x) => x.number === 2), 32);
+    if (f29) {
+      const root = fields(f29.payload, 64 * 1024), rows = boundedArray(root.filter((x) => x.number === 2), 32);
       rows.forEach((r, i) => {
         if (r.wire !== 2) fail();
         const rf = fields(r.payload, 2048), time = one(rf, 1, 2), action = integer(one(rf, 2, 0), 0x7fffffff);
         if (time) { const entry = refill(r.payload, `clientGenerateResponse.29.2[${String(i)}]`, action === null ? {} : { action }); if (entry) refills.push(entry); }
       });
     }
-    for (const f of fs.filter((x) => x.number === 33)) {
-      if (f.wire !== 2) fail();
-      const root = fields(f.payload, 64 * 1024), time = one(root, 6, 2);
+    if (f33) {
+      const root = fields(f33.payload, 64 * 1024), time = one(root, 6, 2);
       if (time) { const at = timestamp(time.payload); if (at) refills.push({ sourcePath: "clientGenerateResponse.33.6", refillAt: at }); }
       for (const dis of root.filter((x) => x.number === 4)) {
         if (dis.wire !== 2) fail();

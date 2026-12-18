@@ -389,6 +389,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       iterator = turn.events[Symbol.asyncIterator]();
       try {
     let cachedFallbackText: string | null = null, cachedFallbackRevision = -1, cachedFallbackComplete: boolean | null = null, cachedFallbackResult: ProbeSnapshot = { kind: 'none' };
+    let idleSplitter: ToolCallSplitter | null = null, idleSyncedLen = 0, idleRevision = -1, idleErrorSnap: ProbeSnapshot | null = null, idleContent = '', idleHasNonWs = false;
     const probeFullRawText = (): ProbeSnapshot => {
       if (cachedFallbackText === rawText && cachedFallbackRevision === revisionCount && cachedFallbackComplete === modelComplete) return cachedFallbackResult;
       cachedFallbackText = rawText;
@@ -426,9 +427,51 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     // only falls back to full probe when a pending closing fence lacks trailing LF or !incremental.
     const classifyIdleSnapshot = (): ProbeSnapshot => {
       if (!hasNonWhitespaceRawText || (rawText.length <= ASYNC_DEEP_THINK_MAX_LENGTH && ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText))) return { kind: 'none' };
-      if (!liveSplitter) return probeFullRawText();
-      const state = liveSplitter.state;
       const trailingLine = lastRawLf < 0 ? rawText : rawText.slice(lastRawLf + 1);
+      if (!liveSplitter) {
+        if (!idleSplitter || idleRevision !== revisionCount || rawText.length < idleSyncedLen) {
+          idleSplitter = makeSplitter();
+          idleSyncedLen = 0;
+          idleRevision = revisionCount;
+          idleErrorSnap = null;
+          idleContent = '';
+          idleHasNonWs = false;
+        }
+        if (idleErrorSnap) return idleErrorSnap;
+        if (rawText.length > idleSyncedLen) {
+          try {
+            const evs = idleSplitter.push(rawText.slice(idleSyncedLen));
+            idleSyncedLen = rawText.length;
+            for (let i = 0; i < evs.length; i++) {
+              const ev = evs[i];
+              if (ev && ev.type === 'content') {
+                idleContent += ev.text;
+                if (!idleHasNonWs && NON_WHITESPACE_RE.test(ev.text)) idleHasNonWs = true;
+              }
+            }
+          } catch (probeError) {
+            if (errorCode(probeError) === 'TRUNCATED_TOOL_CALL') return (idleErrorSnap = { kind: 'streaming_tool' });
+            if (TOOL_ERRORS.has(errorCode(probeError) ?? '')) return (idleErrorSnap = { kind: 'closed_tool_error', error: probeError as ProtocolError });
+            return (idleErrorSnap = { kind: 'none' });
+          }
+        }
+        if (idleSplitter.state === 'tool_fence') {
+          if (trailingLine && CLOSING_FENCE_LINE_RE.test(trailingLine)) return probeFullRawText();
+          return { kind: 'streaming_tool' };
+        }
+        if (idleSplitter.state === 'text' && trailingLine && PENDING_TOOL_OPEN_RE.test(trailingLine)) {
+          return { kind: 'streaming_tool' };
+        }
+        if (idleSplitter.toolCallCount > 0 || body.response_format || policy.choice === 'required' || policy.forced) {
+          return probeFullRawText();
+        }
+        if (idleHasNonWs && idleContent.length > 1024) return { kind: 'clean_output', hasCalls: false };
+        const candidateText = idleContent + idleSplitter.preview();
+        if (!idleHasNonWs && !NON_WHITESPACE_RE.test(candidateText)) return { kind: 'none' };
+        if (!outputShape.nativeStructuredOutputPresent && softErrorReason(candidateText, body, 0)) return { kind: 'none' };
+        return { kind: 'clean_output', hasCalls: false };
+      }
+      const state = liveSplitter.state;
       if (state === 'tool_fence') {
         if (trailingLine && CLOSING_FENCE_LINE_RE.test(trailingLine)) return probeFullRawText();
         return { kind: 'streaming_tool' };

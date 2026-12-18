@@ -289,9 +289,10 @@ function resolveSpan(
   url: string,
   spanMapper: RawSpanMapper | null = null,
   utf16OffsetMap: Map<number, number> | null = null,
+  findUrlOffset: ((targetUrl: string) => number) | null = null,
 ): [number, number] {
   const fallback = (): [number, number] => {
-    const literalIndex = answerText.indexOf(url);
+    const literalIndex = findUrlOffset ? findUrlOffset(url) : answerText.indexOf(url);
     return literalIndex >= 0
       ? [literalIndex, literalIndex + url.length]
       : [answerText.length, answerText.length];
@@ -389,6 +390,22 @@ export function extractNativeSearchAnnotationsAndSources(
     if (needSrc) pushSource(url, title);
   }
 
+  let urlPositions: number[] | null = null;
+  const findUrlOffset = (targetUrl: string): number => {
+    if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
+      return text.indexOf(targetUrl);
+    }
+    if (urlPositions === null) {
+      urlPositions = [];
+      const re = /https?:\/\//g;
+      for (let m = re.exec(text); m !== null; m = re.exec(text)) urlPositions.push(m.index);
+    }
+    for (let i = 0; i < urlPositions.length; i++) {
+      const pos = urlPositions[i] as number;
+      if (text.startsWith(targetUrl, pos)) return pos;
+    }
+    return -1;
+  };
   for (const src of webSources) {
     const needAnn = annotations.length < CITATION_LIMITS.MAX_ANNOTATIONS;
     const needSrc = sources.length < CITATION_LIMITS.MAX_ANNOTATIONS;
@@ -402,7 +419,7 @@ export function extractNativeSearchAnnotationsAndSources(
       directTitle: src.sourceTitle || src.title || src.attributionTitle,
       canonicalUrl,
     });
-    if (wantAnn) pushAnnotation(src.url, title, resolveSpan(text, answerBuf, null, src.url));
+    if (wantAnn) pushAnnotation(src.url, title, resolveSpan(text, answerBuf, null, src.url, null, null, findUrlOffset));
     if (wantSrc) pushSource(src.url, title);
   }
 

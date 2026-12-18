@@ -37,7 +37,35 @@ export interface CreateImageBlobCacheOptions {
 export function createImageBlobCache({ maxEntries = 2048, ttlMs = 15 * 60 * 1000, now = Date.now }: CreateImageBlobCacheOptions = {}): ImageBlobCache {
   const limit = Number.isSafeInteger(maxEntries) && maxEntries > 0 ? maxEntries : 2048;
   const ttl = Number.isSafeInteger(ttlMs) && ttlMs > 0 ? ttlMs : 15 * 60 * 1000;
-  const entries = new LRUCache<string, ImageBlobCacheEntry>({ max: limit, ttl, ttlResolution: 0, perf: { now } });
+  const byOwner = new Map<string, Set<string>>();
+  const ownerOfKey = (key: string): string | null => {
+    const nullIdx = key.indexOf('\0');
+    const colonIdx = key.indexOf(':');
+    const idx = nullIdx < 0 ? colonIdx : (colonIdx < 0 ? nullIdx : Math.min(nullIdx, colonIdx));
+    return idx > 0 ? key.slice(0, idx) : null;
+  };
+  const addOwnerKey = (key: string): void => {
+    const owner = ownerOfKey(key);
+    if (!owner) return;
+    let bucket = byOwner.get(owner);
+    if (!bucket) { bucket = new Set(); byOwner.set(owner, bucket); }
+    bucket.add(key);
+  };
+  const removeOwnerKey = (key: string): void => {
+    const owner = ownerOfKey(key);
+    if (!owner) return;
+    const bucket = byOwner.get(owner);
+    if (!bucket) return;
+    bucket.delete(key);
+    if (bucket.size === 0) byOwner.delete(owner);
+  };
+  const entries = new LRUCache<string, ImageBlobCacheEntry>({
+    max: limit,
+    ttl,
+    ttlResolution: 0,
+    perf: { now },
+    dispose: (_value, key, reason) => { if (reason !== 'set') removeOwnerKey(key); },
+  });
   function keyOf(accountId: string, mimeType: string, data: Buffer): string {
     const digest = crypto.createHash('sha256').update(data).digest('hex');
     return `${accountId}\0${mimeType}\0${digest}`;
@@ -49,17 +77,25 @@ export function createImageBlobCache({ maxEntries = 2048, ttlMs = 15 * 60 * 1000
   }
   function set(key: string, { blobId, mimeType }: { blobId: unknown; mimeType: unknown }): void {
     if (typeof key !== 'string' || !key || typeof blobId !== 'string' || !blobId || typeof mimeType !== 'string' || !mimeTypes.has(mimeType)) return;
+    addOwnerKey(key);
     entries.set(key, { blobId, mimeType });
   }
   function del(key: string): void { entries.delete(key); }
   function deleteAccount(accountId: string): void {
-    const nullPrefix = `${accountId}\0`;
-    const colonPrefix = `${accountId}:`;
-    for (const key of [...entries.keys()]) {
-      if (key.startsWith(nullPrefix) || key.startsWith(colonPrefix)) entries.delete(key);
+    if (accountId.includes('\0') || accountId.includes(':')) {
+      const nullPrefix = `${accountId}\0`;
+      const colonPrefix = `${accountId}:`;
+      for (const key of [...entries.keys()]) {
+        if (key.startsWith(nullPrefix) || key.startsWith(colonPrefix)) entries.delete(key);
+      }
+      return;
     }
+    const bucket = byOwner.get(accountId);
+    if (!bucket) return;
+    for (const key of [...bucket]) entries.delete(key);
+    byOwner.delete(accountId);
   }
-  function clear(): void { entries.clear(); }
+  function clear(): void { entries.clear(); byOwner.clear(); }
   return {
     keyOf,
     get,
