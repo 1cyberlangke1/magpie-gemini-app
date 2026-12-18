@@ -206,25 +206,14 @@ function applyVideoBlockState(currentState: VideoBlockState, detailed: DecodedGe
 
 function sleepAbortable(ms: number, signal?: AbortSignal | null): Promise<void> {
   if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
+  const makeCancelErr = (): VideoGenerationError => Object.assign(fault('REQUEST_CANCELLED', 499) as VideoGenerationError, {
+    publicMessage: 'Video generation was cancelled while waiting for completion.',
+    generationCommitted: true,
+  });
   return new Promise<void>((resolve, rejectPromise) => {
-    if (signal?.aborted) {
-      const err = fault('REQUEST_CANCELLED', 499) as VideoGenerationError;
-      err.publicMessage = 'Video generation was cancelled while waiting for completion.';
-      err.generationCommitted = true;
-      rejectPromise(err);
-      return;
-    }
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      const err = fault('REQUEST_CANCELLED', 499) as VideoGenerationError;
-      err.publicMessage = 'Video generation was cancelled while waiting for completion.';
-      err.generationCommitted = true;
-      rejectPromise(err);
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
+    if (signal?.aborted) { rejectPromise(makeCancelErr()); return; }
+    const onAbort = (): void => { clearTimeout(timer); rejectPromise(makeCancelErr()); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -724,12 +713,6 @@ export async function runNativeVideoGeneration(
           if (errorField(pollErr, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && !tokenRefresher.isRefreshed()) {
             const freshToken = await tokenRefresher.refreshOnce();
             if (freshToken) {
-              const remAfterRefresh = remainingMs();
-              if (!Number.isFinite(remAfterRefresh) || remAfterRefresh <= 0) {
-                reject('NATIVE_TURN_TIMEOUT', 'Timed out waiting for Google Veo video generation to finish.', 504, {
-                  generationCommitted: true,
-                });
-              }
               skipNextSleep = true;
               continue;
             }

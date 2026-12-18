@@ -91,10 +91,7 @@ export class PrefixCacheAttempt {
       !recoveryReason,
     );
     if (this.lease && !this.leaseSettled && !canUseDelta) {
-      this.lease.releaseWithoutCommit();
-      this.leaseSettled = true;
-      this.lease = null;
-      if (this.header === "hit") this.header = "miss";
+      this.releaseAfterTransientFailure();
     }
     // If a prior delta attempt failed via pool failover (e.g. quota/transient),
     // this retry runs Full Replay, so clear provisional "hit" header.

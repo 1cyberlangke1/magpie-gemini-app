@@ -122,39 +122,42 @@ export function decodeGrpcMessage(value: unknown): string | null {
   const decoded = bestEffortValue(() => decodeURIComponent(value));
   return sanitizeUpstreamMessage(decoded ?? value);
 }
+const OPTIONAL_BOUNDED_EVIDENCE: ReadonlyArray<readonly [keyof SafeNativeEvidence, number, number]> = [
+  ['fallback', 0, 1],
+  ['downgradeReason', 0, 0x7fffffff],
+  ['outputToolCalls', 0, 32],
+  ['nativeCompletenessState', 0, 0x7fffffff],
+  ['nativeTextBytes', 0, 8 * 1024 * 1024],
+  ['nativeShareableTextBytes', 0, 8 * 1024 * 1024],
+  ['nativeThoughtBytes', 0, 8 * 1024 * 1024],
+  ['nativeResponseRevisions', 0, 4096],
+  ['snapshotPriorBytes', 0, 8 * 1024 * 1024],
+  ['snapshotNextBytes', 0, 8 * 1024 * 1024],
+  ['snapshotCommonPrefixBytes', 0, 8 * 1024 * 1024],
+  ['publishedBytes', 0, 8 * 1024 * 1024],
+  ['toolCallCount', 0, 32],
+  ['http2ResetCode', 1, 0xffffffff],
+  ['http2GoawayCode', 0, 0xffffffff],
+  ['pingSentCount', 0, 1_000_000],
+  ['lastApplicationDataAgoMs', 0, 86_400_000],
+  ['transportElapsedMs', 0, 86_400_000],
+  ['streamCloseCode', 1, 0xffffffff],
+];
+const OPTIONAL_BOOL_EVIDENCE: ReadonlyArray<keyof SafeNativeEvidence> = [
+  'nativeResponseIdentityVerified',
+  'sameResponseIdentity',
+  'nativeThoughtsPresent',
+  'nativeStructuredOutputPresent',
+  'nativeRefusalPresent',
+  'connectionEndObserved',
+];
+const EMPTY_RESPONSE_REASONS = new Set(['no_text', 'whitespace_only', 'thoughts_only', 'post_parse_empty']);
+const NON_MONOTONIC_SITES = new Set(['provider_publish', 'snapshot_stream', 'snapshot_identity', 'delivery_reset', 'delivery_final']);
 /** 输入：任意证据对象；输出：白名单清洗后证据或 null；行为：未知字段整体丢弃。 */
 export function safeNativeEvidence(value: unknown): SafeNativeEvidence | null {
   if (!isRecord(value)) return null;
-  const upstreamMessage = sanitizeUpstreamMessage(value.upstreamMessage);
-  const http2ResetCode = bounded(value.http2ResetCode, 1, 0xffffffff);
-  const streamCloseCode = bounded(value.streamCloseCode, 1, 0xffffffff);
-  // Session-level GOAWAY vs stream-level reset provenance plus keepalive timing.
-  const http2GoawayCode = bounded(value.http2GoawayCode, 0, 0xffffffff);
-  const pingSentCount = bounded(value.pingSentCount, 0, 1_000_000);
-  const lastApplicationDataAgoMs = bounded(value.lastApplicationDataAgoMs, 0, 86_400_000);
-  const transportElapsedMs = bounded(value.transportElapsedMs, 0, 86_400_000);
-  const fallback = bounded(value.fallback, 0, 1);
-  const downgradeReason = bounded(value.downgradeReason, 0, 0x7fffffff);
-  const toolProtocolReason = typeof value.toolProtocolReason === 'string' && TOOL_PROTOCOL_REASONS.has(value.toolProtocolReason) ? value.toolProtocolReason : null;
-  const emptyResponseReason = typeof value.emptyResponseReason === 'string' && ['no_text', 'whitespace_only', 'thoughts_only', 'post_parse_empty'].includes(value.emptyResponseReason) ? value.emptyResponseReason : null;
-  const phase = typeof value.phase === 'string' && phases.has(value.phase) ? value.phase : null;
-  const nativeResponseLimitReason = value.nativeResponseLimitReason === 'frame_count' || value.nativeResponseLimitReason === 'wire_bytes' ? value.nativeResponseLimitReason : null;
-  const outputFailureReason = value.outputFailureReason === 'generic_error_offer' ? value.outputFailureReason : null;
-  const outputFailureSource = value.outputFailureSource === 'exact_text_signature' ? value.outputFailureSource : null;
-  const outputToolCalls = bounded(value.outputToolCalls, 0, 32);
-  const nonMonotonicSite = value.nonMonotonicSite === 'provider_publish' || value.nonMonotonicSite === 'snapshot_stream' || value.nonMonotonicSite === 'snapshot_identity' || value.nonMonotonicSite === 'delivery_reset' || value.nonMonotonicSite === 'delivery_final' ? value.nonMonotonicSite : null;
-  const snapshotPriorBytes = bounded(value.snapshotPriorBytes, 0, 8 * 1024 * 1024);
-  const snapshotNextBytes = bounded(value.snapshotNextBytes, 0, 8 * 1024 * 1024);
-  const snapshotCommonPrefixBytes = bounded(value.snapshotCommonPrefixBytes, 0, 8 * 1024 * 1024);
-  const publishedBytes = bounded(value.publishedBytes, 0, 8 * 1024 * 1024);
-  const toolCallCount = bounded(value.toolCallCount, 0, 32);
-  const nativeTextBytes = bounded(value.nativeTextBytes, 0, 8 * 1024 * 1024);
-  const nativeShareableTextBytes = bounded(value.nativeShareableTextBytes, 0, 8 * 1024 * 1024);
-  const nativeThoughtBytes = bounded(value.nativeThoughtBytes, 0, 8 * 1024 * 1024);
-  const nativeResponseRevisions = bounded(value.nativeResponseRevisions, 0, 4096);
-  const nativeCompletenessState = bounded(value.nativeCompletenessState, 0, 0x7fffffff);
-  return {
-    phase,
+  const out: SafeNativeEvidence = {
+    phase: typeof value.phase === 'string' && phases.has(value.phase) ? value.phase : null,
     upstreamHttpStatus: bounded(value.upstreamHttpStatus, 100, 599),
     grpcStatus: bounded(value.grpcStatus, 0, 16),
     wireEnded: value.wireEnded === true,
@@ -163,43 +166,28 @@ export function safeNativeEvidence(value: unknown): SafeNativeEvidence | null {
     receivedBytes: bounded(value.receivedBytes, 0, NATIVE_RESPONSE_LIMITS.wireBytes + NATIVE_RESPONSE_LIMITS.queuedBytes),
     observedMode: bounded(value.observedMode, 0, 64),
     observedThinking: bounded(value.observedThinking, 0, 4),
-    ...(fallback !== null ? { fallback } : {}),
-    ...(downgradeReason !== null ? { downgradeReason } : {}),
-    ...(nativeResponseLimitReason ? { nativeResponseLimitReason } : {}),
-    ...(outputFailureReason ? { outputFailureReason } : {}),
-    ...(outputFailureSource ? { outputFailureSource } : {}),
-    ...(outputToolCalls !== null ? { outputToolCalls } : {}),
-    ...(nativeCompletenessState !== null ? { nativeCompletenessState } : {}),
-    ...(toolProtocolReason ? { toolProtocolReason } : {}),
-    ...(value.toolErrorEarlyStop === true ? { toolErrorEarlyStop: true } : {}),
-    ...(emptyResponseReason ? { emptyResponseReason } : {}),
-    ...(nativeTextBytes !== null ? { nativeTextBytes } : {}),
-    ...(nativeShareableTextBytes !== null ? { nativeShareableTextBytes } : {}),
-    ...(nativeThoughtBytes !== null ? { nativeThoughtBytes } : {}),
-    ...(nativeResponseRevisions !== null ? { nativeResponseRevisions } : {}),
-    ...(typeof value.nativeResponseIdentityVerified === 'boolean' ? { nativeResponseIdentityVerified: value.nativeResponseIdentityVerified } : {}),
-    ...(nonMonotonicSite ? { nonMonotonicSite } : {}),
-    ...(typeof value.sameResponseIdentity === 'boolean' ? { sameResponseIdentity: value.sameResponseIdentity } : {}),
-    ...(snapshotPriorBytes !== null ? { snapshotPriorBytes } : {}),
-    ...(snapshotNextBytes !== null ? { snapshotNextBytes } : {}),
-    ...(snapshotCommonPrefixBytes !== null ? { snapshotCommonPrefixBytes } : {}),
-    ...(publishedBytes !== null ? { publishedBytes } : {}),
-    ...(toolCallCount !== null ? { toolCallCount } : {}),
-    ...Object.fromEntries(['nativeThoughtsPresent', 'nativeStructuredOutputPresent', 'nativeRefusalPresent']
-      .filter(key => typeof value[key] === 'boolean').map(key => [key, value[key]])),
-    ...(upstreamMessage ? { upstreamMessage } : {}),
-    ...(http2ResetCode !== null ? { http2ResetCode } : {}),
-    ...(http2GoawayCode !== null ? { http2GoawayCode } : {}),
-    ...(typeof value.http2GoawayReason === 'string' && KNOWN_GOAWAY_REASONS.has(value.http2GoawayReason) ? { http2GoawayReason: value.http2GoawayReason } : {}),
-    ...(value.http2FailureScope === 'session' || value.http2FailureScope === 'stream' || value.http2FailureScope === 'connection' ? { http2FailureScope: value.http2FailureScope } : {}),
-    ...(pingSentCount !== null ? { pingSentCount } : {}),
-    ...(lastApplicationDataAgoMs !== null ? { lastApplicationDataAgoMs } : {}),
-    ...(transportElapsedMs !== null ? { transportElapsedMs } : {}),
-    ...(typeof value.connectionEndObserved === 'boolean' ? { connectionEndObserved: value.connectionEndObserved } : {}),
-    ...(streamCloseCode !== null ? { streamCloseCode } : {}),
   };
+  const target = out as unknown as Record<string, unknown>;
+  for (const [key, min, max] of OPTIONAL_BOUNDED_EVIDENCE) {
+    const n = bounded(value[key], min, max);
+    if (n !== null) target[key] = n;
+  }
+  for (const key of OPTIONAL_BOOL_EVIDENCE) {
+    if (typeof value[key] === 'boolean') target[key] = value[key];
+  }
+  if (value.toolErrorEarlyStop === true) out.toolErrorEarlyStop = true;
+  if (typeof value.toolProtocolReason === 'string' && TOOL_PROTOCOL_REASONS.has(value.toolProtocolReason)) out.toolProtocolReason = value.toolProtocolReason;
+  if (typeof value.emptyResponseReason === 'string' && EMPTY_RESPONSE_REASONS.has(value.emptyResponseReason)) out.emptyResponseReason = value.emptyResponseReason;
+  if (value.nativeResponseLimitReason === 'frame_count' || value.nativeResponseLimitReason === 'wire_bytes') out.nativeResponseLimitReason = value.nativeResponseLimitReason;
+  if (value.outputFailureReason === 'generic_error_offer') out.outputFailureReason = value.outputFailureReason;
+  if (value.outputFailureSource === 'exact_text_signature') out.outputFailureSource = value.outputFailureSource;
+  if (typeof value.nonMonotonicSite === 'string' && NON_MONOTONIC_SITES.has(value.nonMonotonicSite)) out.nonMonotonicSite = value.nonMonotonicSite;
+  const upstreamMessage = sanitizeUpstreamMessage(value.upstreamMessage);
+  if (upstreamMessage) out.upstreamMessage = upstreamMessage;
+  if (typeof value.http2GoawayReason === 'string' && KNOWN_GOAWAY_REASONS.has(value.http2GoawayReason)) out.http2GoawayReason = value.http2GoawayReason;
+  if (value.http2FailureScope === 'session' || value.http2FailureScope === 'stream' || value.http2FailureScope === 'connection') out.http2FailureScope = value.http2FailureScope;
+  return out;
 }
-
 const MAX_THOUGHT_SUMMARY_BYTES = 16384;
 const strictThoughtUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
