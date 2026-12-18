@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { parse } from "../../native-wire/protobuf.ts";
+import { decodeSafeUint, findUniqueField, parse } from "../../native-wire/protobuf.ts";
 import { NativeDirectProvider, EXECUTE_NATIVE_TURN } from "../native-provider.ts";
 import {
   CANONICAL_BUILT,
@@ -118,11 +118,13 @@ const fail = (code: string, extra: Record<string, unknown> = {}): NativeSearchDi
   ...extra,
 });
 type ProtoFieldList = ReturnType<typeof parse>;
+function invalidNativeResponse(): never {
+  throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
+}
 function one(fields: ProtoFieldList, n: number, wire: number = 2): ProtoFieldList[number] | undefined {
-  const found = fields.filter((field) => field.number === n);
-  if (found.length > 1 || found.some((field) => field.wire !== wire))
-    throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
-  return found[0];
+  const found = findUniqueField(fields, n, invalidNativeResponse);
+  if (found !== undefined && found.wire !== wire) invalidNativeResponse();
+  return found;
 }
 const rawAnswerDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function hasLeadingUtf8Bom(buf: Buffer): boolean {
@@ -364,17 +366,9 @@ export async function runNativeSearchDiagnostic({
                   }
                   let stateEnum: number | null = null;
                   if (stateField) {
-                    let value = 0n,
-                      shift = 0n;
-                    for (const byte of stateField.payload) {
-                      value |= BigInt(byte & 127) << shift;
-                      shift += 7n;
-                    }
-                    if (value > 2147483647n)
-                      throw Object.assign(new Error(), {
-                        code: "INVALID_NATIVE_RESPONSE",
-                      });
-                    stateEnum = Number(value);
+                    const value = decodeSafeUint(stateField.payload);
+                    if (value === null || value > 2147483647) invalidNativeResponse();
+                    stateEnum = value;
                   }
                   if (toolId === expectedToolId)
                     matchedToolEvents.push({
@@ -648,7 +642,6 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
         ...(context.accountTest === true ? { accountTest: true } : {}),
         openTurn: wrappedOpenTurn,
         allowTextSnapshotReplacement: true,
-        incremental: false,
       }),
   });
   if (!report.ok) {

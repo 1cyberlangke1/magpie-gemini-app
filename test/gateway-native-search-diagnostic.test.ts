@@ -101,15 +101,6 @@ void test("native permission changes only field 15 with fixed inputs; defaults a
     () => buildConsumerToolInitial({ userText: "q", allowNativeTools: 1 as never }),
     { code: "INVALID_NATIVE_TOOLS_PERMISSION" },
   );
-  assert.throws(
-    () =>
-      buildConsumerToolInitial({
-        userText: "q",
-        allowNativeTools: true,
-        tools: [{ type: "function", function: { name: "f" } }],
-      }),
-    { code: "NATIVE_TOOLS_WITH_DECLARATIONS" },
-  );
 });
 
 void test("uses provider validation and forwards only diagnostic query plus explicit permission", async () => {

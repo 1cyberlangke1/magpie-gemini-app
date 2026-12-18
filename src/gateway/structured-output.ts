@@ -3,7 +3,6 @@ import { compileOutputSchema, stripSchemaAnnotations, validateOutputValue } from
 
 const NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const DESCRIPTION_MAX_BYTES = 4096;
-const VERBOSITY_VALUES = new Set(['low', 'medium', 'high']);
 
 export interface JsonSchemaSpec {
   name: string;
@@ -79,34 +78,6 @@ export function normalizeChatResponseFormat(responseFormat: unknown): Normalized
     if (!plainObject(format.json_schema)) failFormat();
     assertOnlyKeys(format.json_schema, ['name', 'description', 'schema', 'strict']);
     return parseJsonSchemaSpec(format.json_schema);
-  }
-  failFormat();
-}
-
-/** Validate and canonicalize Responses `text` option (`format` + inert `verbosity`). */
-export function normalizeResponsesText(text: unknown): NormalizedResponseFormat | undefined {
-  if (text === undefined) return undefined;
-  if (!plainObject(text)) failFormat();
-  const textObject = text;
-  assertOnlyKeys(textObject, ['format', 'verbosity'], 'UNSUPPORTED_PARAMETER');
-  if (textObject.verbosity !== undefined && (typeof textObject.verbosity !== 'string' || !VERBOSITY_VALUES.has(textObject.verbosity))) {
-    failFormat();
-  }
-  const format = textObject.format;
-  if (format === undefined) return undefined;
-  if (!plainObject(format)) failFormat();
-  const formatObject = format;
-  if (formatObject.type === 'text') {
-    assertOnlyKeys(formatObject, ['type']);
-    return undefined;
-  }
-  if (formatObject.type === 'json_object') {
-    assertOnlyKeys(formatObject, ['type']);
-    return { type: 'json_object' };
-  }
-  if (formatObject.type === 'json_schema') {
-    assertOnlyKeys(formatObject, ['type', 'name', 'description', 'schema', 'strict']);
-    return parseJsonSchemaSpec(formatObject);
   }
   failFormat();
 }

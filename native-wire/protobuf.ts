@@ -244,16 +244,3 @@ export function parse(input: Buffer): ProtoField[] {
   return sequence(0, null, 0).fields;
 }
 
-export function singular(input: Buffer, number: number, { required = false }: { required?: boolean } = {}): Buffer | undefined {
-  // Protobuf singular messages may merge duplicates. Reject rather than silently
-  // choose a fragment or accidentally alter merge/oneof semantics.
-  const first = findUniqueField(parse(input), number, () => {
-    throw new Error(`Ambiguous duplicate singular field ${String(number)}`);
-  });
-  if (first === undefined) {
-    if (required) throw new Error(`Missing required existing field ${String(number)}`);
-    return undefined;
-  }
-  if (first.wire !== 2) throw new Error(`Field ${String(number)} must be length-delimited`);
-  return first.payload;
-}

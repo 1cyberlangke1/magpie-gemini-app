@@ -13,17 +13,7 @@ const utf8 = new TextDecoder('utf-8', { fatal: true });
  * well-formed 检查：输入字符串须无孤立代理对，孤立代理返回 false、合法字符串返回 true。
  */
 export function isWellFormedString(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = value.charCodeAt(i + 1);
-      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
-      i++;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return false;
-    }
-  }
-  return true;
+  return value.isWellFormed();
 }
 
 function text(value: unknown): Buffer {
@@ -70,16 +60,14 @@ export interface RequestMetadataOptions {
   clientInstanceId?: string | undefined;
   triggerType?: number | undefined;
   uiSource?: number | undefined;
-  clientFunctionCapabilities?: boolean | undefined;
   subscriptionTierCapability?: boolean | undefined;
   imageGenerationCapabilities?: boolean | undefined;
   musicGenerationCapabilities?: boolean | undefined;
   videoGenerationCapabilities?: boolean | undefined;
 }
 
-export function buildRequestMetadata({ clientType, languageCode, interfaceLanguageCode, clientVersion, clientInstanceId, triggerType, uiSource, clientFunctionCapabilities = false, subscriptionTierCapability = false, imageGenerationCapabilities = false, musicGenerationCapabilities = false, videoGenerationCapabilities = false }: RequestMetadataOptions = {}): Buffer {
+export function buildRequestMetadata({ clientType, languageCode, interfaceLanguageCode, clientVersion, clientInstanceId, triggerType, uiSource, subscriptionTierCapability = false, imageGenerationCapabilities = false, musicGenerationCapabilities = false, videoGenerationCapabilities = false }: RequestMetadataOptions = {}): Buffer {
   if (clientType === undefined || !Number.isSafeInteger(clientType) || clientType < 0 || clientType > 255) throw new Error('Explicit client type required');
-  if (typeof clientFunctionCapabilities !== 'boolean') throw new TypeError('Invalid client-function capabilities');
   if (typeof subscriptionTierCapability !== 'boolean') throw new TypeError('Invalid subscription-tier capability');
   if (typeof imageGenerationCapabilities !== 'boolean') throw new TypeError('Invalid image-generation capabilities');
   if (typeof musicGenerationCapabilities !== 'boolean') throw new TypeError('Invalid music-generation capabilities');
@@ -102,7 +90,6 @@ export function buildRequestMetadata({ clientType, languageCode, interfaceLangua
   if (musicGenerationCapabilities) for (const cap of MUSIC_GENERATION_CAPABILITIES) pushCap(cap);
   if (videoGenerationCapabilities) for (const cap of VIDEO_GENERATION_CAPABILITIES) pushCap(cap);
   if (subscriptionTierCapability) pushCap(529);
-  if (clientFunctionCapabilities) { pushCap(668); pushCap(669); }
   if (capabilities.length) fields.push(message(6, message(2, Buffer.concat(capabilities.map(varint)))));
   if (clientInstanceId !== undefined) fields.push(string(23, clientInstanceId));
   return Buffer.concat(fields);
@@ -178,7 +165,6 @@ export interface ClientGenerateOptions {
   modelId?: string | undefined;
   identifiers?: ClientGenerateIdentifiers | undefined;
   clientMetadata?: RequestMetadataOptions | undefined;
-  includePolicyFlags?: boolean | undefined;
   temporaryChat?: boolean | undefined;
   smartModelSelection?: boolean | undefined;
   disableNativeTools?: boolean | undefined;
@@ -189,7 +175,7 @@ export interface ClientGenerateOptions {
   videoFormat?: string | undefined;
 }
 
-export function buildClientGenerate({ userText, userTextBytes, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false, musicGeneration = false, videoGeneration = false, videoAspectRatio = '16:9', videoFormat = 'mp4' }: ClientGenerateOptions = {}): Buffer {
+export function buildClientGenerate({ userText, userTextBytes, images = [], systemText, modelId, identifiers, clientMetadata, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false, musicGeneration = false, videoGeneration = false, videoAspectRatio = '16:9', videoFormat = 'mp4' }: ClientGenerateOptions = {}): Buffer {
   if (typeof smartModelSelection !== 'boolean') throw new TypeError('Invalid smart model selection');
   if (typeof disableNativeTools !== 'boolean') throw new TypeError('Invalid native tools flag');
   if (typeof generateMessageTree !== 'boolean') throw new TypeError('Invalid generate message tree flag');
@@ -240,7 +226,7 @@ export function buildClientGenerate({ userText, userTextBytes, images = [], syst
   // Temporary chat keeps the turn out of the account's saved conversation history.
   if (temporaryChat) fields.push(varintField(31, 1));
   if (videoCompanionIds !== null) fields.push(message(35, message(1, Buffer.concat(videoCompanionIds.map(varint)))));
-  if (includePolicyFlags) fields.push(varintField(55, 0), varintField(56, smartModelSelection ? 1 : 0));
+  fields.push(varintField(55, 0), varintField(56, smartModelSelection ? 1 : 0));
   const output = Buffer.concat(fields);
   if (output.length > MAX_MESSAGE_BYTES) throw new RangeError('Message exceeds budget');
   return output;

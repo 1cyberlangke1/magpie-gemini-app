@@ -18,7 +18,6 @@ import {
   NATIVE_MODELS,
   buildCanonicalPrompt,
   normalizeChatRequest,
-  normalizeResponsesRequest,
 } from '../src/openai-contract.ts';
 import {
   replaceControlCharsWithSpace,
@@ -152,7 +151,7 @@ void test('compilePromptTools, compileToolPolicy, and HISTORICAL_OBJECT_SCHEMA s
   );
 });
 
-void test('compileOutputSchema reuses already-compiled schemas and normalizeResponsesRequest avoids double compilation', () => {
+void test('compileOutputSchema reuses already-compiled schemas', () => {
   const compiled = compileOutputSchema({
     type: 'object',
     properties: { answer: { type: 'string' } },
@@ -160,28 +159,6 @@ void test('compileOutputSchema reuses already-compiled schemas and normalizeResp
     additionalProperties: false,
   });
   assert.equal(compileOutputSchema(compiled), compiled);
-
-  const res = normalizeResponsesRequest({
-    model: DEFAULT_MODEL,
-    input: 'Say hi in JSON',
-    text: {
-      format: {
-        type: 'json_schema',
-        name: 'greeting',
-        strict: true,
-        schema: {
-          type: 'object',
-          properties: { greeting: { type: 'string' } },
-          required: ['greeting'],
-          additionalProperties: false,
-        },
-      },
-    },
-  });
-  const rf = res.body.response_format;
-  assert.ok(rf && rf.type === 'json_schema');
-  const schema = rf.json_schema.schema;
-  assert.equal(compileOutputSchema(schema), schema);
 });
 
 void test('parseBoundedJson preserves unescaped/escaped/surrogate/scalar parity', () => {

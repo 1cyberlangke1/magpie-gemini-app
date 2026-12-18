@@ -2,7 +2,6 @@ import crypto from "node:crypto";
 import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from "./native-response-limits.ts";
 import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, formatCallerToolResult, buildToolInstruction } from "../tool-protocol.ts";
 import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.ts";
-import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.ts";
 import { formatAttachmentMarker } from "../image-input.ts";
 import type { ContinuationStore, PersistedContinuationEntry, PersistedContinuationState } from "./continuation-store.ts";
 
@@ -55,7 +54,6 @@ export interface ContinuationBodyView {
   thinking_level?: unknown;
   parallel_tool_calls?: unknown;
   [CANONICAL_BUILT]?: { images?: readonly ContinuationImageView[] | undefined; messages?: Array<{ content?: string | undefined }> | undefined; policy?: unknown } | undefined;
-  [RESPONSE_TOOL_IDENTITIES]?: Map<string, unknown> | undefined;
   [key: string]: unknown;
 }
 
@@ -284,14 +282,12 @@ export function buildContinuationPlan(
     ? candidatePolicy
     : compileToolPolicy(body.tools ?? [], body.tool_choice ?? "auto");
   const serializedTools = getCompiledSerializedTools(policy) ?? "[]";
-  const identities = body[RESPONSE_TOOL_IDENTITIES];
   const policyHash = crypto.createHash("sha256")
     .update(JSON.stringify({
       model: resolvedModel,
       thinkingLevel: body.thinking_level ?? null,
       parallelToolCalls: body.parallel_tool_calls ?? true,
       toolChoice: policy.choice,
-      namespaces: identities?.size ? [...identities.entries()] : null,
     }))
     .update("\0")
     .update(serializedTools)

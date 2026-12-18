@@ -817,7 +817,6 @@ void test('hashCanonicalJson clean-string fast path matches JSON.stringify SHA-2
       thinkingLevel: null,
       parallelToolCalls: true,
       toolChoice: policy.choice,
-      namespaces: null,
     }))
     .update('\0')
     .update(getCompiledSerializedTools(policy) ?? '[]')

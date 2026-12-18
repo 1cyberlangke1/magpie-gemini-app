@@ -4,11 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { lengthDelimited, parse, varintField } from '../native-wire/protobuf.ts';
-import {
-  compileConsumerTools,
-  decodeConsumerOperation,
-  ConsumerToolError,
-} from '../native-wire/consumer-tool-codec.ts';
 import { decodeNativeSearchMetadata, decodeNativeSearchMetadataFromFields } from '../src/gateway/native-search-metadata.ts';
 import { isThoughtSummaryStatus } from '../src/gateway/native-evidence.ts';
 import {
@@ -80,116 +75,6 @@ void test('isThoughtSummaryStatus accepts valid UTF-8 and rejects BOM or invalid
   // Invalid UTF-8 bytes must be rejected.
   const invalidUtf8 = Buffer.from([0x54, 0x68, 0xff, 0xfe]);
   assert.equal(isThoughtSummaryStatus(buildStatus(invalidUtf8)), false);
-});
-
-// 2. consumer-tool-codec round-trip + toolChoice: 'none'
-void test('consumer-tool-codec round-trips nested arguments and short-circuits cloning for toolChoice none', () => {
-  const nestedSchema = {
-    type: 'object',
-    properties: {
-      mode: { anyOf: [{ type: 'string', const: 'fast' }, { type: 'string', const: 'deep' }] },
-      count: { type: 'integer', minimum: 1, maximum: 10 },
-      enabled: { type: 'boolean' },
-      tags: { type: 'array', items: { type: 'string' } },
-      meta: {
-        type: 'object',
-        properties: { note: { type: 'string', nullable: true } },
-        required: ['note'],
-        additionalProperties: false,
-      },
-    },
-    required: ['mode', 'count', 'enabled', 'tags', 'meta'],
-    additionalProperties: false,
-  };
-  let stringifyTraps = 0;
-  Object.defineProperty(nestedSchema, 'toJSON', {
-    enumerable: false,
-    value() {
-      stringifyTraps++;
-      return { ...nestedSchema };
-    },
-  });
-
-  const tools = [
-    {
-      type: 'function',
-      function: {
-        name: 'run_check',
-        description: 'Run a structured check',
-        parameters: nestedSchema,
-      },
-    },
-  ];
-
-  // toolChoice: 'none' validates schemas/duplicates without cloning via JSON.stringify.
-  const noneRegistry = compileConsumerTools(tools, 'none');
-  assert.equal(noneRegistry.size, 0);
-  assert.equal(stringifyTraps, 0);
-
-  // Duplicate tool name is still rejected even when toolChoice === 'none'.
-  assert.throws(
-    () => compileConsumerTools([tools[0], tools[0]], 'none'),
-    (err: unknown) => err instanceof ConsumerToolError && err.code === 'INVALID_TOOL_DECLARATION',
-  );
-
-  // toolChoice: 'auto' compiles and clones schemas for runtime validation.
-  const registry = compileConsumerTools(tools, 'auto');
-  assert.equal(registry.size, 1);
-  assert.equal(stringifyTraps, 1);
-
-  const encodeDouble = (n: number): Buffer => {
-    const buf = Buffer.allocUnsafe(8);
-    buf.writeDoubleLE(n, 0);
-    return Buffer.concat([Buffer.from([(2 << 3) | 1]), buf]);
-  };
-  const encodeStructEntry = (k: string, valMsg: Buffer): Buffer =>
-    lengthDelimited(1, Buffer.concat([strField(1, k), lengthDelimited(2, valMsg)]));
-  const encodeStringVal = (v: string): Buffer => strField(3, v);
-  const encodeBoolVal = (b: boolean): Buffer => varintField(4, b ? 1 : 0);
-  const encodeNullVal = (): Buffer => varintField(1, 0);
-  const encodeListVal = (items: Buffer[]): Buffer =>
-    lengthDelimited(6, Buffer.concat(items.map((item) => lengthDelimited(1, item))));
-  const encodeStructVal = (entries: Buffer[]): Buffer =>
-    lengthDelimited(5, Buffer.concat(entries));
-
-  const argsStruct = Buffer.concat([
-    encodeStructEntry('mode', encodeStringVal('deep')),
-    encodeStructEntry('count', encodeDouble(3)),
-    encodeStructEntry('enabled', encodeBoolVal(true)),
-    encodeStructEntry('tags', encodeListVal([encodeStringVal('a'), encodeStringVal('b')])),
-    encodeStructEntry('meta', encodeStructVal([encodeStructEntry('note', encodeNullVal())])),
-  ]);
-  const callEntry = lengthDelimited(
-    1,
-    Buffer.concat([
-      strField(1, 'run_check'),
-      strField(2, 'call-123'),
-      lengthDelimited(3, argsStruct),
-    ]),
-  );
-  const opId = lengthDelimited(1, Buffer.from([1, 2, 3, 4]));
-  const opBytes = lengthDelimited(
-    1,
-    Buffer.concat([
-      lengthDelimited(1, opId),
-      lengthDelimited(3, lengthDelimited(1082, callEntry)),
-    ]),
-  );
-
-  const decoded = decodeConsumerOperation(opBytes, registry);
-  assert.equal(decoded.ended, false);
-  assert.equal(decoded.calls.length, 1);
-  const firstCall = decoded.calls[0];
-  assert.ok(firstCall);
-  assert.equal(firstCall.name, 'run_check');
-  assert.equal(firstCall.functionId, 'call-123');
-  assert.deepEqual(JSON.parse(firstCall.argumentsJson), {
-    mode: 'deep',
-    count: 3,
-    enabled: true,
-    tags: ['a', 'b'],
-    meta: { note: null },
-  });
 });
 
 // 3. Citation UTF-8 -> UTF-16 index parity (ASCII, 2-byte, 3-byte CJK, 4-byte emoji, mid-codepoint, grounding markers)

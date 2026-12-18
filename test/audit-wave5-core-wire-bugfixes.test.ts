@@ -2,11 +2,6 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { lengthDelimited as m, parse, varintField as v } from '../native-wire/protobuf.ts';
-import {
-  compileConsumerTools,
-  ConsumerToolError,
-  decodeClientFunctionCallArgs,
-} from '../native-wire/consumer-tool-codec.ts';
 import { decodeGeneratedVideosDetailed } from '../native-wire/robin-video.ts';
 import { decodeGeneratedMusicDetailed } from '../native-wire/robin-current.ts';
 import { decodeImageBytes, MAX_IMAGE_BYTES } from '../src/image-input.ts';
@@ -228,42 +223,6 @@ void describe('audit wave 5 core and wire bugfixes', () => {
       }),
       err => {
         assert.equal((err as UntypedRecord).code, 'GENERATED_IMAGE_TOO_LARGE');
-        return true;
-      },
-    );
-  });
-
-  void it('4. invalid UTF-8 in tool-call string argument throws ConsumerToolError(INVALID_NATIVE_ARGUMENTS, 502)', () => {
-    const registry = compileConsumerTools([
-      {
-        type: 'function',
-        function: {
-          name: 'echo',
-          parameters: {
-            type: 'object',
-            properties: { text: { type: 'string' } },
-            required: ['text'],
-          },
-        },
-      },
-    ]);
-    const badUtf8 = Buffer.from([0xff, 0xfe]);
-    const valueMsg = m(3, badUtf8); // Beyond_Value.string_value (field 3)
-    const structEntry = Buffer.concat([m(1, Buffer.from('text')), m(2, valueMsg)]);
-    const argsStruct = m(1, structEntry);
-    const callPayload = Buffer.concat([
-      m(1, Buffer.from('echo')),
-      m(2, Buffer.from('fn-call-1')),
-      m(3, argsStruct),
-    ]);
-    const callArgsBytes = m(1, callPayload);
-
-    assert.throws(
-      () => decodeClientFunctionCallArgs(callArgsBytes, registry),
-      err => {
-        assert.ok(err instanceof ConsumerToolError, `expected ConsumerToolError, got ${String(err)}`);
-        assert.equal(err.code, 'INVALID_NATIVE_ARGUMENTS');
-        assert.equal(err.status, 502);
         return true;
       },
     );

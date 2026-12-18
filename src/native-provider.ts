@@ -5,7 +5,7 @@
  */
 import { protocolError } from './tool-protocol.ts';
 import { resolvePromptToolLimits } from './prompt-tool-schema.ts';
-import { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse } from './openai-contract.ts';
+import { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, writeChatResponse } from './openai-contract.ts';
 import type { CanonicalBody, ChatRequestPayload, ResponseWriterLike } from './openai-contract.ts';
 import { uploadNativeImages, createImageBlobCache } from './gateway/image-upload.ts';
 import type { ImageBlobCache } from './gateway/image-upload.ts';
@@ -15,7 +15,7 @@ import { safeFailure } from './native-error-recovery.ts';
 import { executeNativeTurn } from './native-turn-executor.ts';
 import type { AuthManagerLike, NativeTurnContext, NativeDeltaHandler, NativeTurnResult, NativeDeleteConversation, NativeToolRunner, OpenTurnFunction } from './native-turn-types.ts';
 
-export { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, writeChatResponse, writeResponsesResponse };
+export { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, canonicalModel, normalizeChatRequest, writeChatResponse };
 export { selectIdleDeadline };
 export type { IdleDeadlineFacts, IdleDeadlineSelection } from './native-idle-deadline.ts';
 export type { NativeTurnEvent, NativeTurnHandle, OpenTurnFunction, AuthManagerLike, NativeTurnContext, NativeDeltaHandler, NativeToolRunnerRequest, NativeToolRunner, NativeDeleteConversation, NativeTurnResult } from './native-turn-types.ts';
@@ -61,7 +61,6 @@ export class NativeDirectProvider {
   allowTextSnapshotReplacement: boolean;
   allowAutoModel: boolean;
   modelAlias: string;
-  continuationEnabled: boolean;
 
   constructor(authManager: AuthManagerLike, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation, nativeToolRunner, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs, maxPostOutputThoughtHoldMs, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false }: NativeDirectProviderOptions = {} as NativeDirectProviderOptions) {
     if (typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
@@ -98,25 +97,7 @@ export class NativeDirectProvider {
     if (typeof allowTextSnapshotReplacement !== 'boolean') throw new TypeError('invalid snapshot policy');
     this.allowTextSnapshotReplacement = allowTextSnapshotReplacement;
     this.allowAutoModel = allowAutoModel;
-    this.modelAlias = resolvedAlias; this.continuationEnabled = false;
-  }
-
-  buildTurn(body: unknown, { nativeSearchMaxPromptBytes }: { nativeSearchMaxPromptBytes?: unknown } = {}): ReturnType<typeof buildCanonicalPrompt> {
-    return buildCanonicalPrompt(
-      normalizeChatRequest(body as ChatRequestPayload, {
-        allowAutoModel: this.allowAutoModel,
-        ...(nativeSearchMaxPromptBytes !== undefined ? { nativeSearchMaxPromptBytes } : {}),
-      }),
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      nativeSearchMaxPromptBytes,
-    );
-  }
-
-  async runNativeSearch(accountId: string, body: CanonicalBody, onDelta: NativeDeltaHandler, context: NativeTurnContext): Promise<NativeTurnResult> {
-    return this.runNativeTool(accountId, body, onDelta, context);
+    this.modelAlias = resolvedAlias;
   }
 
   async runNativeTool(accountId: string, body: CanonicalBody, onDelta: NativeDeltaHandler, context: NativeTurnContext): Promise<NativeTurnResult> {
@@ -151,8 +132,7 @@ export class NativeDirectProvider {
             ...(effectiveToolLimits !== undefined ? { toolLimits: effectiveToolLimits } : {}),
             ...(context.imageCache ? { _imageCache: context.imageCache } : {}),
           });
-    if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
-    if (body.native_youtube) return this.runNativeTool(accountId, body, onDelta, { ...context, timeoutMs });
+    if (body.native_search || body.native_youtube) return this.runNativeTool(accountId, body, onDelta, { ...context, timeoutMs });
     return this[EXECUTE_NATIVE_TURN](accountId, body, onDelta, { ...context, timeoutMs });
   }
 

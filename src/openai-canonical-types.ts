@@ -1,11 +1,10 @@
 import type { NormalizedResponseFormat } from './gateway/structured-output.ts';
 import type { ToolPolicy, SplitterToolCall } from './tool-protocol.ts';
 import type { CollectedImage, CollectInputMessage } from './image-input.ts';
-import type { RESPONSE_TOOL_IDENTITIES, ResponsesToolIdentity } from './responses-tool-namespaces.ts';
 import type { PromptToolLimits } from './prompt-tool-schema.ts';
 
 export type RequestRecord = Record<string, unknown>;
-export type ChatRequestPayload = Record<string, unknown> & { [RESPONSE_TOOL_IDENTITIES]?: Map<string, ResponsesToolIdentity> | undefined };
+export type ChatRequestPayload = Record<string, unknown>;
 
 export const CANONICAL_BUILT = Symbol('canonicalBuilt');
 export const CANONICAL_PROMPT_CHARS = Symbol('canonicalPromptChars');
@@ -58,7 +57,6 @@ export type CanonicalBody = {
   [CANONICAL_BUILT]?: CanonicalBuilt | undefined;
   [CANONICAL_PROMPT_CHARS]?: number | undefined;
   [CANONICAL_IMAGE_COUNT]?: number | undefined;
-  [RESPONSE_TOOL_IDENTITIES]?: Map<string, ResponsesToolIdentity> | undefined;
   [key: string]: unknown;
 };
 export interface ProviderResult {
@@ -80,7 +78,6 @@ export interface ProviderResult {
   annotations?: UrlCitationAnnotation[] | undefined;
   usage?: Record<string, unknown> | null | undefined;
   parallelToolCalls?: boolean | undefined;
-  [RESPONSE_TOOL_IDENTITIES]?: Map<string, ResponsesToolIdentity> | undefined;
   [key: string]: unknown;
 }
 export interface ResponseWriterLike {
@@ -88,15 +85,3 @@ export interface ResponseWriterLike {
   write(chunk: string): unknown;
   end(chunk?: string): unknown;
 }
-export type ResponsesOutputPart = { type: string; text: string; annotations: UrlCitationAnnotation[]; logprobs: unknown[] };
-export type ResponsesOutputItem = {
-  id: string;
-  type: string;
-  status: string;
-  role?: string | undefined;
-  content?: ResponsesOutputPart[] | undefined;
-  arguments?: string | undefined;
-  name?: string | undefined;
-  [key: string]: unknown;
-};
-

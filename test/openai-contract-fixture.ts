@@ -1,16 +1,12 @@
 // Shared typed fixtures/wrappers for OpenAI contract tests. Wrappers cast once at untyped-source boundaries; runtime calls unchanged.
 import assert from 'node:assert/strict';
 import OpenAI from 'openai';
-import { NativeDirectProvider, normalizeChatRequest as normalizeChatSource, normalizeResponsesRequest as normalizeResponsesSource, writeChatResponse, writeResponsesResponse } from '../src/native-provider.ts';
+import { NativeDirectProvider, normalizeChatRequest as normalizeChatSource, writeChatResponse } from '../src/native-provider.ts';
 import { buildCanonicalPrompt as buildCanonicalSource } from '../src/openai-contract.ts';
 import type { CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.ts';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 import { asParam } from './gateway-fixture-types.ts';
 import { asyncFromSync, must, parseJson, runAsync, textValue } from './strict-helpers.ts';
-// 输入：fetch URL/请求；输出：字符串 URL；预期：支持字符串、URL 与 Request。
-function urlText(url: string | URL | Request): string {
-  return typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
-}
 
 export interface ChatMessage { role?: string; content?: unknown; tool_call_id?: string; tool_calls?: Array<{ id?: string; function: { name: string; arguments?: string } }>; [key: string]: unknown }
 export interface ChatBody {
@@ -21,18 +17,8 @@ export interface ChatBody {
   [CANONICAL_PROMPT_CHARS]: number; [CANONICAL_IMAGE_COUNT]: number;
   [key: string]: unknown;
 }
-export interface ResponsesBody {
-  model?: string; thinking_level?: number; stream?: boolean; tools?: unknown[]; tool_choice?: unknown;
-  messages: ChatMessage[];
-  [CANONICAL_PROMPT_CHARS]: number; [CANONICAL_IMAGE_COUNT]: number;
-  [key: string]: unknown;
-}
-export interface ResponsesNormalized { body: ResponsesBody; systemPrompt: string; userPrompt: string; [key: string]: unknown }
 export function normalizeChatRequest(input: unknown, options?: Record<string, unknown>): ChatBody {
   return asParam<ChatBody>(normalizeChatSource(asParam<Parameters<typeof normalizeChatSource>[0]>(input), asParam<Parameters<typeof normalizeChatSource>[1]>(options)));
-}
-export function normalizeResponsesRequest(input: unknown, options?: Record<string, unknown>): ResponsesNormalized {
-  return asParam<ResponsesNormalized>(normalizeResponsesSource(asParam<Parameters<typeof normalizeResponsesSource>[0]>(input), asParam<Parameters<typeof normalizeResponsesSource>[1]>(options)));
 }
 export function buildCanonicalPrompt(body: unknown): { messages: Array<{ content: string }> } {
   return (asParam<(value: unknown) => { messages: Array<{ content: string }> }>(buildCanonicalSource))(body);
@@ -60,7 +46,6 @@ export interface SseEvent {
 export const events = (res: FakeResponse): SseEvent[] => res.text().split('\n').filter(line => line.startsWith('data: ') && line !== 'data: [DONE]').map(line => JSON.parse(line.slice(6)) as SseEvent);
 
 export const tool = { type: 'function', function: { name: 'lookup', description: 'Caller lookup', parameters: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'], additionalProperties: false } } };
-export const flatTool = { type: 'function', ...tool.function };
 export const user: { role: 'user'; content: string } = { role: 'user', content: 'hello' };
 export const call = (id = 'call_one') => ({ id, type: 'function', function: { name: 'lookup', arguments: '{"key":"fixture"}' } });
 export const history = [user, { role: 'assistant', content: null, tool_calls: [call()] }, { role: 'tool', tool_call_id: 'call_one', content: 'CALLER_OUTPUT' }];
@@ -82,14 +67,12 @@ export function sdkFixture() {
       return { events: { [Symbol.asyncIterator]() { return asyncFromSync((function* () { yield { type: 'frame', bytes }; yield { type: 'end', httpStatus: 200, grpcStatus: 0 }; })()); } }, cancel() {} };
     },
   })));
-  const client = new OpenAI({ apiKey: 'fixture', baseURL: 'https://fixture.invalid/v1', maxRetries: 0, fetch: async (url, init) => {
+  const client = new OpenAI({ apiKey: 'fixture', baseURL: 'https://fixture.invalid/v1', maxRetries: 0, fetch: async (_url, init) => {
     const payload = parseJson<{ instructions?: string; [key: string]: unknown }>(init?.body as string); records.push(payload);
-    const responses = new URL(urlText(url)).pathname.endsWith('/responses');
-    canonical = responses ? normalizeResponsesRequest(payload).body : normalizeChatRequest(payload);
+    canonical = normalizeChatRequest(payload);
     const result = await provider.runTurn('fixture', canonical);
     const res = response();
-    if (responses) writeResponsesResponse(res, result as never, { ...(canonical.stream === undefined ? {} : { stream: canonical.stream }) });
-    else writeChatResponse(res, result as never, { ...(canonical.stream === undefined ? {} : { stream: canonical.stream }), ...(canonical.stream_options?.include_usage === undefined ? {} : { includeUsage: canonical.stream_options.include_usage }) });
+    writeChatResponse(res, result as never, { ...(canonical.stream === undefined ? {} : { stream: canonical.stream }), ...(canonical.stream_options?.include_usage === undefined ? {} : { includeUsage: canonical.stream_options.include_usage }) });
     const bytes = new TextEncoder().encode(res.text());
     const body = new ReadableStream({ start(controller) { for (let i = 0; i < bytes.length; i += 7) controller.enqueue(bytes.slice(i, i + 7)); controller.close(); } });
     return new Response(body, { status: must(res.status), headers: res.headers });

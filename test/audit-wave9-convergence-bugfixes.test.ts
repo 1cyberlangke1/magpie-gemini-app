@@ -2,13 +2,6 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { isVerifiedEmptyResponse } from '../src/gateway/output-recovery.ts';
 import { automaticRecoveryKind } from '../src/gateway/automatic-recovery.ts';
-import {
-  ConsumerToolError,
-  compileConsumerTools,
-  decodeClientFunctionCallArgs,
-  decodeConsumerOperation,
-} from '../native-wire/consumer-tool-codec.ts';
-import { lengthDelimited as m } from '../native-wire/protobuf.ts';
 import { createOpenCodeAuthHook, type OpenCodeAuthHookDeps, type StoredAuthRecord } from '../extensions/opencode/auth.ts';
 import { VIRTUAL_BASE_URL } from '../extensions/opencode/models.ts';
 import { asParam } from './gateway-fixture-types.ts';
@@ -19,15 +12,6 @@ const BASE_NOW = 1_800_000_000_000;
 
 interface ChatCompletionBody {
   choices: Array<{ message: { content: string }; finish_reason: string }>;
-}
-
-function assertConsumerTool502(fn: () => unknown, expectedCode: 'INVALID_NATIVE_TOOL_EVENT' | 'INVALID_NATIVE_ARGUMENTS'): void {
-  assert.throws(fn, (err: unknown) => {
-    assert.ok(err instanceof ConsumerToolError, `Expected ConsumerToolError, got ${String(err)}`);
-    assert.equal(err.status, 502);
-    assert.equal(err.code, expectedCode);
-    return true;
-  });
 }
 
 void describe('Wave 9 Bug 1: Prototype key collision on MODEL_MODE_BY_ID in isVerifiedEmptyResponse()', () => {
@@ -53,54 +37,6 @@ void describe('Wave 9 Bug 1: Prototype key collision on MODEL_MODE_BY_ID in isVe
 
     assert.equal(isVerifiedEmptyResponse(err, 'toString'), false);
     assert.equal(automaticRecoveryKind(err, 'toString'), null);
-  });
-});
-
-void describe('Wave 9 Bug 2: Malformed protobuf bytes in consumer-tool-codec throw coded 502 ConsumerToolError', () => {
-  const registry = compileConsumerTools([
-    {
-      type: 'function',
-      function: {
-        name: 'ping',
-        parameters: {
-          type: 'object',
-          properties: {
-            a: { type: 'array', items: { type: 'string' } },
-          },
-        },
-      },
-    },
-  ]);
-
-  void it('decodeClientFunctionCallArgs and decodeConsumerOperation reject truncated envelopes with INVALID_NATIVE_TOOL_EVENT (502)', () => {
-    const truncated = Buffer.from([0x0a, 0xff]);
-    assertConsumerTool502(() => decodeClientFunctionCallArgs(truncated, registry), 'INVALID_NATIVE_TOOL_EVENT');
-    assertConsumerTool502(() => decodeConsumerOperation(truncated, registry), 'INVALID_NATIVE_TOOL_EVENT');
-  });
-
-  void it('truncated Struct, Value, and ListValue payloads throw ConsumerToolError with INVALID_NATIVE_ARGUMENTS (502)', () => {
-    const truncated = Buffer.from([0x0a, 0xff]);
-
-    const badStructCall = m(
-      1,
-      Buffer.concat([m(1, Buffer.from('ping')), m(2, Buffer.from('call-struct')), m(3, truncated)]),
-    );
-    assertConsumerTool502(() => decodeClientFunctionCallArgs(badStructCall, registry), 'INVALID_NATIVE_ARGUMENTS');
-
-    const badValueStruct = m(1, Buffer.concat([m(1, Buffer.from('a')), m(2, truncated)]));
-    const badValueCall = m(
-      1,
-      Buffer.concat([m(1, Buffer.from('ping')), m(2, Buffer.from('call-value')), m(3, badValueStruct)]),
-    );
-    assertConsumerTool502(() => decodeClientFunctionCallArgs(badValueCall, registry), 'INVALID_NATIVE_ARGUMENTS');
-
-    const badListValue = m(6, truncated);
-    const badListStruct = m(1, Buffer.concat([m(1, Buffer.from('a')), m(2, badListValue)]));
-    const badListCall = m(
-      1,
-      Buffer.concat([m(1, Buffer.from('ping')), m(2, Buffer.from('call-list')), m(3, badListStruct)]),
-    );
-    assertConsumerTool502(() => decodeClientFunctionCallArgs(badListCall, registry), 'INVALID_NATIVE_ARGUMENTS');
   });
 });
 

@@ -178,12 +178,7 @@ export class PrefixCacheAttempt {
         });
       }
     }
-    if (this.lease && !this.leaseSettled) {
-      if (this.deltaAttempted) this.lease.invalidate();
-      else this.lease.releaseWithoutCommit();
-      this.leaseSettled = true;
-      this.lease = null;
-    }
+    this.cleanup();
   }
 
   cleanup(): void {
@@ -191,6 +186,7 @@ export class PrefixCacheAttempt {
       if (this.deltaAttempted) this.lease.invalidate();
       else this.lease.releaseWithoutCommit();
       this.leaseSettled = true;
+      this.lease = null;
     }
   }
 }

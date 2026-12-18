@@ -5,23 +5,21 @@ import type { ValidatedImageCache } from './image-input.ts';
 import { NATIVE_MODELS, canonicalModel, REASONING_EFFORT_LEVELS } from './openai-models.ts';
 import type { CanonicalContentPart, RequestRecord } from './openai-canonical-types.ts';
 import { isSafeWebUrl } from './image-url.ts';
-import { hasControlChars } from './text-guards.ts';
 
 export const MAX_ANNOTATIONS = 64;
-export const MAX_REASONING_PARTS = 256;
-export const TOOL_IDENTIFIER_RE = /^[A-Za-z0-9_-]{1,64}$/;
-
-// Lib ES2023 lacks String.prototype.isWellFormed (ES2024); Node 24 provides it at runtime.
-declare global {
-  interface String {
-    isWellFormed(): boolean;
-  }
-}
 
 export const fail = (code: string, status: number = 400, param: string | null = null): never => { throw protocolError(code, status, param); };
 export const PROMPT_MAX_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES = 16 * 1024;
 export const NATIVE_YOUTUBE_PROMPT_MAX_BYTES = 16 * 1024;
+function invalidSearchPromptLimit(): never {
+  throw Object.assign(
+    new RangeError(
+      `Invalid GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES: expected integer in [${String(DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES)}, ${String(PROMPT_MAX_BYTES)}]`,
+    ),
+    { code: 'INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES', status: 400 },
+  );
+}
 export function resolveNativeSearchMaxPromptBytes(value: unknown = process.env.GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES): number {
   if (value === undefined || value === null) return DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES;
   let parsed: number;
@@ -30,30 +28,13 @@ export function resolveNativeSearchMaxPromptBytes(value: unknown = process.env.G
   } else if (typeof value === 'string') {
     const trimmed = value.trim();
     if (!trimmed) return DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES;
-    if (!/^\d+$/.test(trimmed)) {
-      throw Object.assign(
-        new RangeError(
-          `Invalid GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES: expected integer in [${String(DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES)}, ${String(PROMPT_MAX_BYTES)}]`,
-        ),
-        { code: 'INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES', status: 400 },
-      );
-    }
+    if (!/^\d+$/.test(trimmed)) invalidSearchPromptLimit();
     parsed = Number(trimmed);
   } else {
-    throw Object.assign(
-      new RangeError(
-        `Invalid GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES: expected integer in [${String(DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES)}, ${String(PROMPT_MAX_BYTES)}]`,
-      ),
-      { code: 'INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES', status: 400 },
-    );
+    invalidSearchPromptLimit();
   }
   if (!Number.isSafeInteger(parsed) || parsed < DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES || parsed > PROMPT_MAX_BYTES) {
-    throw Object.assign(
-      new RangeError(
-        `Invalid GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES: expected integer in [${String(DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES)}, ${String(PROMPT_MAX_BYTES)}]`,
-      ),
-      { code: 'INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES', status: 400 },
-    );
+    invalidSearchPromptLimit();
   }
   return parsed;
 }
@@ -106,24 +87,20 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
     }
     keySet.add(key);
   };
-  const mark = (part: unknown, responses: boolean = false): void => {
+  const mark = (part: unknown): void => {
     if (!plainObject(part)) return;
-    if ((responses && part.type === 'input_image') || (!responses && part.type === 'image_url')) {
+    if (part.type === 'image_url') {
       if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
-      if (responses) imageSlots.set(part, { key: 'image_url', kind: 'image' });
-      else if (plainObject(part.image_url)) imageSlots.set(part.image_url, { key: 'url', kind: 'image' });
-    } else if (!responses && part.type === 'input_audio') {
+      if (plainObject(part.image_url)) imageSlots.set(part.image_url, { key: 'url', kind: 'image' });
+    } else if (part.type === 'input_audio') {
       if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
       if (plainObject(part.input_audio)) imageSlots.set(part.input_audio, { key: 'data', kind: 'media' });
-    } else if (!responses && part.type === 'video_url') {
+    } else if (part.type === 'video_url') {
       if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
       if (plainObject(part.video_url)) imageSlots.set(part.video_url, { key: 'url', kind: 'media' });
-    } else if (!responses && part.type === 'file') {
+    } else if (part.type === 'file') {
       if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
       if (plainObject(part.file)) imageSlots.set(part.file, { key: 'file_data', kind: 'media' });
-    } else if (responses && part.type === 'input_file') {
-      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
-      imageSlots.set(part, { key: 'file_data', kind: 'media' });
     }
   };
   const rootRecord: Record<string, unknown> = plainObject(root) ? root : {};
@@ -141,13 +118,6 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
         }
       }
     }
-  }
-  for (const item of Array.isArray(rootRecord.input) ? (rootRecord.input as unknown[]).slice(0, MAX_MESSAGES) : []) {
-    if (!plainObject(item)) continue;
-    if (item.type === 'input_image' || item.type === 'input_file') mark(item, true);
-    if (item.role === 'user' && Array.isArray(item.content) && item.content.length <= 1024) for (const part of item.content) mark(part, true);
-    if ((item.type === 'function_call_output' || item.type === 'custom_tool_call_output') && Array.isArray(item.output) && item.output.length <= 1024) for (const part of item.output) mark(part, true);
-    if (item.type === 'reasoning') markStripped(item, 'encrypted_content');
   }
   const ancestors = new Set<unknown>();
   const visit = (value: unknown, depth: number, slot: string | null = null): void => {
@@ -229,79 +199,48 @@ function validateUrlCitation(citation: unknown): void {
     fail('UNSUPPORTED_ANNOTATIONS');
   }
 }
-export function validateReplayAnnotations(annotations: unknown, { chat = false }: { chat?: boolean } = {}): void {
+export function validateReplayAnnotations(annotations: unknown): void {
   if (!Array.isArray(annotations) || annotations.length > MAX_ANNOTATIONS) fail('UNSUPPORTED_ANNOTATIONS');
   for (const itemRaw of annotations as unknown[]) {
     if (!plainObject(itemRaw) || itemRaw.type !== 'url_citation') fail('UNSUPPORTED_ANNOTATIONS');
     const item = itemRaw as Record<string, unknown>;
-    if (chat) {
-      if (Object.keys(item).length !== 2 || !Object.hasOwn(item, 'url_citation')) fail('UNSUPPORTED_ANNOTATIONS');
-      validateUrlCitation(item.url_citation);
-    } else {
-      if (Object.keys(item).some((k: string) => !['type', 'url', 'title', 'start_index', 'end_index'].includes(k))) fail('UNSUPPORTED_ANNOTATIONS');
-      const citation: Record<string, unknown> = { ...item };
-      delete citation.type;
-      validateUrlCitation(citation);
-    }
+    if (Object.keys(item).length !== 2 || !Object.hasOwn(item, 'url_citation')) fail('UNSUPPORTED_ANNOTATIONS');
+    validateUrlCitation(item.url_citation);
   }
 }
-export function content(value: unknown, { assistant = false, responses = false, user = false, toolOutput = false, prefix = 'messages.content', imageCache }: { assistant?: boolean; responses?: boolean; user?: boolean; toolOutput?: boolean; prefix?: string; imageCache?: ValidatedImageCache } = {}): string | CanonicalContentPart[] | null {
+export function content(value: unknown, { assistant = false, user = false, prefix = 'messages.content', imageCache }: { assistant?: boolean; user?: boolean; prefix?: string; imageCache?: ValidatedImageCache } = {}): string | CanonicalContentPart[] | null {
   if (value === null && assistant) return null;
   if (typeof value === 'string') return text(value);
   if (!Array.isArray(value) || !value.length || value.length > 1024) fail('INVALID_MESSAGE_CONTENT');
   const parts = (value as unknown[]).map((partRaw: unknown): CanonicalContentPart => {
     const part = partRaw as Record<string, unknown>;
-    if (plainObject(part) && part.type === (responses ? 'input_image' : 'image_url')) {
+    if (plainObject(part) && part.type === 'image_url') {
       if (!user) fail('UNSUPPORTED_IMAGE_ROLE');
-      keys(part, responses ? ['type', 'image_url', 'detail'] : ['type', 'image_url'], prefix);
-      if (!responses) keys(part.image_url, ['url', 'detail'], `${prefix}.image_url`);
-      const url = responses ? part.image_url : (part.image_url as Record<string, unknown>).url;
-      const detail = responses ? part.detail : (part.image_url as Record<string, unknown>).detail;
-      return { type: 'image_url', image_url: { url: normalizeImageUrl(url, detail, imageCache), detail: 'auto' } };
+      keys(part, ['type', 'image_url'], prefix);
+      keys(part.image_url, ['url', 'detail'], `${prefix}.image_url`);
+      const imageUrl = part.image_url as Record<string, unknown>;
+      return { type: 'image_url', image_url: { url: normalizeImageUrl(imageUrl.url, imageUrl.detail, imageCache), detail: 'auto' } };
     }
-    if (!responses && plainObject(part) && part.type === 'input_audio') {
+    if (plainObject(part) && part.type === 'input_audio') {
       if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
       keys(part, ['type', 'input_audio'], prefix);
       keys(part.input_audio, ['data', 'format'], `${prefix}.input_audio`);
       return { type: 'input_audio', input_audio: normalizeAudioInput(part.input_audio, imageCache) };
     }
-    if (!responses && plainObject(part) && part.type === 'video_url') {
+    if (plainObject(part) && part.type === 'video_url') {
       if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
       keys(part, ['type', 'video_url'], prefix);
       keys(part.video_url, ['url'], `${prefix}.video_url`);
       return { type: 'video_url', video_url: { url: normalizeVideoUrl((part.video_url as Record<string, unknown>).url, imageCache) } };
     }
-    if (!responses && plainObject(part) && part.type === 'file') {
+    if (plainObject(part) && part.type === 'file') {
       if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
       keys(part, ['type', 'file'], prefix);
       keys(part.file, ['file_data', 'filename'], `${prefix}.file`);
       return { type: 'file', file: normalizeDocumentFile(part.file, imageCache) };
     }
-    if (responses && plainObject(part) && part.type === 'input_file') {
-      if (toolOutput) fail('UNSUPPORTED_CONTENT_TYPE');
-      if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
-      keys(part, ['type', 'file_data', 'filename'], prefix);
-      return {
-        type: 'file',
-        file: normalizeDocumentFile(
-          { file_data: part.file_data, ...(part.filename !== undefined ? { filename: part.filename } : {}) },
-          imageCache,
-        ),
-      };
-    }
-    if (toolOutput) {
-      keys(part, ['type', 'text'], prefix);
-      if (part.type !== 'input_text') fail('UNSUPPORTED_CONTENT_TYPE');
-      return { type: 'text', text: text(part.text) };
-    }
-    keys(part, responses ? ['type', 'text', 'annotations', 'logprobs', 'parsed'] : ['type', 'text'], prefix);
-    if (part.parsed !== undefined && (part.parsed !== null || !assistant)) fail('UNSUPPORTED_PARAMETER', 400, `${prefix}.parsed`);
-    if (!(responses ? ['input_text', 'output_text', 'text'] : ['text']).includes(part.type as string)) fail('UNSUPPORTED_CONTENT_TYPE');
-    if (part.annotations !== undefined) {
-      if (!assistant || !['output_text', 'text'].includes(part.type as string)) fail('UNSUPPORTED_ANNOTATIONS');
-      validateReplayAnnotations(part.annotations, { chat: false });
-    }
-    if (part.logprobs !== undefined && part.logprobs !== null && (!Array.isArray(part.logprobs) || part.logprobs.length)) fail('UNSUPPORTED_PARAMETER', 400, `${prefix}.logprobs`);
+    keys(part, ['type', 'text'], prefix);
+    if (part.type !== 'text') fail('UNSUPPORTED_CONTENT_TYPE');
     return { type: 'text', text: text(part.text) };
   });
   const hasMediaPart = parts.some((part: CanonicalContentPart) => part.type === 'image_url' || part.type === 'input_audio' || part.type === 'video_url' || part.type === 'file');
@@ -335,22 +274,17 @@ export function settings(body: RequestRecord, { allowAutoModel = false }: { allo
 }
 // Known sampling/format hints are inert and deliberately omitted from the
 // canonical body, prompt and native request. Token hints remain disclosed below.
-export function compatibility(payload: RequestRecord, responses: boolean = false): Record<string, unknown> {
+export function compatibility(payload: RequestRecord): Record<string, unknown> {
   if (payload.store !== undefined && payload.store !== false && payload.store !== null) fail('UNSUPPORTED_STORE', 400, 'store');
   if (payload.parallel_tool_calls !== undefined && typeof payload.parallel_tool_calls !== 'boolean') fail('INVALID_PARALLEL_TOOL_CALLS', 400, 'parallel_tool_calls');
   let reasoning: Record<string, unknown> | undefined;
   if (payload.reasoning !== undefined) {
     keys(payload.reasoning, ['summary', 'effort'], 'reasoning');
     const reasoningRecord = payload.reasoning as Record<string, unknown>;
-    if (reasoningRecord.summary !== undefined && (responses ? !['none', 'auto', 'concise', 'detailed'].includes(reasoningRecord.summary as string) : reasoningRecord.summary !== 'none')) fail('UNSUPPORTED_REASONING');
-    // Responses summary modes beyond none are accepted but no summary text is produced.
-    reasoning = { ...(reasoningRecord.summary === undefined || (responses && reasoningRecord.summary !== 'none') ? {} : {summary:'none'}), ...(reasoningRecord.effort === undefined ? {} : {effort:reasoningRecord.effort}) };
+    if (reasoningRecord.summary !== undefined && reasoningRecord.summary !== 'none') fail('UNSUPPORTED_REASONING');
+    reasoning = { ...(reasoningRecord.summary === undefined ? {} : {summary:'none'}), ...(reasoningRecord.effort === undefined ? {} : {effort:reasoningRecord.effort}) };
   }
-  let include: unknown[] | undefined;
-  if (payload.include !== undefined) {
-    if (!responses || !Array.isArray(payload.include) || (payload.include as unknown[]).some((v: unknown) => v !== 'reasoning.encrypted_content') || new Set(payload.include as unknown[]).size !== (payload.include as unknown[]).length) fail('UNSUPPORTED_INCLUDE');
-    include = [...(payload.include as unknown[])];
-  }
+  if (payload.include !== undefined) fail('UNSUPPORTED_INCLUDE');
   let prompt_cache_key: string | undefined;
   if (payload.prompt_cache_key !== undefined) {
     if (typeof payload.prompt_cache_key !== 'string' || !payload.prompt_cache_key.length || Buffer.byteLength(payload.prompt_cache_key) > 128) fail('INVALID_PROMPT_CACHE_KEY');
@@ -370,19 +304,18 @@ export function compatibility(payload: RequestRecord, responses: boolean = false
     // Only retain that a hint was supplied, never its ignored value.
     tokenHints[key] = true;
   }
-  return { ...tokenHints, ...(payload.store === false ? { store: false } : {}), ...(payload.parallel_tool_calls === undefined ? {} : { parallel_tool_calls: payload.parallel_tool_calls }), ...(payload.reasoning_effort === undefined ? {} : {reasoning_effort:payload.reasoning_effort}), ...(reasoning ? { reasoning } : {}), ...(include ? { include } : {}), ...(prompt_cache_key !== undefined ? { prompt_cache_key } : {}), ...(client_metadata ? { client_metadata } : {}) };
+  return { ...tokenHints, ...(payload.store === false ? { store: false } : {}), ...(payload.parallel_tool_calls === undefined ? {} : { parallel_tool_calls: payload.parallel_tool_calls }), ...(payload.reasoning_effort === undefined ? {} : {reasoning_effort:payload.reasoning_effort}), ...(reasoning ? { reasoning } : {}), ...(prompt_cache_key !== undefined ? { prompt_cache_key } : {}), ...(client_metadata ? { client_metadata } : {}) };
 }
 
 const SERVICE_TIERS = new Set(['auto', 'default', 'flex', 'priority', 'scale']);
 const VERBOSITY_VALUES = new Set(['low', 'medium', 'high']);
-const TRUNCATION_VALUES = new Set(['auto', 'disabled']);
 function validBoundedUtf8(value: unknown, maxBytes: number): value is string {
   return typeof value === 'string' && value.isWellFormed() && Buffer.byteLength(value, 'utf8') <= maxBytes;
 }
 export function validBoundedChars(value: unknown, maxChars: number, maxBytes: number = maxChars * 4): value is string {
   return validBoundedUtf8(value, maxBytes) && codePointLength(value) <= maxChars;
 }
-export function validateInertOpenAIFields(payload: RequestRecord, { responses = false }: { responses?: boolean } = {}): void {
+export function validateInertOpenAIFields(payload: RequestRecord): void {
   if (payload.user !== undefined && payload.user !== null && !validBoundedUtf8(payload.user, 256)) {
     fail('INVALID_USER', 400, 'user');
   }
@@ -398,12 +331,6 @@ export function validateInertOpenAIFields(payload: RequestRecord, { responses = 
   }
   if (payload.service_tier !== undefined && payload.service_tier !== null && (typeof payload.service_tier !== 'string' || !SERVICE_TIERS.has(payload.service_tier))) {
     fail('UNSUPPORTED_PARAMETER', 400, 'service_tier');
-  }
-  if (responses) {
-    if (payload.truncation !== undefined && payload.truncation !== null && (typeof payload.truncation !== 'string' || !TRUNCATION_VALUES.has(payload.truncation))) {
-      fail('UNSUPPORTED_PARAMETER', 400, 'truncation');
-    }
-    return;
   }
   if (payload.n !== undefined && payload.n !== null && payload.n !== 1) fail('UNSUPPORTED_PARAMETER', 400, 'n');
   if (payload.stop !== undefined && payload.stop !== null) {
@@ -443,53 +370,3 @@ export function validateToolCallExtraContent(extraContent: unknown): void {
   if (typeof sig !== 'string') fail('UNSUPPORTED_PARAMETER', 400, 'messages.tool_calls.extra_content.google.thought_signature');
   strippedText(sig, 'messages.tool_calls.extra_content.google.thought_signature');
 }
-
-function validateReplayItemId(value: unknown): void {
-  if (value === undefined || value === null) return;
-  if (!validBoundedChars(value, 256, 256) || hasControlChars(value)) {
-    fail('INVALID_INPUT_ITEM', 400, 'input.id');
-  }
-}
-export function validateReplayItemMeta(item: unknown, { allowCaller = false, allowAsync = false }: { allowCaller?: boolean; allowAsync?: boolean } = {}): void {
-  const itemRecord = item as Record<string, unknown>;
-  validateReplayItemId(itemRecord.id);
-  if (itemRecord.status !== undefined && itemRecord.status !== null && itemRecord.status !== 'completed') {
-    fail('INVALID_INPUT_STATUS', 400, 'input.status');
-  }
-  if (allowCaller && itemRecord.caller !== undefined && itemRecord.caller !== null) {
-    const caller = itemRecord.caller as Record<string, unknown>;
-    if (!plainObject(caller) || Object.keys(caller).some((k: string) => k !== 'type') || caller.type !== 'direct') {
-      fail('UNSUPPORTED_PARAMETER', 400, 'input.caller');
-    }
-  }
-  if (allowAsync && itemRecord.async !== undefined && itemRecord.async !== null && itemRecord.async !== false) {
-    fail('UNSUPPORTED_PARAMETER', 400, 'input.async');
-  }
-}
-export function validateReasoningItem(item: unknown): void {
-  const itemRecord = item as Record<string, unknown>;
-  keys(itemRecord, ['type', 'id', 'status', 'summary', 'content', 'encrypted_content'], 'input');
-  validateReplayItemMeta(itemRecord);
-  if (itemRecord.summary !== undefined && itemRecord.summary !== null) {
-    if (!Array.isArray(itemRecord.summary) || itemRecord.summary.length > MAX_REASONING_PARTS) fail('INVALID_REASONING_ITEM', 400, 'input.summary');
-    for (const partRaw of itemRecord.summary as unknown[]) {
-      const part = partRaw as Record<string, unknown>;
-      keys(part, ['type', 'text'], 'input.summary');
-      if (part.type !== 'summary_text') fail('UNSUPPORTED_CONTENT_TYPE', 400, 'input.summary');
-      strippedText(part.text, 'input.summary');
-    }
-  }
-  if (itemRecord.content !== undefined && itemRecord.content !== null) {
-    if (!Array.isArray(itemRecord.content) || itemRecord.content.length > MAX_REASONING_PARTS) fail('INVALID_REASONING_ITEM', 400, 'input.content');
-    for (const partRaw of itemRecord.content as unknown[]) {
-      const part = partRaw as Record<string, unknown>;
-      keys(part, ['type', 'text'], 'input.content');
-      if (part.type !== 'reasoning_text') fail('UNSUPPORTED_CONTENT_TYPE', 400, 'input.content');
-      strippedText(part.text, 'input.content');
-    }
-  }
-  if (itemRecord.encrypted_content !== undefined && itemRecord.encrypted_content !== null) {
-    strippedText(itemRecord.encrypted_content, 'input.encrypted_content');
-  }
-}
-

@@ -1,24 +1,22 @@
-/** OpenAI compatibility contract v1: text/images Chat/Responses, JSON + SSE.
- * Known sampling controls are advisory and ignored; response_format and
- * text.format enforce validated Structured Outputs; other unknown keys remain
- * rejected. Safe Codex metadata is inert; tools use caller-owned protocol.
+/** OpenAI compatibility contract v1: text/images Chat Completions, JSON + SSE.
+ * Known sampling controls are advisory and ignored; response_format enforces
+ * validated Structured Outputs; other unknown keys remain rejected.
+ * Safe Codex metadata is inert; tools use caller-owned protocol.
  * `native_search` is a documented Gemini native opt-in, not OpenAI web_search.
  */
-import { TOOL_LIMITS } from '../native-wire/consumer-tool-codec.ts';
 import { plainObject, parseBoundedJson, compileToolPolicy, getCompiledSerializedTools, validateToolCall } from './tool-protocol.ts';
-import { normalizeChatResponseFormat, normalizeResponsesText } from './gateway/structured-output.ts';
+import { normalizeChatResponseFormat } from './gateway/structured-output.ts';
 import type { NormalizedResponseFormat } from './gateway/structured-output.ts';
-import { MAX_IMAGES, createValidatedImageCache, resolveMaxImages, collectImageInputs } from './image-input.ts';
+import { MAX_IMAGES, createValidatedImageCache, resolveMaxImages } from './image-input.ts';
 import type { ValidatedImageCache, CollectInputMessage, CollectedImage } from './image-input.ts';
 import { PROMPT_TOOL_LIMITS, resolvePromptToolLimits } from './prompt-tool-schema.ts';
 import type { PromptToolLimits, PromptToolLimitsInput } from './prompt-tool-schema.ts';
-import { RESPONSE_TOOL_IDENTITIES, normalizeResponsesTools } from './responses-tool-namespaces.ts';
 import { isNativeSearchModeAllowed, isNativeYoutubeModeAllowed } from './openai-models.ts';
-import { fail, keys, requestBudget, text, content, settings, compatibility, validateInertOpenAIFields, validateToolCallExtraContent, validateReplayItemMeta, validateReasoningItem, MAX_MESSAGES, validBoundedChars, strippedText, validateReplayAnnotations, id, TOOL_IDENTIFIER_RE } from './openai-request-validation.ts';
+import { fail, keys, requestBudget, content, settings, compatibility, validateInertOpenAIFields, validateToolCallExtraContent, MAX_MESSAGES, validBoundedChars, strippedText, validateReplayAnnotations, id } from './openai-request-validation.ts';
 import { hasControlChars } from './text-guards.ts';
 import { stripToolAnnotations, buildCanonicalPrompt } from './openai-canonical-prompt.ts';
 import { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from './openai-canonical-types.ts';
-import type { CanonicalBody, CanonicalMessage, CanonicalToolCall, CanonicalContentPart, ChatRequestPayload, RequestRecord } from './openai-canonical-types.ts';
+import type { CanonicalBody, CanonicalMessage, CanonicalToolCall, ChatRequestPayload } from './openai-canonical-types.ts';
 
 export { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from './openai-canonical-types.ts';
 export type { RequestRecord, ChatRequestPayload, UrlCitationAnnotation, CanonicalContentPart, CanonicalToolCall, CanonicalMessage, CanonicalBuilt, CanonicalBody, ProviderResult, ResponseWriterLike } from './openai-canonical-types.ts';
@@ -26,7 +24,7 @@ export { NATIVE_MODELS, MODEL_ALIASES, MODEL_MODES, NATIVE_SEARCH_THINKING_LEVEL
 export type { ModelSpec } from './openai-models.ts';
 export { PROMPT_MAX_BYTES, DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES, NATIVE_YOUTUBE_PROMPT_MAX_BYTES, resolveNativeSearchMaxPromptBytes, MAX_STRIPPED_REASONING_BYTES, MAX_MESSAGES } from './openai-request-validation.ts';
 export { buildToolTailReminder, buildCanonicalPrompt } from './openai-canonical-prompt.ts';
-export { toChatAnnotations, writeChatResponse, writeResponsesResponse } from './openai-response-writers.ts';
+export { toChatAnnotations, writeChatResponse } from './openai-response-writers.ts';
 
 export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoModel = false, maxImages = MAX_IMAGES, nativeSearchMaxPromptBytes, toolLimits, _imageCache, _responseFormat }: { allowAutoModel?: boolean; maxImages?: number | null; nativeSearchMaxPromptBytes?: unknown; toolLimits?: PromptToolLimitsInput | PromptToolLimits | null | undefined; _imageCache?: ValidatedImageCache; _responseFormat?: NormalizedResponseFormat | undefined } = {}): CanonicalBody {
   const imageLimit = resolveMaxImages(maxImages);
@@ -82,7 +80,7 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
     }
     if (message.annotations !== undefined) {
       if (role !== 'assistant') fail('UNSUPPORTED_ANNOTATIONS');
-      validateReplayAnnotations(message.annotations, { chat: true });
+      validateReplayAnnotations(message.annotations);
     }
     if (pending.size && role !== 'tool') fail('PENDING_TOOL_CALLS');
     if (role !== 'assistant' && message.tool_calls !== undefined) fail('INVALID_TOOL_CALL');
@@ -115,7 +113,6 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
   const serializedTools = getCompiledSerializedTools(policy);
   const clonedTools: unknown[] = tools.length ? JSON.parse(serializedTools ?? JSON.stringify(tools)) as unknown[] : [];
   const body: CanonicalBody = { ...resolved, ...compat, ...(response_format ? { response_format } : {}), messages, tools: clonedTools, tool_choice: plainObject(choice) ? { type: 'function', function: { name: policy.forced as string } } : choice };
-  if (payload[RESPONSE_TOOL_IDENTITIES]) body[RESPONSE_TOOL_IDENTITIES] = payload[RESPONSE_TOOL_IDENTITIES];
   if (payload.stream_options !== undefined && payload.stream_options !== null) {
     if (!plainObject(payload.stream_options)) fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
     keys(payload.stream_options, ['include_usage'], 'stream_options');
@@ -142,184 +139,3 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
   });
   return body;
 }
-
-export interface NormalizedResponsesResult {
-  body: CanonicalBody;
-  systemPrompt?: string | undefined;
-  userPrompt?: string | undefined;
-}
-export function normalizeResponsesRequest(payload: RequestRecord, { allowAutoModel = false, maxImages = MAX_IMAGES, nativeSearchMaxPromptBytes, toolLimits, includePrompts = true }: { allowAutoModel?: boolean; maxImages?: number | null; nativeSearchMaxPromptBytes?: unknown; toolLimits?: PromptToolLimitsInput | PromptToolLimits | null | undefined; includePrompts?: boolean } = {}): NormalizedResponsesResult {
-  const imageLimit = resolveMaxImages(maxImages);
-  const resolvedToolLimits = toolLimits === undefined ? undefined : resolvePromptToolLimits(toolLimits);
-  const imageCache = createValidatedImageCache();
-  keys(payload, ['model', 'input', 'instructions', 'tools', 'tool_choice', 'thinking_level', 'reasoning_effort', 'stream', 'store', 'parallel_tool_calls', 'reasoning', 'include', 'prompt_cache_key', 'client_metadata', 'native_search', 'native_youtube', 'temperature', 'top_p', 'max_output_tokens', 'text', 'user', 'metadata', 'service_tier', 'truncation']);
-  requestBudget(payload, { maxImages: imageLimit });
-  validateInertOpenAIFields(payload, { responses: true });
-  const compat = compatibility(payload, true);
-  const resolved = settings(payload, { allowAutoModel });
-  const response_format = normalizeResponsesText(payload.text);
-  const messages: CanonicalMessage[] = [];
-  if (payload.instructions !== undefined && payload.instructions !== null) messages.push({ role: 'system', content: text(payload.instructions) });
-  const inputRaw: unknown = typeof payload.input === 'string' ? [{ role: 'user', content: payload.input }] : payload.input;
-  if (!Array.isArray(inputRaw) || !inputRaw.length) fail('INPUT_REQUIRED');
-  const input = inputRaw as unknown[];
-  if (input.length > MAX_MESSAGES) fail('REQUEST_TOO_LARGE', 413, 'input');
-  const { tools, choice, callName, identities } = normalizeResponsesTools(payload, resolvedToolLimits);
-  const deferredToolImages: CanonicalContentPart[] = [];
-  let toolImageSeq = 0;
-  const openCalls = new Map<string, { kind: string; name: unknown; namespace: unknown }>();
-  const seenCalls = new Set<string>();
-  let hasNormalizedInput = false;
-  const flushToolImages = (): void => {
-    if (deferredToolImages.length) messages.push({ role: 'user', content: deferredToolImages.splice(0) });
-  };
-  const pushToolOutput = (callId: string, output: unknown): void => {
-    if (Array.isArray(output)) {
-      const normalized = content(output, { user: true, responses: true, toolOutput: true, prefix: 'input.output', imageCache });
-      if (Array.isArray(normalized)) {
-        const toolTextParts: string[] = [];
-        for (const part of normalized) {
-          if (part.type === 'text') {
-            toolTextParts.push(part.text);
-          } else {
-            const label = `[Tool image ${String(++toolImageSeq)} for ${callId}]`;
-            toolTextParts.push(toolTextParts.length ? `\n${label}\n` : label);
-            deferredToolImages.push({ type: 'text', text: `${label}:` }, part);
-          }
-        }
-        messages.push({ role: 'tool', tool_call_id: callId, content: toolTextParts.join('') });
-      } else {
-        messages.push({ role: 'tool', tool_call_id: callId, content: normalized });
-      }
-    } else {
-      messages.push({ role: 'tool', tool_call_id: callId, content: text(output) });
-    }
-  };
-  for (const itemRaw of input) {
-    if (!plainObject(itemRaw)) fail('INVALID_INPUT_ITEM');
-    const item = itemRaw as Record<string, unknown>;
-    // Replayed reasoning scratchpad items are validated and stripped transparently
-    // without flushing deferred tool images or creating empty assistant messages.
-    if (item.type === 'reasoning') {
-      validateReasoningItem(item);
-      continue;
-    }
-    if (item.type === 'function_call' || item.type === 'custom_tool_call') {
-      flushToolImages();
-      hasNormalizedInput = true;
-      let call: CanonicalToolCall;
-      if (item.type === 'function_call') {
-        keys(item, ['type', 'id', 'status', 'call_id', 'namespace', 'name', 'arguments', 'parsed_arguments', 'caller', 'async'], 'input');
-        if (item.parsed_arguments !== undefined && item.parsed_arguments !== null) fail('UNSUPPORTED_PARAMETER', 400, 'input.parsed_arguments');
-        validateReplayItemMeta(item, { allowCaller: true, allowAsync: true });
-        const callId = id(item.call_id);
-        if (seenCalls.has(callId)) fail('INVALID_TOOL_CALL');
-        const resolvedName = callName(item.name, item.namespace);
-        seenCalls.add(callId);
-        openCalls.set(callId, { kind: 'function_call', name: item.name, namespace: item.namespace ?? null });
-        call = { id: callId, type: 'function', function: { name: resolvedName, arguments: item.arguments as string } };
-      } else {
-        keys(item, ['type', 'id', 'status', 'call_id', 'namespace', 'name', 'input', 'caller', 'async'], 'input');
-        validateReplayItemMeta(item, { allowCaller: true, allowAsync: true });
-        const callId = id(item.call_id);
-        if (seenCalls.has(callId)) fail('INVALID_TOOL_CALL');
-        const rawInput = text(item.input);
-        if (Buffer.byteLength(rawInput, 'utf8') > TOOL_LIMITS.bytes) fail('INVALID_TOOL_ARGUMENTS', 400, 'input.input');
-        const wrapped = JSON.stringify({ input: rawInput });
-        if (Buffer.byteLength(wrapped, 'utf8') > TOOL_LIMITS.bytes) fail('INVALID_TOOL_ARGUMENTS', 400, 'input.input');
-        const resolvedName = callName(item.name, item.namespace);
-        seenCalls.add(callId);
-        openCalls.set(callId, { kind: 'custom_tool_call', name: item.name, namespace: item.namespace ?? null });
-        call = { id: callId, type: 'function', function: { name: resolvedName, arguments: wrapped } };
-      }
-      const previous = messages.at(-1);
-      if (previous?.role === 'assistant') (previous.tool_calls ??= []).push(call);
-      else messages.push({ role: 'assistant', content: null, tool_calls: [call] });
-    } else if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
-      hasNormalizedInput = true;
-      const isFunctionOutput = item.type === 'function_call_output';
-      keys(
-        item,
-        isFunctionOutput
-          ? ['type', 'id', 'status', 'call_id', 'output', 'caller', 'name', 'namespace']
-          : ['type', 'id', 'status', 'call_id', 'output', 'caller'],
-        'input',
-      );
-      validateReplayItemMeta(item, { allowCaller: true });
-      if (isFunctionOutput) {
-        if (item.name !== undefined && item.name !== null && (typeof item.name !== 'string' || !TOOL_IDENTIFIER_RE.test(item.name))) {
-          fail('INVALID_TOOL_RESULT', 400, 'input.name');
-        }
-        if (item.namespace !== undefined && item.namespace !== null && (typeof item.namespace !== 'string' || !TOOL_IDENTIFIER_RE.test(item.namespace))) {
-          fail('INVALID_TOOL_RESULT', 400, 'input.namespace');
-        }
-      }
-      const callId = id(item.call_id);
-      const expectedKind = isFunctionOutput ? 'function_call' : 'custom_tool_call';
-      const openCall = openCalls.get(callId);
-      if (openCall !== undefined && openCall.kind !== expectedKind) fail('INVALID_TOOL_RESULT');
-      if (openCall === undefined) {
-        // Avoid decoding base64/PNG images on unlinked outputs; normalizeChatRequest will reject
-        // the orphan call_id with INVALID_TOOL_RESULT after validating earlier call arguments.
-        messages.push({ role: 'tool', tool_call_id: callId, content: '' });
-      } else {
-        if (isFunctionOutput) {
-          if (item.name !== undefined && item.name !== null && item.name !== openCall.name) {
-            fail('INVALID_TOOL_RESULT', 400, 'input.name');
-          }
-          if (item.namespace !== undefined && item.namespace !== null && item.namespace !== openCall.namespace) {
-            fail('INVALID_TOOL_RESULT', 400, 'input.namespace');
-          }
-        }
-        openCalls.delete(callId);
-        pushToolOutput(callId, item.output);
-      }
-    } else if (item.type === 'input_text') {
-      flushToolImages();
-      hasNormalizedInput = true;
-      keys(item, ['type', 'text'], 'input'); messages.push({ role: 'user', content: text(item.text) });
-    } else if (item.type === 'input_image' || item.type === 'input_file') {
-      flushToolImages();
-      hasNormalizedInput = true;
-      messages.push({ role: 'user', content: content([item], { user: true, responses: true, prefix: 'input', imageCache }) });
-    } else if (item.type === undefined || item.type === 'message') {
-      flushToolImages();
-      hasNormalizedInput = true;
-      keys(item, ['type', 'id', 'status', 'role', 'content', 'phase'], 'input');
-      validateReplayItemMeta(item);
-      if (item.phase !== undefined && item.phase !== null) {
-        if (item.role !== 'assistant' || !['commentary', 'final_answer'].includes(item.phase as string)) {
-          fail('UNSUPPORTED_PARAMETER', 400, 'input.phase');
-        }
-      }
-      const normalizedContent = content(item.content, { assistant: item.role === 'assistant', user: item.role === 'user', responses: true, prefix: 'input.content', imageCache });
-      const previous = messages.at(-1);
-      // A single OpenAI Responses turn can interleave assistant commentary messages
-      // with parallel tool calls before tool outputs arrive; coalesce assistant text
-      // onto the open assistant turn so sibling calls stay in one tool batch.
-      if (openCalls.size > 0 && item.role === 'assistant' && previous?.role === 'assistant') {
-        if (typeof normalizedContent === 'string' && normalizedContent.length) {
-          previous.content = previous.content ? `${previous.content as string}\n${normalizedContent}` : normalizedContent;
-        }
-      } else {
-        messages.push({ role: item.role as string, content: normalizedContent });
-      }
-    } else {
-      fail('UNSUPPORTED_INPUT_TYPE', 400, 'input.type');
-    }
-  }
-  flushToolImages();
-  if (!hasNormalizedInput) fail('INPUT_REQUIRED', 400, 'input');
-  if (messages.length > MAX_MESSAGES) fail('REQUEST_TOO_LARGE', 413, 'input');
-  const inertCompat: Record<string, unknown> = { ...compat };
-  delete inertCompat.include;
-  const body = normalizeChatRequest({ ...resolved, ...inertCompat, ...(response_format ? { response_format } : {}), messages, tools, tool_choice: choice, [RESPONSE_TOOL_IDENTITIES]: identities }, { allowAutoModel, maxImages: imageLimit, nativeSearchMaxPromptBytes, toolLimits: resolvedToolLimits, _imageCache: imageCache, _responseFormat: response_format });
-  if (!includePrompts) return { body };
-  const projected = collectImageInputs(body.messages, undefined, imageCache, imageLimit).messages;
-  return {
-    body,
-    systemPrompt: projected.filter((m: CollectInputMessage) => ['system', 'developer'].includes(m.role as string)).map((m: CollectInputMessage) => m.content).join('\n'),
-    userPrompt: projected.filter((m: CollectInputMessage) => m.role === 'user').map((m: CollectInputMessage) => m.content).join('\n'),
-  };
-}
-

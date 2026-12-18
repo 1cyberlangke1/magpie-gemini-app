@@ -1,8 +1,5 @@
-import crypto from 'node:crypto';
-import { responsesCallFields } from './responses-tool-namespaces.ts';
-import { toResponsesUsage } from './openai-usage.ts';
 import type { SplitterToolCall } from './tool-protocol.ts';
-import type { ProviderResult, ResponseWriterLike, ResponsesOutputItem, ResponsesOutputPart, UrlCitationAnnotation } from './openai-canonical-types.ts';
+import type { ProviderResult, ResponseWriterLike, UrlCitationAnnotation } from './openai-canonical-types.ts';
 
 const thinkingHeaders = (result: ProviderResult): Record<string, string> => ({
   'X-Thinking-Level': String(result.thinkingLevel ?? ''),
@@ -13,7 +10,6 @@ const thinkingHeaders = (result: ProviderResult): Record<string, string> => ({
 const jsonHeaders = (result: ProviderResult): Record<string, string> => ({ 'Content-Type': 'application/json', ...thinkingHeaders(result), ...(result.incomplete ? { 'X-Gemini-Incomplete': 'true' } : {}) });
 const streamHeaders: Record<string, string> = { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' };
 const created = (result: ProviderResult): number => result.created ?? Math.floor(Date.now() / 1000);
-const unique = (prefix: string): string => prefix + crypto.randomBytes(12).toString('hex');
 
 export const toChatAnnotations = (annotations: readonly UrlCitationAnnotation[] = []): Array<{ type: string; url_citation: UrlCitationAnnotation }> => annotations.map((a: UrlCitationAnnotation) => ({
   type: 'url_citation',
@@ -46,40 +42,4 @@ export function writeChatResponse(res: ResponseWriterLike, result: ProviderResul
   // request size and the delivered output are the only observables on this path.
   if (includeUsage) res.write('data: ' + JSON.stringify({ ...base, choices: [], usage: result.usage ?? null }) + '\n\n');
   res.end('data: [DONE]\n\n');
-}
-
-export function writeResponsesResponse(res: ResponseWriterLike, result: ProviderResult, { stream = false }: { stream?: boolean } = {}): void {
-  const output: ResponsesOutputItem[] = [];
-  const itemStatus: string = result.incomplete ? 'incomplete' : 'completed';
-  const annotations: UrlCitationAnnotation[] = !result.incomplete && Array.isArray(result.annotations) ? result.annotations.map((a: UrlCitationAnnotation) => ({ ...a })) : [];
-  if (result.content.length) output.push({ id: unique('msg_'), type: 'message', status: itemStatus, role: 'assistant', content: [{ type: 'output_text', text: result.content, annotations, logprobs: [] }] });
-  for (const call of result.calls) output.push({ id: unique('fc_'), type: 'function_call', status: itemStatus, ...responsesCallFields(call, result) });
-  const response = { id: result.id.startsWith('resp_') ? result.id : 'resp_' + result.id.replace(/^chatcmpl-/, ''), object: 'response', created_at: created(result), status: itemStatus, error: result.outputError ?? null, incomplete_details: result.incompleteDetails ?? null, model: result.model, output, usage: toResponsesUsage(result.usage), parallel_tool_calls: result.parallelToolCalls ?? true, ...(result.nativeSearch ? {native_search: result.nativeSearch} : {}), ...(result.nativeYoutube ? {native_youtube: result.nativeYoutube} : {}), ...(result.requestedReasoningEffort === undefined ? {} : {reasoning:{effort:result.requestedReasoningEffort}}) };
-  if (!stream) { res.writeHead(200, jsonHeaders(result)); res.end(JSON.stringify(response)); return; }
-  res.writeHead(200, { ...streamHeaders, ...thinkingHeaders(result) });
-  let sequence = 0;
-  const send = (type: string, data: Record<string, unknown>): unknown => res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, sequence_number: sequence++, ...data }) + '\n\n');
-  const initial = { ...response, status: 'in_progress', output: [] as ResponsesOutputItem[] };
-  send('response.created', { response: initial });
-  send('response.in_progress', { response: initial });
-  output.forEach((item: ResponsesOutputItem, output_index: number): void => {
-    const locator = { item_id: item.id, output_index };
-    send('response.output_item.added', { output_index, item: item.type === 'message' ? { ...item, status: 'in_progress', content: [] } : { ...item, status: 'in_progress', arguments: '' } });
-    if (item.type === 'message') {
-      const part = item.content?.[0] as ResponsesOutputPart, position = { ...locator, content_index: 0 };
-      send('response.content_part.added', { ...position, part: { ...part, text: '', annotations: [] } });
-      send('response.output_text.delta', { ...position, delta: part.text, logprobs: [] });
-      if (!result.incomplete) {
-        part.annotations.forEach((annotation: UrlCitationAnnotation, annotation_index: number) => { send('response.output_text.annotation.added', { ...position, annotation_index, annotation }); });
-        send('response.output_text.done', { ...position, text: part.text, logprobs: [] });
-        send('response.content_part.done', { ...position, part });
-      }
-    } else {
-      send('response.function_call_arguments.delta', { ...locator, delta: item.arguments });
-      if (!result.incomplete) send('response.function_call_arguments.done', { ...locator, name: item.name, arguments: item.arguments });
-    }
-    if (!result.incomplete) send('response.output_item.done', { output_index, item });
-  });
-  send(result.incomplete ? 'response.incomplete' : 'response.completed', { response });
-  res.end();
 }

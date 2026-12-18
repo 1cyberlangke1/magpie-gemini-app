@@ -757,7 +757,7 @@ void test('Batch 3A: incremental preCallContent scales linearly across 800 defer
     const baseDefault = buildClientGenerate({
       userText: 'Golden wire test',
       systemText: 'Sys',
-      clientMetadata: { ...fixedMeta, clientFunctionCapabilities: false },
+      clientMetadata: fixedMeta,
       temporaryChat: true,
       smartModelSelection: false,
     });

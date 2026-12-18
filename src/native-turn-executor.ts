@@ -4,7 +4,6 @@ import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, 
 import type { SplitterEvent, SplitterToolCall, ToolCallSplitter } from './tool-protocol.ts';
 import { MODEL_MODES, PROMPT_MAX_BYTES, CANONICAL_BUILT, buildCanonicalPrompt } from './openai-contract.ts';
 import type { CanonicalBody } from './openai-contract.ts';
-import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.ts';
 import { safeNativeEvidence } from './gateway/native-evidence.ts';
 import { mergeQuotaObservation } from './gateway/quota.ts';
 import type { SafeQuota } from './gateway/quota.ts';
@@ -179,8 +178,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   let firstVerifiedTextMarked = false;
   const outputShape: NativeOutputInspection = { nativeShareableTextBytes: 0, nativeThoughtsPresent: false, nativeThoughtBytes: 0, nativeStructuredOutputPresent: false, nativeRefusalPresent: false };
   const incremental = context.incrementalOutput === true && !body.response_format;
-  const identity: { id: string; created: number; model: string; requestedThinkingLevel: number | undefined; ignoredTokenParameters: string[]; requestedReasoningEffort?: string | undefined; [RESPONSE_TOOL_IDENTITIES]?: Map<string, { namespace: string; name: string }> | undefined; [key: string]: unknown } = { id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now() / 1000), model: body.model as string,
-    [RESPONSE_TOOL_IDENTITIES]: body[RESPONSE_TOOL_IDENTITIES],
+  const identity: { id: string; created: number; model: string; requestedThinkingLevel: number | undefined; ignoredTokenParameters: string[]; requestedReasoningEffort?: string | undefined; [key: string]: unknown } = { id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now() / 1000), model: body.model as string,
     requestedThinkingLevel: body.thinking_level, ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter((key: string) => body[key] !== undefined),
     ...((body.reasoning_effort ?? body.reasoning?.effort) === undefined ? {} : { requestedReasoningEffort: (body.reasoning_effort ?? body.reasoning?.effort) as string }) };
   let cachedResponseMetaThinking: number | null = observedThinking;
