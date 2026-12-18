@@ -3,7 +3,7 @@
  */
 import http from 'node:http';
 import crypto from 'node:crypto';
-import type { AddressInfo, Socket } from 'node:net';
+import net, { type AddressInfo, type Socket } from 'node:net';
 import { fetchWithProxy } from '../src/gateway/outbound-proxy.ts';
 import { bestEffort } from '../src/best-effort.ts';
 import { replaceControlCharsWithSpace } from '../src/text-guards.ts';
@@ -135,7 +135,7 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
   const activeSockets = new Set<Socket>();
   const closePeers = (except?: Socket | null): void => {
     if (!except) {
-      bestEffort(() => { server.closeAllConnections(); });
+      bestEffort(() => { httpServer.closeAllConnections(); });
     }
     for (const socket of [...activeSockets]) {
       if (except && socket === except) continue;
@@ -201,12 +201,16 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
       }
     }
   };
-  const server = http.createServer((req, res) => {
+  const httpServer = http.createServer((req, res) => {
     void handleRequest(req, res);
   });
-  server.on('connection', (socket) => {
+  // Listen on a raw net.Server and forward sockets to httpServer so idle
+  // browser TCP preconnects are accepted immediately (bypassing TCP_DEFER_ACCEPT
+  // in runtimes like Bun on Linux) and can be deterministically destroyed.
+  const server = net.createServer((socket) => {
     activeSockets.add(socket);
     socket.once('close', () => { activeSockets.delete(socket); });
+    httpServer.emit('connection', socket);
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject); server.listen(config.port ?? 0, config.listenHost ?? '127.0.0.1', () => { resolve(); });

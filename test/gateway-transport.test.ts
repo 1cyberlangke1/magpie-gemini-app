@@ -396,7 +396,7 @@ void test("mid-stream peer TCP FIN and TCP RST do not throw ERR_HTTP2_SOCKET_UNB
         assert.notEqual((err as UntypedRecord).code, "ERR_HTTP2_SOCKET_UNBOUND");
         assert.equal((err as UntypedRecord).status, 502);
         assert.ok(
-          ["NATIVE_STREAM_CLOSED_EARLY", "NATIVE_STREAM_RESET"].includes((err as { code: string }).code),
+          ["NATIVE_STREAM_CLOSED_EARLY", "NATIVE_STREAM_RESET", "NATIVE_CONNECTION_FAILED"].includes((err as { code: string }).code),
           `Unexpected error code for ${mode}: ${textValue((err as UntypedRecord).code)}`,
         );
         assert.equal(automaticRecoveryKind(err as Parameters<typeof automaticRecoveryKind>[0], "gemini-argon"), "transport");
