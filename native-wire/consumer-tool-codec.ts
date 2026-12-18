@@ -3,7 +3,7 @@
  */
 import crypto from 'node:crypto';
 import { TextDecoder } from 'node:util';
-import { parse, lengthDelimited as m, varintField as v, varint as unsignedVarint, MAX_MESSAGE_BYTES } from './protobuf.ts';
+import { parse, lengthDelimited as m, varintField as v, varint as unsignedVarint, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
 import { buildClientGenerate, buildRequestMetadata, attachmentKindForMime, MUSIC_DESKTOP_CAPABILITIES, NATIVE_VERSION, isWellFormedString, type ClientGenerateIdentifiers, type NativeImageAttachmentInput, type RequestMetadataOptions } from './robin-current.ts';
 export const TOOL_LIMITS = Object.freeze({ tools: 64, calls: 32, depth: 16, nodes: 4096, bytes: 256 * 1024, frameBytes: 1024 * 1024 });
 // Native ClientCapability wire 379, distinct from in-memory enum 394 or metadata CapabilityType.
@@ -149,8 +149,15 @@ export function compileConsumerTools(tools: readonly unknown[] = [], toolChoice:
   }
   return toolChoice === 'none' ? new Map<string, CompiledConsumerTool>() : registry;
 }
+function safeParse(bytes: Uint8Array, code: string): ProtoField[] {
+  try {
+    return parse(Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  } catch {
+    rejectTool(code, 502);
+  }
+}
 function one(bytes: Buffer, number: number, wire = 2, required = true): Buffer | undefined {
-  const found = parse(bytes).filter(field => field.number === number);
+  const found = safeParse(bytes, 'INVALID_NATIVE_TOOL_EVENT').filter(field => field.number === number);
   const first = found[0];
   if (found.length > 1 || (required && !found.length) || (first !== undefined && first.wire !== wire)) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
   return first?.payload;
@@ -160,7 +167,7 @@ function nativeText(bytes: Buffer, number: number, max = TOOL_LIMITS.bytes, empt
 }
 function scalar(bytes: Buffer): number { let value = 0n; for (const [i, byte] of bytes.entries()) value |= BigInt(byte & 127) << BigInt(7 * i); if (value > BigInt(Number.MAX_SAFE_INTEGER)) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502); return Number(value); }
 function googleValue(bytes: Buffer, budget: ToolBudget, depth: number): unknown {
-  tick(budget, depth); const fields = parse(bytes);
+  tick(budget, depth); const fields = safeParse(bytes, 'INVALID_NATIVE_ARGUMENTS');
   if (fields.length !== 1) rejectTool('INVALID_NATIVE_ARGUMENTS', 502);
   const f = fields[0];
   if (f === undefined) rejectTool('INVALID_NATIVE_ARGUMENTS', 502);
@@ -169,12 +176,12 @@ function googleValue(bytes: Buffer, budget: ToolBudget, depth: number): unknown 
   if (f.number === 3 && f.wire === 2) { try { return utf8.decode(f.payload); } catch { rejectTool('INVALID_NATIVE_ARGUMENTS', 502); } }
   if (f.number === 4 && f.wire === 0) { const n = scalar(f.payload); if (n > 1) rejectTool('INVALID_NATIVE_ARGUMENTS', 502); return n === 1; }
   if (f.number === 5 && f.wire === 2) return googleStruct(f.payload, budget, depth + 1);
-  if (f.number === 6 && f.wire === 2) return parse(f.payload).map(item => { if (item.number !== 1 || item.wire !== 2) rejectTool('INVALID_NATIVE_ARGUMENTS', 502); return googleValue(item.payload, budget, depth + 1); });
+  if (f.number === 6 && f.wire === 2) return safeParse(f.payload, 'INVALID_NATIVE_ARGUMENTS').map(item => { if (item.number !== 1 || item.wire !== 2) rejectTool('INVALID_NATIVE_ARGUMENTS', 502); return googleValue(item.payload, budget, depth + 1); });
   rejectTool('INVALID_NATIVE_ARGUMENTS', 502);
 }
 function googleStruct(bytes: Buffer, budget: ToolBudget = { nodes: 0 }, depth = 0): Record<string, unknown> {
   tick(budget, depth); const result: Record<string, unknown> = {};
-  for (const item of parse(bytes)) {
+  for (const item of safeParse(bytes, 'INVALID_NATIVE_ARGUMENTS')) {
     if (item.number !== 1 || item.wire !== 2) rejectTool('INVALID_NATIVE_ARGUMENTS', 502);
     const name = nativeText(item.payload, 1, 256, true);
     if (Object.hasOwn(result, name)) rejectTool('INVALID_NATIVE_ARGUMENTS', 502);
@@ -230,10 +237,10 @@ export function decodeConsumerOperation(bytes: Buffer, registry: ConsumerToolReg
   if (request === undefined) { if (end?.length === 0) return { ended: true }; rejectTool('INVALID_NATIVE_TOOL_EVENT', 502); }
   const id = one(request, 1);
   if (id === undefined) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
-  const idFields = parse(id), binary = one(id, 1);
+  const idFields = safeParse(id, 'INVALID_NATIVE_TOOL_EVENT'), binary = one(id, 1);
   if (binary === undefined) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
   if (idFields.length !== 1 || !binary.length || binary.length > 4096) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
-  if (parse(request).some(field => field.number === 2)) rejectTool('UNSUPPORTED_OPERATION_DEPENDENCIES', 502);
+  if (safeParse(request, 'INVALID_NATIVE_TOOL_EVENT').some(field => field.number === 2)) rejectTool('UNSUPPORTED_OPERATION_DEPENDENCIES', 502);
   const skip = one(request, 4, 0, false);
   if (skip && scalar(skip) !== 0) rejectTool('UNSUPPORTED_SKIP_RESULTS', 502);
   const argsBytes = one(request, 3);
@@ -246,7 +253,7 @@ export function decodeConsumerOperation(bytes: Buffer, registry: ConsumerToolReg
 /** PRIVATE common payload for ProcessQuery and Notify; never log returned IDs/args. */
 export function decodeClientFunctionCallArgs(bytes: Buffer, registry: ConsumerToolRegistry): DecodedToolCall[] {
   if (!Buffer.isBuffer(bytes) || bytes.length > TOOL_LIMITS.frameBytes) rejectTool('TOOL_SIZE_LIMIT', 502);
-  const callFields = parse(bytes);
+  const callFields = safeParse(bytes, 'INVALID_NATIVE_TOOL_EVENT');
   if (!callFields.length || callFields.length > TOOL_LIMITS.calls || callFields.some(field => field.number !== 1 || field.wire !== 2)) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
   const ids = new Set<string>();
   return callFields.map(field => {

@@ -380,6 +380,8 @@ export function createOpenCodeAuthHook({
       expires: typeof initial.expires === 'number' && Number.isFinite(initial.expires) ? initial.expires : 0,
     };
     let diskRefresh: string | null = initial.refresh;
+    let pendingDiskRefresh: string | null = null;
+    let pendingDiskRefreshEpoch: number | null = null;
     let tierState: { identity: string | null; tier: string } = { identity: null, tier: 'unknown' };
     let accountEpoch = 0;
     let inflightRefresh: Promise<ResolvedAccessToken> | null = null;
@@ -399,7 +401,11 @@ export function createOpenCodeAuthHook({
           status: 401,
         });
       }
-      if (current.refresh !== expectedRefresh) {
+      const isInflightRotation =
+        pendingDiskRefresh !== null &&
+        current.refresh === pendingDiskRefresh &&
+        accountEpoch === pendingDiskRefreshEpoch;
+      if (current.refresh !== expectedRefresh && !isInflightRotation) {
         throw Object.assign(new Error('Google Gemini OAuth account changed during token refresh; retry request.'), {
           code: 'OAUTH_ACCOUNT_CHANGED',
           status: 401,
@@ -435,7 +441,7 @@ export function createOpenCodeAuthHook({
     const resolveTierForIdentity = async (
       accessToken: string,
       identity: string,
-      expectedDiskRefresh: string,
+      startEpoch: number,
       { signal }: { signal?: AbortSignal | undefined } = {},
     ): Promise<string> => {
       if (tierState.identity === identity && tierState.tier !== 'unknown') return tierState.tier;
@@ -445,10 +451,36 @@ export function createOpenCodeAuthHook({
       }
       const probePromise = (async () => {
         const tier = await detectSubscriptionTier(accessToken);
-        await verifyIdentityMatches(expectedDiskRefresh);
+        const currentLive = (): { refresh: string; access: string; expires: number } | null => liveCred;
+        if (accountEpoch !== startEpoch || !liveCred || !diskRefresh) {
+          if (!liveCred) {
+            throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
+              code: 'OAUTH_LOGGED_OUT',
+              status: 401,
+            });
+          }
+          throw Object.assign(new Error('Google Gemini OAuth account changed during token refresh; retry request.'), {
+            code: 'OAUTH_ACCOUNT_CHANGED',
+            status: 401,
+          });
+        }
+        await verifyIdentityMatches(diskRefresh);
+        const postVerifyLive = currentLive();
+        if (accountEpoch !== startEpoch || !postVerifyLive) {
+          if (!postVerifyLive) {
+            throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
+              code: 'OAUTH_LOGGED_OUT',
+              status: 401,
+            });
+          }
+          throw Object.assign(new Error('Google Gemini OAuth account changed during token refresh; retry request.'), {
+            code: 'OAUTH_ACCOUNT_CHANGED',
+            status: 401,
+          });
+        }
         if (tier !== 'unknown') {
-          tierState = { identity, tier };
-          displayTierState = { identity, tier };
+          tierState = { identity: postVerifyLive.refresh, tier };
+          displayTierState = { identity: postVerifyLive.refresh, tier };
         }
         return tier;
       })();
@@ -479,7 +511,12 @@ export function createOpenCodeAuthHook({
       }
 
       // Account switch detected: replace in-memory state immediately and bump accountEpoch.
-      if (!liveCred || latest.refresh !== diskRefresh) {
+      const isOwnInflightRotation =
+        liveCred !== null &&
+        pendingDiskRefresh !== null &&
+        latest.refresh === pendingDiskRefresh &&
+        accountEpoch === pendingDiskRefreshEpoch;
+      if (!liveCred || (latest.refresh !== diskRefresh && !isOwnInflightRotation)) {
         liveCred = {
           refresh: latest.refresh,
           access: latest.access || '',
@@ -488,12 +525,15 @@ export function createOpenCodeAuthHook({
         diskRefresh = latest.refresh;
         tierState = { identity: null, tier: 'unknown' };
         accountEpoch++;
-      } else if (latest.access && typeof latest.expires === 'number' && Number.isFinite(latest.expires) && latest.expires > liveCred.expires) {
-        liveCred = {
-          refresh: latest.refresh,
-          access: latest.access,
-          expires: latest.expires,
-        };
+      } else {
+        diskRefresh = latest.refresh;
+        if (latest.access && typeof latest.expires === 'number' && Number.isFinite(latest.expires) && latest.expires > liveCred.expires) {
+          liveCred = {
+            refresh: latest.refresh,
+            access: latest.access,
+            expires: latest.expires,
+          };
+        }
       }
 
       const computeAccountKey = (record: StoredAuthRecord, fallbackRefresh: string): string => {
@@ -506,9 +546,8 @@ export function createOpenCodeAuthHook({
       const activeEpoch = accountEpoch;
       if (!forceRefresh && liveCred.access && liveCred.expires > now() + 60_000) {
         const currentIdentity = liveCred.refresh;
-        const currentDiskRefresh = diskRefresh;
         const currentAccess = liveCred.access;
-        const subscriptionTier = await resolveTierForIdentity(currentAccess, currentIdentity, currentDiskRefresh, { signal });
+        const subscriptionTier = await resolveTierForIdentity(currentAccess, currentIdentity, activeEpoch, { signal });
         const accountKey = computeAccountKey(latest, currentIdentity);
         return { accessToken: currentAccess, subscriptionTier, accountEpoch: activeEpoch, accountKey };
       }
@@ -541,6 +580,11 @@ export function createOpenCodeAuthHook({
         };
         let persistedToDisk = false;
         if (typeof client?.auth?.set === 'function') {
+          const trackPendingRotation = nextCred.refresh !== startDiskRefresh;
+          if (trackPendingRotation) {
+            pendingDiskRefresh = nextCred.refresh;
+            pendingDiskRefreshEpoch = activeEpoch;
+          }
           try {
             await client.auth.set({
               path: { id: PROVIDER_ID },
@@ -555,6 +599,11 @@ export function createOpenCodeAuthHook({
             persistedToDisk = true;
           } catch {
             // Non-fatal: keep refreshed access token in memory even if client persistence fails.
+          } finally {
+            if (trackPendingRotation && pendingDiskRefresh === nextCred.refresh && pendingDiskRefreshEpoch === activeEpoch) {
+              pendingDiskRefresh = null;
+              pendingDiskRefreshEpoch = null;
+            }
           }
         }
         const isSignedOut = (): boolean => liveCred === null;
