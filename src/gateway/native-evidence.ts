@@ -8,7 +8,7 @@ const bounded = (value: unknown, min: number, max: number): number | null =>
   Number.isSafeInteger(value) && typeof value === 'number' && value >= min && value <= max ? value : null;
 // Fixed protocol reason strings only; arbitrary GOAWAY opaque data is never retained.
 export const KNOWN_GOAWAY_REASONS = new Set(['too_many_pings']);
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 const TOOL_PROTOCOL_REASONS = new Set([

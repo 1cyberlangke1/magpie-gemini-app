@@ -1,8 +1,8 @@
 // Native Gemini main-service terms only. Triggered by a user-initiated OAuth login.
 import crypto from "node:crypto";
-import { parse, lengthDelimited as message, varintField as integer } from "../../native-wire/protobuf.ts";
+import { findUniqueField, parse, lengthDelimited as message, varintField as integer } from "../../native-wire/protobuf.ts";
 import { buildRequestMetadata } from "../../native-wire/robin-current.ts";
-import { sanitizeUpstreamMessage } from "./native-evidence.ts";
+import { isRecord, sanitizeUpstreamMessage } from "./native-evidence.ts";
 import { connectHttp2, resolveOutboundUserAgent } from "./outbound-proxy.ts";
 import { classifyUnaryGrpcOutcome, sendUnaryGrpcRaw } from "./unary-grpc-transport.ts";
 export const TERMS_VERSION_RPC = "/assistant.mobile.robin.RobinService/GetTermsOfServiceVersion";
@@ -66,11 +66,8 @@ function fields(payload: Buffer): ReturnType<typeof parse> {
   if (!Buffer.isBuffer(payload) || payload.length > 512 * 1024) throw fail("TOS_INVALID_RESPONSE");
   try { return parse(payload); } catch { throw fail("TOS_INVALID_RESPONSE"); }
 }
-function one(list: ReturnType<typeof parse>, number: number, wire: number): ReturnType<typeof parse>[number] | undefined {
-  const found = list.filter(f => f.number === number);
-  if (found.length > 1 || found.some(f => f.wire !== wire)) throw fail("TOS_INVALID_RESPONSE");
-  return found[0];
-}
+const one = (list: ReturnType<typeof parse>, number: number, wire: number): ReturnType<typeof parse>[number] | undefined =>
+  findUniqueField(list, number, () => { throw fail("TOS_INVALID_RESPONSE"); }, wire);
 function versionValue(field: ReturnType<typeof parse>[number] | undefined): number | null {
   if (!field) return null;
   let value = 0n;
@@ -141,9 +138,6 @@ export async function acceptGoogleMainTerms(accessToken: string, { signal, timeo
   return { status: "accepted", version: versionNo, legacyVersion: versionNo, versionResponseSha256: current.versionResponseSha256, acceptedAt: new Date(at).toISOString() };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
 
 /** 输入：任意证据；输出：白名单证据或 null；行为：operation 不在白名单直接丢弃。 */
 function safeTermsEvidence(value: unknown): SafeTermsEvidence | null {

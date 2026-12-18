@@ -125,14 +125,19 @@ export function decodeSafeUint(payload: Buffer): number | null {
 export function findUniqueField(
   fields: readonly ProtoField[],
   number: number,
-  onDuplicate?: (fieldNumber: number) => never,
+  onInvalid?: (fieldNumber: number) => never,
+  expectedWire?: number,
 ): ProtoField | undefined {
   let found: ProtoField | undefined;
   for (let i = 0; i < fields.length; i++) {
     const entry = fields[i];
     if (entry !== undefined && entry.number === number) {
+      if (expectedWire !== undefined && entry.wire !== expectedWire) {
+        if (onInvalid) onInvalid(number);
+        throw new Error(`Unexpected wire type for field ${String(number)}`);
+      }
       if (found !== undefined) {
-        if (onDuplicate) onDuplicate(number);
+        if (onInvalid) onInvalid(number);
         throw new Error(`Duplicate field ${String(number)}`);
       }
       found = entry;

@@ -1,25 +1,20 @@
 import type { connectHttp2 } from './outbound-proxy.ts';
 import { callUnaryGrpc } from './unary-grpc-transport.ts';
 import type { UnaryGrpcError, UnaryGrpcEvidence, UnaryGrpcResult } from './unary-grpc-transport.ts';
-import { parse } from "../../native-wire/protobuf.ts";
+import { findUniqueField, parse } from "../../native-wire/protobuf.ts";
+import { isRecord } from "./native-evidence.ts";
 
 const MAX = 1024 * 1024;
 const text = new TextDecoder("utf-8", { fatal: true });
 /** 输入：无；输出：永不返回（抛错）；行为：配额元数据错误统一码。 */
 const fail = (): never => { throw Object.assign(new Error("INVALID_QUOTA_METADATA"), { code: "INVALID_QUOTA_METADATA" }); };
 type ProtoFieldList = ReturnType<typeof parse>;
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
 function fields(bytes: unknown, limit: number = MAX): ProtoFieldList {
   if (!Buffer.isBuffer(bytes) || bytes.length > limit) fail();
   try { return parse(bytes as Buffer); } catch { return fail(); }
 }
-function one(list: ProtoFieldList, n: number, wire: number): ProtoFieldList[number] | null {
-  const found = list.filter((f) => f.number === n);
-  if (found.length > 1 || found.some((f) => f.wire !== wire)) fail();
-  return found[0] ?? null;
-}
+const one = (list: ProtoFieldList, n: number, wire: number): ProtoFieldList[number] | null =>
+  findUniqueField(list, n, () => fail(), wire) ?? null;
 function integer(f: ProtoFieldList[number] | null, max: number = Number.MAX_SAFE_INTEGER): number | null {
   if (!f) return null;
   let n = 0n;

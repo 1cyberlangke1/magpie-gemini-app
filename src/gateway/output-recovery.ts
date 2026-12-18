@@ -1,7 +1,7 @@
 // Only a fully completed, verified empty ordinary turn is recoverable automatically.
 // Never promote thoughts/shareable/structured output to an assistant answer.
 import { MODEL_MODES, canonicalModel } from '../openai-contract.ts';
-import { parse, type ProtoField } from '../../native-wire/protobuf.ts';
+import { findUniqueField, parse, type ProtoField } from '../../native-wire/protobuf.ts';
 import { protocolError } from '../tool-protocol.ts';
 
 // Shared structural views for gateway error objects. Unknown fields are kept
@@ -101,11 +101,8 @@ export function inspectNativeOutput(
   preParsedModelFields: ProtoField[] | null = null,
   { includeThoughts = false, preferWrappedThought = false, onThoughtText = null }: InspectNativeOutputOptions = {},
 ): NativeOutputInspection {
-  const singular = (list: ProtoField[], number: number, wire = 2): ProtoField | undefined => {
-    const found = list.filter(field => field.number === number);
-    if (found.length > 1 || found.some(field => field.wire !== wire)) throw protocolError('INVALID_NATIVE_RESPONSE', 502);
-    return found[0];
-  };
+  const singular = (list: ProtoField[], number: number, wire = 2): ProtoField | undefined =>
+    findUniqueField(list, number, () => { throw protocolError('INVALID_NATIVE_RESPONSE', 502); }, wire);
   const refusal = [13, 17].some(number => singular(fields, number) !== undefined);
   const safeParse = (bytes: Buffer): ProtoField[] => {
     try { return parse(bytes); } catch { throw protocolError('INVALID_NATIVE_RESPONSE', 502); }

@@ -121,11 +121,8 @@ type ProtoFieldList = ReturnType<typeof parse>;
 function invalidNativeResponse(): never {
   throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
 }
-function one(fields: ProtoFieldList, n: number, wire: number = 2): ProtoFieldList[number] | undefined {
-  const found = findUniqueField(fields, n, invalidNativeResponse);
-  if (found !== undefined && found.wire !== wire) invalidNativeResponse();
-  return found;
-}
+const one = (fields: ProtoFieldList, n: number, wire: number = 2): ProtoFieldList[number] | undefined =>
+  findUniqueField(fields, n, invalidNativeResponse, wire);
 const rawAnswerDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function hasLeadingUtf8Bom(buf: Buffer): boolean {
   return buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;

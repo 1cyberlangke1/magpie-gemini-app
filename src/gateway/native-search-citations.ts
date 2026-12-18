@@ -1,4 +1,5 @@
 import { canonicalWebUrlKey, isSafeWebUrl } from './native-search-metadata.ts';
+import { isRecord } from './native-evidence.ts';
 import { stripGroundingSpanMarkers } from '../tool-protocol.ts';
 import { replaceControlCharsWithSpace } from '../text-guards.ts';
 
@@ -56,9 +57,6 @@ interface FilteredReportMetadata {
   citations: NativeSearchCitationInput[];
   webSources: NativeSearchWebSourceInput[];
   sourceTitles: Map<string, string>;
-}
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
 }
 type CanonicalUrlKeyFn = (url: string, options?: { stripHash?: boolean | undefined }) => string;
 
