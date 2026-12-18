@@ -26,6 +26,46 @@ export const DEFAULT_OPENCODE_TIMEOUT_MS = 300_000;
 export const MIN_OPENCODE_TIMEOUT_MS = 10_000;
 export const MAX_OPENCODE_TIMEOUT_MS = 600_000;
 export const OPENCODE_TIMEOUT_MS_ENV = 'GEMINI_OPENCODE_TIMEOUT_MS';
+export const DEFAULT_PREFIX_CACHE_MAX_ENTRIES = 512;
+export const MIN_PREFIX_CACHE_MAX_ENTRIES = 16;
+export const MAX_PREFIX_CACHE_MAX_ENTRIES = 4096;
+export const DEFAULT_PAGE_PORT = 9178;
+export const MIN_PAGE_PORT = 1024;
+export const MAX_PAGE_PORT = 65535;
+
+// 输入：原始本地缓存服务端口；输出：1024-65535 范围内的整数，非法返回 undefined。
+export function parsePagePort(raw: unknown): number | undefined {
+  let n: number;
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw)) return undefined;
+    n = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d{4,5}$/.test(trimmed)) return undefined;
+    n = Number(trimmed);
+  } else {
+    return undefined;
+  }
+  if (n < MIN_PAGE_PORT || n > MAX_PAGE_PORT) return undefined;
+  return n;
+}
+
+// 输入：原始 LRU 容量配置；输出：16-4096 范围内的整数，非法返回 undefined。
+export function parsePrefixCacheMaxEntries(raw: unknown): number | undefined {
+  let n: number;
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw)) return undefined;
+    n = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d{1,4}$/.test(trimmed)) return undefined;
+    n = Number(trimmed);
+  } else {
+    return undefined;
+  }
+  if (n < MIN_PREFIX_CACHE_MAX_ENTRIES || n > MAX_PREFIX_CACHE_MAX_ENTRIES) return undefined;
+  return n;
+}
 
 // 输入：原始超时配置（数字或纯数字字符串）；输出：10s-600s 范围内的毫秒整数，非法返回 undefined。
 export function parseOpenCodeTimeoutMs(raw: unknown): number | undefined {
@@ -72,12 +112,14 @@ export interface MagpiePackageOptions {
   defaultModel: string;
   acceptTerms: boolean;
   prefixCache: boolean;
+  prefixCacheMaxEntries: number;
+  pagePort: number;
   streamThoughts: boolean;
   timeoutMs: number;
   tools: Record<MagpieToolName, boolean>;
 }
 
-const KNOWN_PACKAGE_OPTIONS = new Set(['defaultModel', 'acceptTerms', 'prefixCache', 'streamThoughts', 'timeoutMs', 'tools']);
+const KNOWN_PACKAGE_OPTIONS = new Set(['defaultModel', 'acceptTerms', 'prefixCache', 'prefixCacheMaxEntries', 'pagePort', 'streamThoughts', 'timeoutMs', 'tools']);
 const KNOWN_TOOL_NAMES: ReadonlySet<string> = new Set(MAGPIE_TOOL_NAMES);
 
 // 输入：任意字符串；输出：是否为插件保留工具名；预期：用于安全收窄工具开关键。
@@ -140,6 +182,8 @@ export function parseMagpiePackageOptions(
     defaultModel: DEFAULT_PACKAGE_DEFAULT_MODEL,
     acceptTerms: resolveOpenCodeAcceptTerms(env),
     prefixCache: resolvePrefixCacheEnabled(env),
+    prefixCacheMaxEntries: DEFAULT_PREFIX_CACHE_MAX_ENTRIES,
+    pagePort: DEFAULT_PAGE_PORT,
     streamThoughts: resolveOpenCodeStreamThoughts(env),
     timeoutMs: resolveOpenCodeTimeoutMs(env),
     tools: defaultTools(),
@@ -176,10 +220,32 @@ export function parseMagpiePackageOptions(
     }
     timeoutMs = parsedTimeout;
   }
+  let prefixCacheMaxEntries = defaults.prefixCacheMaxEntries;
+  if (Object.hasOwn(record, 'prefixCacheMaxEntries') && record.prefixCacheMaxEntries !== undefined) {
+    const parsedMax = parsePrefixCacheMaxEntries(record.prefixCacheMaxEntries);
+    if (parsedMax === undefined) {
+      throw new Error(
+        `Invalid plugin option prefixCacheMaxEntries: must be an integer between ${String(MIN_PREFIX_CACHE_MAX_ENTRIES)} and ${String(MAX_PREFIX_CACHE_MAX_ENTRIES)}.`,
+      );
+    }
+    prefixCacheMaxEntries = parsedMax;
+  }
+  let pagePort = defaults.pagePort;
+  if (Object.hasOwn(record, 'pagePort') && record.pagePort !== undefined) {
+    const parsedPort = parsePagePort(record.pagePort);
+    if (parsedPort === undefined) {
+      throw new Error(
+        `Invalid plugin option pagePort: must be an integer between ${String(MIN_PAGE_PORT)} and ${String(MAX_PAGE_PORT)}.`,
+      );
+    }
+    pagePort = parsedPort;
+  }
   return {
     defaultModel,
     acceptTerms: parseBooleanOption(record, 'acceptTerms', defaults.acceptTerms),
     prefixCache: parseBooleanOption(record, 'prefixCache', defaults.prefixCache),
+    prefixCacheMaxEntries,
+    pagePort,
     streamThoughts: parseBooleanOption(record, 'streamThoughts', defaults.streamThoughts),
     timeoutMs,
     tools: parseTools(record.tools),

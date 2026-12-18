@@ -4,8 +4,12 @@ import fs from 'node:fs';
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 import {
   DEFAULT_OPENCODE_TIMEOUT_MS,
+  DEFAULT_PAGE_PORT,
+  DEFAULT_PREFIX_CACHE_MAX_ENTRIES,
   parseMagpiePackageOptions,
   parseOpenCodeTimeoutMs,
+  parsePagePort,
+  parsePrefixCacheMaxEntries,
   resolveOpenCodeAcceptTerms,
   resolveOpenCodeStreamThoughts,
   resolveOpenCodeTimeoutMs,
@@ -43,11 +47,24 @@ void test('package options parse defaults, env fallback, tools and validation', 
   assert.equal(resolveOpenCodeTimeoutMs({}), DEFAULT_OPENCODE_TIMEOUT_MS);
   assert.equal(resolveOpenCodeTimeoutMs({ GEMINI_OPENCODE_TIMEOUT_MS: '45000' }), 45_000);
   assert.equal(resolveOpenCodeTimeoutMs({ GEMINI_OPENCODE_TIMEOUT_MS: '9999999' }), DEFAULT_OPENCODE_TIMEOUT_MS);
+  assert.equal(parsePrefixCacheMaxEntries(16), 16);
+  assert.equal(parsePrefixCacheMaxEntries('4096'), 4096);
+  assert.equal(parsePrefixCacheMaxEntries(15), undefined);
+  assert.equal(parsePrefixCacheMaxEntries(4097), undefined);
+  assert.equal(parsePrefixCacheMaxEntries('not-a-number'), undefined);
+  assert.equal(parsePagePort(1024), 1024);
+  assert.equal(parsePagePort('9178'), 9178);
+  assert.equal(parsePagePort(65535), 65535);
+  assert.equal(parsePagePort(1023), undefined);
+  assert.equal(parsePagePort(65536), undefined);
+  assert.equal(parsePagePort('bad'), undefined);
 
   assert.deepEqual(parseMagpiePackageOptions(undefined, {}), {
     defaultModel: 'auto',
     acceptTerms: true,
     prefixCache: true,
+    prefixCacheMaxEntries: DEFAULT_PREFIX_CACHE_MAX_ENTRIES,
+    pagePort: DEFAULT_PAGE_PORT,
     streamThoughts: false,
     timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
@@ -63,6 +80,8 @@ void test('package options parse defaults, env fallback, tools and validation', 
       defaultModel: 'auto',
       acceptTerms: false,
       prefixCache: false,
+      prefixCacheMaxEntries: DEFAULT_PREFIX_CACHE_MAX_ENTRIES,
+      pagePort: DEFAULT_PAGE_PORT,
       streamThoughts: true,
       timeoutMs: 60_000,
       tools: ALL_TOOLS_ON,
@@ -72,6 +91,8 @@ void test('package options parse defaults, env fallback, tools and validation', 
     defaultModel: 'auto',
     acceptTerms: true,
     prefixCache: true,
+    prefixCacheMaxEntries: DEFAULT_PREFIX_CACHE_MAX_ENTRIES,
+    pagePort: DEFAULT_PAGE_PORT,
     streamThoughts: false,
     timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
@@ -80,6 +101,8 @@ void test('package options parse defaults, env fallback, tools and validation', 
     defaultModel: 'gemini-carbon',
     acceptTerms: true,
     prefixCache: true,
+    prefixCacheMaxEntries: DEFAULT_PREFIX_CACHE_MAX_ENTRIES,
+    pagePort: DEFAULT_PAGE_PORT,
     streamThoughts: false,
     timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
@@ -88,6 +111,8 @@ void test('package options parse defaults, env fallback, tools and validation', 
     defaultModel: 'auto',
     acceptTerms: true,
     prefixCache: true,
+    prefixCacheMaxEntries: DEFAULT_PREFIX_CACHE_MAX_ENTRIES,
+    pagePort: DEFAULT_PAGE_PORT,
     streamThoughts: false,
     timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
@@ -98,6 +123,8 @@ void test('package options parse defaults, env fallback, tools and validation', 
         defaultModel: 'gemini-hydrogen',
         acceptTerms: false,
         prefixCache: false,
+        prefixCacheMaxEntries: 256,
+        pagePort: 9179,
         streamThoughts: true,
         timeoutMs: 90_000,
         tools: { gemini_search: false, gemini_youtube: false },
@@ -108,6 +135,8 @@ void test('package options parse defaults, env fallback, tools and validation', 
       defaultModel: 'gemini-hydrogen',
       acceptTerms: false,
       prefixCache: false,
+      prefixCacheMaxEntries: 256,
+      pagePort: 9179,
       streamThoughts: true,
       timeoutMs: 90_000,
       tools: { ...ALL_TOOLS_ON, gemini_search: false, gemini_youtube: false },
@@ -120,6 +149,10 @@ void test('package options parse defaults, env fallback, tools and validation', 
   assert.throws(() => parseMagpiePackageOptions({ defaultModel: 'not-a-model' }, {}), /Unsupported defaultModel/);
   assert.throws(() => parseMagpiePackageOptions({ acceptTerms: 'yes' }, {}), /acceptTerms.*boolean/i);
   assert.throws(() => parseMagpiePackageOptions({ prefixCache: 1 }, {}), /prefixCache.*boolean/i);
+  assert.throws(() => parseMagpiePackageOptions({ prefixCacheMaxEntries: 8 }, {}), /prefixCacheMaxEntries.*between/i);
+  assert.throws(() => parseMagpiePackageOptions({ prefixCacheMaxEntries: 9999 }, {}), /prefixCacheMaxEntries.*between/i);
+  assert.throws(() => parseMagpiePackageOptions({ pagePort: 80 }, {}), /pagePort.*between/i);
+  assert.throws(() => parseMagpiePackageOptions({ pagePort: 70_000 }, {}), /pagePort.*between/i);
   assert.throws(() => parseMagpiePackageOptions({ streamThoughts: 'true' }, {}), /streamThoughts.*boolean/i);
   assert.throws(() => parseMagpiePackageOptions({ timeoutMs: 5_000 }, {}), /timeoutMs.*between/i);
   assert.throws(() => parseMagpiePackageOptions({ timeoutMs: 700_000 }, {}), /timeoutMs.*between/i);
@@ -134,7 +167,14 @@ void test('package options parse defaults, env fallback, tools and validation', 
     files?: string[];
     magpie?: {
       options?: Record<string, unknown>;
-      page?: { title?: unknown; file?: unknown; icon?: unknown; titles?: Record<string, unknown> };
+      page?: {
+        title?: unknown;
+        file?: unknown;
+        icon?: unknown;
+        keepAlive?: unknown;
+        service?: { port?: unknown; option?: unknown };
+        titles?: Record<string, unknown>;
+      };
       providers?: Record<string, { risk?: unknown }>;
     };
   }>(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -145,15 +185,19 @@ void test('package options parse defaults, env fallback, tools and validation', 
   assert.equal(options.defaultModel, 'auto');
   assert.equal(options.acceptTerms, true);
   assert.equal(options.prefixCache, true);
+  assert.equal(options.prefixCacheMaxEntries, DEFAULT_PREFIX_CACHE_MAX_ENTRIES);
+  assert.equal(options.pagePort, DEFAULT_PAGE_PORT);
   assert.deepEqual(options.tools, ALL_TOOLS_ON);
   const page = magpie.page;
   assert.ok(page, 'package.json must declare magpie.page');
   assert.equal(page.title, 'Gemini App');
   assert.equal(page.file, 'page/index.html');
   assert.equal(page.icon, 'page/icon.svg');
+  assert.equal(page.keepAlive, undefined);
+  assert.deepEqual(page.service, { port: DEFAULT_PAGE_PORT, option: 'pagePort' });
   const titles = page.titles;
   assert.ok(titles, 'package.json page must declare titles');
-  assert.equal(titles.zh, 'Gemini App 设置');
+  assert.equal(titles.zh, 'Gemini App');
   const files = manifest.files;
   assert.ok(files, 'package.json must declare files');
   assert.equal(files.includes('page/'), true);

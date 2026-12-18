@@ -412,6 +412,7 @@ export interface ContinuationLeaseCommitInput {
   nextContBytes?: Buffer | null | undefined;
   nextConvId?: string | null | undefined;
   savedWireBytes?: number | undefined;
+  accountLabel?: string | null | undefined;
 }
 
 export interface ContinuationLease {
@@ -449,11 +450,26 @@ export interface ContinuationSnapshot {
   savedWireBytes: number;
 }
 
+export interface ContinuationEntryView {
+  key: string;
+  owner: string;
+  partition: string;
+  accountId: string;
+  accountLabel?: string | undefined;
+  convId: string;
+  createdAt: number;
+  lastUsedAt: number;
+  turns: number;
+  leased: boolean;
+  contBytesLength: number;
+}
+
 interface ContinuationEntry {
   key: string;
   owner: string;
   partition: string;
   accountId: string;
+  accountLabel?: string | undefined;
   convId: string;
   contBytes: Buffer;
   createdAt: number;
@@ -487,6 +503,7 @@ export class ContinuationCache {
   #bypasses = 0;
   #evictions = 0;
   #savedWireBytes = 0;
+  #listeners = new Set<() => void>();
 
   constructor({
     maxEntries = DEFAULT_MAX_CONTINUATION_ENTRIES,
@@ -563,6 +580,7 @@ export class ContinuationCache {
         owner: e.owner,
         partition: e.partition,
         accountId: e.accountId,
+        ...(typeof e.accountLabel === "string" && e.accountLabel.trim() ? { accountLabel: e.accountLabel.trim() } : {}),
         convId: e.convId,
         contBytes: contBuf,
         createdAt: e.createdAt,
@@ -598,6 +616,7 @@ export class ContinuationCache {
         owner: entry.owner,
         partition: entry.partition,
         accountId: entry.accountId,
+        ...(entry.accountLabel ? { accountLabel: entry.accountLabel } : {}),
         convId: entry.convId,
         contBytes: entry.contBytes.toString("base64"),
         createdAt: entry.createdAt,
@@ -610,6 +629,52 @@ export class ContinuationCache {
 
   #schedulePersist(): void {
     this.#store?.scheduleSave(() => this.#exportPersistedEntries());
+    this.#notify();
+  }
+
+  #notify(): void {
+    if (this.#listeners.size === 0) return;
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener();
+      } catch {
+        // Observer errors must never break request handling.
+      }
+    }
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  get listenerCount(): number {
+    return this.#listeners.size;
+  }
+
+  // Returns live entries ordered from MRU (most recently used) to LRU (oldest / next to evict).
+  listEntries(): ContinuationEntryView[] {
+    const out: ContinuationEntryView[] = [];
+    for (const entry of this.#byKey.values()) {
+      if (!entry.alive) continue;
+      out.push({
+        key: entry.key,
+        owner: entry.owner,
+        partition: entry.partition,
+        accountId: entry.accountId,
+        ...(entry.accountLabel ? { accountLabel: entry.accountLabel } : {}),
+        convId: entry.convId,
+        createdAt: entry.createdAt,
+        lastUsedAt: entry.lastUsedAt,
+        turns: entry.turns,
+        leased: entry.leased,
+        contBytesLength: entry.contBytes.length,
+      });
+    }
+    out.reverse();
+    return out;
   }
 
   #isExpired(entry: ContinuationEntry, now: number = this.now()): boolean {
@@ -634,6 +699,7 @@ export class ContinuationCache {
   }
 
   #purgeExpired(now: number = this.now()): void {
+    if (this.idleTtlMs === Number.POSITIVE_INFINITY && this.maxAgeMs === Number.POSITIVE_INFINITY) return;
     for (const entry of [...this.#byKey.values()]) {
       if (!entry.leased && this.#isExpired(entry, now)) {
         this.#deleteEntry(entry, true);
@@ -701,6 +767,7 @@ export class ContinuationCache {
     const generation = entry.generation;
     const leaseGuard = this.captureGuard(owner, entry.accountId);
     this.#hits++;
+    this.#notify();
 
     let finished = false;
     return {
@@ -709,7 +776,7 @@ export class ContinuationCache {
       contBytes: Buffer.from(entry.contBytes),
       turns: entry.turns,
       epoch: leaseGuard.epoch,
-      commit: ({ nextPrefixHash, nextContBytes, nextConvId, savedWireBytes = 0 }: ContinuationLeaseCommitInput = {}): boolean => {
+      commit: ({ nextPrefixHash, nextContBytes, nextConvId, savedWireBytes = 0, accountLabel }: ContinuationLeaseCommitInput = {}): boolean => {
         if (finished) return false;
         finished = true;
         if (
@@ -749,6 +816,9 @@ export class ContinuationCache {
         entry.turns = nextTurns;
         entry.lastUsedAt = commitNow;
         entry.leased = false;
+        if (typeof accountLabel === "string" && accountLabel.trim()) {
+          entry.accountLabel = accountLabel.trim();
+        }
         this.#byKey.set(nextKey, entry);
         if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
           this.#savedWireBytes += Math.floor(savedWireBytes);
@@ -769,12 +839,13 @@ export class ContinuationCache {
         finished = true;
         if (entry.alive && entry.generation === generation) {
           entry.leased = false;
+          this.#notify();
         }
       },
     };
   }
 
-  commitSeed({ owner, partition, accountId, nextPrefixHash, contBytes, convId, enabledEpoch = null, guard = null }: { owner: string; partition?: string | null | undefined; accountId: string; nextPrefixHash: string; contBytes: Buffer; convId: string; enabledEpoch?: number | null | undefined; guard?: ContinuationGuard | null | undefined }): boolean {
+  commitSeed({ owner, partition, accountId, accountLabel, nextPrefixHash, contBytes, convId, enabledEpoch = null, guard = null }: { owner: string; partition?: string | null | undefined; accountId: string; accountLabel?: string | null | undefined; nextPrefixHash: string; contBytes: Buffer; convId: string; enabledEpoch?: number | null | undefined; guard?: ContinuationGuard | null | undefined }): boolean {
     if (guard) {
       if (!this.#guardValid(guard, owner, accountId)) return false;
     } else if (enabledEpoch !== this.#epoch) {
@@ -830,11 +901,13 @@ export class ContinuationCache {
       this.#deleteEntry(entry, true);
     }
 
-    const entry = {
+    const normalizedLabel = typeof accountLabel === "string" && accountLabel.trim() ? accountLabel.trim() : undefined;
+    const entry: ContinuationEntry = {
       key,
       owner,
       partition: partition ?? "",
       accountId,
+      ...(normalizedLabel ? { accountLabel: normalizedLabel } : {}),
       convId,
       contBytes: Buffer.from(contBytes),
       createdAt: now,
@@ -854,10 +927,12 @@ export class ContinuationCache {
 
   recordFallback(): void {
     this.#fallbacks++;
+    this.#notify();
   }
 
   recordBypass(): void {
     this.#bypasses++;
+    this.#notify();
   }
 
   evictByAccount(accountId: string): number {
@@ -895,6 +970,7 @@ export class ContinuationCache {
     this.#byConvId.clear();
     this.#ownerCounts.clear();
     if (persist) this.#schedulePersist();
+    else this.#notify();
   }
 
   async flushPersistence(): Promise<void> {

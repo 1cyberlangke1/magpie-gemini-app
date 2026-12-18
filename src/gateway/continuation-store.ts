@@ -18,6 +18,7 @@ export interface PersistedContinuationEntry {
   owner: string;
   partition: string;
   accountId: string;
+  accountLabel?: string | undefined;
   convId: string;
   contBytes: string;
   createdAt: number;
@@ -58,7 +59,14 @@ export function resolvePrefixCacheStorePath(
     : '';
   if (explicitFile) return path.resolve(explicitFile);
 
-  if (process.execArgv.includes('--test') && persistRaw !== '1' && persistRaw !== 'true') {
+  const bunMain = (globalThis as { Bun?: { main?: unknown } }).Bun?.main;
+  const inTestRunner =
+    process.execArgv.includes('--test') ||
+    Boolean(env?.NODE_TEST_CONTEXT) ||
+    process.argv[1] === 'test' ||
+    (typeof bunMain === 'string' && bunMain.endsWith('.test.ts')) ||
+    process.argv.some((arg) => arg.endsWith('.test.ts'));
+  if (inTestRunner && persistRaw !== '1' && persistRaw !== 'true') {
     return null;
   }
 
@@ -74,6 +82,7 @@ function isValidPersistedEntry(value: unknown): value is PersistedContinuationEn
     typeof r.owner === 'string' && r.owner.length > 0 &&
     typeof r.partition === 'string' &&
     typeof r.accountId === 'string' && r.accountId.length > 0 &&
+    (r.accountLabel === undefined || typeof r.accountLabel === 'string') &&
     typeof r.convId === 'string' && r.convId.length > 0 &&
     typeof r.contBytes === 'string' && r.contBytes.length > 0 &&
     typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) &&

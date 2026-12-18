@@ -31,6 +31,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
       - uses: actions/cache@v4
         with:
           path: .eslintcache
@@ -40,6 +43,7 @@ jobs:
       # 本地 lockfile 的 resolved 指向 npmmirror，CI 统一从 npmjs 拉取。
       - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
       - run: npm run check
+      - run: npm run test:bun
       - run: npm pack --dry-run
 
   # 验证 npm 打包后的实际产物能被 Bun（Magpie 插件宿主运行时）安装生产依赖、加载并返回完整插件 hooks。

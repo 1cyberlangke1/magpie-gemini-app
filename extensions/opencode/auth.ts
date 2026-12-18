@@ -14,6 +14,7 @@ import { GEMINI_APP_ICON, PROVIDER_ID, VIRTUAL_BASE_URL } from './models.ts';
 import { bestEffort } from '../../src/best-effort.ts';
 import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
 import type { ContinuationStore } from '../../src/gateway/continuation-store.ts';
+import type { ContinuationCache } from '../../src/gateway/continuation-cache.ts';
 import {
   DEFAULT_OPENCODE_TIMEOUT_MS,
   MIN_OPENCODE_TIMEOUT_MS,
@@ -131,10 +132,12 @@ export interface OpenCodeAuthHookDeps {
   env?: NodeJS.ProcessEnv | undefined;
   acceptTerms?: boolean | undefined;
   prefixCache?: boolean | undefined;
+  prefixCacheMaxEntries?: number | undefined;
   streamThoughts?: boolean | undefined;
   timeoutMs?: number | string | undefined;
   prefixCacheStore?: ContinuationStore | null | undefined;
   prefixCachePersist?: boolean | string | null | undefined;
+  continuationCache?: ContinuationCache | undefined;
   startLoopbackLogin?: StartLoopbackLoginFunction | undefined;
   refreshNativeCredential?: RefreshNativeCredentialFunction | undefined;
   acceptGoogleMainTerms?: AcceptGoogleMainTermsFunction | undefined;
@@ -250,10 +253,12 @@ export function createOpenCodeAuthHook({
   env = process.env,
   acceptTerms,
   prefixCache,
+  prefixCacheMaxEntries,
   streamThoughts,
   timeoutMs,
   prefixCacheStore,
   prefixCachePersist,
+  continuationCache,
   startLoopbackLogin = defaultStartLoopbackLoginTyped,
   refreshNativeCredential = defaultRefreshNativeCredentialTyped,
   acceptGoogleMainTerms = defaultAcceptGoogleMainTermsTyped,
@@ -275,6 +280,7 @@ export function createOpenCodeAuthHook({
     fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscriptionTyped;
   // Advisory display-only tier for provider.models(); each loader maintains its own isolated { identity, tier }.
   let displayTierState: { identity: string | null; tier: string } = { identity: null, tier: 'unknown' };
+  const knownAccountLabels = new Map<string, string>();
 
   async function detectSubscriptionTier(accessToken: string, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<string> {
     try {
@@ -559,11 +565,20 @@ export function createOpenCodeAuthHook({
         }
       }
 
+      const accountLabels = new Map<string, string>();
       const computeAccountKey = (record: StoredAuthRecord, fallbackRefresh: string): string => {
-        const identityKey = typeof record.accountId === 'string' && record.accountId.trim()
-          ? `acct:${record.accountId.trim().toLowerCase()}`
+        const label = typeof record.accountId === 'string' && record.accountId.trim()
+          ? record.accountId.trim()
+          : undefined;
+        const identityKey = label
+          ? `acct:${label.toLowerCase()}`
           : `ref:${record.refresh || fallbackRefresh}`;
-        return crypto.createHash('sha256').update(identityKey).digest('hex').slice(0, 24);
+        const key = crypto.createHash('sha256').update(identityKey).digest('hex').slice(0, 24);
+        if (label) {
+          accountLabels.set(key, label);
+          knownAccountLabels.set(key, label);
+        }
+        return key;
       };
 
       const activeEpoch = accountEpoch;
@@ -572,7 +587,14 @@ export function createOpenCodeAuthHook({
         const currentAccess = liveCred.access;
         const subscriptionTier = await resolveTierForIdentity(currentAccess, currentIdentity, activeEpoch, { signal });
         const accountKey = computeAccountKey(latest, currentIdentity);
-        return { accessToken: currentAccess, subscriptionTier, accountEpoch: activeEpoch, accountKey };
+        const accountLabel = accountLabels.get(accountKey);
+        return {
+          accessToken: currentAccess,
+          subscriptionTier,
+          accountEpoch: activeEpoch,
+          accountKey,
+          ...(accountLabel ? { accountLabel } : {}),
+        };
       }
 
       const startRefreshIdentity = liveCred.refresh;
@@ -651,7 +673,14 @@ export function createOpenCodeAuthHook({
           displayTierState = { identity: nextCred.refresh, tier };
         }
         const accountKey = computeAccountKey({ ...current, refresh: nextCred.refresh }, nextCred.refresh);
-        return { accessToken: nextCred.access, subscriptionTier: tier, accountEpoch: activeEpoch, accountKey };
+        const accountLabel = accountLabels.get(accountKey);
+        return {
+          accessToken: nextCred.access,
+          subscriptionTier: tier,
+          accountEpoch: activeEpoch,
+          accountKey,
+          ...(accountLabel ? { accountLabel } : {}),
+        };
       })();
       inflightRefresh = refreshPromise;
       inflightRefreshIdentity = startRefreshIdentity;
@@ -687,6 +716,8 @@ export function createOpenCodeAuthHook({
         prefixCacheEnabled: effectivePrefixCache,
         streamThoughts: effectiveStreamThoughts,
         timeoutMs: effectiveTimeoutMs,
+        ...(prefixCacheMaxEntries !== undefined ? { prefixCacheMaxEntries } : {}),
+        ...(continuationCache ? { continuationCache } : {}),
         ...(prefixCacheStore !== undefined ? { prefixCacheStore } : {}),
         ...(prefixCachePersist !== undefined ? { prefixCachePersist } : {}),
         ...(openTurn ? { openTurn } : {}),
@@ -840,5 +871,6 @@ export function createOpenCodeAuthHook({
       ],
     },
     getSubscriptionTier: () => displayTierState.tier,
+    resolveAccountLabel: (accountKey: string) => knownAccountLabels.get(accountKey),
   };
 }
