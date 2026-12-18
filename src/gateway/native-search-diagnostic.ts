@@ -28,7 +28,7 @@ import {
 } from "./native-search-citations.ts";
 import { deleteNativeConversation, isValidConversationId } from "./native-conversation-cleanup.ts";
 import type { NativeSearchAnnotation } from "./native-search-citations.ts";
-import { hasNonWhitespaceControlChars } from '../text-guards.ts';
+import { isThoughtSummaryStatus } from "./native-evidence.ts";
 
 const MAX_FRAMES = 4096;
 const MAX_WIRE_BYTES = 8 * 1024 * 1024;
@@ -131,47 +131,7 @@ function one(fields: ProtoFieldList, n: number, wire: number = 2): ProtoFieldLis
     throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
   return found[0];
 }
-const MAX_THOUGHT_SUMMARY_BYTES = 16384;
 const rawAnswerDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-// Gemini 4 Neon emits non-tool thought-summary entries on field 6/8 when answering
-// without invoking a tool: strictly { 1: <utf8 text>, 6: { 1: <identical utf8 text> } }
-// with no field-2 ToolInvocation. Recognize only that exact benign shape in google mode.
-function isThoughtSummaryStatus(statusFields: ProtoFieldList): boolean {
-  if (!Array.isArray(statusFields) || statusFields.length !== 2) return false;
-  const label = statusFields.find((field) => field.number === 1 && field.wire === 2);
-  const wrapper = statusFields.find((field) => field.number === 6 && field.wire === 2);
-  if (
-    !label ||
-    !wrapper ||
-    label.payload.length === 0 ||
-    label.payload.length > MAX_THOUGHT_SUMMARY_BYTES ||
-    wrapper.payload.length > label.payload.length + 16
-  ) {
-    return false;
-  }
-  try {
-    const text = strictUtf8.decode(label.payload);
-    if (
-      !text.trim() ||
-      !Buffer.from(text, "utf8").equals(label.payload) ||
-      hasNonWhitespaceControlChars(text) ||
-      !/[^\s\p{Cf}]/u.test(text)
-    ) {
-      return false;
-    }
-    const wrapped = parse(wrapper.payload);
-    const wrappedField = wrapped[0];
-    return (
-      wrapped.length === 1 &&
-      wrappedField !== undefined &&
-      wrappedField.number === 1 &&
-      wrappedField.wire === 2 &&
-      wrappedField.payload.equals(label.payload)
-    );
-  } catch {
-    return false;
-  }
-}
 
 /** Bounded diagnostic over the same validation path as product native turns.
  * Requires explicit model completion and stable response identity for whole-text updates.

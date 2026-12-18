@@ -9,7 +9,8 @@ import { chromium, type Browser, type Frame, type Page } from 'playwright-core';
 import { lengthDelimited as m } from '../native-wire/protobuf.ts';
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 import { VIRTUAL_BASE_URL } from '../extensions/opencode/models.ts';
-import type { RunningPageServer } from '../extensions/opencode/page-server.ts';
+import { startPageServer, type RunningPageServer } from '../extensions/opencode/page-server.ts';
+import { ContinuationCache } from '../src/gateway/continuation-cache.ts';
 import { asParam } from './gateway-fixture-types.ts';
 import { makeFrame } from './opencode-fixture.ts';
 import { asyncFromSync, must, runAsync } from './strict-helpers.ts';
@@ -24,8 +25,13 @@ const contFrame = (convId: string, token = 'tok_ui_e2e_1') =>
 
 interface SavedOptionsView {
   defaultModel?: string;
+  acceptTerms?: boolean;
+  prefixCache?: boolean;
   prefixCacheMaxEntries?: number;
   pagePort?: number;
+  streamThoughts?: boolean;
+  timeoutMs?: number;
+  tools?: Record<string, boolean>;
 }
 
 // 输入：当前操作系统；输出：本机可用的 Chromium/Edge/Chrome 可执行路径（跨 Windows/macOS/Linux）。
@@ -137,6 +143,7 @@ interface MockMagpieHost {
   readonly url: string;
   readonly htmlRequestCount: () => number;
   setPagePort: (port: number) => void;
+  setExtraOptions: (extra: Record<string, unknown>) => void;
   setOnOptionsSet: (hook: (() => Promise<void>) | null) => void;
   close: () => Promise<void>;
 }
@@ -146,10 +153,28 @@ async function startMockMagpieHost(initialPagePort: number): Promise<MockMagpieH
   const token = 'e2e00000000000000000000000000001';
   const prefix = `/_magpie/plugin/${token}/`;
   let currentPagePort = initialPagePort;
+  let extraOptions: Record<string, unknown> = {};
   let htmlRequests = 0;
   let onOptionsSetHook: (() => Promise<void>) | null = null;
 
-  const buildHostHtml = () => `<!doctype html>
+  const buildHostHtml = () => {
+    const initialOptionsJson = JSON.stringify({
+      defaultModel: 'auto',
+      acceptTerms: true,
+      prefixCache: true,
+      prefixCacheMaxEntries: 512,
+      pagePort: currentPagePort,
+      tools: {
+        ask_gemini: true,
+        gemini_search: true,
+        gemini_generate_image: true,
+        gemini_generate_music: true,
+        gemini_generate_video: true,
+        gemini_youtube: true,
+      },
+      ...extraOptions,
+    });
+    return `<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>Mock Magpie Host</title></head>
 <body style="margin:0">
@@ -157,21 +182,7 @@ async function startMockMagpieHost(initialPagePort: number): Promise<MockMagpieH
 <script>
   window.__magpieSavedOptions = null;
   window.__magpieCopied = [];
-  let storedOptions = {
-    defaultModel: 'auto',
-    acceptTerms: true,
-    prefixCache: true,
-    prefixCacheMaxEntries: 512,
-    pagePort: ${String(currentPagePort)},
-    tools: {
-      ask_gemini: true,
-      gemini_search: true,
-      gemini_generate_image: true,
-      gemini_generate_music: true,
-      gemini_generate_video: true,
-      gemini_youtube: true,
-    },
-  };
+  let storedOptions = ${initialOptionsJson};
   const frame = document.getElementById('plugin-frame');
   window.__magpieSendVisibility = (visible) => {
     frame.contentWindow.postMessage({ magpie: 1, event: 'visibility', data: { visible: Boolean(visible) } }, '*');
@@ -229,6 +240,7 @@ async function startMockMagpieHost(initialPagePort: number): Promise<MockMagpieH
 </script>
 </body>
 </html>`;
+  };
 
   const server = http.createServer((req, res) => {
     const urlPath = (req.url || '/').split('?')[0] ?? '/';
@@ -297,6 +309,9 @@ async function startMockMagpieHost(initialPagePort: number): Promise<MockMagpieH
     htmlRequestCount: () => htmlRequests,
     setPagePort: (port: number) => {
       currentPagePort = port;
+    },
+    setExtraOptions: (extra: Record<string, unknown>) => {
+      extraOptions = { ...extra };
     },
     setOnOptionsSet: (hook: (() => Promise<void>) | null) => {
       onOptionsSetHook = hook;
@@ -410,8 +425,41 @@ void test(
         assert.equal(saved.defaultModel, 'gemini-carbon');
         assert.equal(saved.prefixCacheMaxEntries, 300);
         assert.equal(saved.pagePort, 9180);
+        assert.deepEqual(Object.keys(saved).sort(), [
+          'acceptTerms',
+          'defaultModel',
+          'pagePort',
+          'prefixCache',
+          'prefixCacheMaxEntries',
+          'tools',
+        ]);
+        assert.equal(await frame.getAttribute('#view-tabs', 'aria-label'), '视图');
+        assert.equal(await frame.getAttribute('#prefix-cache-max-toggle', 'aria-label'), '预设');
         assert.deepEqual(pageErrors, []);
         await page.close();
+      }
+
+      // Scenario 1b: Settings UI preserves streamThoughts and timeoutMs when originally present in plugins.json.
+      {
+        mockHost.setExtraOptions({ streamThoughts: true, timeoutMs: 90_000 });
+        const page = await browser.newPage();
+        const pageErrors: string[] = [];
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+
+        await page.goto(mockHost.url, { waitUntil: 'networkidle' });
+        const frame = await getPluginFrame(page);
+        await frame.waitForSelector('#settings-form');
+        await frame.selectOption('#default-model', 'gemini-neon');
+        await frame.click('#save');
+        await waitForText(frame, '#status', '已保存');
+
+        const saved = must(await page.evaluate<SavedOptionsView | null>('window.__magpieSavedOptions ?? null'));
+        assert.equal(saved.defaultModel, 'gemini-neon');
+        assert.equal(saved.streamThoughts, true);
+        assert.equal(saved.timeoutMs, 90_000);
+        assert.deepEqual(pageErrors, []);
+        await page.close();
+        mockHost.setExtraOptions({});
       }
 
       // Scenario 2: Live plugin server + real OpenCode fetch turns -> real-time LRU blocks, copy, restart reconnect, and port-conflict guard.
@@ -609,6 +657,179 @@ void test(
         await page.close();
       } finally {
         await liveServer.close().catch(() => {});
+      }
+
+      // Scenario 3: In-place tile/detail reconciliation preserves focus & copy feedback, short prefix hash renders verbatim, and formatBytes handles GB & negative values.
+      {
+        const cache = new ContinuationCache({ maxEntries: 32 });
+        assert.equal(
+          cache.commitSeed({
+            owner: 'opencode',
+            partition: 'gemini-neon:high',
+            accountId: 'alice.e2e@gmail.com',
+            nextPrefixHash: 'short-key-12345',
+            convId: 'c_reconcile_1',
+            contBytes: Buffer.from('opaque-1'),
+            enabledEpoch: cache.epoch,
+          }),
+          true,
+        );
+        const lease = must(
+          cache.acquireLease({
+            owner: 'opencode',
+            partition: 'gemini-neon:high',
+            prefixHash: 'short-key-12345',
+          }),
+        );
+        assert.equal(
+          lease.commit({
+            nextPrefixHash: 'short-key-12345',
+            nextConvId: 'c_reconcile_1',
+            nextContBytes: Buffer.from('opaque-2'),
+            savedWireBytes: 2 * 1024 * 1024 * 1024,
+          }),
+          true,
+        );
+
+        const directServer = await startPageServer({
+          cache,
+          isPrefixCacheEnabled: () => true,
+          port: 0,
+          coalesceMs: 10,
+        });
+        mockHost.setPagePort(directServer.port);
+
+        try {
+          const page = await browser.newPage();
+          const pageErrors: string[] = [];
+          page.on('pageerror', (err) => pageErrors.push(err.message));
+
+          await page.goto(mockHost.url, { waitUntil: 'networkidle' });
+          let frame = await getPluginFrame(page);
+          await frame.waitForSelector('#settings-form');
+          await frame.click('#tab-cache');
+          await waitUntil(() => directServer.subscriberCount() === 1);
+
+          frame = await getPluginFrame(page);
+          await frame.waitForSelector('.lru-tile');
+          assert.equal(await frame.textContent('#stat-saved'), '2.00 GB');
+
+          // Click tile -> click copy -> focus tile -> mark DOM identity.
+          await frame.click('.lru-tile');
+          await frame.waitForSelector('#lru-detail:not([hidden])');
+          await frame.click('#lru-detail .copy-btn');
+          await waitForText(frame, '#lru-detail .copy-btn', '已复制');
+
+          await frame.evaluate(`(() => {
+            const tile = document.querySelector('.lru-tile[data-conv-id="c_reconcile_1"]');
+            const copyBtn = document.querySelector('#lru-detail .copy-btn');
+            if (tile) { tile.__keepTile = true; tile.focus(); }
+            if (copyBtn) { copyBtn.__keepCopy = true; }
+          })()`);
+
+          // Trigger a live SSE update (seed a second entry so c_reconcile_1 shifts from #1 to #2).
+          assert.equal(
+            cache.commitSeed({
+              owner: 'opencode',
+              partition: 'gemini-carbon:high',
+              accountId: 'bob.e2e@gmail.com',
+              nextPrefixHash: 'short-key-67890',
+              convId: 'c_reconcile_2',
+              contBytes: Buffer.from('opaque-3'),
+              enabledEpoch: cache.epoch,
+            }),
+            true,
+          );
+          await waitForText(frame, '#cache-capacity', '2 / 32');
+
+          // Verify DOM node identity, keyboard focus, and copy button feedback were preserved in place.
+          const preserved = await frame.evaluate<{
+            tileKept: boolean;
+            tileFocused: boolean;
+            copyKept: boolean;
+            copyText: string;
+          }>(`(() => {
+            const tile = document.querySelector('.lru-tile[data-conv-id="c_reconcile_1"]');
+            const copyBtn = document.querySelector('#lru-detail .copy-btn');
+            return {
+              tileKept: Boolean(tile && tile.__keepTile === true),
+              tileFocused: document.activeElement === tile,
+              copyKept: Boolean(copyBtn && copyBtn.__keepCopy === true),
+              copyText: copyBtn ? (copyBtn.textContent || '') : '',
+            };
+          })()`);
+          assert.equal(preserved.tileKept, true);
+          assert.equal(preserved.tileFocused, true);
+          assert.equal(preserved.copyKept, true);
+          assert.equal(preserved.copyText, '已复制');
+
+          // Close detail drawer -> hides detail and clears .selected without removing tiles.
+          await frame.click('#detail-close');
+          assert.equal(await frame.isVisible('#lru-detail'), false);
+          assert.equal(await frame.locator('.lru-tile.selected').count(), 0);
+          assert.equal(await frame.locator('.lru-tile').count(), 2);
+
+          assert.deepEqual(pageErrors, []);
+          await page.close();
+        } finally {
+          await directServer.close().catch(() => {});
+        }
+
+        // Verify negative savedWireBytes clamps cleanly to "0 B" and short prefix hashes (<= 20 chars) render verbatim.
+        const now = Date.now();
+        const negativeServer = await startPageServer({
+          cache: asParam<ContinuationCache>({
+            snapshot: () => ({
+              enabled: true,
+              entries: 1,
+              maxEntries: 16,
+              hits: 0,
+              seeds: 1,
+              fallbacks: 0,
+              savedWireBytes: -512,
+            }),
+            listEntries: () => [
+              {
+                key: 'short-key-12345',
+                partition: 'gemini-neon:high',
+                accountId: 'alice.e2e@gmail.com',
+                convId: 'c_short_key_1',
+                turns: 1,
+                createdAt: now,
+                lastUsedAt: now,
+                leased: false,
+              },
+            ],
+            subscribe: () => () => {},
+          }),
+          isPrefixCacheEnabled: () => true,
+          port: 0,
+        });
+        mockHost.setPagePort(negativeServer.port);
+        try {
+          const page = await browser.newPage();
+          const pageErrors: string[] = [];
+          page.on('pageerror', (err) => pageErrors.push(err.message));
+
+          await page.goto(mockHost.url, { waitUntil: 'networkidle' });
+          let frame = await getPluginFrame(page);
+          await frame.waitForSelector('#settings-form');
+          await frame.click('#tab-cache');
+          await waitUntil(() => negativeServer.subscriberCount() === 1);
+
+          frame = await getPluginFrame(page);
+          await waitForText(frame, '#cache-capacity', '1 / 16');
+          assert.equal(await frame.textContent('#stat-saved'), '0 B');
+          await frame.click('.lru-tile');
+          await frame.waitForSelector('#lru-detail:not([hidden])');
+          const detailText = (await frame.textContent('#lru-detail')) ?? '';
+          assert.match(detailText, /short-key-12345/);
+          assert.equal(detailText.includes('short-key-12…'), false);
+          assert.deepEqual(pageErrors, []);
+          await page.close();
+        } finally {
+          await negativeServer.close().catch(() => {});
+        }
       }
     } finally {
       if (browser) await browser.close();

@@ -106,7 +106,11 @@ export function measurePromptChars(payload: ChatBodyRecord): number {
 // 输入：fetch 输入与 init；输出：解析后的 JSON 值；预期：无 JSON body 时抛 INVALID_JSON。
 export async function readRequestJson(input: string | URL | Request, init: RequestInit | undefined): Promise<unknown> {
   if (typeof init?.body === 'string') return JSON.parse(init.body);
-  if (init?.body instanceof Uint8Array) return JSON.parse(Buffer.from(init.body).toString('utf8'));
+  if (init?.body instanceof Uint8Array) {
+    return JSON.parse(
+      Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString('utf8'),
+    );
+  }
   if (init?.body instanceof ArrayBuffer) return JSON.parse(Buffer.from(init.body).toString('utf8'));
   if (input instanceof Request) return await input.clone().json();
   throw Object.assign(new Error('Expected JSON request body'), { code: 'INVALID_JSON', status: 400 });

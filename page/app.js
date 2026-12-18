@@ -22,6 +22,8 @@
   const WORDS = {
     zh: {
       title: 'Gemini App',
+      viewTabsLabel: '视图',
+      presetsLabel: '预设',
       tabConfig: '配置',
       tabCache: '缓存',
       modelHeading: '默认模型',
@@ -100,6 +102,8 @@
     },
     en: {
       title: 'Gemini App',
+      viewTabsLabel: 'View',
+      presetsLabel: 'Presets',
       tabConfig: 'Settings',
       tabCache: 'Cache',
       modelHeading: 'Default model',
@@ -218,6 +222,16 @@
     const prefixCacheMaxEntries = Number.isInteger(maxRaw) && maxRaw >= 16 && maxRaw <= 4096 ? maxRaw : 512;
     const portRaw = Number(src.pagePort);
     const pagePort = Number.isInteger(portRaw) && portRaw >= 1024 && portRaw <= 65535 ? portRaw : DEFAULT_PAGE_PORT;
+    const extra = {};
+    if (Object.hasOwn(src, 'streamThoughts') && typeof src.streamThoughts === 'boolean') {
+      extra.streamThoughts = src.streamThoughts;
+    }
+    if (Object.hasOwn(src, 'timeoutMs')) {
+      const timeoutRaw = Number(src.timeoutMs);
+      if (Number.isInteger(timeoutRaw) && timeoutRaw >= 10000 && timeoutRaw <= 600000) {
+        extra.timeoutMs = timeoutRaw;
+      }
+    }
     return {
       defaultModel: MODELS.includes(src.defaultModel) ? src.defaultModel : 'auto',
       acceptTerms: typeof src.acceptTerms === 'boolean' ? src.acceptTerms : true,
@@ -225,6 +239,7 @@
       prefixCacheMaxEntries,
       pagePort,
       tools,
+      ...extra,
     };
   };
 
@@ -238,6 +253,7 @@
   const cacheMaxMenu = document.getElementById('prefix-cache-max-menu');
   const pagePortInput = document.getElementById('page-port');
   const toolsList = document.getElementById('tools-list');
+  const viewTabs = document.getElementById('view-tabs');
   const tabConfig = document.getElementById('tab-config');
   const tabCache = document.getElementById('tab-cache');
   const panelConfig = document.getElementById('panel-config');
@@ -256,6 +272,8 @@
   const cacheBarFill = document.getElementById('cache-bar-fill');
 
   document.title = words.title;
+  viewTabs?.setAttribute('aria-label', words.viewTabsLabel);
+  cacheMaxToggle?.setAttribute('aria-label', words.presetsLabel);
   setText('page-title', words.title);
   setText('tab-config', words.tabConfig);
   setText('tab-cache', words.tabCache);
@@ -388,7 +406,7 @@
     const pagePort = Number.isFinite(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535
       ? parsedPort
       : DEFAULT_PAGE_PORT;
-    return {
+    const out = {
       defaultModel: modelSelect ? modelSelect.value : 'auto',
       acceptTerms: isChecked('accept-terms'),
       prefixCache: isChecked('prefix-cache'),
@@ -396,6 +414,13 @@
       pagePort,
       tools,
     };
+    if (Object.hasOwn(currentSettings, 'streamThoughts')) {
+      out.streamThoughts = currentSettings.streamThoughts;
+    }
+    if (Object.hasOwn(currentSettings, 'timeoutMs')) {
+      out.timeoutMs = currentSettings.timeoutMs;
+    }
+    return out;
   };
 
   const showStatus = (message, kind) => {
@@ -473,7 +498,7 @@
   let activeTab = 'config';
   let pageVisible = magpie?.visible !== false;
   let eventSource = null;
-  let lastPayload = null;
+  let reconnectTimer = null;
   let selectedConvId = null;
 
   const accountColorMap = new Map();
@@ -512,10 +537,19 @@
   };
 
   const formatBytes = (bytes) => {
-    const n = Number(bytes) || 0;
-    if (n < 1024) return `${n} B`;
+    const raw = Number(bytes);
+    const n = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    if (n < 1024) return `${Math.floor(n)} B`;
     if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  };
+
+  const formatPrefixKey = (key) => {
+    const s = String(key || '');
+    if (!s) return '—';
+    if (s.includes('…') || s.length <= 20) return s;
+    return `${s.slice(0, 12)}…${s.slice(-6)}`;
   };
 
   const formatRelative = (ts) => {
@@ -541,57 +575,111 @@
     cacheBadge.className = kind ? `badge ${kind}` : 'badge';
   };
 
-  const renderDetail = (entries) => {
-    if (!lruDetail || !detailList) return;
-    const idx = selectedConvId ? entries.findIndex((e) => e.convId === selectedConvId) : -1;
-    if (idx < 0) {
-      selectedConvId = null;
-      lruDetail.hidden = true;
-      return;
-    }
-    const entry = entries[idx];
-    const rank = idx + 1;
-    lruDetail.hidden = false;
-    if (detailDot) detailDot.style.background = colorForAccount(entry.accountId);
-    if (detailTitle) detailTitle.textContent = words.rankLabel(rank, entries.length);
+  const detailRowSpecs = [
+    { label: words.detailAccount, mono: false, copyable: false },
+    { label: words.detailPartition, mono: true, copyable: false },
+    { label: words.detailConvId, mono: true, copyable: true },
+    { label: words.detailTurns, mono: false, copyable: false },
+    { label: words.detailCreated, mono: false, copyable: false },
+    { label: words.detailLastUsed, mono: false, copyable: false },
+    { label: words.detailKey, mono: true, copyable: false },
+  ];
+  let detailValueEls = null;
+  let detailCopyBtn = null;
+  let detailCopyTimer = null;
+  let detailCopyValue = '';
+  let lastDetailConvId = null;
 
-    const accountText = displayAccount(entry);
-    const rows = [
-      [words.detailAccount, accountText || '—', false],
-      [words.detailPartition, entry.partition || '—', true],
-      [words.detailConvId, entry.convId, true, true],
-      [words.detailTurns, words.turnsUnit(entry.turns), false],
-      [words.detailCreated, formatTimestamp(entry.createdAt), false],
-      [words.detailLastUsed, formatTimestamp(entry.lastUsedAt), false],
-      [words.detailKey, entry.key.includes('…') ? entry.key : `${entry.key.slice(0, 12)}…${entry.key.slice(-6)}`, true],
-    ];
+  const resetDetailCopyButton = () => {
+    if (detailCopyTimer !== null) {
+      clearTimeout(detailCopyTimer);
+      detailCopyTimer = null;
+    }
+    if (detailCopyBtn) detailCopyBtn.textContent = words.copy;
+  };
+
+  const ensureDetailRows = () => {
+    if (detailValueEls || !detailList) return;
     detailList.replaceChildren();
-    for (const [label, val, isMono, copyable] of rows) {
+    detailValueEls = [];
+    for (const spec of detailRowSpecs) {
       const dt = document.createElement('dt');
-      dt.textContent = label;
+      dt.textContent = spec.label;
       const dd = document.createElement('dd');
       const span = document.createElement('span');
-      span.textContent = val;
-      if (isMono) span.className = 'mono';
+      if (spec.mono) span.className = 'mono';
       dd.append(span);
-      if (copyable) {
+      if (spec.copyable) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'ghost-btn copy-btn';
         btn.textContent = words.copy;
         btn.addEventListener('click', async () => {
+          const val = detailCopyValue;
+          if (!val) return;
           try {
             if (typeof magpie?.copy === 'function') await magpie.copy(val);
             else if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(val);
             btn.textContent = words.copied;
-            setTimeout(() => { btn.textContent = words.copy; }, 1400);
+            if (detailCopyTimer !== null) clearTimeout(detailCopyTimer);
+            detailCopyTimer = setTimeout(() => {
+              btn.textContent = words.copy;
+              detailCopyTimer = null;
+            }, 1400);
           } catch {
             // Ignore copy errors in restricted contexts.
           }
         });
+        detailCopyBtn = btn;
         dd.append(btn);
       }
+      detailValueEls.push(span);
       detailList.append(dt, dd);
+    }
+  };
+
+  const renderDetail = (entries) => {
+    if (!lruDetail || !detailList) return;
+    const idx = selectedConvId ? entries.findIndex((e) => e.convId === selectedConvId) : -1;
+    if (idx < 0) {
+      selectedConvId = null;
+      lastDetailConvId = null;
+      resetDetailCopyButton();
+      lruDetail.hidden = true;
+      return;
+    }
+    ensureDetailRows();
+    const entry = entries[idx];
+    const rank = idx + 1;
+    if (lastDetailConvId !== entry.convId) {
+      lastDetailConvId = entry.convId;
+      resetDetailCopyButton();
+    }
+    detailCopyValue = entry.convId;
+    lruDetail.hidden = false;
+    if (detailDot) detailDot.style.background = colorForAccount(entry.accountId);
+    if (detailTitle) {
+      const titleText = words.rankLabel(rank, entries.length);
+      if (detailTitle.textContent !== titleText) detailTitle.textContent = titleText;
+    }
+
+    const accountText = displayAccount(entry);
+    const values = [
+      accountText || '—',
+      entry.partition || '—',
+      entry.convId,
+      words.turnsUnit(entry.turns),
+      formatTimestamp(entry.createdAt),
+      formatTimestamp(entry.lastUsedAt),
+      formatPrefixKey(entry.key),
+    ];
+    if (detailValueEls) {
+      for (let i = 0; i < values.length; i += 1) {
+        const el = detailValueEls[i];
+        if (el && el.textContent !== values[i]) {
+          el.textContent = values[i];
+        }
+      }
     }
   };
 
@@ -601,22 +689,72 @@
   const ROW_PITCH = TILE_H + GRID_GAP;
   let currentEntries = [];
   let virtualRaf = 0;
+  let lastVirtRange = { startIdx: -1, endIdx: -1, cols: 0, total: -1 };
+  const tilePool = new Map();
 
-  const renderVisibleTiles = () => {
+  const createTileRecord = (convId) => {
+    const tile = document.createElement('button');
+    tile.type = 'button';
+    tile.className = 'lru-tile';
+    tile.setAttribute('role', 'listitem');
+    tile.dataset.convId = convId;
+
+    const top = document.createElement('span');
+    top.className = 'lru-tile-top';
+    const dot = document.createElement('span');
+    dot.className = 'acct-dot';
+    const accountEl = document.createElement('span');
+    accountEl.className = 'lru-tile-account';
+    top.append(dot, accountEl);
+
+    const sub = document.createElement('span');
+    sub.className = 'lru-tile-model';
+
+    const foot = document.createElement('span');
+    foot.className = 'lru-tile-foot';
+    const turnsEl = document.createElement('span');
+    turnsEl.className = 'lru-tile-turns';
+    const rankEl = document.createElement('span');
+    rankEl.className = 'lru-tile-rank';
+    foot.append(turnsEl, rankEl);
+
+    tile.append(top, sub, foot);
+    return { tile, dot, accountEl, sub, turnsEl, rankEl };
+  };
+
+  const syncTileSelection = () => {
+    for (const [convId, rec] of tilePool.entries()) {
+      rec.tile.classList.toggle('selected', Boolean(selectedConvId && convId === selectedConvId));
+    }
+  };
+
+  lruGrid?.addEventListener('click', (ev) => {
+    const tile = ev.target instanceof Element ? ev.target.closest('.lru-tile') : null;
+    if (!tile || !(tile instanceof HTMLElement) || !lruGrid.contains(tile)) return;
+    const convId = tile.dataset.convId || '';
+    if (!convId) return;
+    selectedConvId = selectedConvId === convId ? null : convId;
+    syncTileSelection();
+    renderDetail(currentEntries);
+  });
+
+  const renderVisibleTiles = (force = false) => {
     virtualRaf = 0;
     if (!lruGrid || !lruSpacer || !lruViewport) return;
     const total = currentEntries.length;
     if (total === 0) {
+      lastVirtRange = { startIdx: 0, endIdx: 0, cols: 0, total: 0 };
+      tilePool.clear();
       lruSpacer.style.height = '0px';
       lruGrid.style.transform = 'translateY(0px)';
       lruGrid.replaceChildren();
       return;
     }
-    const vpWidth = lruViewport.clientWidth || 680;
+    const vpWidth = lruViewport.clientWidth;
+    if (vpWidth <= 0) return;
     const cols = Math.max(1, Math.floor((vpWidth + GRID_GAP) / (TILE_MIN_W + GRID_GAP)));
     const totalRows = Math.ceil(total / cols);
     const totalHeight = totalRows * ROW_PITCH - GRID_GAP;
-    lruSpacer.style.height = `${totalHeight}px`;
 
     const scrollTop = lruViewport.scrollTop || 0;
     const viewHeight = lruViewport.clientHeight || 332;
@@ -625,64 +763,82 @@
     const startIdx = startRow * cols;
     const endIdx = Math.min(total, endRow * cols);
 
+    if (
+      !force &&
+      lastVirtRange.startIdx === startIdx &&
+      lastVirtRange.endIdx === endIdx &&
+      lastVirtRange.cols === cols &&
+      lastVirtRange.total === total
+    ) {
+      return;
+    }
+    lastVirtRange = { startIdx, endIdx, cols, total };
+
+    lruSpacer.style.height = `${totalHeight}px`;
     lruGrid.style.transform = `translateY(${startRow * ROW_PITCH}px)`;
-    const frag = document.createDocumentFragment();
+
+    const focusedConvId =
+      document.activeElement instanceof HTMLElement && lruGrid.contains(document.activeElement)
+        ? document.activeElement.dataset.convId || null
+        : null;
+
+    const visibleIds = new Set();
     for (let index = startIdx; index < endIdx; index += 1) {
+      visibleIds.add(currentEntries[index].convId);
+    }
+    for (const [convId, rec] of [...tilePool.entries()]) {
+      if (!visibleIds.has(convId)) {
+        rec.tile.remove();
+        tilePool.delete(convId);
+      }
+    }
+
+    for (let slot = 0, index = startIdx; index < endIdx; slot += 1, index += 1) {
       const entry = currentEntries[index];
-      const tile = document.createElement('button');
-      tile.type = 'button';
-      tile.className = 'lru-tile';
-      tile.setAttribute('role', 'listitem');
-      if (entry.convId === selectedConvId) tile.classList.add('selected');
-      if (entry.leased) tile.classList.add('leased');
+      let rec = tilePool.get(entry.convId);
+      if (!rec) {
+        rec = createTileRecord(entry.convId);
+        tilePool.set(entry.convId, rec);
+      }
+      rec.tile.classList.toggle('selected', entry.convId === selectedConvId);
+      rec.tile.classList.toggle('leased', Boolean(entry.leased));
       const accountText = displayAccount(entry);
       const modelText = shortModel(entry.partition, entry.convId);
-      tile.title = `${accountText} · ${modelText} · ${entry.convId}`;
+      const nextTitle = `${accountText} · ${modelText} · ${entry.convId}`;
+      if (rec.tile.title !== nextTitle) rec.tile.title = nextTitle;
+      const color = colorForAccount(entry.accountId);
+      if (rec.dot.style.background !== color) rec.dot.style.background = color;
+      const nextAccount = accountText || '—';
+      if (rec.accountEl.textContent !== nextAccount) rec.accountEl.textContent = nextAccount;
+      if (rec.sub.textContent !== modelText) rec.sub.textContent = modelText;
+      const nextTurns = `×${entry.turns}`;
+      if (rec.turnsEl.textContent !== nextTurns) rec.turnsEl.textContent = nextTurns;
+      const nextRank = `#${index + 1}`;
+      if (rec.rankEl.textContent !== nextRank) rec.rankEl.textContent = nextRank;
 
-      const top = document.createElement('span');
-      top.className = 'lru-tile-top';
-      const dot = document.createElement('span');
-      dot.className = 'acct-dot';
-      dot.style.background = colorForAccount(entry.accountId);
-      const accountEl = document.createElement('span');
-      accountEl.className = 'lru-tile-account';
-      accountEl.textContent = accountText || '—';
-      top.append(dot, accountEl);
-
-      const sub = document.createElement('span');
-      sub.className = 'lru-tile-model';
-      sub.textContent = modelText;
-
-      const foot = document.createElement('span');
-      foot.className = 'lru-tile-foot';
-      const turnsEl = document.createElement('span');
-      turnsEl.className = 'lru-tile-turns';
-      turnsEl.textContent = `×${entry.turns}`;
-      const rankEl = document.createElement('span');
-      rankEl.className = 'lru-tile-rank';
-      rankEl.textContent = `#${index + 1}`;
-      foot.append(turnsEl, rankEl);
-
-      tile.append(top, sub, foot);
-      tile.addEventListener('click', () => {
-        selectedConvId = selectedConvId === entry.convId ? null : entry.convId;
-        renderVisibleTiles();
-        renderDetail(currentEntries);
-      });
-      frag.append(tile);
+      if (lruGrid.children[slot] !== rec.tile) {
+        lruGrid.insertBefore(rec.tile, lruGrid.children[slot] || null);
+      }
     }
-    lruGrid.replaceChildren(frag);
+
+    if (focusedConvId && tilePool.has(focusedConvId)) {
+      const targetTile = tilePool.get(focusedConvId).tile;
+      if (document.activeElement !== targetTile) {
+        targetTile.focus({ preventScroll: true });
+      }
+    }
   };
 
   const scheduleVirtualRender = () => {
     if (virtualRaf) return;
-    virtualRaf = requestAnimationFrame(renderVisibleTiles);
+    virtualRaf = requestAnimationFrame(() => {
+      renderVisibleTiles(false);
+    });
   };
   lruViewport?.addEventListener('scroll', scheduleVirtualRender, { passive: true });
   window.addEventListener('resize', scheduleVirtualRender);
 
   const renderCache = (payload) => {
-    lastPayload = payload;
     const snap = payload?.snapshot || {
       enabled: true,
       entries: 0,
@@ -707,7 +863,7 @@
     if (!snap.enabled) setBadge(words.badgeDisabled, 'warn');
     else setBadge(words.badgeLive, 'live');
 
-    renderVisibleTiles();
+    renderVisibleTiles(true);
     if (lruEmpty) lruEmpty.hidden = entries.length > 0;
 
     if (lruLegend) {
@@ -728,7 +884,9 @@
         dot.className = 'acct-dot';
         dot.style.background = colorForAccount(acct);
         const label = document.createElement('span');
-        label.textContent = `${labels.get(acct) || shortAccount(acct)} (${count})`;
+        const labelText = `${labels.get(acct) || shortAccount(acct)} (${count})`;
+        label.textContent = labelText;
+        item.title = labelText;
         item.append(dot, label);
         lruLegend.append(item);
       }
@@ -739,10 +897,21 @@
 
   detailClose?.addEventListener('click', () => {
     selectedConvId = null;
-    if (lastPayload) renderCache(lastPayload);
+    lastDetailConvId = null;
+    resetDetailCopyButton();
+    if (lruDetail) lruDetail.hidden = true;
+    syncTileSelection();
   });
 
+  const clearReconnectTimer = () => {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
   const disconnectStream = () => {
+    clearReconnectTimer();
     if (eventSource) {
       eventSource.close();
       eventSource = null;
@@ -751,16 +920,24 @@
 
   const resetCacheView = (maxEntries) => {
     disconnectStream();
-    lastPayload = null;
     currentEntries = [];
     selectedConvId = null;
+    lastDetailConvId = null;
+    resetDetailCopyButton();
+    lastVirtRange = { startIdx: -1, endIdx: -1, cols: 0, total: -1 };
+    tilePool.clear();
     setText('cache-capacity', `0 / ${maxEntries}`);
     setText('stat-hits', '0');
     setText('stat-seeds', '0');
     setText('stat-fallbacks', '0');
     setText('stat-saved', '0 B');
     if (cacheBarFill) cacheBarFill.style.width = '0%';
-    if (lruGrid) lruGrid.replaceChildren();
+    if (lruSpacer) lruSpacer.style.height = '0px';
+    if (lruGrid) {
+      lruGrid.style.transform = 'translateY(0px)';
+      lruGrid.replaceChildren();
+    }
+    if (lruViewport) lruViewport.scrollTop = 0;
     if (lruEmpty) lruEmpty.hidden = false;
     if (lruLegend) {
       lruLegend.replaceChildren();
@@ -785,13 +962,18 @@
     }
     const streamUrl = resolveStreamUrl();
     if (!streamUrl) {
+      disconnectStream();
       setBadge(words.badgeUnavailable, 'warn');
       return;
     }
     if (eventSource) return;
+    clearReconnectTimer();
     setBadge(words.badgeOffline, '');
     const es = new EventSource(streamUrl);
+    eventSource = es;
     es.addEventListener('snapshot', (ev) => {
+      if (es !== eventSource) return;
+      clearReconnectTimer();
       try {
         renderCache(JSON.parse(ev.data));
       } catch {
@@ -799,9 +981,18 @@
       }
     });
     es.onerror = () => {
+      if (es !== eventSource) return;
       setBadge(words.badgeOffline, 'warn');
+      if (es.readyState === EventSource.CLOSED) {
+        eventSource = null;
+        if (reconnectTimer === null) {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            syncStream();
+          }, 1500);
+        }
+      }
     };
-    eventSource = es;
   };
 
   const setActiveTab = (tab) => {
@@ -817,6 +1008,9 @@
     tabCache?.setAttribute('aria-selected', String(!isConfig));
     if (panelConfig) panelConfig.hidden = !isConfig;
     if (panelCache) panelCache.hidden = isConfig;
+    if (!isConfig && currentEntries.length > 0) {
+      renderVisibleTiles(true);
+    }
     syncStream();
   };
 
@@ -834,5 +1028,6 @@
     });
   }
   document.addEventListener('visibilitychange', syncStream);
+  window.addEventListener('pagehide', disconnectStream);
   window.addEventListener('beforeunload', disconnectStream);
 })();

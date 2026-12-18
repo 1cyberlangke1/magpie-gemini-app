@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { parse } from '../../native-wire/protobuf.ts';
 import {
   decodeClientGenerateResponseFields,
+  parseMessageStrict,
 } from '../../native-wire/robin-current.ts';
 import {
   decodeGeneratedVideosDetailed,
@@ -23,7 +24,7 @@ import { openDirectTurn as defaultOpenDirectTurn } from './native-transport.ts';
 import type { NativeTransportEvent } from './native-transport.ts';
 import { uploadNativeImages as defaultUploadNativeImages } from './image-upload.ts';
 import type { ImageBlobCacheEntry } from './image-upload.ts';
-import { sanitizeUpstreamMessage } from './native-evidence.ts';
+import { isThoughtSummaryStatus, sanitizeUpstreamMessage } from './native-evidence.ts';
 import {
   deleteNativeConversation as defaultDeleteNativeConversation,
   isValidConversationId,
@@ -47,7 +48,6 @@ import { downloadGeneratedVideo, downloadGeneratedGif, validateGeneratedGifUrl, 
 import type { DownloadedGeneratedGif } from './native-video-download.ts';
 import { pollNativeVideoTurn, DEFAULT_VIDEO_POLL_INTERVAL_MS } from './native-video-poll.ts';
 import { bestEffort, bestEffortValue } from '../best-effort.ts';
-import { hasNonWhitespaceControlChars } from '../text-guards.ts';
 export { MAX_VIDEO_GEN_PROMPT_BYTES, MAX_VIDEO_GEN_REFERENCE_IMAGES, MAX_HTTP_JSON_VIDEO_BYTES, MAX_HTTP_MCP_INLINE_VIDEO_BYTES, MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES, DEFAULT_VIDEO_GEN_TIMEOUT_MS, VIDEO_GEN_ASPECT_RATIOS, VIDEO_GEN_FORMATS, VIDEO_GEN_MODEL_SPECS, SUPPORTED_VIDEO_GEN_MODELS, resolveVideoGenModelSpec, normalizeVideoAspectRatio, normalizeVideoFormat, sanitizeVideoFilename, normalizeVideoGenerationRequest } from './native-video-request.ts';
 export type { VideoGenModelSpec, NormalizedVideoGenerationRequest, NormalizeVideoGenerationRequestOptions } from './native-video-request.ts';
 export { MAX_GENERATED_VIDEO_BYTES, DEFAULT_GENERATED_VIDEO_DOWNLOAD_TIMEOUT_MS, MAX_SUPPLEMENTAL_THUMBNAIL_TIMEOUT_MS, validateGeneratedVideoUrl, validateGeneratedGifUrl, downloadGeneratedGif, downloadGeneratedVideo } from './native-video-download.ts';
@@ -59,14 +59,6 @@ const ALLOWED_VIDEO_TOOL_IDS = new Set(['video_generation', 'veo', 'veo_tool', '
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
 
 type ProtoFieldList = ReturnType<typeof parse>;
-function parseStrict(bytes: Buffer | null | undefined): { fields: ProtoFieldList; malformed: boolean } {
-  if (!bytes || !bytes.length) return { fields: [], malformed: false };
-  try {
-    return { fields: parse(bytes), malformed: false };
-  } catch {
-    return { fields: [], malformed: true };
-  }
-}
 
 function decodeStrictUtf8(buf: Buffer | null | undefined): string | null {
   if (!buf || !buf.length) return null;
@@ -77,41 +69,6 @@ function decodeStrictUtf8(buf: Buffer | null | undefined): string | null {
   } catch {
     return null;
   }
-}
-
-const MAX_THOUGHT_SUMMARY_BYTES = 16384;
-function isThoughtSummaryStatus(statusFields: ProtoFieldList): boolean {
-  if (statusFields.length !== 2) return false;
-  const label = statusFields.find((field) => field.number === 1 && field.wire === 2);
-  const wrapper = statusFields.find((field) => field.number === 6 && field.wire === 2);
-  if (
-    !label ||
-    !wrapper ||
-    label.payload.length === 0 ||
-    label.payload.length > MAX_THOUGHT_SUMMARY_BYTES ||
-    wrapper.payload.length > label.payload.length + 16
-  ) {
-    return false;
-  }
-  const text = decodeStrictUtf8(label.payload);
-  if (
-    !text ||
-    !text.trim() ||
-    hasNonWhitespaceControlChars(text) ||
-    !/[^\s\p{Cf}]/u.test(text)
-  ) {
-    return false;
-  }
-  const wrapped = parseStrict(wrapper.payload);
-  const wrappedField = wrapped.fields[0];
-  return (
-    !wrapped.malformed &&
-    wrapped.fields.length === 1 &&
-    wrappedField !== undefined &&
-    wrappedField.number === 1 &&
-    wrappedField.wire === 2 &&
-    wrappedField.payload.equals(label.payload)
-  );
 }
 
 /** Inspect ClientGenerateResponse typed native-tool status fields (6 = statusUpdate,
@@ -130,7 +87,7 @@ function inspectUnexpectedVideoTools(fields: ProtoFieldList): UnexpectedVideoToo
     if (status.wire !== 2 || ++count > 256) {
       return { unexpected: true, malformed: true, toolId: null };
     }
-    const parsed = parseStrict(status.payload);
+    const parsed = parseMessageStrict(status.payload);
     if (parsed.malformed) {
       return { unexpected: true, malformed: true, toolId: null };
     }
@@ -144,7 +101,7 @@ function inspectUnexpectedVideoTools(fields: ProtoFieldList): UnexpectedVideoToo
     if (processing.wire !== 2) {
       return { unexpected: true, malformed: true, toolId: null };
     }
-    const toolParsed = parseStrict(processing.payload);
+    const toolParsed = parseMessageStrict(processing.payload);
     if (toolParsed.malformed) {
       return { unexpected: true, malformed: true, toolId: null };
     }
@@ -178,7 +135,7 @@ function extractTurnIdentifiersStrict(fields: ProtoFieldList): TurnIdentifiers {
 
   const idsField = fields.find((f) => f.number === 2 && f.wire === 2);
   if (idsField && idsField.payload.length > 0 && idsField.payload.length <= 1024) {
-    const idsParsed = parseStrict(idsField.payload);
+    const idsParsed = parseMessageStrict(idsField.payload);
     if (!idsParsed.malformed) {
       const convField = idsParsed.fields.find((f) => f.number === 1 && f.wire === 2);
       if (convField && convField.payload.length > 0) {
@@ -205,7 +162,7 @@ function extractTurnIdentifiersStrict(fields: ProtoFieldList): TurnIdentifiers {
 
   for (const modelField of fields) {
     if (modelField.number !== 1 || modelField.wire !== 2) continue;
-    const modelParsed = parseStrict(modelField.payload);
+    const modelParsed = parseMessageStrict(modelField.payload);
     if (modelParsed.malformed) continue;
     const respField = modelParsed.fields.find((f) => f.number === 1 && f.wire === 2);
     if (respField && respField.payload.length > 0 && respField.payload.length <= 256) {

@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -28,9 +27,13 @@ export interface RunningPageServer {
 }
 
 interface Subscriber {
-  send: (chunk: string) => void;
+  send: (chunk: Uint8Array) => void;
   close: () => void;
 }
+
+type ResolvedRoute =
+  | { kind: 'response'; status: number; headers: Record<string, string>; body: string | Buffer | null }
+  | { kind: 'sse'; headers: Record<string, string> };
 
 interface BunServerLike {
   readonly port: number;
@@ -180,6 +183,26 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+async function bindWithRetry<T>(
+  attempts: number,
+  delayMs: number,
+  bindOnce: () => T | Promise<T>,
+): Promise<T> {
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await bindOnce();
+    } catch (err) {
+      if (!isAddrInUseError(err) || attempt === attempts) throw err;
+      await sleep(delayMs);
+    }
+  }
+  throw new Error('Failed to bind page server');
+}
+
+const TEXT_PLAIN_HEADERS: Readonly<Record<string, string>> = {
+  'Content-Type': 'text/plain; charset=utf-8',
+};
+
 export async function startPageServer({
   cache,
   isPrefixCacheEnabled,
@@ -192,13 +215,37 @@ export async function startPageServer({
 }: PageServerOptions): Promise<RunningPageServer> {
   const maxBindAttempts = Math.max(1, bindRetryAttempts ?? (port === 0 ? 1 : 25));
   const subscribers = new Set<Subscriber>();
+  const encoder = new TextEncoder();
+  const staticAssetCache = new Map<string, Promise<Buffer | null>>();
   let unsubscribeCache: (() => void) | null = null;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let boundPort = port;
+  let selfOrigin = `http://127.0.0.1:${String(boundPort)}`;
+  let baseHeaders = buildBaseHeaders(selfOrigin);
+  let cachedPayload: { enabled: boolean; json: string } | null = null;
 
-  const buildPayload = (): string =>
-    JSON.stringify({
-      snapshot: cache.snapshot({ enabled: isPrefixCacheEnabled() }),
+  const setBoundPort = (nextPort: number): void => {
+    boundPort = nextPort;
+    selfOrigin = `http://127.0.0.1:${String(boundPort)}`;
+    baseHeaders = buildBaseHeaders(selfOrigin);
+  };
+
+  const loadStaticAsset = (fileName: string): Promise<Buffer | null> => {
+    let pending = staticAssetCache.get(fileName);
+    if (!pending) {
+      pending = fsp.readFile(path.join(pageDir, fileName)).catch(() => null);
+      staticAssetCache.set(fileName, pending);
+    }
+    return pending;
+  };
+
+  const getPayload = (): string => {
+    const enabled = isPrefixCacheEnabled();
+    if (unsubscribeCache && cachedPayload && cachedPayload.enabled === enabled) {
+      return cachedPayload.json;
+    }
+    const json = JSON.stringify({
+      snapshot: cache.snapshot({ enabled }),
       entries: cache.listEntries().map((e) => {
         const accountLabel = e.accountLabel || resolveAccountLabel?.(e.accountId);
         return {
@@ -215,10 +262,19 @@ export async function startPageServer({
       }),
       updatedAt: Date.now(),
     });
+    if (unsubscribeCache) {
+      cachedPayload = { enabled, json };
+    }
+    return json;
+  };
+
+  const buildInitialSseFrame = (): Uint8Array =>
+    encoder.encode(`retry: 1000\nevent: snapshot\ndata: ${getPayload()}\n\n`);
 
   const removeSubscriber = (sub: Subscriber): void => {
     subscribers.delete(sub);
     if (subscribers.size === 0) {
+      cachedPayload = null;
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
@@ -233,7 +289,7 @@ export async function startPageServer({
   const broadcast = (): void => {
     flushTimer = null;
     if (subscribers.size === 0) return;
-    const frame = `event: snapshot\ndata: ${buildPayload()}\n\n`;
+    const frame = encoder.encode(`event: snapshot\ndata: ${getPayload()}\n\n`);
     for (const sub of [...subscribers]) {
       try {
         sub.send(frame);
@@ -244,6 +300,7 @@ export async function startPageServer({
   };
 
   const scheduleBroadcast = (): void => {
+    cachedPayload = null;
     if (subscribers.size === 0 || flushTimer) return;
     if (coalesceMs <= 0) {
       broadcast();
@@ -261,6 +318,7 @@ export async function startPageServer({
   };
 
   const closeAllSubscribers = (): void => {
+    cachedPayload = null;
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
@@ -279,121 +337,151 @@ export async function startPageServer({
     subscribers.clear();
   };
 
+  const resolveRequest = async (
+    rawUrl: string,
+    rawMethod: string | undefined,
+    origin: string | undefined,
+  ): Promise<ResolvedRoute> => {
+    let url: URL;
+    try {
+      url = new URL(rawUrl, selfOrigin);
+    } catch {
+      return { kind: 'response', status: 400, headers: { ...TEXT_PLAIN_HEADERS }, body: 'Bad request' };
+    }
+    const isHealth = url.pathname === '/api/cache/health';
+    if (!isAllowedOrigin(origin, selfOrigin, isHealth)) {
+      return { kind: 'response', status: 403, headers: { ...TEXT_PLAIN_HEADERS }, body: 'Forbidden origin' };
+    }
+    const method = rawMethod || 'GET';
+    if (method !== 'GET' && method !== 'HEAD') {
+      return { kind: 'response', status: 405, headers: { ...TEXT_PLAIN_HEADERS }, body: 'Method not allowed' };
+    }
+    const isHead = method === 'HEAD';
+
+    if (url.pathname === '/_magpie/bridge.js') {
+      return {
+        kind: 'response',
+        status: 200,
+        headers: { ...baseHeaders, 'Content-Type': 'text/javascript; charset=utf-8' },
+        body: isHead ? null : MAGPIE_BRIDGE_SHIM,
+      };
+    }
+    if (isHealth) {
+      const body = JSON.stringify({ ok: true, plugin: 'magpie-gemini-app', port: boundPort });
+      return {
+        kind: 'response',
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          'Content-Type': 'application/json; charset=utf-8',
+          ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
+        },
+        body: isHead ? null : body,
+      };
+    }
+    if (url.pathname === '/api/cache/stream') {
+      const headers: Record<string, string> = {
+        ...baseHeaders,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        ...(origin ? { 'Access-Control-Allow-Origin': origin === 'null' ? 'null' : selfOrigin } : {}),
+      };
+      if (isHead) {
+        return { kind: 'response', status: 200, headers, body: null };
+      }
+      return { kind: 'sse', headers };
+    }
+    const asset = STATIC_FILES[url.pathname];
+    if (!asset) {
+      return {
+        kind: 'response',
+        status: 404,
+        headers: { ...baseHeaders, ...TEXT_PLAIN_HEADERS },
+        body: isHead ? null : 'Not found',
+      };
+    }
+    const data = await loadStaticAsset(asset.file);
+    if (!data) {
+      return {
+        kind: 'response',
+        status: 404,
+        headers: { ...baseHeaders, ...TEXT_PLAIN_HEADERS },
+        body: isHead ? null : 'Not found',
+      };
+    }
+    return {
+      kind: 'response',
+      status: 200,
+      headers: { ...baseHeaders, 'Content-Type': asset.mime },
+      body: isHead ? null : data,
+    };
+  };
+
   const bun = getBunRuntime();
   if (bun) {
-    const encoder = new TextEncoder();
     const fetchHandler = async (req: Request): Promise<Response> => {
-        const selfOrigin = `http://127.0.0.1:${String(boundPort)}`;
-        const method = req.method || 'GET';
-        let url: URL;
-        try {
-          url = new URL(req.url, selfOrigin);
-        } catch {
-          return new Response('Bad request', { status: 400, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-        }
-        const isHealth = url.pathname === '/api/cache/health';
-        const origin = req.headers.get('origin') ?? undefined;
-        if (!isAllowedOrigin(origin, selfOrigin, isHealth)) {
-          return new Response('Forbidden origin', { status: 403, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-        }
-        if (method !== 'GET' && method !== 'HEAD') {
-          return new Response('Method not allowed', { status: 405, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-        }
-
-        const baseHeaders = buildBaseHeaders(selfOrigin);
-        if (url.pathname === '/_magpie/bridge.js') {
-          return new Response(method === 'HEAD' ? null : MAGPIE_BRIDGE_SHIM, {
-            status: 200,
-            headers: { ...baseHeaders, 'Content-Type': 'text/javascript; charset=utf-8' },
-          });
-        }
-        if (isHealth) {
-          const body = JSON.stringify({ ok: true, plugin: 'magpie-gemini-app', port: boundPort });
-          return new Response(method === 'HEAD' ? null : body, {
-            status: 200,
-            headers: {
-              ...baseHeaders,
-              'Content-Type': 'application/json; charset=utf-8',
-              ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
-            },
-          });
-        }
-        if (url.pathname === '/api/cache/stream') {
-          let activeSub: Subscriber | null = null;
-          const stream = new ReadableStream<Uint8Array>({
-            start(controller) {
-              const sub: Subscriber = {
-                send(chunk: string) {
-                  controller.enqueue(encoder.encode(chunk));
-                },
-                close() {
-                  controller.close();
-                },
-              };
-              activeSub = sub;
-              sub.send(`retry: 1000\nevent: snapshot\ndata: ${buildPayload()}\n\n`);
-              addSubscriber(sub);
-              req.signal.addEventListener(
-                'abort',
-                () => {
-                  removeSubscriber(sub);
-                },
-                { once: true },
-              );
-            },
-            cancel() {
-              if (activeSub) removeSubscriber(activeSub);
-            },
-          });
-          return new Response(stream, {
-            status: 200,
-            headers: {
-              ...baseHeaders,
-              'Content-Type': 'text/event-stream; charset=utf-8',
-              'Cache-Control': 'no-cache, no-transform',
-              Connection: 'keep-alive',
-              'X-Accel-Buffering': 'no',
-              ...(origin ? { 'Access-Control-Allow-Origin': origin === 'null' ? 'null' : selfOrigin } : {}),
-            },
-          });
-        }
-        const asset = STATIC_FILES[url.pathname];
-        if (!asset) {
-          return new Response('Not found', { status: 404, headers: { ...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8' } });
-        }
-        try {
-          const data = await fsp.readFile(path.join(pageDir, asset.file));
-          return new Response(method === 'HEAD' ? null : data, {
-            status: 200,
-            headers: { ...baseHeaders, 'Content-Type': asset.mime },
-          });
-        } catch {
-          return new Response('Not found', { status: 404, headers: { ...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8' } });
-        }
-    };
-    let bunServer: BunServerLike | null = null;
-    for (let attempt = 1; attempt <= maxBindAttempts; attempt += 1) {
-      try {
-        bunServer = bun.serve({
-          hostname: '127.0.0.1',
-          port,
-          idleTimeout: 0,
-          fetch: fetchHandler,
-        });
-        break;
-      } catch (err) {
-        if (!isAddrInUseError(err) || attempt === maxBindAttempts) throw err;
-        await sleep(bindRetryDelayMs);
+      const origin = req.headers.get('origin') ?? undefined;
+      const resolved = await resolveRequest(req.url, req.method, origin);
+      if (resolved.kind === 'response') {
+        return new Response(resolved.body, { status: resolved.status, headers: resolved.headers });
       }
-    }
-    if (!bunServer) {
-      throw new Error(`Failed to bind page server on 127.0.0.1:${String(port)}`);
-    }
-    boundPort = bunServer.port;
+      let activeSub: Subscriber | null = null;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (req.signal.aborted) {
+            try {
+              controller.close();
+            } catch {
+              // Ignore close errors.
+            }
+            return;
+          }
+          const sub: Subscriber = {
+            send(chunk: Uint8Array) {
+              controller.enqueue(chunk);
+            },
+            close() {
+              controller.close();
+            },
+          };
+          activeSub = sub;
+          addSubscriber(sub);
+          try {
+            sub.send(buildInitialSseFrame());
+          } catch {
+            removeSubscriber(sub);
+            activeSub = null;
+            return;
+          }
+          req.signal.addEventListener(
+            'abort',
+            () => {
+              removeSubscriber(sub);
+            },
+            { once: true },
+          );
+        },
+        cancel() {
+          if (activeSub) removeSubscriber(activeSub);
+        },
+      });
+      return new Response(stream, { status: 200, headers: resolved.headers });
+    };
+    const bunServer = await bindWithRetry(maxBindAttempts, bindRetryDelayMs, () =>
+      bun.serve({
+        hostname: '127.0.0.1',
+        port,
+        idleTimeout: 0,
+        fetch: fetchHandler,
+      }),
+    );
+    setBoundPort(bunServer.port);
     bunServer.unref();
     return {
       port: boundPort,
-      baseUrl: `http://127.0.0.1:${String(boundPort)}`,
+      baseUrl: selfOrigin,
       subscriberCount: () => subscribers.size,
       close() {
         closeAllSubscribers();
@@ -404,95 +492,52 @@ export async function startPageServer({
   }
 
   const server = http.createServer((req, res) => {
-    const selfOrigin = `http://127.0.0.1:${String(boundPort)}`;
-    let url: URL;
-    try {
-      url = new URL(req.url || '/', selfOrigin);
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Bad request');
-      return;
-    }
-
-    const isHealth = url.pathname === '/api/cache/health';
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (!isAllowedOrigin(origin, selfOrigin, isHealth)) {
-      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Forbidden origin');
-      return;
-    }
-
-    const method = req.method || 'GET';
-    if (method !== 'GET' && method !== 'HEAD') {
-      res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Method not allowed');
-      return;
-    }
-
-    const baseHeaders = buildBaseHeaders(selfOrigin);
-
-    if (url.pathname === '/_magpie/bridge.js') {
-      res.writeHead(200, { ...baseHeaders, 'Content-Type': 'text/javascript; charset=utf-8' });
-      res.end(method === 'HEAD' ? undefined : MAGPIE_BRIDGE_SHIM);
-      return;
-    }
-
-    if (isHealth) {
-      const body = JSON.stringify({ ok: true, plugin: 'magpie-gemini-app', port: boundPort });
-      res.writeHead(200, {
-        ...baseHeaders,
-        'Content-Type': 'application/json; charset=utf-8',
-        ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
+    void resolveRequest(req.url || '/', req.method, origin)
+      .then((resolved) => {
+        if (res.destroyed || res.writableEnded) return;
+        if (resolved.kind === 'response') {
+          res.writeHead(resolved.status, resolved.headers);
+          res.end(resolved.body ?? undefined);
+          return;
+        }
+        req.socket.setTimeout(0);
+        req.socket.setKeepAlive(true, 15_000);
+        res.setTimeout(0);
+        res.writeHead(200, resolved.headers);
+        const sub: Subscriber = {
+          send(chunk: Uint8Array) {
+            if (res.destroyed || res.writableEnded) {
+              removeSubscriber(sub);
+              return;
+            }
+            res.write(chunk);
+          },
+          close() {
+            if (!res.destroyed && !res.writableEnded) {
+              res.end();
+            }
+          },
+        };
+        const cleanup = (): void => {
+          removeSubscriber(sub);
+        };
+        res.once('close', cleanup);
+        res.once('error', cleanup);
+        req.once('close', cleanup);
+        addSubscriber(sub);
+        try {
+          sub.send(buildInitialSseFrame());
+        } catch {
+          cleanup();
+        }
+      })
+      .catch(() => {
+        if (!res.destroyed && !res.writableEnded) {
+          res.writeHead(500, TEXT_PLAIN_HEADERS);
+          res.end('Internal server error');
+        }
       });
-      res.end(method === 'HEAD' ? undefined : body);
-      return;
-    }
-
-    if (url.pathname === '/api/cache/stream') {
-      req.socket.setTimeout(0);
-      req.socket.setKeepAlive(true, 15_000);
-      res.setTimeout(0);
-      res.writeHead(200, {
-        ...baseHeaders,
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no',
-        ...(origin ? { 'Access-Control-Allow-Origin': origin === 'null' ? 'null' : selfOrigin } : {}),
-      });
-      const sub: Subscriber = {
-        send(chunk: string) {
-          res.write(chunk);
-        },
-        close() {
-          res.end();
-        },
-      };
-      sub.send(`retry: 1000\nevent: snapshot\ndata: ${buildPayload()}\n\n`);
-      addSubscriber(sub);
-      req.on('close', () => {
-        removeSubscriber(sub);
-      });
-      return;
-    }
-
-    const asset = STATIC_FILES[url.pathname];
-    if (!asset) {
-      res.writeHead(404, { ...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Not found');
-      return;
-    }
-
-    const filePath = path.join(pageDir, asset.file);
-    fs.readFile(filePath, (err, data) => {
-      if (err) {
-        res.writeHead(404, { ...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Not found');
-        return;
-      }
-      res.writeHead(200, { ...baseHeaders, 'Content-Type': asset.mime });
-      res.end(method === 'HEAD' ? undefined : data);
-    });
   });
 
   server.timeout = 0;
@@ -513,20 +558,12 @@ export async function startPageServer({
       server.once('listening', onListening);
       server.listen(port, '127.0.0.1');
     });
-  for (let attempt = 1; attempt <= maxBindAttempts; attempt += 1) {
-    try {
-      boundPort = await listenOnce();
-      break;
-    } catch (err) {
-      if (!isAddrInUseError(err) || attempt === maxBindAttempts) throw err;
-      await sleep(bindRetryDelayMs);
-    }
-  }
+  setBoundPort(await bindWithRetry(maxBindAttempts, bindRetryDelayMs, listenOnce));
   server.unref();
 
   return {
     port: boundPort,
-    baseUrl: `http://127.0.0.1:${String(boundPort)}`,
+    baseUrl: selfOrigin,
     subscriberCount: () => subscribers.size,
     async close() {
       closeAllSubscribers();

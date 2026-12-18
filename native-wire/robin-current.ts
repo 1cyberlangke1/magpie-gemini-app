@@ -1,7 +1,7 @@
 /** Gemini native HTTP/2 protobuf wire codec (ROBINRequestMetadata & ClientGenerate).
  * Pure message framing and field serialization; zero network, credential or IPC I/O.
  */
-import { lengthDelimited as message, varintField, varint, parse, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
+import { lengthDelimited as message, varintField, varint, parse, decodeVarint, decodeSafeUint, findUniqueField, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
 import { TextDecoder } from 'node:util';
 import { hasControlChars } from '../src/text-guards.ts';
 
@@ -33,25 +33,10 @@ function text(value: unknown): Buffer {
   return bytes;
 }
 const string = (field: number, value: unknown): Buffer => message(field, text(value));
-function scalar(fields: readonly ProtoField[], number: number): number | bigint | null {
-  const found = fields.filter(field => field.number === number);
-  if (found.length > 1) throw new Error(`Duplicate scalar ${String(number)}`);
-  if (!found.length) return null;
-  const first = found[0];
-  if (first === undefined) return null;
-  if (first.wire !== 0) throw new Error(`Invalid scalar wire type ${String(number)}`);
-  let value = 0n, shift = 0n;
-  for (const byte of first.payload) {
-    value |= BigInt(byte & 127) << shift;
-    if (!(byte & 128)) return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
-    shift += 7n;
-  }
-  throw new Error('Truncated scalar');
-}
 function field(fields: readonly ProtoField[], number: number): Buffer | undefined {
-  const found = fields.filter(value => value.number === number);
-  if (found.length > 1) throw new Error(`Duplicate message ${String(number)}`);
-  const first = found[0];
+  const first = findUniqueField(fields, number, () => {
+    throw new Error(`Duplicate message ${String(number)}`);
+  });
   if (first && first.wire !== 2) throw new Error(`Invalid message wire type ${String(number)}`);
   return first?.payload;
 }
@@ -281,27 +266,102 @@ export interface DecodedClientGenerateResponse {
   unknownFieldNumbers: number[];
 }
 
+const KNOWN_CLIENT_GENERATE_RESPONSE_FIELDS = new Set([1, 2, 7, 9, 11, 30, 31, 39, 40, 41, 42]);
+
 /** Decode already-parsed ClientGenerateResponse fields (single-pass helper). */
 export function decodeClientGenerateResponseFields(fields: readonly ProtoField[], { includeModels = true }: { includeModels?: boolean | undefined } = {}): DecodedClientGenerateResponse {
-  const ids = field(fields, 2);
+  let idsPayload: Buffer | undefined;
+  let completedVal: number | bigint | null = null;
+  let fallback: number | bigint | null = null;
+  let attribution: string | null = null;
+  let downgradeReason: number | bigint | null = null;
+  let resolvedModeCategory: number | bigint | null = null;
+  let thinkingLevel: number | bigint | null = null;
+  let modeVariantId: string | null = null;
+  let routingVariantId: string | null = null;
+  let hasToolOperations = false;
   const models: DecodedModelResponse[] = [];
-  if (includeModels) {
-    for (const model of fields.filter(value => value.number === 1)) {
-      if (model.wire !== 2) throw new Error('Invalid model response');
-      const item = parse(model.payload), display = field(item, 2);
-      models.push({ responseId: stringValue(item, 1), text: display === undefined ? null : stringValue(parse(display), 1) });
+  const unknownFieldNumbers: number[] = [];
+
+  const readScalarField = (current: number | bigint | null, entry: ProtoField): number | bigint => {
+    if (current !== null) throw new Error(`Duplicate scalar ${String(entry.number)}`);
+    if (entry.wire !== 0) throw new Error(`Invalid scalar wire type ${String(entry.number)}`);
+    return decodeVarint(entry.payload);
+  };
+  const readStringField = (current: string | null, entry: ProtoField): string => {
+    if (current !== null) throw new Error(`Duplicate message ${String(entry.number)}`);
+    if (entry.wire !== 2) throw new Error(`Invalid message wire type ${String(entry.number)}`);
+    return utf8.decode(entry.payload);
+  };
+
+  for (let i = 0; i < fields.length; i++) {
+    const entry = fields[i];
+    if (entry === undefined) continue;
+    if (!KNOWN_CLIENT_GENERATE_RESPONSE_FIELDS.has(entry.number)) {
+      unknownFieldNumbers.push(entry.number);
+      continue;
+    }
+    switch (entry.number) {
+      case 1:
+        if (includeModels) {
+          if (entry.wire !== 2) throw new Error('Invalid model response');
+          const item = parse(entry.payload);
+          const display = field(item, 2);
+          models.push({
+            responseId: stringValue(item, 1),
+            text: display === undefined ? null : stringValue(parse(display), 1),
+          });
+        }
+        break;
+      case 2:
+        if (idsPayload !== undefined) throw new Error('Duplicate message 2');
+        if (entry.wire !== 2) throw new Error('Invalid message wire type 2');
+        idsPayload = entry.payload;
+        break;
+      case 7:
+        hasToolOperations = true;
+        break;
+      case 9:
+        completedVal = readScalarField(completedVal, entry);
+        break;
+      case 11:
+        fallback = readScalarField(fallback, entry);
+        break;
+      case 30:
+        attribution = readStringField(attribution, entry);
+        break;
+      case 31:
+        downgradeReason = readScalarField(downgradeReason, entry);
+        break;
+      case 39:
+        modeVariantId = readStringField(modeVariantId, entry);
+        break;
+      case 40:
+        routingVariantId = readStringField(routingVariantId, entry);
+        break;
+      case 41:
+        resolvedModeCategory = readScalarField(resolvedModeCategory, entry);
+        break;
+      case 42:
+        thinkingLevel = readScalarField(thinkingLevel, entry);
+        break;
     }
   }
-  const responseIds = ids === undefined ? [] : parse(ids);
+  const responseIds = idsPayload === undefined ? [] : parse(idsPayload);
   return {
-    models, conversationId: stringValue(responseIds, 1), requestId: stringValue(responseIds, 2),
-    completed: scalar(fields, 9) === 1,
-    fallback: scalar(fields, 11), attribution: stringValue(fields, 30),
-    downgradeReason: scalar(fields, 31), resolvedModeCategory: scalar(fields, 41),
-    thinkingLevel: scalar(fields, 42), modeVariantId: stringValue(fields, 39),
-    routingVariantId: stringValue(fields, 40),
-    hasToolOperations: fields.some(value => value.number === 7),
-    unknownFieldNumbers: fields.filter(value => ![1, 2, 7, 9, 11, 30, 31, 39, 40, 41, 42].includes(value.number)).map(value => value.number)
+    models,
+    conversationId: stringValue(responseIds, 1),
+    requestId: stringValue(responseIds, 2),
+    completed: completedVal === 1,
+    fallback,
+    attribution,
+    downgradeReason,
+    resolvedModeCategory,
+    thinkingLevel,
+    modeVariantId,
+    routingVariantId,
+    hasToolOperations,
+    unknownFieldNumbers,
   };
 }
 
@@ -312,18 +372,18 @@ export function decodeClientGenerateResponse(bytes: Buffer): DecodedClientGenera
   return decodeClientGenerateResponseFields(parse(bytes));
 }
 
-function optionalString(fields: readonly ProtoField[], number: number): string | null {
+export function optionalString(fields: readonly ProtoField[], number: number): string | null {
   const found = fields.find(f => f.number === number && f.wire === 2);
   if (!found || !found.payload.length) return null;
   try { return utf8.decode(found.payload); } catch { return null; }
 }
 
-interface StrictStringResult {
+export interface StrictStringResult {
   value: string | null;
   malformed: boolean;
 }
 
-function optionalStringStrict(fields: readonly ProtoField[], number: number): StrictStringResult {
+export function optionalStringStrict(fields: readonly ProtoField[], number: number): StrictStringResult {
   const found = fields.find(f => f.number === number);
   if (!found) return { value: null, malformed: false };
   if (found.wire !== 2) return { value: null, malformed: true };
@@ -335,29 +395,22 @@ function optionalStringStrict(fields: readonly ProtoField[], number: number): St
   }
 }
 
-function optionalScalar(fields: readonly ProtoField[], number: number): number | null {
+export function optionalScalar(fields: readonly ProtoField[], number: number): number | null {
   const found = fields.find(f => f.number === number && f.wire === 0);
-  if (!found) return null;
-  let value = 0n, shift = 0n;
-  for (const byte of found.payload) {
-    value |= BigInt(byte & 127) << shift;
-    if (!(byte & 128)) return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
-    shift += 7n;
-  }
-  return null;
+  return found ? decodeSafeUint(found.payload) : null;
 }
 
-interface StrictMessageResult {
+export interface StrictMessageResult {
   fields: ProtoField[];
   malformed: boolean;
 }
 
-function parseMessageStrict(bytes: Buffer | null | undefined): StrictMessageResult {
+export function parseMessageStrict(bytes: Buffer | null | undefined): StrictMessageResult {
   if (!bytes || !bytes.length) return { fields: [], malformed: false };
   try { return { fields: parse(bytes), malformed: false }; } catch { return { fields: [], malformed: true }; }
 }
 
-function firstMessageFieldsStrict(fields: readonly ProtoField[], number: number): StrictMessageResult {
+export function firstMessageFieldsStrict(fields: readonly ProtoField[], number: number): StrictMessageResult {
   const found = fields.find(f => f.number === number && f.wire === 2);
   return found ? parseMessageStrict(found.payload) : { fields: [], malformed: false };
 }
@@ -693,7 +746,7 @@ export class GrpcMessageReader {
   header: Buffer;
   headerBytes: number;
   expectedLength: number | null;
-  payloadChunks: Buffer[];
+  payloadBuf: Buffer | null;
   payloadBytes: number;
   closed: boolean;
 
@@ -703,7 +756,7 @@ export class GrpcMessageReader {
     this.header = Buffer.allocUnsafe(5);
     this.headerBytes = 0;
     this.expectedLength = null;
-    this.payloadChunks = [];
+    this.payloadBuf = null;
     this.payloadBytes = 0;
     this.closed = false;
   }
@@ -732,23 +785,27 @@ export class GrpcMessageReader {
       }
       const needed = this.expectedLength - this.payloadBytes;
       const take = Math.min(needed, bytes.length - offset);
-      const slice = bytes.subarray(offset, offset + take);
-      offset += take;
-      this.payloadBytes += take;
-      const owned = Buffer.from(slice);
-      if (this.payloadChunks.length === 0 && this.payloadBytes === this.expectedLength) {
+      if (this.payloadBuf === null && take === this.expectedLength) {
+        const owned = Buffer.allocUnsafe(take);
+        bytes.copy(owned, 0, offset, offset + take);
+        offset += take;
         frames.push(owned);
         this.headerBytes = 0;
         this.expectedLength = null;
         this.payloadBytes = 0;
         continue;
       }
-      this.payloadChunks.push(owned);
+      if (this.payloadBuf === null) {
+        this.payloadBuf = Buffer.allocUnsafe(this.expectedLength);
+      }
+      bytes.copy(this.payloadBuf, this.payloadBytes, offset, offset + take);
+      offset += take;
+      this.payloadBytes += take;
       if (this.payloadBytes === this.expectedLength) {
-        frames.push(Buffer.concat(this.payloadChunks, this.expectedLength));
+        frames.push(this.payloadBuf);
+        this.payloadBuf = null;
         this.headerBytes = 0;
         this.expectedLength = null;
-        this.payloadChunks = [];
         this.payloadBytes = 0;
       }
     }
@@ -756,6 +813,7 @@ export class GrpcMessageReader {
   }
   finish(): void {
     this.closed = true;
+    this.payloadBuf = null;
     if (this.headerBytes > 0 || this.expectedLength !== null) throw new Error('Truncated gRPC stream');
   }
 }

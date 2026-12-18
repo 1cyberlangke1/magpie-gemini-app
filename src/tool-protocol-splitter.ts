@@ -531,21 +531,24 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       pRunStart = -1;
     }
     let i = pIdx;
+    let copyFrom = i;
+    const flushClean = (endIdx: number): void => {
+      if (endIdx > copyFrom) {
+        pOut += str.slice(copyFrom, endIdx);
+        copyFrom = endIdx;
+      }
+    };
     while (i < str.length) {
       if (str[i] === '\\' && !pTicks) {
-        if (i + 1 >= str.length) { pIdx = i; return pOut + '\\'; }
+        if (i + 1 >= str.length) { flushClean(i); pIdx = i; return pOut + '\\'; }
         let next = i + 2;
         if (str[i + 1] === '`') {
           while (next < str.length && str[next] === '`') next++;
-          pOut += str.slice(i, next);
-          pIdx = next;
-          if (next === str.length) { pEscTicks = true; return pOut; }
+          if (next === str.length) { flushClean(next); pIdx = next; pEscTicks = true; return pOut; }
           i = next;
           continue;
         }
-        pOut += str.slice(i, next);
         i = next;
-        pIdx = i;
         continue;
       }
       if (str[i] !== '`') {
@@ -553,52 +556,55 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
           if (stripGroundingSpans && str.charCodeAt(i) === 91 /* '[' */) {
             const span = matchGroundingSpanMarker(str, i);
             if (span.kind === 'full') {
+              flushClean(i);
               i += span.length;
-              pIdx = i;
+              copyFrom = i;
               continue;
             }
             if (span.kind === 'partial') {
+              flushClean(i);
               pIdx = i;
               return pOut;
             }
           }
           const urlMatch = matchUrlPreviewTrigger(str, i);
-          if (urlMatch === 'full') { pHoldOut = pOut.length; pIdx = i; return pOut; }
-          if (urlMatch === 'partial') { pIdx = i; return pOut; }
+          if (urlMatch === 'full') { flushClean(i); pHoldOut = pOut.length; pIdx = i; return pOut; }
+          if (urlMatch === 'partial') { flushClean(i); pIdx = i; return pOut; }
         } else {
           if (stripGroundingSpans && str.charCodeAt(i) === 91 /* '[' */) {
             const span = matchGroundingSpanMarker(str, i);
             if (span.kind === 'partial') {
+              flushClean(i);
               pIdx = i;
               return pTickHoldOut >= 0 ? pOut.slice(0, pTickHoldOut) : pOut;
             }
             if (span.kind === 'full') {
-              if (pTickHoldOut < 0) pTickHoldOut = pOut.length;
-              pOut += str.slice(i, i + span.length);
+              if (pTickHoldOut < 0) pTickHoldOut = pOut.length + (i - copyFrom);
               i += span.length;
-              pIdx = i;
               continue;
             }
           }
           if (pTickHoldOut < 0) {
             const urlMatch = matchUrlPreviewTrigger(str, i);
-            if (urlMatch === 'full') { pTickHoldOut = pOut.length; }
-            else if (urlMatch === 'partial') { pIdx = i; return pOut; }
+            if (urlMatch === 'full') { pTickHoldOut = pOut.length + (i - copyFrom); }
+            else if (urlMatch === 'partial') { flushClean(i); pIdx = i; return pOut; }
           }
         }
-        pOut += str.charAt(i);
-        i++; pIdx = i; continue;
+        i++;
+        continue;
       }
       let end = i;
       while (end < str.length && str[end] === '`') end++;
       const length = end - i;
       const atLineOpen = i <= 3 && /^ *$/.test(str.slice(0, i));
       if (length >= 3 && (atLineOpen || !pTicks)) {
+        flushClean(i);
         pHoldOut = atLineOpen ? 0 : pOut.length;
         pIdx = end;
         return pOut.slice(0, pHoldOut);
       }
       if (end === str.length) {
+        flushClean(i);
         pRunStart = i;
         pIdx = end;
         if (pTickHoldOut >= 0) return pOut.slice(0, pTickHoldOut);
@@ -606,12 +612,12 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         if (!pTicks) return pOut;
         return pOut + str.slice(i, end);
       }
-      pOut += str.slice(i, end);
       if (!pTicks) pTicks = length;
       else if (pTicks === length) { pTicks = 0; pTickHoldOut = -1; }
       i = end;
-      pIdx = i;
     }
+    flushClean(i);
+    pIdx = i;
     return pTickHoldOut >= 0 ? pOut.slice(0, pTickHoldOut) : pOut;
   };
   return {

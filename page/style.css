@@ -629,6 +629,14 @@ button.ghost-btn:hover {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.legend-item > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .detail-card {
@@ -676,6 +684,16 @@ button.ghost-btn:hover {
   gap: 8px;
   min-width: 0;
   word-break: break-all;
+}
+
+.detail-list dd > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.copy-btn {
+  flex: none;
+  white-space: nowrap;
 }
 
 @media (max-width: 560px) {

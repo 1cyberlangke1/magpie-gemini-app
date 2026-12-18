@@ -26,15 +26,32 @@ export interface PersistedContinuationEntry {
   turns: number;
 }
 
+export interface PersistedContinuationStats {
+  hits: number;
+  misses: number;
+  seeds: number;
+  fallbacks: number;
+  bypasses: number;
+  evictions: number;
+  savedWireBytes: number;
+}
+
+export interface PersistedContinuationState {
+  entries: PersistedContinuationEntry[];
+  stats?: PersistedContinuationStats | undefined;
+}
+
 interface PersistedContinuationFile {
   version: number;
   entries: PersistedContinuationEntry[];
+  stats?: PersistedContinuationStats | undefined;
 }
 
 export interface ContinuationStore {
   readonly filePath: string;
   loadSync: () => PersistedContinuationEntry[];
-  scheduleSave: (getEntries: () => PersistedContinuationEntry[]) => void;
+  loadStateSync: () => PersistedContinuationState;
+  scheduleSave: (getState: () => PersistedContinuationEntry[] | PersistedContinuationState) => void;
   flush: () => Promise<void>;
   dispose: () => void;
 }
@@ -42,6 +59,17 @@ export interface ContinuationStore {
 export interface CreateContinuationStoreOptions {
   filePath: string;
   debounceMs?: number | undefined;
+}
+
+export function isInTestRunner(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
+  const bunMain = (globalThis as { Bun?: { main?: unknown } }).Bun?.main;
+  return (
+    process.execArgv.includes('--test') ||
+    Boolean(env?.NODE_TEST_CONTEXT) ||
+    process.argv[1] === 'test' ||
+    (typeof bunMain === 'string' && bunMain.endsWith('.test.ts')) ||
+    process.argv.some((arg) => arg.endsWith('.test.ts'))
+  );
 }
 
 // 输入：环境变量；输出：持久化缓存文件路径或 null（关闭持久化）。
@@ -59,19 +87,53 @@ export function resolvePrefixCacheStorePath(
     : '';
   if (explicitFile) return path.resolve(explicitFile);
 
-  const bunMain = (globalThis as { Bun?: { main?: unknown } }).Bun?.main;
-  const inTestRunner =
-    process.execArgv.includes('--test') ||
-    Boolean(env?.NODE_TEST_CONTEXT) ||
-    process.argv[1] === 'test' ||
-    (typeof bunMain === 'string' && bunMain.endsWith('.test.ts')) ||
-    process.argv.some((arg) => arg.endsWith('.test.ts'));
-  if (inTestRunner && persistRaw !== '1' && persistRaw !== 'true') {
+  if (isInTestRunner(env) && persistRaw !== '1' && persistRaw !== 'true') {
     return null;
   }
 
   const paths = envPaths(STORE_APP_NAME, { suffix: '' });
   return path.join(paths.cache, STORE_FILENAME);
+}
+
+export interface ResolveContinuationStoreOptions {
+  continuationCache?: unknown;
+  prefixCacheStore?: ContinuationStore | null | undefined;
+  prefixCachePersist?: boolean | string | null | undefined;
+  env?: NodeJS.ProcessEnv | null | undefined;
+}
+
+export function resolveContinuationStore({
+  continuationCache,
+  prefixCacheStore,
+  prefixCachePersist,
+  env,
+}: ResolveContinuationStoreOptions = {}): ContinuationStore | null {
+  if (continuationCache) return null;
+  if (prefixCacheStore !== undefined) return prefixCacheStore;
+  if (prefixCachePersist === false || prefixCachePersist === null) return null;
+  if (typeof prefixCachePersist === 'string' && prefixCachePersist.trim()) {
+    return createContinuationStore({ filePath: prefixCachePersist.trim() });
+  }
+  const storePath = resolvePrefixCacheStorePath(env);
+  return storePath ? createContinuationStore({ filePath: storePath }) : null;
+}
+
+function sanitizePersistedCounter(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function parsePersistedStats(value: unknown): PersistedContinuationStats | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const r = value as Record<string, unknown>;
+  return {
+    hits: sanitizePersistedCounter(r.hits),
+    misses: sanitizePersistedCounter(r.misses),
+    seeds: sanitizePersistedCounter(r.seeds),
+    fallbacks: sanitizePersistedCounter(r.fallbacks),
+    bypasses: sanitizePersistedCounter(r.bypasses),
+    evictions: sanitizePersistedCounter(r.evictions),
+    savedWireBytes: sanitizePersistedCounter(r.savedWireBytes),
+  };
 }
 
 function isValidPersistedEntry(value: unknown): value is PersistedContinuationEntry {
@@ -101,26 +163,35 @@ export function createContinuationStore({
   const delay = Number.isFinite(debounceMs) && debounceMs >= 0 ? debounceMs : DEFAULT_DEBOUNCE_MS;
   let dirReady = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let pendingSnapshot: (() => PersistedContinuationEntry[]) | null = null;
+  let pendingSnapshot: (() => PersistedContinuationEntry[] | PersistedContinuationState) | null = null;
   let inflightWrite: Promise<void> = Promise.resolve();
 
-  function loadSync(): PersistedContinuationEntry[] {
+  function loadStateSync(): PersistedContinuationState {
     try {
       const raw = fs.readFileSync(filePath, 'utf8');
       const parsed: unknown = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { entries: [] };
       const doc = parsed as Partial<PersistedContinuationFile>;
-      if (doc.version !== CONTINUATION_STORE_VERSION || !Array.isArray(doc.entries)) return [];
-      return doc.entries.filter(isValidPersistedEntry);
+      if (doc.version !== CONTINUATION_STORE_VERSION || !Array.isArray(doc.entries)) return { entries: [] };
+      const stats = parsePersistedStats(doc.stats);
+      return {
+        entries: doc.entries.filter(isValidPersistedEntry),
+        ...(stats ? { stats } : {}),
+      };
     } catch {
-      return [];
+      return { entries: [] };
     }
   }
 
-  async function writeNow(entries: PersistedContinuationEntry[]): Promise<void> {
+  function loadSync(): PersistedContinuationEntry[] {
+    return loadStateSync().entries;
+  }
+
+  async function writeNow(state: PersistedContinuationState): Promise<void> {
     const payload: PersistedContinuationFile = {
       version: CONTINUATION_STORE_VERSION,
-      entries,
+      entries: state.entries,
+      ...(state.stats ? { stats: state.stats } : {}),
     };
     const serialized = JSON.stringify(payload);
     try {
@@ -157,10 +228,11 @@ export function createContinuationStore({
     const getter = pendingSnapshot;
     pendingSnapshot = null;
     if (!getter) return inflightWrite;
-    const entries = getter();
+    const raw = getter();
+    const state: PersistedContinuationState = Array.isArray(raw) ? { entries: raw } : raw;
     const next = inflightWrite.then(
-      () => writeNow(entries),
-      () => writeNow(entries),
+      () => writeNow(state),
+      () => writeNow(state),
     ).catch(() => {
       // Cache persistence is best-effort; never fail an active chat turn on disk errors.
     });
@@ -168,8 +240,8 @@ export function createContinuationStore({
     return next;
   }
 
-  function scheduleSave(getEntries: () => PersistedContinuationEntry[]): void {
-    pendingSnapshot = getEntries;
+  function scheduleSave(getState: () => PersistedContinuationEntry[] | PersistedContinuationState): void {
+    pendingSnapshot = getState;
     if (delay === 0) {
       void triggerWrite();
       return;
@@ -210,6 +282,7 @@ export function createContinuationStore({
   return {
     filePath,
     loadSync,
+    loadStateSync,
     scheduleSave,
     flush,
     dispose,

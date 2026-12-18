@@ -33,55 +33,37 @@ export const DEFAULT_PAGE_PORT = 9178;
 export const MIN_PAGE_PORT = 1024;
 export const MAX_PAGE_PORT = 65535;
 
-// 输入：原始本地缓存服务端口；输出：1024-65535 范围内的整数，非法返回 undefined。
-export function parsePagePort(raw: unknown): number | undefined {
+// 输入：原始值与闭区间上下界；输出：合法范围内的安全整数，非法返回 undefined。
+function parseIntInRange(raw: unknown, min: number, max: number): number | undefined {
   let n: number;
   if (typeof raw === 'number') {
     if (!Number.isSafeInteger(raw)) return undefined;
     n = raw;
   } else if (typeof raw === 'string') {
     const trimmed = raw.trim();
-    if (!/^\d{4,5}$/.test(trimmed)) return undefined;
+    const maxDigits = String(max).length;
+    if (trimmed.length === 0 || trimmed.length > maxDigits || !/^\d+$/.test(trimmed)) return undefined;
     n = Number(trimmed);
   } else {
     return undefined;
   }
-  if (n < MIN_PAGE_PORT || n > MAX_PAGE_PORT) return undefined;
+  if (n < min || n > max) return undefined;
   return n;
+}
+
+// 输入：原始本地缓存服务端口；输出：1024-65535 范围内的整数，非法返回 undefined。
+export function parsePagePort(raw: unknown): number | undefined {
+  return parseIntInRange(raw, MIN_PAGE_PORT, MAX_PAGE_PORT);
 }
 
 // 输入：原始 LRU 容量配置；输出：16-4096 范围内的整数，非法返回 undefined。
 export function parsePrefixCacheMaxEntries(raw: unknown): number | undefined {
-  let n: number;
-  if (typeof raw === 'number') {
-    if (!Number.isSafeInteger(raw)) return undefined;
-    n = raw;
-  } else if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (!/^\d{1,4}$/.test(trimmed)) return undefined;
-    n = Number(trimmed);
-  } else {
-    return undefined;
-  }
-  if (n < MIN_PREFIX_CACHE_MAX_ENTRIES || n > MAX_PREFIX_CACHE_MAX_ENTRIES) return undefined;
-  return n;
+  return parseIntInRange(raw, MIN_PREFIX_CACHE_MAX_ENTRIES, MAX_PREFIX_CACHE_MAX_ENTRIES);
 }
 
 // 输入：原始超时配置（数字或纯数字字符串）；输出：10s-600s 范围内的毫秒整数，非法返回 undefined。
 export function parseOpenCodeTimeoutMs(raw: unknown): number | undefined {
-  let n: number;
-  if (typeof raw === 'number') {
-    if (!Number.isSafeInteger(raw)) return undefined;
-    n = raw;
-  } else if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (!/^\d{1,6}$/.test(trimmed)) return undefined;
-    n = Number(trimmed);
-  } else {
-    return undefined;
-  }
-  if (n < MIN_OPENCODE_TIMEOUT_MS || n > MAX_OPENCODE_TIMEOUT_MS) return undefined;
-  return n;
+  return parseIntInRange(raw, MIN_OPENCODE_TIMEOUT_MS, MAX_OPENCODE_TIMEOUT_MS);
 }
 
 // 输入：环境变量；输出：OpenCode 请求超时毫秒数；预期：非法或未设置时回落默认 300_000ms。

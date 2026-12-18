@@ -4,7 +4,7 @@ import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledS
 import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.ts";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.ts";
 import { formatAttachmentMarker } from "../image-input.ts";
-import type { ContinuationStore, PersistedContinuationEntry } from "./continuation-store.ts";
+import type { ContinuationStore, PersistedContinuationEntry, PersistedContinuationState } from "./continuation-store.ts";
 
 export const DEFAULT_MAX_CONTINUATION_ENTRIES = 512;
 export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 256;
@@ -54,7 +54,7 @@ export interface ContinuationBodyView {
   tool_choice?: unknown;
   thinking_level?: unknown;
   parallel_tool_calls?: unknown;
-  [CANONICAL_BUILT]?: { images?: readonly ContinuationImageView[] | undefined; messages?: Array<{ content?: string | undefined }> | undefined } | undefined;
+  [CANONICAL_BUILT]?: { images?: readonly ContinuationImageView[] | undefined; messages?: Array<{ content?: string | undefined }> | undefined; policy?: unknown } | undefined;
   [RESPONSE_TOOL_IDENTITIES]?: Map<string, unknown> | undefined;
   [key: string]: unknown;
 }
@@ -124,7 +124,20 @@ function isMediaContentPart(part: unknown): boolean {
   return MEDIA_CONTENT_PART_TYPES.has(contentPartType(part));
 }
 
+// eslint-disable-next-line no-control-regex
+const NEEDS_JSON_ESCAPE_RE = /["\\\x00-\x1f\uD800-\uDFFF]/;
+
 function hashCanonicalJson(hash: crypto.Hash, value: unknown): void {
+  if (typeof value === "string") {
+    if (!NEEDS_JSON_ESCAPE_RE.test(value)) {
+      hash.update('"');
+      hash.update(value);
+      hash.update('"');
+    } else {
+      hash.update(JSON.stringify(value));
+    }
+    return;
+  }
   if (Array.isArray(value)) {
     hash.update("[");
     for (let i = 0; i < value.length; i++) {
@@ -204,15 +217,16 @@ function normalizeMessageForPrefixKey(message: ContinuationMessageView): Normali
   return { role, content };
 }
 
-function hashContinuationPrefix(policyHash: string, normalizedMessages: NormalizedMessage[]): string {
+function createContinuationPrefixHash(policyHash: string): crypto.Hash {
   const h = crypto.createHash("sha256");
   h.update("v1\0");
   h.update(policyHash);
-  for (const msg of normalizedMessages) {
-    h.update("\0");
-    h.update(JSON.stringify(msg));
-  }
-  return h.digest("hex");
+  return h;
+}
+
+function appendNormalizedMessageToHash(hash: crypto.Hash, msg: NormalizedMessage): void {
+  hash.update("\0");
+  hash.update(JSON.stringify(msg));
 }
 
 /**
@@ -265,8 +279,9 @@ export function buildContinuationPlan(
   }
   if (lastAssistantIdx === body.messages.length - 1) return makeIneligible("trailing_assistant");
 
-  const policy = isCompiledToolPolicy(compiledPolicy)
-    ? compiledPolicy
+  const candidatePolicy = compiledPolicy ?? built?.policy;
+  const policy = isCompiledToolPolicy(candidatePolicy)
+    ? candidatePolicy
     : compileToolPolicy(body.tools ?? [], body.tool_choice ?? "auto");
   const serializedTools = getCompiledSerializedTools(policy) ?? "[]";
   const identities = body[RESPONSE_TOOL_IDENTITIES];
@@ -279,7 +294,6 @@ export function buildContinuationPlan(
     namespaces: identities?.size ? [...identities.entries()] : null,
   })).digest("hex");
 
-  const normalizedAll = body.messages.map(normalizeMessageForPrefixKey);
   const fullPromptChars = built?.messages?.[0]?.content?.length ?? 0;
 
   let deltaImageOffset = 0;
@@ -289,6 +303,12 @@ export function buildContinuationPlan(
     }
   }
   const deltaImageCount = Math.max(0, totalMediaParts - deltaImageOffset);
+
+  const runningHash = createContinuationPrefixHash(policyHash);
+  const prefixEnd = lastAssistantIdx >= 0 ? lastAssistantIdx + 1 : 0;
+  for (let i = 0; i < prefixEnd; i++) {
+    appendNormalizedMessageToHash(runningHash, normalizeMessageForPrefixKey(body.messages[i] as ContinuationMessageView));
+  }
 
   let canHit = false;
   let prefixHash: string | null = null;
@@ -348,12 +368,16 @@ export function buildContinuationPlan(
       const initialDeltaPrompt = renderPrompt(builtImages.slice(deltaImageOffset));
       if (Buffer.byteLength(initialDeltaPrompt, "utf8") <= PROMPT_MAX_BYTES) {
         canHit = true;
-        prefixHash = hashContinuationPrefix(policyHash, normalizedAll.slice(0, lastAssistantIdx + 1));
+        prefixHash = runningHash.copy().digest("hex");
         deltaPrompt = initialDeltaPrompt;
         deltaMessages = [{ role: "user", content: initialDeltaPrompt }];
         renderDeltaMessages = (images) => [{ role: "user", content: renderPrompt(images) }];
       }
     }
+  }
+
+  for (let i = prefixEnd; i < body.messages.length; i++) {
+    appendNormalizedMessageToHash(runningHash, normalizeMessageForPrefixKey(body.messages[i] as ContinuationMessageView));
   }
 
   return {
@@ -372,7 +396,9 @@ export function buildContinuationPlan(
     renderDeltaMessages,
     computeNextPrefixHash(assistantMessage: ContinuationMessageView | null | undefined) {
       if (!assistantMessage || assistantMessage.role !== "assistant") return null;
-      return hashContinuationPrefix(policyHash, [...normalizedAll, normalizeMessageForPrefixKey(assistantMessage)]);
+      const nextHash = runningHash.copy();
+      appendNormalizedMessageToHash(nextHash, normalizeMessageForPrefixKey(assistantMessage));
+      return nextHash.digest("hex");
     },
   };
 }
@@ -472,6 +498,7 @@ interface ContinuationEntry {
   accountLabel?: string | undefined;
   convId: string;
   contBytes: Buffer;
+  contBytesBase64: string;
   createdAt: number;
   lastUsedAt: number;
   turns: number;
@@ -503,6 +530,7 @@ export class ContinuationCache {
   #bypasses = 0;
   #evictions = 0;
   #savedWireBytes = 0;
+  #leasedCount = 0;
   #listeners = new Set<() => void>();
 
   constructor({
@@ -570,9 +598,20 @@ export class ContinuationCache {
 
   #hydrateFromStore(): void {
     if (!this.#store) return;
-    const persisted = this.#store.loadSync();
+    const loaded = typeof this.#store.loadStateSync === "function"
+      ? this.#store.loadStateSync()
+      : { entries: this.#store.loadSync() };
+    if (loaded.stats) {
+      this.#hits = loaded.stats.hits;
+      this.#misses = loaded.stats.misses;
+      this.#seeds = loaded.stats.seeds;
+      this.#fallbacks = loaded.stats.fallbacks;
+      this.#bypasses = loaded.stats.bypasses;
+      this.#evictions = loaded.stats.evictions;
+      this.#savedWireBytes = loaded.stats.savedWireBytes;
+    }
     const now = this.now();
-    for (const e of persisted) {
+    for (const e of loaded.entries) {
       const contBuf = Buffer.from(e.contBytes, "base64");
       if (!validHandle(e.convId, contBuf)) continue;
       const entry: ContinuationEntry = {
@@ -583,6 +622,7 @@ export class ContinuationCache {
         ...(typeof e.accountLabel === "string" && e.accountLabel.trim() ? { accountLabel: e.accountLabel.trim() } : {}),
         convId: e.convId,
         contBytes: contBuf,
+        contBytesBase64: contBuf.toString("base64"),
         createdAt: e.createdAt,
         lastUsedAt: e.lastUsedAt,
         turns: e.turns,
@@ -618,7 +658,7 @@ export class ContinuationCache {
         accountId: entry.accountId,
         ...(entry.accountLabel ? { accountLabel: entry.accountLabel } : {}),
         convId: entry.convId,
-        contBytes: entry.contBytes.toString("base64"),
+        contBytes: entry.contBytesBase64,
         createdAt: entry.createdAt,
         lastUsedAt: entry.lastUsedAt,
         turns: entry.turns,
@@ -627,8 +667,23 @@ export class ContinuationCache {
     return entries;
   }
 
+  #exportPersistedState(): PersistedContinuationState {
+    return {
+      entries: this.#exportPersistedEntries(),
+      stats: {
+        hits: this.#hits,
+        misses: this.#misses,
+        seeds: this.#seeds,
+        fallbacks: this.#fallbacks,
+        bypasses: this.#bypasses,
+        evictions: this.#evictions,
+        savedWireBytes: this.#savedWireBytes,
+      },
+    };
+  }
+
   #schedulePersist(): void {
-    this.#store?.scheduleSave(() => this.#exportPersistedEntries());
+    this.#store?.scheduleSave(() => this.#exportPersistedState());
     this.#notify();
   }
 
@@ -690,6 +745,10 @@ export class ContinuationCache {
     if (existed) this.#byKey.delete(entry.key);
     if (this.#byConvId.get(entry.convId) === entry) this.#byConvId.delete(entry.convId);
     if (existed) {
+      if (entry.leased) {
+        entry.leased = false;
+        this.#leasedCount = Math.max(0, this.#leasedCount - 1);
+      }
       const nextCount = (this.#ownerCounts.get(entry.owner) ?? 1) - 1;
       if (nextCount <= 0) this.#ownerCounts.delete(entry.owner);
       else this.#ownerCounts.set(entry.owner, nextCount);
@@ -700,7 +759,7 @@ export class ContinuationCache {
 
   #purgeExpired(now: number = this.now()): void {
     if (this.idleTtlMs === Number.POSITIVE_INFINITY && this.maxAgeMs === Number.POSITIVE_INFINITY) return;
-    for (const entry of [...this.#byKey.values()]) {
+    for (const entry of this.#byKey.values()) {
       if (!entry.leased && this.#isExpired(entry, now)) {
         this.#deleteEntry(entry, true);
       }
@@ -763,6 +822,7 @@ export class ContinuationCache {
     }
 
     entry.leased = true;
+    this.#leasedCount++;
     entry.generation++;
     const generation = entry.generation;
     const leaseGuard = this.captureGuard(owner, entry.accountId);
@@ -799,10 +859,10 @@ export class ContinuationCache {
         // accurately decrements #ownerCounts without leaking owner quota.
         if (commitNow - entry.createdAt > this.maxAgeMs || nextTurns >= this.maxTurnsPerConversation) {
           this.#deleteEntry(entry, true);
-          this.#schedulePersist();
           if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
             this.#savedWireBytes += Math.floor(savedWireBytes);
           }
+          this.#schedulePersist();
           return false;
         }
         const nextKey = this.#hmac(owner, partition, nextPrefixHash);
@@ -812,10 +872,15 @@ export class ContinuationCache {
         }
         this.#byKey.delete(entry.key);
         entry.key = nextKey;
-        entry.contBytes = Buffer.from(nextContBytes as Buffer);
+        const nextContBuf = Buffer.from(nextContBytes as Buffer);
+        entry.contBytes = nextContBuf;
+        entry.contBytesBase64 = nextContBuf.toString("base64");
         entry.turns = nextTurns;
         entry.lastUsedAt = commitNow;
-        entry.leased = false;
+        if (entry.leased) {
+          entry.leased = false;
+          this.#leasedCount = Math.max(0, this.#leasedCount - 1);
+        }
         if (typeof accountLabel === "string" && accountLabel.trim()) {
           entry.accountLabel = accountLabel.trim();
         }
@@ -838,7 +903,10 @@ export class ContinuationCache {
         if (finished) return;
         finished = true;
         if (entry.alive && entry.generation === generation) {
-          entry.leased = false;
+          if (entry.leased) {
+            entry.leased = false;
+            this.#leasedCount = Math.max(0, this.#leasedCount - 1);
+          }
           this.#notify();
         }
       },
@@ -902,6 +970,7 @@ export class ContinuationCache {
     }
 
     const normalizedLabel = typeof accountLabel === "string" && accountLabel.trim() ? accountLabel.trim() : undefined;
+    const contBuf = Buffer.from(contBytes);
     const entry: ContinuationEntry = {
       key,
       owner,
@@ -909,7 +978,8 @@ export class ContinuationCache {
       accountId,
       ...(normalizedLabel ? { accountLabel: normalizedLabel } : {}),
       convId,
-      contBytes: Buffer.from(contBytes),
+      contBytes: contBuf,
+      contBytesBase64: contBuf.toString("base64"),
       createdAt: now,
       lastUsedAt: now,
       turns: 1,
@@ -927,19 +997,19 @@ export class ContinuationCache {
 
   recordFallback(): void {
     this.#fallbacks++;
-    this.#notify();
+    this.#schedulePersist();
   }
 
   recordBypass(): void {
     this.#bypasses++;
-    this.#notify();
+    this.#schedulePersist();
   }
 
   evictByAccount(accountId: string): number {
     if (!accountId) return 0;
     this.#accountEpochs.set(accountId, (this.#accountEpochs.get(accountId) ?? 0) + 1);
     let removed = 0;
-    for (const entry of [...this.#byKey.values()]) {
+    for (const entry of this.#byKey.values()) {
       if (entry.accountId === accountId) {
         this.#deleteEntry(entry, true);
         removed++;
@@ -953,7 +1023,7 @@ export class ContinuationCache {
     if (!owner) return 0;
     this.#ownerEpochs.set(owner, (this.#ownerEpochs.get(owner) ?? 0) + 1);
     let removed = 0;
-    for (const entry of [...this.#byKey.values()]) {
+    for (const entry of this.#byKey.values()) {
       if (entry.owner === owner) {
         this.#deleteEntry(entry, true);
         removed++;
@@ -965,7 +1035,11 @@ export class ContinuationCache {
 
   clear({ persist = true }: { persist?: boolean } = {}): void {
     this.#epoch++;
-    for (const entry of this.#byKey.values()) entry.alive = false;
+    for (const entry of this.#byKey.values()) {
+      entry.alive = false;
+      entry.leased = false;
+    }
+    this.#leasedCount = 0;
     this.#byKey.clear();
     this.#byConvId.clear();
     this.#ownerCounts.clear();
@@ -982,15 +1056,11 @@ export class ContinuationCache {
   }
 
   snapshot({ enabled = false }: { enabled?: boolean | undefined } = {}): ContinuationSnapshot {
-    let leased = 0;
-    for (const entry of this.#byKey.values()) {
-      if (entry.leased) leased++;
-    }
     return {
       enabled,
       entries: this.#byKey.size,
       maxEntries: this.maxEntries,
-      leased,
+      leased: this.#leasedCount,
       hits: this.#hits,
       misses: this.#misses,
       seeds: this.#seeds,

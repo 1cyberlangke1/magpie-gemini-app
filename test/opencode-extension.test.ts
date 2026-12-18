@@ -7,6 +7,7 @@ import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 
 
 import { PROVIDER_ID, VIRTUAL_BASE_URL, OPENCODE_MODELS, mergeOpenCodeConfig, filterOpenCodeModels } from '../extensions/opencode/models.ts';
+import { readRequestJson } from '../extensions/opencode/fetch-request.ts';
 import { MODEL_SPECS } from '../src/openai-contract.ts';
 import { MODEL_IDS_FOR_PLUS, makeFrame } from './opencode-fixture.ts';
 import { asParam } from "./gateway-fixture-types.ts";
@@ -124,5 +125,91 @@ void test('OpenCode fetch sends gemini-carbon as native mode 8 on a Google AI Ul
   assert.equal(free.res.status, 200);
   assert.equal(((await free.res.json()) as { model?: string }).model, 'gemini-auto');
   assert.equal(free.seenMode, null, 'a Free account never sends Carbon mode 8');
+});
+
+void test('readRequestJson zero-copy slices Uint8Array views with non-zero byteOffset', async () => {
+  const jsonText = JSON.stringify({ model: 'gemini-flash-lite', messages: [{ role: 'user', content: 'hello slice' }] });
+  const jsonBytes = Buffer.from(jsonText, 'utf8');
+  const backing = Buffer.concat([Buffer.from('GARBAGE_PREFIX', 'utf8'), jsonBytes, Buffer.from('GARBAGE_SUFFIX', 'utf8')]);
+  const slice = new Uint8Array(backing.buffer, backing.byteOffset + 14, jsonBytes.byteLength);
+  const parsed = await readRequestJson(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    body: slice,
+  }) as { model?: string; messages?: Array<{ content?: string }> };
+  assert.equal(parsed.model, 'gemini-flash-lite');
+  assert.equal(parsed.messages?.[0]?.content, 'hello slice');
+});
+
+void test('OpenCode fetch skips usage on stream without include_usage and emits accurate usage for include_usage and non-stream', async () => {
+  const plugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
+    decodeSubscription: () => ({ tier: 'pro' }),
+    openTurn: () => ({
+      cancel() {},
+      getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 0, ended: true }),
+      events: asyncFromSync((function* () {
+        yield { type: 'frame', bytes: makeFrame('hello usage world') };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })()),
+    }),
+  }));
+  const hooks = await plugin({});
+  const loaded = await hooks.auth.loader(() => runAsync(() => ({
+    type: 'oauth',
+    refresh: 'usage-refresh',
+    access: 'usage-access',
+    expires: Date.now() + 600_000,
+  })));
+  const fetchFn = must(loaded.fetch);
+  const messages = [{ role: 'user', content: 'Count these prompt characters accurately please.' }];
+
+  // 1. Streaming without include_usage: no usage chunk, ends cleanly with static data: [DONE].
+  const streamNoUsageRes = await fetchFn(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-neon', stream: true, messages }),
+  });
+  assert.equal(streamNoUsageRes.status, 200);
+  const streamNoUsageText = await streamNoUsageRes.text();
+  assert.ok(streamNoUsageText.endsWith('data: [DONE]\n\n'));
+  const noUsageEvents = streamNoUsageText
+    .split('\n\n')
+    .filter((block) => block.startsWith('data: ') && block !== 'data: [DONE]')
+    .map((block) => JSON.parse(block.slice(6)) as { usage?: unknown });
+  assert.ok(noUsageEvents.length > 0);
+  assert.equal(noUsageEvents.some((ev) => ev.usage !== undefined), false);
+
+  // 2. Streaming with include_usage: true -> final usage chunk has accurate prompt_tokens > 0.
+  const streamUsageRes = await fetchFn(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'gemini-neon',
+      stream: true,
+      stream_options: { include_usage: true },
+      messages,
+    }),
+  });
+  assert.equal(streamUsageRes.status, 200);
+  const streamUsageText = await streamUsageRes.text();
+  assert.ok(streamUsageText.endsWith('data: [DONE]\n\n'));
+  const usageEvents = streamUsageText
+    .split('\n\n')
+    .filter((block) => block.startsWith('data: ') && block !== 'data: [DONE]')
+    .map((block) => JSON.parse(block.slice(6)) as { usage?: { prompt_tokens?: number; completion_tokens?: number } | null });
+  const finalUsage = usageEvents.find((ev) => ev.usage && typeof ev.usage === 'object')?.usage;
+  assert.ok(finalUsage && (finalUsage.prompt_tokens ?? 0) > 0, 'expected non-zero prompt_tokens when include_usage is true');
+  assert.ok((finalUsage.completion_tokens ?? 0) > 0, 'expected non-zero completion_tokens when include_usage is true');
+
+  // 3. Non-streaming -> usage.prompt_tokens matches streaming include_usage.
+  const nonStreamRes = await fetchFn(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-neon', stream: false, messages }),
+  });
+  assert.equal(nonStreamRes.status, 200);
+  const nonStreamJson = await nonStreamRes.json() as { usage?: { prompt_tokens?: number; completion_tokens?: number } };
+  assert.equal(nonStreamJson.usage?.prompt_tokens, finalUsage.prompt_tokens);
+  assert.ok((nonStreamJson.usage?.completion_tokens ?? 0) > 0);
 });
 

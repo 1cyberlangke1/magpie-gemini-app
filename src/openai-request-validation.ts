@@ -174,13 +174,16 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
           visit(value[i], depth + 1);
         }
       } else {
-        const entries = Object.entries(value as Record<string, unknown>);
-        if (entries.length > 4096) fail('REQUEST_TOO_LARGE', 413);
-        for (const [key, child] of entries) {
+        const record = value as Record<string, unknown>;
+        const recordKeys = Object.keys(record);
+        if (recordKeys.length > 4096) fail('REQUEST_TOO_LARGE', 413);
+        const attachmentSlot = imageSlots.get(value);
+        const strippedSet = strippedSlots.get(value);
+        for (let i = 0; i < recordKeys.length; i++) {
+          const key = recordKeys[i] as string;
           bytes += Buffer.byteLength(key);
-          const attachmentSlot = imageSlots.get(value);
-          const childSlot = attachmentSlot?.key === key ? attachmentSlot.kind : strippedSlots.get(value)?.has(key) ? 'stripped' : null;
-          visit(child, depth + 1, childSlot);
+          const childSlot = attachmentSlot?.key === key ? attachmentSlot.kind : strippedSet?.has(key) ? 'stripped' : null;
+          visit(record[key], depth + 1, childSlot);
         }
       }
       ancestors.delete(value);

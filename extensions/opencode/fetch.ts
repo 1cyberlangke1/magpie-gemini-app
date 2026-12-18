@@ -8,7 +8,7 @@ import { measurePromptImagePayload as measurePromptImagePayloadImpl, estimateUsa
 import { CANONICAL_BUILT, normalizeChatRequest, toChatAnnotations as toChatAnnotationsImpl } from '../../src/openai-contract.ts';
 import { ContinuationCache, buildContinuationPlan } from '../../src/gateway/continuation-cache.ts';
 import type { ContinuationBodyView, ContinuationGuard, ContinuationPlan } from '../../src/gateway/continuation-cache.ts';
-import { createContinuationStore, resolvePrefixCacheStorePath, type ContinuationStore } from '../../src/gateway/continuation-store.ts';
+import { resolveContinuationStore, type ContinuationStore } from '../../src/gateway/continuation-store.ts';
 import { PrefixCacheAttempt } from '../../src/gateway/app-prefix-cache.ts';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts';
 import { runNativeToolTurn } from '../../src/gateway/native-search-diagnostic.ts';
@@ -170,6 +170,9 @@ export interface OpenCodeFetchDeps {
   continuationCache?: ContinuationCache | undefined;
 }
 
+const SSE_TEXT_ENCODER = new TextEncoder();
+const SSE_DONE_BYTES = SSE_TEXT_ENCODER.encode('data: [DONE]\n\n');
+const SSE_KEEPALIVE_BYTES = SSE_TEXT_ENCODER.encode(': keepalive\n\n');
 const KEEPALIVE_INTERVAL_MS = 15_000;
 const DEFAULT_TIMEOUT_MS = DEFAULT_OPENCODE_TIMEOUT_MS;
 const DEFAULT_SSE_HIGH_WATER_BYTES = 256 * 1024;
@@ -208,16 +211,11 @@ export function createOpenCodeFetch({
     throw new TypeError('resolveAccessToken is required');
   }
   const blobCache = createImageBlobCache();
-  const resolvedPrefixCacheStore: ContinuationStore | null = (() => {
-    if (sharedContinuationCache) return null;
-    if (prefixCacheStore !== undefined) return prefixCacheStore;
-    if (prefixCachePersist === false || prefixCachePersist === null) return null;
-    if (typeof prefixCachePersist === 'string' && prefixCachePersist.trim()) {
-      return createContinuationStore({ filePath: prefixCachePersist.trim() });
-    }
-    const storePath = resolvePrefixCacheStorePath();
-    return storePath ? createContinuationStore({ filePath: storePath }) : null;
-  })();
+  const resolvedPrefixCacheStore = resolveContinuationStore({
+    continuationCache: sharedContinuationCache,
+    prefixCacheStore,
+    prefixCachePersist,
+  });
   const continuationCache = sharedContinuationCache ?? new ContinuationCache({
     ...(resolvedPrefixCacheStore ? { store: resolvedPrefixCacheStore } : {}),
     ...(prefixCacheMaxEntries !== undefined
@@ -534,8 +532,9 @@ export function createOpenCodeFetch({
     const includeUsage = Boolean(
       (rawBody.stream_options as { include_usage?: unknown } | undefined)?.include_usage,
     );
-    const promptChars = measurePromptChars(rawBody);
-    const { imageCount } = measurePromptImagePayload(rawBody);
+    const needUsage = !stream || includeUsage;
+    const promptChars = needUsage ? measurePromptChars(rawBody) : 0;
+    const imageCount = needUsage ? measurePromptImagePayload(rawBody).imageCount : 0;
     const created = Math.floor(Date.now() / 1000);
     const completionId = `chatcmpl-${crypto.randomBytes(12).toString('hex')}`;
 
@@ -627,7 +626,6 @@ export function createOpenCodeFetch({
     // Streaming SSE response: defer HTTP 200 headers until first verified output (or completion)
     // so pre-output validation / auth / upstream errors return genuine 4xx/5xx JSON responses,
     // and link ReadableStream.cancel() to abort the underlying Google HTTP/2 turn.
-    const encoder = new TextEncoder();
     const streamAbort = new AbortController();
     let callerAborted = Boolean(callerSignal?.aborted);
     const onCallerAbort = () => {
@@ -795,13 +793,13 @@ export function createOpenCodeFetch({
       });
     };
 
-    const pushSse = (text: string, { keepalive = false }: { keepalive?: boolean } = {}): Promise<void> => {
+    const pushSse = (data: string | Uint8Array, { keepalive = false }: { keepalive?: boolean } = {}): Promise<void> => {
       if (streamClosed) return Promise.resolve();
       if (keepalive && currentQueuedBytes() > 0) {
         // Coalesce/skip keepalive comments when data or a prior keepalive is already buffered.
         return Promise.resolve();
       }
-      const bytes = encoder.encode(text);
+      const bytes = typeof data === 'string' ? SSE_TEXT_ENCODER.encode(data) : data;
       if (!keepalive && currentQueuedBytes() + bytes.byteLength > maxBufferedBytes) {
         const err = Object.assign(
           new Error(`SSE consumer buffer exceeded ${String(maxBufferedBytes)} byte limit`),
@@ -873,7 +871,7 @@ export function createOpenCodeFetch({
         resolveStart();
         if (keepaliveMs > 0 && !keepaliveTimer) {
           keepaliveTimer = setInterval(() => {
-            void pushSse(': keepalive\n\n', { keepalive: true });
+            void pushSse(SSE_KEEPALIVE_BYTES, { keepalive: true });
           }, keepaliveMs);
           keepaliveTimer.unref();
         }
@@ -934,7 +932,7 @@ export function createOpenCodeFetch({
           });
           await sendUsageChunk(usage);
         }
-        await pushSse('data: [DONE]\n\n');
+        await pushSse(SSE_DONE_BYTES);
       } catch (err) {
         if (!isStartSettled()) {
           rejectStart(streamError || err);
@@ -970,7 +968,7 @@ export function createOpenCodeFetch({
               });
               await sendUsageChunk(usage);
             }
-            await pushSse('data: [DONE]\n\n');
+            await pushSse(SSE_DONE_BYTES);
           } else {
             const upstreamMessage = extractSafeUpstreamMessage(err, { singleLine: true });
             const errView = codedErrorView(err);
@@ -987,7 +985,7 @@ export function createOpenCodeFetch({
                 incomplete: true,
               })}\n\n`,
             );
-            await pushSse('data: [DONE]\n\n');
+            await pushSse(SSE_DONE_BYTES);
           }
         } catch {
           // Slow consumer overflow or closed stream already transitioned streamController/streamAbort.

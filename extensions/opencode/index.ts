@@ -4,7 +4,7 @@ import { parseMagpiePackageOptions } from './options.ts';
 import type { MagpieToolAuthClient } from './tool-auth.ts';
 import { createMagpiePluginToolHook, type MagpieToolHandlerDeps } from './tool-hook.ts';
 import { ContinuationCache } from '../../src/gateway/continuation-cache.ts';
-import { createContinuationStore, resolvePrefixCacheStorePath, type ContinuationStore } from '../../src/gateway/continuation-store.ts';
+import { isInTestRunner, resolveContinuationStore } from '../../src/gateway/continuation-store.ts';
 import { startPageServer, type RunningPageServer } from './page-server.ts';
 
 // 输入：插件宿主注入的 client；输出：插件工厂消费的输入视图；预期：缺失时按 undefined 处理。
@@ -39,32 +39,21 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
       parsedOptions.defaultModel !== 'auto' ? parsedOptions.defaultModel : toolDeps?.defaultModel;
     const effectivePrefixCache = authDeps.prefixCache ?? parsedOptions.prefixCache;
     const effectiveMaxEntries = authDeps.prefixCacheMaxEntries ?? parsedOptions.prefixCacheMaxEntries;
-    const sharedStore: ContinuationStore | null = (() => {
-      if (authDeps.continuationCache) return null;
-      if (authDeps.prefixCacheStore !== undefined) return authDeps.prefixCacheStore;
-      if (authDeps.prefixCachePersist === false || authDeps.prefixCachePersist === null) return null;
-      if (typeof authDeps.prefixCachePersist === 'string' && authDeps.prefixCachePersist.trim()) {
-        return createContinuationStore({ filePath: authDeps.prefixCachePersist.trim() });
-      }
-      const storePath = resolvePrefixCacheStorePath(authDeps.env);
-      return storePath ? createContinuationStore({ filePath: storePath }) : null;
-    })();
+    const sharedStore = resolveContinuationStore({
+      continuationCache: authDeps.continuationCache,
+      prefixCacheStore: authDeps.prefixCacheStore,
+      prefixCachePersist: authDeps.prefixCachePersist,
+      env: authDeps.env,
+    });
     const sharedCache = authDeps.continuationCache ?? new ContinuationCache({
       maxEntries: effectiveMaxEntries,
       maxEntriesPerOwner: effectiveMaxEntries,
       ...(sharedStore ? { store: sharedStore } : {}),
     });
 
-    const bunMain = (globalThis as { Bun?: { main?: unknown } }).Bun?.main;
-    const inTestRunner =
-      process.execArgv.includes('--test') ||
-      Boolean(process.env.NODE_TEST_CONTEXT) ||
-      process.argv[1] === 'test' ||
-      (typeof bunMain === 'string' && bunMain.endsWith('.test.ts')) ||
-      process.argv.some((arg) => arg.endsWith('.test.ts'));
     const shouldStartPageServer =
       startPageServerOpt === true ||
-      (startPageServerOpt !== false && !inTestRunner);
+      (startPageServerOpt !== false && !isInTestRunner());
 
     const { auth, getSubscriptionTier, resolveAccountLabel } = createOpenCodeAuthHook({
       client: input?.client,
@@ -94,7 +83,7 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
             ...(pageDir ? { pageDir } : {}),
           });
           onPageServerReady?.(server);
-          if (!inTestRunner) {
+          if (!isInTestRunner()) {
             process.stdin.once('end', () => {
               void server.close();
             });

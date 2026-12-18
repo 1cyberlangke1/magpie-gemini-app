@@ -4,10 +4,17 @@
  * Kept separate from robin-current.mjs so chat-only extension packages (Pi, OpenClaw, OpenCode)
  * stay compact without bundling unused Veo polling/response codecs.
  */
-import { lengthDelimited as message, parse, varintField, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
-import { buildRequestMetadata, isWellFormedString, type RequestMetadataOptions } from './robin-current.ts';
-
-const utf8 = new TextDecoder('utf-8', { fatal: true });
+import { lengthDelimited as message, varintField, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
+import {
+  buildRequestMetadata,
+  firstMessageFieldsStrict,
+  isWellFormedString,
+  optionalScalar,
+  optionalString,
+  optionalStringStrict,
+  parseMessageStrict,
+  type RequestMetadataOptions,
+} from './robin-current.ts';
 
 export const VIDEO_ERROR_TYPES: Readonly<Record<number, string>> = Object.freeze({
   0: 'UNSPECIFIED',
@@ -23,56 +30,6 @@ function string(number: number, value: unknown): Buffer {
   if (typeof value !== 'string') throw new TypeError('Expected string');
   if (!isWellFormedString(value)) throw new Error('Invalid UTF-16');
   return message(number, Buffer.from(value, 'utf8'));
-}
-
-function optionalString(fields: readonly ProtoField[], number: number): string | null {
-  const found = fields.find(f => f.number === number && f.wire === 2);
-  if (!found || !found.payload.length) return null;
-  try { return utf8.decode(found.payload); } catch { return null; }
-}
-
-interface StrictStringResult {
-  value: string | null;
-  malformed: boolean;
-}
-
-function optionalStringStrict(fields: readonly ProtoField[], number: number): StrictStringResult {
-  const found = fields.find(f => f.number === number);
-  if (!found) return { value: null, malformed: false };
-  if (found.wire !== 2) return { value: null, malformed: true };
-  if (!found.payload.length) return { value: null, malformed: false };
-  try {
-    return { value: utf8.decode(found.payload), malformed: false };
-  } catch {
-    return { value: null, malformed: true };
-  }
-}
-
-function optionalScalar(fields: readonly ProtoField[], number: number): number | null {
-  const found = fields.find(f => f.number === number && f.wire === 0);
-  if (!found) return null;
-  let value = 0n, shift = 0n;
-  for (const byte of found.payload) {
-    value |= BigInt(byte & 127) << shift;
-    if (!(byte & 128)) return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
-    shift += 7n;
-  }
-  return null;
-}
-
-interface StrictMessageResult {
-  fields: ProtoField[];
-  malformed: boolean;
-}
-
-function parseMessageStrict(bytes: Buffer | null | undefined): StrictMessageResult {
-  if (!bytes || !bytes.length) return { fields: [], malformed: false };
-  try { return { fields: parse(bytes), malformed: false }; } catch { return { fields: [], malformed: true }; }
-}
-
-function firstMessageFieldsStrict(fields: readonly ProtoField[], number: number): StrictMessageResult {
-  const found = fields.find(f => f.number === number && f.wire === 2);
-  return found ? parseMessageStrict(found.payload) : { fields: [], malformed: false };
 }
 
 /** Build ClientGetConversationTurnRequest for polling async video generation turns

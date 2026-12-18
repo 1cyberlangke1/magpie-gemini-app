@@ -1,12 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { lengthDelimited as m } from '../native-wire/protobuf.ts';
-import { ContinuationCache } from '../src/gateway/continuation-cache.ts';
+import { ContinuationCache, buildContinuationPlan } from '../src/gateway/continuation-cache.ts';
+import type { ContinuationBodyView } from '../src/gateway/continuation-cache.ts';
 import { createContinuationStore } from '../src/gateway/continuation-store.ts';
 import { createImageBlobCache } from '../src/gateway/image-upload.ts';
+import { CANONICAL_BUILT, normalizeChatRequest } from '../src/openai-contract.ts';
+import { compileToolPolicy, getCompiledSerializedTools } from '../src/tool-protocol.ts';
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 import type { StoredAuthRecord } from '../extensions/opencode/auth.ts';
 import { VIRTUAL_BASE_URL } from '../extensions/opencode/models.ts';
@@ -546,4 +550,424 @@ void test('ContinuationCache defaults to pure LRU without wall-clock idle/age ex
   assert.equal(cache.peekAccountId('sess-lru', 'acct-1', 'hash-b'), null);
   assert.equal(cache.peekAccountId('sess-lru', 'acct-1', 'hash-a2'), 'acct-1');
   assert.equal(cache.peekAccountId('sess-lru', 'acct-1', 'hash-c'), 'acct-1');
+});
+
+void test('ContinuationCache persists cumulative stats across restarts and handles legacy or invalid stats safely', async () => {
+  await withTempDir(async (dir) => {
+    const filePath = path.join(dir, 'stats-cache.v1.json');
+    const store1 = createContinuationStore({ filePath, debounceMs: 0 });
+    const store2 = createContinuationStore({ filePath, debounceMs: 0 });
+    try {
+      const cache1 = new ContinuationCache({ store: store1, maxTurnsPerConversation: 2 });
+      assert.equal(
+        cache1.commitSeed({
+          owner: 'gemini-app',
+          partition: 'sess-stats',
+          accountId: 'acc-1',
+          accountLabel: 'user@example.com',
+          nextPrefixHash: 'hash-s1',
+          convId: 'conv-stats-1',
+          contBytes: Buffer.from('cursor-1', 'utf8'),
+          enabledEpoch: cache1.epoch,
+        }),
+        true,
+      );
+      // Trigger a miss, a hit + commit (which hits maxTurnsPerConversation=2 and persists savedWireBytes), fallback, and bypass.
+      assert.equal(cache1.acquireLease({ owner: 'gemini-app', partition: 'sess-stats', prefixHash: 'missing' }), null);
+      const lease = cache1.acquireLease({ owner: 'gemini-app', partition: 'sess-stats', prefixHash: 'hash-s1' });
+      assert.ok(lease !== null);
+      assert.equal(
+        lease.commit({
+          nextPrefixHash: 'hash-s2',
+          nextConvId: 'conv-stats-1',
+          nextContBytes: Buffer.from('cursor-2', 'utf8'),
+          savedWireBytes: 4096,
+        }),
+        false,
+        'reaching maxTurnsPerConversation evicts entry while still recording savedWireBytes',
+      );
+      cache1.recordFallback();
+      cache1.recordBypass();
+      await cache1.flushPersistence();
+
+      const snap1 = cache1.snapshot({ enabled: true });
+      assert.equal(snap1.seeds, 1);
+      assert.equal(snap1.hits, 1);
+      assert.equal(snap1.misses, 1);
+      assert.equal(snap1.fallbacks, 1);
+      assert.equal(snap1.bypasses, 1);
+      assert.equal(snap1.evictions, 1);
+      assert.equal(snap1.savedWireBytes, 4096);
+
+      // Restart: reloaded instance must restore all persisted cumulative counters.
+      const cache2 = new ContinuationCache({ store: store2, maxTurnsPerConversation: 2 });
+      const snap2 = cache2.snapshot({ enabled: true });
+      assert.deepEqual(
+        {
+          seeds: snap2.seeds,
+          hits: snap2.hits,
+          misses: snap2.misses,
+          fallbacks: snap2.fallbacks,
+          bypasses: snap2.bypasses,
+          evictions: snap2.evictions,
+          savedWireBytes: snap2.savedWireBytes,
+        },
+        {
+          seeds: 1,
+          hits: 1,
+          misses: 1,
+          fallbacks: 1,
+          bypasses: 1,
+          evictions: 1,
+          savedWireBytes: 4096,
+        },
+      );
+    } finally {
+      store1.dispose();
+      store2.dispose();
+    }
+
+    // Legacy v1 file without stats & file with malformed/negative stats must sanitize safely.
+    const malformedPath = path.join(dir, 'malformed-stats.v1.json');
+    await fsp.writeFile(
+      malformedPath,
+      JSON.stringify({
+        version: 1,
+        entries: [],
+        stats: { hits: 7, misses: -3, seeds: 2.5, fallbacks: 'bad', bypasses: 3, evictions: null, savedWireBytes: 1024 },
+      }),
+      'utf8',
+    );
+    const malformedStore = createContinuationStore({ filePath: malformedPath, debounceMs: 0 });
+    try {
+      const cache3 = new ContinuationCache({ store: malformedStore });
+      const snap3 = cache3.snapshot({ enabled: true });
+      assert.equal(snap3.hits, 7);
+      assert.equal(snap3.misses, 0);
+      assert.equal(snap3.seeds, 0);
+      assert.equal(snap3.fallbacks, 0);
+      assert.equal(snap3.bypasses, 3);
+      assert.equal(snap3.evictions, 0);
+      assert.equal(snap3.savedWireBytes, 1024);
+    } finally {
+      malformedStore.dispose();
+    }
+  });
+});
+
+void test('buildContinuationPlan incremental hashing stays chain-consistent and idempotent on long histories', () => {
+  const messages: Array<{ role: string; content: string }> = [{ role: 'system', content: 'Be concise.' }];
+  for (let i = 0; i < 60; i++) {
+    messages.push({ role: 'user', content: `Turn ${String(i)} user question `.repeat(10) });
+    messages.push({ role: 'assistant', content: `Turn ${String(i)} assistant reply `.repeat(10) });
+  }
+  messages.push({ role: 'user', content: 'Final follow-up question' });
+
+  const plan1 = buildContinuationPlan({ model: 'gemini-flash-lite', messages });
+  assert.equal(plan1.eligible, true);
+  assert.equal(plan1.canHit, true);
+  assert.ok(plan1.prefixHash);
+
+  const reply = { role: 'assistant', content: 'Final follow-up answer' };
+  const nextHashA = plan1.computeNextPrefixHash(reply);
+  const nextHashB = plan1.computeNextPrefixHash(reply);
+  assert.ok(nextHashA);
+  assert.equal(nextHashA, nextHashB, 'repeated computeNextPrefixHash calls must be idempotent');
+
+  const plan2 = buildContinuationPlan({
+    model: 'gemini-flash-lite',
+    messages: [...messages, reply, { role: 'user', content: 'Next turn' }],
+  });
+  assert.equal(plan2.eligible, true);
+  assert.equal(plan2.canHit, true);
+  assert.equal(plan2.prefixHash, nextHashA, 'next turn prefixHash must match prior computeNextPrefixHash');
+});
+
+void test('ContinuationCache O(1) leased counter stays accurate across acquire, commit, release, invalidate, evict, and clear', () => {
+  const cache = new ContinuationCache({ maxEntries: 10, maxEntriesPerOwner: 10 });
+  for (let i = 1; i <= 4; i++) {
+    assert.equal(
+      cache.commitSeed({
+        owner: `owner-${String(i)}`,
+        partition: 'p',
+        accountId: i <= 2 ? 'acc-a' : 'acc-b',
+        nextPrefixHash: `h-${String(i)}`,
+        convId: `conv-${String(i)}`,
+        contBytes: Buffer.from(`c-${String(i)}`),
+        enabledEpoch: cache.epoch,
+      }),
+      true,
+    );
+  }
+  assert.equal(cache.snapshot({ enabled: true }).leased, 0);
+
+  const l1 = cache.acquireLease({ owner: 'owner-1', partition: 'p', prefixHash: 'h-1' });
+  const l2 = cache.acquireLease({ owner: 'owner-2', partition: 'p', prefixHash: 'h-2' });
+  const l3 = cache.acquireLease({ owner: 'owner-3', partition: 'p', prefixHash: 'h-3' });
+  assert.ok(l1 && l2 && l3);
+  assert.equal(cache.snapshot({ enabled: true }).leased, 3);
+
+  l1.releaseWithoutCommit();
+  assert.equal(cache.snapshot({ enabled: true }).leased, 2);
+
+  assert.equal(
+    l2.commit({ nextPrefixHash: 'h-2b', nextConvId: 'conv-2', nextContBytes: Buffer.from('c-2b') }),
+    true,
+  );
+  assert.equal(cache.snapshot({ enabled: true }).leased, 1);
+
+  l3.invalidate();
+  assert.equal(cache.snapshot({ enabled: true }).leased, 0);
+
+  const l4 = cache.acquireLease({ owner: 'owner-4', partition: 'p', prefixHash: 'h-4' });
+  assert.ok(l4);
+  assert.equal(cache.snapshot({ enabled: true }).leased, 1);
+  cache.evictByAccount('acc-b');
+  assert.equal(cache.snapshot({ enabled: true }).leased, 0);
+
+  const l1Again = cache.acquireLease({ owner: 'owner-1', partition: 'p', prefixHash: 'h-1' });
+  assert.ok(l1Again);
+  assert.equal(cache.snapshot({ enabled: true }).leased, 1);
+  cache.clear({ persist: false });
+  assert.equal(cache.snapshot({ enabled: true }).leased, 0);
+});
+
+void test('buildContinuationPlan reuses built.policy from normalizeChatRequest without recompiling tools', () => {
+  const tools = [
+    {
+      type: 'function',
+      function: {
+        name: 'read_file',
+        description: 'Read a file from disk',
+        parameters: {
+          type: 'object',
+          properties: { path: { type: 'string' } },
+          required: ['path'],
+        },
+      },
+    },
+  ];
+  const baseBody = {
+    model: 'gemini-flash-lite',
+    tools,
+    tool_choice: 'auto',
+    messages: [
+      { role: 'user', content: 'Read README.md' },
+      { role: 'assistant', content: 'Reading now.' },
+      { role: 'user', content: 'Summarize it.' },
+    ],
+  };
+
+  const canonical = normalizeChatRequest(baseBody, { allowAutoModel: false });
+  const canonicalWithoutBuilt: ContinuationBodyView = {
+    ...(canonical as ContinuationBodyView),
+    [CANONICAL_BUILT]: undefined,
+  };
+  const planFromCanonical = buildContinuationPlan(canonical as ContinuationBodyView);
+  const planFreshFromCanonical = buildContinuationPlan(canonicalWithoutBuilt);
+  const planFresh = buildContinuationPlan(baseBody);
+  assert.equal(planFromCanonical.eligible, true);
+  assert.equal(planFromCanonical.canHit, true);
+  assert.equal(planFromCanonical.prefixHash, planFreshFromCanonical.prefixHash);
+  assert.equal(planFromCanonical.deltaPrompt, planFreshFromCanonical.deltaPrompt);
+  const reply = { role: 'assistant', content: 'Summary done.' };
+  assert.equal(planFromCanonical.computeNextPrefixHash(reply), planFreshFromCanonical.computeNextPrefixHash(reply));
+
+  // Verify body.tools is never read when [CANONICAL_BUILT].policy is already compiled.
+  let toolsGetterCalls = 0;
+  const compiled = compileToolPolicy(tools, 'auto');
+  const guardedBody: ContinuationBodyView = {
+    model: 'gemini-flash-lite',
+    tool_choice: 'auto',
+    messages: baseBody.messages,
+    [CANONICAL_BUILT]: { policy: compiled },
+  };
+  Object.defineProperty(guardedBody, 'tools', {
+    enumerable: true,
+    get() {
+      toolsGetterCalls++;
+      return tools;
+    },
+  });
+  const planReused = buildContinuationPlan(guardedBody);
+  assert.equal(toolsGetterCalls, 0, 'expected built.policy to be reused without touching body.tools');
+  assert.equal(planReused.prefixHash, planFresh.prefixHash);
+  assert.equal(planReused.deltaPrompt, planFresh.deltaPrompt);
+});
+
+void test('hashCanonicalJson clean-string fast path matches JSON.stringify SHA-256 across ASCII, Unicode, escapes, and lone surrogates', () => {
+  const cases = [
+    '',
+    'plain ascii text 0123456789 /foo-bar_baz.ts',
+    '你好世界 café 日本語 Ελληνικά — €100',
+    'emoji 🚀 family 👨‍👩‍👧‍👦 music 𝄞',
+    'quotes "inside" string',
+    'backslashes C:\\Users\\test\\file',
+    'controls \x00 \x08 \t \n \x0c \r \x1f end',
+    'del \x7f and separators \u2028 \u2029',
+    'lone high \uD800 surrogate',
+    'lone low \uDC00 surrogate',
+    'a'.repeat(65_536),
+  ];
+
+  const policy = compileToolPolicy([], 'auto');
+  const policyHash = crypto.createHash('sha256').update(JSON.stringify({
+    model: 'gemini-flash-lite',
+    thinkingLevel: null,
+    parallelToolCalls: true,
+    tools: getCompiledSerializedTools(policy) ?? '[]',
+    toolChoice: policy.choice,
+    namespaces: null,
+  })).digest('hex');
+
+  for (const sample of cases) {
+    const plan = buildContinuationPlan({
+      model: 'gemini-flash-lite',
+      messages: [
+        { role: 'user', content: [{ type: 'custom_payload', value: sample }] },
+        { role: 'assistant', content: 'ack' },
+        { role: 'user', content: 'next' },
+      ],
+    });
+    assert.equal(plan.eligible, true);
+    assert.equal(plan.canHit, true);
+
+    const expectedPartDigest = crypto
+      .createHash('sha256')
+      .update(`{"type":"custom_payload","value":${JSON.stringify(sample)}}`)
+      .digest('hex');
+    const expectedHash = crypto
+      .createHash('sha256')
+      .update('v1\0')
+      .update(policyHash)
+      .update('\0')
+      .update(JSON.stringify({ role: 'user', content: [{ type: 'other', digest: expectedPartDigest }] }))
+      .update('\0')
+      .update(JSON.stringify({ role: 'assistant', content: 'ack' }))
+      .digest('hex');
+
+    assert.equal(plan.prefixHash, expectedHash, `hash mismatch for sample length ${String(sample.length)}`);
+  }
+});
+
+void test('ContinuationCache contBytesBase64 cache preserves exact binary round-trip across seed, commit, and reload', async () => {
+  await withTempDir(async (dir) => {
+    const filePath = path.join(dir, 'binary-cont.v1.json');
+    const store1 = createContinuationStore({ filePath, debounceMs: 0 });
+    const store2 = createContinuationStore({ filePath, debounceMs: 0 });
+    const store3 = createContinuationStore({ filePath, debounceMs: 0 });
+    try {
+      const seedBytes = Buffer.from([0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, 0x0a, 0x42]);
+      const commitBytes = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x99, 0xaa]);
+
+      const cache1 = new ContinuationCache({ store: store1 });
+      assert.equal(
+        cache1.commitSeed({
+          owner: 'gemini-app',
+          partition: 'bin-p',
+          accountId: 'acc-bin',
+          nextPrefixHash: 'hash-bin-1',
+          convId: 'conv-bin-1',
+          contBytes: seedBytes,
+          enabledEpoch: cache1.epoch,
+        }),
+        true,
+      );
+      await cache1.flushPersistence();
+
+      const persisted1 = parseJson<{ entries: Array<{ contBytes: string }> }>(await fsp.readFile(filePath, 'utf8'));
+      assert.equal(must(persisted1.entries[0]).contBytes, seedBytes.toString('base64'));
+
+      const cache2 = new ContinuationCache({ store: store2 });
+      const lease = cache2.acquireLease({ owner: 'gemini-app', partition: 'bin-p', prefixHash: 'hash-bin-1' });
+      assert.ok(lease !== null);
+      assert.deepEqual(lease.contBytes, seedBytes);
+      assert.equal(
+        lease.commit({
+          nextPrefixHash: 'hash-bin-2',
+          nextConvId: 'conv-bin-1',
+          nextContBytes: commitBytes,
+        }),
+        true,
+      );
+      await cache2.flushPersistence();
+
+      const persisted2 = parseJson<{ entries: Array<{ contBytes: string }> }>(await fsp.readFile(filePath, 'utf8'));
+      assert.equal(must(persisted2.entries[0]).contBytes, commitBytes.toString('base64'));
+
+      const cache3 = new ContinuationCache({ store: store3 });
+      const lease3 = cache3.acquireLease({ owner: 'gemini-app', partition: 'bin-p', prefixHash: 'hash-bin-2' });
+      assert.ok(lease3 !== null);
+      assert.deepEqual(lease3.contBytes, commitBytes);
+      lease3.releaseWithoutCommit();
+    } finally {
+      store1.dispose();
+      store2.dispose();
+      store3.dispose();
+    }
+  });
+});
+
+void test('ContinuationCache purgeExpired, evictByAccount, and evictByOwner delete safely during Map iteration', () => {
+  let now = 1_000;
+  const cache = new ContinuationCache({
+    maxEntries: 20,
+    maxEntriesPerOwner: 20,
+    idleTtlMs: 5_000,
+    maxAgeMs: 50_000,
+    now: () => now,
+  });
+
+  const seed = (owner: string, accountId: string, id: string) =>
+    cache.commitSeed({
+      owner,
+      partition: 'p',
+      accountId,
+      nextPrefixHash: `h-${id}`,
+      convId: `conv-${id}`,
+      contBytes: Buffer.from(`bytes-${id}`),
+      enabledEpoch: cache.epoch,
+    });
+
+  // Seed 3 early entries at t=1_000 (one will be leased so purgeExpired must skip it).
+  assert.equal(seed('owner-1', 'acc-a', 'exp-1'), true);
+  assert.equal(seed('owner-1', 'acc-b', 'exp-leased'), true);
+  assert.equal(seed('owner-2', 'acc-a', 'exp-2'), true);
+
+  const heldLease = cache.acquireLease({ owner: 'owner-1', partition: 'p', prefixHash: 'h-exp-leased' });
+  assert.ok(heldLease !== null);
+
+  // Advance clock and seed fresh entries interleaved across accounts and owners.
+  now = 5_000;
+  assert.equal(seed('owner-1', 'acc-a', 'fresh-1'), true);
+  assert.equal(seed('owner-2', 'acc-b', 'fresh-2'), true);
+  assert.equal(seed('owner-1', 'acc-a', 'fresh-3'), true);
+  assert.equal(seed('owner-2', 'acc-a', 'fresh-4'), true);
+  assert.equal(seed('owner-1', 'acc-b', 'fresh-5'), true);
+
+  // Advance to t=7_000: exp-1 and exp-2 exceed idleTtlMs (6_000 > 5_000), while exp-leased is leased and fresh-* are valid.
+  now = 7_000;
+  assert.equal(cache.acquireLease({ owner: 'owner-1', partition: 'p', prefixHash: 'missing' }), null);
+  assert.equal(cache.peekAccountId('owner-1', 'p', 'h-exp-1'), null);
+  assert.equal(cache.peekAccountId('owner-2', 'p', 'h-exp-2'), null);
+  assert.equal(cache.snapshot({ enabled: true }).leased, 1);
+  assert.equal(cache.snapshot({ enabled: true }).entries, 6);
+
+  heldLease.releaseWithoutCommit();
+
+  // evictByAccount('acc-a') removes fresh-1, fresh-3, fresh-4 (3 entries) and keeps acc-b entries intact.
+  const removedAccA = cache.evictByAccount('acc-a');
+  assert.equal(removedAccA, 3);
+  assert.equal(cache.peekAccountId('owner-1', 'p', 'h-fresh-1'), null);
+  assert.equal(cache.peekAccountId('owner-1', 'p', 'h-fresh-3'), null);
+  assert.equal(cache.peekAccountId('owner-2', 'p', 'h-fresh-4'), null);
+  assert.equal(cache.peekAccountId('owner-2', 'p', 'h-fresh-2'), 'acc-b');
+  assert.equal(cache.peekAccountId('owner-1', 'p', 'h-fresh-5'), 'acc-b');
+
+  // evictByOwner('owner-1') removes remaining owner-1 entries (exp-leased + fresh-5) and keeps owner-2.
+  const removedOwner1 = cache.evictByOwner('owner-1');
+  assert.equal(removedOwner1, 2);
+  assert.equal(cache.peekAccountId('owner-1', 'p', 'h-fresh-5'), null);
+  assert.equal(cache.peekAccountId('owner-2', 'p', 'h-fresh-2'), 'acc-b');
+  assert.equal(cache.snapshot({ enabled: true }).entries, 1);
 });

@@ -256,6 +256,78 @@ void test('Page server E2E: health endpoint, security gates, live LRU SSE update
   }
 });
 
+void test('Page server E2E: HEAD /api/cache/stream does not hang or leak subscribers, and abrupt SSE disconnect cleans up', async () => {
+  const cache = new ContinuationCache({ maxEntries: 16 });
+  const server = await startPageServer({
+    cache,
+    isPrefixCacheEnabled: () => true,
+    port: 0,
+    coalesceMs: 10,
+  });
+
+  try {
+    // 1. HEAD /api/cache/stream returns 200 with empty body and zero leaked subscribers.
+    const headStream = await fetch(`${server.baseUrl}/api/cache/stream`, {
+      method: 'HEAD',
+      signal: AbortSignal.timeout(2_000),
+    });
+    assert.equal(headStream.status, 200);
+    assert.match(headStream.headers.get('content-type') ?? '', /^text\/event-stream/i);
+    assert.equal(await headStream.text(), '');
+    assert.equal(server.subscriberCount(), 0);
+    assert.equal(cache.listenerCount, 0);
+
+    // 2. HEAD on static assets and health endpoint also return 200 with empty body.
+    for (const target of ['/', '/app.js', '/api/cache/health', '/_magpie/bridge.js']) {
+      const headRes = await fetch(`${server.baseUrl}${target}`, {
+        method: 'HEAD',
+        signal: AbortSignal.timeout(2_000),
+      });
+      assert.equal(headRes.status, 200, `expected 200 for HEAD ${target}`);
+      assert.equal(await headRes.text(), '');
+    }
+
+    // 3. Two SSE clients connect; abrupt disconnect of one cleans up without affecting the other.
+    const sse1 = await openSseClient(`${server.baseUrl}/api/cache/stream`);
+    const sse2 = await openSseClient(`${server.baseUrl}/api/cache/stream`);
+    try {
+      await sse1.nextEvent();
+      await sse2.nextEvent();
+      assert.equal(server.subscriberCount(), 2);
+      assert.equal(cache.listenerCount, 1);
+
+      await sse1.close();
+      await waitUntil(() => server.subscriberCount() === 1);
+
+      // Mutate cache and verify remaining subscriber receives the update.
+      assert.equal(
+        cache.commitSeed({
+          owner: 'opencode',
+          partition: 'gemini-neon:high',
+          accountId: 'acct-cleanup@example.invalid',
+          nextPrefixHash: 'short-hash-12345',
+          convId: 'c_cleanup_1',
+          contBytes: Buffer.from('opaque-cleanup'),
+          enabledEpoch: cache.epoch,
+        }),
+        true,
+      );
+      const update = await waitForEventMatching(sse2, (p) => p.entries.length === 1);
+      assert.equal(must(update.entries[0]).convId, 'c_cleanup_1');
+      assert.equal(server.subscriberCount(), 1);
+    } finally {
+      await sse1.close();
+      await sse2.close();
+    }
+
+    await waitUntil(() => server.subscriberCount() === 0 && cache.listenerCount === 0);
+    assert.equal(server.subscriberCount(), 0);
+    assert.equal(cache.listenerCount, 0);
+  } finally {
+    await server.close();
+  }
+});
+
 void test('Page server E2E: two concurrent servers on distinct ports run without conflict', async () => {
   const serverA = await startPageServer({
     cache: new ContinuationCache({ maxEntries: 16 }),

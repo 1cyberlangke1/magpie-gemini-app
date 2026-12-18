@@ -2,6 +2,7 @@ import { refreshNativeCredential as defaultRefreshNativeCredential } from '../..
 import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.ts';
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.ts';
 import {
+  computeExpiresAtMs,
   resolveOAuthConfig,
   type OAuthProfile,
   type RefreshNativeCredentialFunction,
@@ -69,15 +70,6 @@ const defaultDecodeSubscriptionTyped =
 
 function fail(code: string, message: string): never {
   throw Object.assign(new Error(message), { code });
-}
-
-// 输入：OAuth 有效期秒数与当前时间；输出：过期毫秒戳；预期：与 provider auth 相同的 5 分钟缓冲规则。
-function computeExpiresAt(expiresInSeconds: number | null | undefined, nowMs: number): number {
-  const ttlSeconds =
-    Number.isFinite(expiresInSeconds) && typeof expiresInSeconds === 'number' && expiresInSeconds > 0
-      ? expiresInSeconds
-      : 3600;
-  return nowMs + Math.max(60, ttlSeconds - 300) * 1000;
 }
 
 // 输入：Magpie client 与可注入依赖；输出：工具认证适配器；预期：通过 client.auth.lock/set 读写插件登录。
@@ -208,7 +200,7 @@ export function createMagpieToolAuth(
         typeof refreshed.refreshToken === 'string' && refreshed.refreshToken
           ? refreshed.refreshToken
           : startRefresh;
-      const nextExpires = computeExpiresAt(refreshed.expiresInSeconds, now());
+      const nextExpires = computeExpiresAtMs(refreshed.expiresInSeconds, now);
       const detectedTier = await detectSubscriptionTier(refreshed.accessToken, signal);
       const nextStored: MagpieStoredAuthRecord = {
         ...stored,

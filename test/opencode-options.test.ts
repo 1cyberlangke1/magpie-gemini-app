@@ -41,22 +41,34 @@ void test('package options parse defaults, env fallback, tools and validation', 
   assert.equal(resolveOpenCodeStreamThoughts({ GEMINI_OPENCODE_STREAM_THOUGHTS: '0' }), false);
   assert.equal(parseOpenCodeTimeoutMs(10_000), 10_000);
   assert.equal(parseOpenCodeTimeoutMs('600000'), 600_000);
+  assert.equal(parseOpenCodeTimeoutMs(' 45000 '), 45_000);
   assert.equal(parseOpenCodeTimeoutMs(9_999), undefined);
   assert.equal(parseOpenCodeTimeoutMs(600_001), undefined);
+  assert.equal(parseOpenCodeTimeoutMs(10_000.5), undefined);
+  assert.equal(parseOpenCodeTimeoutMs(Number.NaN), undefined);
+  assert.equal(parseOpenCodeTimeoutMs(''), undefined);
+  assert.equal(parseOpenCodeTimeoutMs('0010000'), undefined);
   assert.equal(parseOpenCodeTimeoutMs('not-a-number'), undefined);
+  assert.equal(parseOpenCodeTimeoutMs(null), undefined);
   assert.equal(resolveOpenCodeTimeoutMs({}), DEFAULT_OPENCODE_TIMEOUT_MS);
   assert.equal(resolveOpenCodeTimeoutMs({ GEMINI_OPENCODE_TIMEOUT_MS: '45000' }), 45_000);
   assert.equal(resolveOpenCodeTimeoutMs({ GEMINI_OPENCODE_TIMEOUT_MS: '9999999' }), DEFAULT_OPENCODE_TIMEOUT_MS);
   assert.equal(parsePrefixCacheMaxEntries(16), 16);
   assert.equal(parsePrefixCacheMaxEntries('4096'), 4096);
+  assert.equal(parsePrefixCacheMaxEntries(' 256 '), 256);
   assert.equal(parsePrefixCacheMaxEntries(15), undefined);
   assert.equal(parsePrefixCacheMaxEntries(4097), undefined);
+  assert.equal(parsePrefixCacheMaxEntries(16.2), undefined);
+  assert.equal(parsePrefixCacheMaxEntries('00016'), undefined);
   assert.equal(parsePrefixCacheMaxEntries('not-a-number'), undefined);
   assert.equal(parsePagePort(1024), 1024);
   assert.equal(parsePagePort('9178'), 9178);
+  assert.equal(parsePagePort(' 9178 '), 9178);
   assert.equal(parsePagePort(65535), 65535);
   assert.equal(parsePagePort(1023), undefined);
   assert.equal(parsePagePort(65536), undefined);
+  assert.equal(parsePagePort(9178.1), undefined);
+  assert.equal(parsePagePort('001024'), undefined);
   assert.equal(parsePagePort('bad'), undefined);
 
   assert.deepEqual(parseMagpiePackageOptions(undefined, {}), {
