@@ -12,7 +12,7 @@ import { quotaDowngradeCode } from './gateway/quota-failover.ts';
 import { TOOL_ERRORS, toolRecoveryInstruction } from './gateway/automatic-recovery.ts';
 import { validateStructuredOutputText } from './gateway/structured-output.ts';
 import { softErrorReason } from './gateway/soft-error.ts';
-import { observeNative } from './gateway/native-diagnostic.ts';
+import { observeNative } from './best-effort.ts';
 import type { CollectedImage, CollectInputMessage } from './image-input.ts';
 import type { ImageBlobCacheEntry } from './gateway/image-upload.ts';
 import type { NativeOutputInspection } from './gateway/output-recovery.ts';

@@ -257,32 +257,3 @@ export function singular(input: Buffer, number: number, { required = false }: { 
   if (first.wire !== 2) throw new Error(`Field ${String(number)} must be length-delimited`);
   return first.payload;
 }
-
-export function replaceFields(input: Buffer, number: number, values: readonly Buffer[]): Buffer {
-  if (!Array.isArray(values)) throw new TypeError('Expected replacement array');
-  const replacementValues: readonly Buffer[] = values;
-  let replacementSize = 0;
-  for (const value of replacementValues) {
-    bytes(value);
-    replacementSize += value.length + varint(value.length).length + varint(BigInt(number) * 8n + 2n).length;
-    if (replacementSize > MAX_MESSAGE_BYTES) throw new RangeError('Replacements exceed 16 MiB');
-  }
-  const replacements = replacementValues.map(v => lengthDelimited(number, v));
-  const fields = parse(input), out: Buffer[] = [];
-  let inserted = false;
-  for (const field of fields) {
-    if (field.number === number) {
-      if (field.wire !== 2) throw new Error(`Field ${String(number)} has wrong wire type`);
-      if (!inserted) out.push(...replacements);
-      inserted = true;
-    } else out.push(field.raw);
-  }
-  if (!inserted) out.push(...replacements);
-  if (out.reduce((size, part) => size + part.length, 0) > MAX_MESSAGE_BYTES)
-    throw new RangeError('Edited message exceeds 16 MiB');
-  return bytes(Buffer.concat(out));
-}
-
-export function removeFields(input: Buffer, numbers: readonly number[]): Buffer {
-  return bytes(Buffer.concat(parse(input).filter(f => !numbers.includes(f.number)).map(f => f.raw)));
-}

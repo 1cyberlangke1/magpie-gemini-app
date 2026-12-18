@@ -258,36 +258,6 @@ export function safeQuota(input: unknown): SafeQuota {
   const observedModelValue = value.observedModel;
   return { source: value.source === "official" && value.provider === "google-robin" ? "official" : "unknown", status: typeof statusValue === "string" && ["ok", "missing", "error", "unqueried"].includes(statusValue) ? statusValue : "unknown", updatedAt: safeTime(value.updatedAt), ...times, lastAttemptAt: safeTime(value.lastAttemptAt), errorCode: typeof errorCodeValue === "string" && (SAFE_ERRORS.has(errorCodeValue) || errorCodeValue === "INVALID_QUOTA_METADATA") ? errorCodeValue : null, budgets, refills, usageRows, provider: "google-robin", remainingPercent: budgets.length === 1 ? (budgets[0]?.remainingPercent ?? null) : null, ...(typeof observedModelValue === "string" && ["gemini-neon", "gemini-carbon", "gemini-argon", "gemini-argon-thinking", "gemini-hydrogen", "gemini-flash", "gemini-flash-lite", "gemini-3.1-pro-preview", "gemini-3.1-flash-preview"].includes(observedModelValue) ? { observedModel: observedModelValue } : {}) };
 }
-/** 输入：任意错误；输出：白名单配额错误码；行为：未知归一为刷新失败。 */
-export function quotaFailureCode(error: unknown): string {
-  if (!isRecord(error)) return "QUOTA_REFRESH_FAILED";
-  const code = error.code;
-  return typeof code === "string" && SAFE_ERRORS.has(code) ? code : "QUOTA_REFRESH_FAILED";
-}
-
-/** 输入：任意用量行；输出：排序 rank；行为：仅认 label 精确归一化结果。 */
-export function quotaUsageRowRank(row: unknown): number {
-  const labelValue = isRecord(row) ? row.label : undefined;
-  const label = typeof labelValue === "string"
-    ? labelValue.normalize("NFKC").trim().toLowerCase().replace(/[\s_-]+/g, " ")
-    : "";
-  if (label === "current usage") return 0;
-  if (label === "weekly limit") return 1;
-  return 2;
-}
-
-/** Deterministically order Google GetUsageInfo usageRows:
- * Current usage first, Weekly limit second, any other rows in original relative order.
- */
-/** 输入：用量行数组；输出：稳定排序后的新数组；行为：非数组返回空数组。 */
-export function sortQuotaUsageRows<T>(rows: T[]): T[] {
-  if (!Array.isArray(rows) || rows.length <= 1) return Array.isArray(rows) ? [...rows] : [];
-  return rows
-    .map((row, index) => ({ row, index, rank: quotaUsageRowRank(row) }))
-    .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
-    .map((entry) => entry.row);
-}
-
 /** 输入：先前与新观察；输出：合并后 SafeQuota；行为：新观察非官方 ok 时保留先前。 */
 export function mergeQuotaObservation(previous: unknown, observation: unknown): SafeQuota {
   const prior = safeQuota(previous), next = safeQuota(observation);

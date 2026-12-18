@@ -1,6 +1,5 @@
 // Bounded admin diagnostics. Upstream error headers are text, never executable HTML.
 import { NATIVE_RESPONSE_LIMITS } from './native-response-limits.ts';
-import { NATIVE_MODELS } from '../openai-contract.ts';
 import { bestEffortValue } from '../best-effort.ts';
 import { hasNonWhitespaceControlChars, stripControlChars } from '../text-guards.ts';
 import { parse as parseProto } from '../../native-wire/protobuf.ts';
@@ -84,14 +83,6 @@ export interface SafeNativeEvidence {
   streamCloseCode?: number;
   [key: string]: unknown;
 }
-export interface SafeAccountError {
-  at: number;
-  status: number;
-  code: string;
-  model?: string;
-  nativeEvidence: SafeNativeEvidence;
-  [key: string]: unknown;
-}
 export interface UpstreamMessageSource {
   nativeEvidence?: { upstreamMessage?: unknown } | null;
   upstreamMessage?: unknown;
@@ -135,28 +126,6 @@ export function decodeGrpcMessage(value: unknown): string | null {
   if (typeof value !== "string" || value.length > 32768) return null;
   const decoded = bestEffortValue(() => decodeURIComponent(value));
   return sanitizeUpstreamMessage(decoded ?? value);
-}
-/** 输入：任意账户错误；输出：安全错误摘要或 null；行为：证据不完整直接丢弃。 */
-export function safeAccountError(value: unknown): SafeAccountError | null {
-  if (!isRecord(value)) return null;
-  const at = bounded(value.at, 1, 8640000000000000);
-  const status = bounded(value.status, 400, 599);
-  if (!at || !status) return null;
-  const nativeEvidence = safeNativeEvidence(value.nativeEvidence);
-  if (!nativeEvidence) return null;
-  const model = value.model;
-  return {
-    at,
-    status,
-    code:
-      typeof value.code === "string" && /^[A-Z0-9_]{1,80}$/.test(value.code)
-        ? value.code
-        : "NATIVE_TURN_FAILED",
-    ...(typeof model === "string" && (NATIVE_MODELS.includes(model) || model === "gemini-argon" || model === "gemini-flash")
-      ? { model }
-      : {}),
-    nativeEvidence,
-  };
 }
 /** 输入：任意证据对象；输出：白名单清洗后证据或 null；行为：未知字段整体丢弃。 */
 export function safeNativeEvidence(value: unknown): SafeNativeEvidence | null {

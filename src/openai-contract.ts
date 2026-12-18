@@ -22,9 +22,9 @@ import type { CanonicalBody, CanonicalMessage, CanonicalToolCall, CanonicalConte
 
 export { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from './openai-canonical-types.ts';
 export type { RequestRecord, ChatRequestPayload, UrlCitationAnnotation, CanonicalContentPart, CanonicalToolCall, CanonicalMessage, CanonicalBuilt, CanonicalBody, ProviderResult, ResponseWriterLike } from './openai-canonical-types.ts';
-export { NATIVE_MODELS, MODEL_ALIASES, MODEL_MODES, NATIVE_SEARCH_THINKING_LEVELS, NATIVE_YOUTUBE_THINKING_LEVELS, isNativeSearchModeAllowed, isNativeYoutubeModeAllowed, isNativeToolThinkingPromotionAllowed, extractPublicYouTubeVideoId, normalizePublicYouTubeUrl, hasPublicYouTubeUrl, MODEL_SPECS, canonicalModel, REASONING_EFFORT_LEVELS } from './openai-models.ts';
+export { NATIVE_MODELS, MODEL_ALIASES, MODEL_MODES, NATIVE_SEARCH_THINKING_LEVELS, NATIVE_YOUTUBE_THINKING_LEVELS, isNativeSearchModeAllowed, isNativeYoutubeModeAllowed, isNativeToolThinkingPromotionAllowed, extractPublicYouTubeVideoId, hasPublicYouTubeUrl, MODEL_SPECS, canonicalModel, REASONING_EFFORT_LEVELS } from './openai-models.ts';
 export type { ModelSpec } from './openai-models.ts';
-export { PROMPT_MAX_BYTES, DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES, NATIVE_YOUTUBE_PROMPT_MAX_BYTES, resolveNativeSearchMaxPromptBytes, REQUEST_MAX_NON_IMAGE_BYTES, MAX_STRIPPED_REASONING_BYTES, MAX_MESSAGES } from './openai-request-validation.ts';
+export { PROMPT_MAX_BYTES, DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES, NATIVE_YOUTUBE_PROMPT_MAX_BYTES, resolveNativeSearchMaxPromptBytes, MAX_STRIPPED_REASONING_BYTES, MAX_MESSAGES } from './openai-request-validation.ts';
 export { buildToolTailReminder, buildCanonicalPrompt } from './openai-canonical-prompt.ts';
 export { toChatAnnotations, writeChatResponse, writeResponsesResponse } from './openai-response-writers.ts';
 

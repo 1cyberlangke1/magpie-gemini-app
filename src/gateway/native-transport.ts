@@ -17,7 +17,7 @@ import type tls from "node:tls";
 import { PROMPT_MAX_BYTES } from "../openai-contract.ts";
 import { bestEffort } from '../best-effort.ts';
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './native-response-limits.ts';
-import { observeNative } from './native-diagnostic.ts';
+import { observeNative } from '../best-effort.ts';
 import { NativeTurnEventQueue } from './native-transport-queue.ts';
 import { NativePingWatchdog } from './native-transport-ping.ts';
 import type { NativeTransportEvent, NativeTransportEventIterator } from './native-transport-queue.ts';

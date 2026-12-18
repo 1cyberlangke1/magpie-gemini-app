@@ -16,9 +16,3 @@ export function isExplicitQuotaFailure(error: unknown): boolean {
   const candidate = error as { status?: unknown; code?: unknown };
   return candidate.status === 429 && (candidate.code === 'NATIVE_QUOTA_EXHAUSTED' || candidate.code === 'NATIVE_QUOTA_INSUFFICIENT');
 }
-/** 输入：未知错误值；输出：是否暂态配额降级；行为：仅认 429+INSUFFICIENT。 */
-export function isTransientQuotaDowngrade(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  const candidate = error as { status?: unknown; code?: unknown };
-  return candidate.status === 429 && candidate.code === 'NATIVE_QUOTA_INSUFFICIENT';
-}

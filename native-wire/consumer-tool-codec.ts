@@ -122,12 +122,6 @@ function schemaWire(inputSchema: unknown, budget: ToolBudget, depth = 0): Buffer
   } else if (schema.properties !== undefined || schema.required !== undefined || schema.additionalProperties !== undefined) rejectTool('UNSUPPORTED_TOOL_SCHEMA');
   return Buffer.concat(out);
 }
-/** Current-image Beyond_Schema encoder shared by the legacy Mac facade. */
-export function encodeConsumerToolSchema(schema: unknown): Buffer {
-  const bytes = schemaWire(schema, { nodes: 0 });
-  if (bytes.length > TOOL_LIMITS.bytes) rejectTool('TOOL_SIZE_LIMIT');
-  return bytes;
-}
 export interface CompiledConsumerTool {
   name: string;
   parameters: unknown;
@@ -229,10 +223,6 @@ function validateArguments(value: unknown, inputSchema: unknown, depth = 0): voi
   }
   if (schema.type === 'array') for (const item of value as readonly unknown[]) validateArguments(item, schema.items, depth + 1);
 }
-/** Shared schema validation for already structured legacy IPC arguments. */
-export function validateConsumerToolArguments(value: unknown, schema: unknown): void {
-  validateArguments(value, schema);
-}
 export interface DecodedToolCall {
   name: string;
   functionId: string;
@@ -294,21 +284,6 @@ export function decodeClientFunctionCallArgs(bytes: Buffer, registry: ConsumerTo
 function sequence(value: unknown): Buffer {
   if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > 0x7fffffff) rejectTool('INVALID_TURN_SEQUENCE');
   return v(1, value as number);
-}
-/** Standard role:tool content is encoded verbatim as Beyond_Struct { output: string }
- * using Beyond Value string field 3.
- */
-export interface ConsumerOperationForResults {
-  ended?: boolean | undefined;
-  operationId?: Buffer | undefined;
-  calls?: unknown;
-}
-
-export function encodeConsumerResults(operation: ConsumerOperationForResults | null | undefined, contents: unknown, turnSequence: unknown): Buffer {
-  if (!operation || operation.ended || !Buffer.isBuffer(operation.operationId)) rejectTool('INVALID_TOOL_RESULTS');
-  const responses = encodeClientFunctionCallResult(operation.calls, contents);
-  const result = cat(m(1, operation.operationId), m(2, m(1, m(1002, responses))));
-  return cat(sequence(turnSequence), m(1011, m(1, result)));
 }
 /** PRIVATE common result; names/IDs are copied from a decoded call, never minted. */
 export function encodeClientFunctionCallResult(calls: unknown, contents: unknown): Buffer {

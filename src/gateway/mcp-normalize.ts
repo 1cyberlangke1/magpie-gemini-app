@@ -4,7 +4,7 @@ import { decodeDocumentDataUrl, decodeImageDataUrl } from '../image-input.ts';
 import { MAX_IMAGE_GEN_REFERENCE_IMAGES, normalizeImageGenerationRequest } from './native-image-generation.ts';
 import { normalizeMusicGenerationRequest } from './native-music-generation.ts';
 import { MAX_VIDEO_GEN_REFERENCE_IMAGES, normalizeVideoGenerationRequest } from './native-video-generation.ts';
-import { MAX_MCP_TOOL_IMAGES, MCP_THINKING_LEVEL_MAP, MCP_THINKING_LEVELS } from './mcp-tool-definitions.ts';
+import { MAX_MCP_TOOL_IMAGES, MCP_THINKING_LEVELS } from './mcp-tool-definitions.ts';
 
 function codedError(message: string, code: string, extra?: Record<string, unknown>): Error & { code: string } {
   return Object.assign(new Error(message), { code, ...extra });
@@ -108,7 +108,7 @@ export function normalizeMcpThinkingLevel(raw: unknown): number {
   if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 2) return raw;
   if (typeof raw === 'string') {
     const key = raw.trim().toLowerCase();
-    if (Object.hasOwn(MCP_THINKING_LEVEL_MAP, key)) return MCP_THINKING_LEVELS[key] as number;
+    if (Object.hasOwn(MCP_THINKING_LEVELS, key)) return MCP_THINKING_LEVELS[key] as number;
     // Magpie CLI 把命令行数字参数作为字符串传入，这里兼容 "0"/"1"/"2"。
     if (key === '0' || key === '1' || key === '2') return Number(key);
   }

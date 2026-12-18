@@ -1,11 +1,10 @@
 // Native Gemini main-service terms only. Triggered by a user-initiated OAuth login.
 import crypto from "node:crypto";
-import type http2 from "node:http2";
 import { parse, lengthDelimited as message, varintField as integer } from "../../native-wire/protobuf.ts";
-import { GrpcMessageReader, frameGrpcMessage, buildRequestMetadata } from "../../native-wire/robin-current.ts";
-import { decodeGrpcMessage, sanitizeUpstreamMessage } from "./native-evidence.ts";
+import { buildRequestMetadata } from "../../native-wire/robin-current.ts";
+import { sanitizeUpstreamMessage } from "./native-evidence.ts";
 import { connectHttp2, resolveOutboundUserAgent } from "./outbound-proxy.ts";
-import { bestEffort } from '../best-effort.ts';
+import { classifyUnaryGrpcOutcome, sendUnaryGrpcRaw } from "./unary-grpc-transport.ts";
 export const TERMS_VERSION_RPC = "/assistant.mobile.robin.RobinService/GetTermsOfServiceVersion";
 export const TERMS_ACCEPT_RPC = "/assistant.mobile.robin.RobinService/AcceptTermsOfService";
 const origin = "https://robinfrontend-pa.googleapis.com";
@@ -42,70 +41,32 @@ export async function termsRpc(accessToken: string, rpc: string, payload: Buffer
   if (typeof accessToken !== "string" || !accessToken || accessToken.length > 65536 || /\s/.test(accessToken)) throw fail("TOS_CREDENTIAL_REQUIRED", 401);
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 15000) throw fail("TOS_INVALID_RESPONSE", 400);
   if (signal?.aborted) throw fail("TOS_CANCELLED", 499);
-  return new Promise((resolve, reject) => {
-    let client: http2.ClientHttp2Session | undefined, request: http2.ClientHttp2Stream | undefined, settled = false, httpStatus: number | null = null, grpcStatus: number | null = null, upstreamMessage: string | null = null, rstCode: number | null = null, transportClosedEarly = false, received = 0;
-    const payloads: Buffer[] = [], reader = new GrpcMessageReader({ maxBytes: 512 * 1024 });
-    const finish = (error: TermsFailure | null, result?: Buffer) => {
-      if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener("abort", abort);
-      bestEffort(() => { request?.close(); });
-      bestEffort(() => { client?.destroy(); });
-      if (error) { error.termsEvidence = safeTermsEvidence({ operation: rpc === TERMS_VERSION_RPC ? "version" : "accept", upstreamHttpStatus: httpStatus, grpcStatus, upstreamMessage, rstCode }); reject(error); } else resolve(result as Buffer);
-    };
-    const abort = (): void => { finish(fail("TOS_CANCELLED", 499)); };
-    const watchSocket = (socket: { prependOnceListener?: unknown } | null | undefined): void => {
-      if (!socket || typeof socket.prependOnceListener !== "function") return;
-      (socket.prependOnceListener as (event: string, listener: () => void) => void)("close", () => { if (!settled) transportClosedEarly = true; });
-    };
-    const reset = (): boolean => {
-      if (transportClosedEarly) { finish(fail("TOS_STREAM_CLOSED_EARLY")); return true; }
-      const currentRstCode = request?.rstCode;
-      if (Number.isInteger(currentRstCode) && typeof currentRstCode === "number" && currentRstCode > 0) {
-        rstCode = currentRstCode;
-        finish(fail("TOS_STREAM_RESET"));
-        return true;
-      }
-      return false;
-    };
-    const status = (headers: Record<string, string | string[] | undefined>): void => {
-      if (headers["grpc-message"] !== undefined) upstreamMessage = decodeGrpcMessage(headers["grpc-message"]);
-      if (headers[":status"] !== undefined) {
-        httpStatus = Number(headers[":status"]);
-        if (httpStatus === 429) { finish(fail("TOS_RATE_LIMITED", 429)); return; }
-        if ([401, 403].includes(httpStatus)) { finish(fail("TOS_AUTH_REJECTED", httpStatus)); return; }
-        if (httpStatus !== 200) { finish(fail("TOS_HTTP_REJECTED")); return; }
-      }
-      if (headers["grpc-status"] !== undefined) {
-        const raw = String(headers["grpc-status"]);
-        if (!/^\d{1,2}$/.test(raw) || Number(raw) > 16) { finish(fail("TOS_INVALID_STATUS")); return; }
-        grpcStatus = Number(raw);
-        if (grpcStatus === 8) { finish(fail("TOS_RATE_LIMITED", 429)); return; }
-        if ([7, 16].includes(grpcStatus)) { finish(fail("TOS_AUTH_REJECTED", 403)); return; }
-        if (grpcStatus !== 0) { finish(fail(grpcStatus === 9 ? "TOS_PRECONDITION_REQUIRED" : "TOS_UPSTREAM_REJECTED")); return; }
-      }
-    };
-    signal?.addEventListener("abort", abort, { once: true });
-    const timer = setTimeout(() => { finish(fail("TOS_TIMEOUT", 504)); }, timeoutMs);
-    try {
-      client = connect(origin);
-      watchSocket(client.socket);
-      client.once("connect", (_session: unknown, socket: { prependOnceListener?: unknown }) => { watchSocket(socket); });
-      client.on("error", () => { finish(fail("TOS_CONNECTION_FAILED")); });
-      request = client.request({ ":method": "POST", ":path": rpc, authorization: "Bearer " + accessToken, "content-type": "application/grpc", te: "trailers", "grpc-timeout": `${String(timeoutMs)}m`, "user-agent": userAgent });
-      request.on("response", status); request.on("trailers", status);
-      request.on("data", chunk => {
-        if (settled) return; received += chunk.length;
-        if (received > 1024 * 1024) { finish(fail("TOS_RESPONSE_TOO_LARGE")); return; }
-        try { payloads.push(...reader.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))); if (payloads.length > 1) finish(fail("TOS_INVALID_RESPONSE")); } catch { finish(fail("TOS_INVALID_RESPONSE")); }
-      });
-      request.on("error", () => { if (!settled && !reset()) finish(fail("TOS_STREAM_FAILED")); });
-      request.on("close", () => { if (!settled && !reset()) finish(fail("TOS_STREAM_CLOSED_EARLY")); });
-      request.on("end", () => {
-        if (settled || reset()) return;
-        try { reader.finish(); if (httpStatus !== 200 || grpcStatus !== 0 || payloads.length !== 1) { finish(fail("TOS_INCOMPLETE_RESPONSE")); return; } finish(null, payloads[0]); } catch { finish(fail("TOS_INVALID_RESPONSE")); }
-      });
-      request.end(frameGrpcMessage(payload));
-    } catch { finish(fail("TOS_CONNECTION_FAILED")); }
+  const outcome = await sendUnaryGrpcRaw({
+    origin,
+    rpcPath: rpc,
+    accessToken,
+    payload,
+    timeoutMs,
+    signal,
+    connect,
+    userAgent,
+    failFastStatus: true,
+    watchSocketEarlyClose: true,
+    unrefTimer: false,
   });
+  const classified = classifyUnaryGrpcOutcome(outcome);
+  if (classified) {
+    const error = fail(`TOS_${classified.suffix}`, classified.status);
+    error.termsEvidence = safeTermsEvidence({
+      operation: rpc === TERMS_VERSION_RPC ? "version" : "accept",
+      upstreamHttpStatus: outcome.httpStatus,
+      grpcStatus: outcome.grpcStatus,
+      upstreamMessage: outcome.grpcMessage,
+      rstCode: outcome.rstCode,
+    });
+    throw error;
+  }
+  return outcome.frame as Buffer;
 }
 /** 输入：protobuf 载荷；输出：字段数组；行为：超限统一抛 TOS_INVALID_RESPONSE。 */
 function fields(payload: Buffer): ReturnType<typeof parse> {

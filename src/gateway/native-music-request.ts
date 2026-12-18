@@ -3,7 +3,8 @@
  * normalization and request validation.
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
-import { isPlainObject, reject } from './native-music-errors.ts';
+import { reject } from './native-music-errors.ts';
+import { resolveMediaModelSpec, validateMediaPromptRequest } from './native-media-errors.ts';
 
 export const MAX_MUSIC_GEN_PROMPT_BYTES = 32 * 1024;
 // Sized so Base64 expansion (~4/3) + JSON-RPC envelope + optional cover stay under the
@@ -55,17 +56,7 @@ const SAFE_MUSIC_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
 /** 输入：原始模型名；输出：模型规格；行为：不支持即抛错。 */
 export function resolveMusicGenModelSpec(rawModel: unknown = 'lyria', { allowAutoModel = false }: { allowAutoModel?: boolean | undefined } = {}): MusicGenModelSpec {
-  const supported = allowAutoModel
-    ? SUPPORTED_MUSIC_GEN_MODELS
-    : SUPPORTED_MUSIC_GEN_MODELS.filter((id) => id !== 'gemini-auto');
-  if (typeof rawModel !== 'string' || !rawModel.trim()) {
-    reject('UNSUPPORTED_MODEL', `Unsupported music generation model. Supported: ${supported.join(', ')}`);
-  }
-  const key = rawModel.trim().toLowerCase();
-  if (!Object.hasOwn(MUSIC_GEN_MODEL_SPECS, key) || (!allowAutoModel && key === 'gemini-auto')) {
-    reject('UNSUPPORTED_MODEL', `Unsupported music generation model "${rawModel.trim()}". Supported: ${supported.join(', ')}`);
-  }
-  return MUSIC_GEN_MODEL_SPECS[key as keyof typeof MUSIC_GEN_MODEL_SPECS];
+  return resolveMediaModelSpec(MUSIC_GEN_MODEL_SPECS, SUPPORTED_MUSIC_GEN_MODELS, rawModel, 'music', { allowAutoModel });
 }
 
 /** 输入：原始格式；输出：规范化格式；行为：空值默认 mp3。 */
@@ -114,44 +105,25 @@ export function normalizeMusicGenerationRequest(
     allowAutoModel = false,
   }: NormalizeMusicGenerationRequestOptions = {},
 ): NormalizedMusicGenerationRequest {
-  if (!isPlainObject(body)) {
-    reject('INVALID_REQUEST', 'Request body must be a JSON object.');
-  }
-  const allowedKeys = new Set(['prompt', 'model', 'format', 'include_cover']);
-  for (const key of Object.keys(body)) {
-    if (!allowedKeys.has(key)) {
-      reject('UNSUPPORTED_PARAMETER', `Unsupported parameter "${key}" for music generation.`);
-    }
-  }
-  if (typeof body.prompt !== 'string' || !body.prompt.trim()) {
-    reject('INVALID_PROMPT', '`prompt` must be a non-empty string.');
-  }
-  const prompt = body.prompt.trim();
-  if (!prompt.isWellFormed()) {
-    reject('INVALID_PROMPT', '`prompt` contains invalid unpaired UTF-16 surrogates.');
-  }
-  const effectiveMaxPromptBytes =
-    Number.isSafeInteger(maxPromptBytes) && maxPromptBytes > 0
-      ? Math.min(maxPromptBytes, PROMPT_MAX_BYTES)
-      : MAX_MUSIC_GEN_PROMPT_BYTES;
-  const promptBytes = Buffer.byteLength(prompt, 'utf8');
-  if (promptBytes > effectiveMaxPromptBytes) {
-    reject(
-      'PROMPT_TOO_LARGE',
-      `Music generation prompt (${String(promptBytes)} bytes) exceeds maximum (${String(effectiveMaxPromptBytes)} bytes).`,
-      413,
-    );
-  }
+  const { body: validatedBody, prompt } = validateMediaPromptRequest(
+    body,
+    new Set(['prompt', 'model', 'format', 'include_cover']),
+    'music',
+    'Music',
+    maxPromptBytes,
+    MAX_MUSIC_GEN_PROMPT_BYTES,
+    PROMPT_MAX_BYTES,
+  );
 
-  const rawModel = body.model === undefined || body.model === null ? defaultModel : body.model;
+  const rawModel = validatedBody.model === undefined || validatedBody.model === null ? defaultModel : validatedBody.model;
   const modelSpec = resolveMusicGenModelSpec(rawModel, { allowAutoModel });
-  const format = normalizeMusicGenFormat(body.format);
+  const format = normalizeMusicGenFormat(validatedBody.format);
   let includeCover = false;
-  if (body.include_cover !== undefined && body.include_cover !== null) {
-    if (typeof body.include_cover !== 'boolean') {
+  if (validatedBody.include_cover !== undefined && validatedBody.include_cover !== null) {
+    if (typeof validatedBody.include_cover !== 'boolean') {
       reject('INVALID_REQUEST', '`include_cover` must be a boolean.');
     }
-    includeCover = body.include_cover;
+    includeCover = validatedBody.include_cover;
   }
 
   return {

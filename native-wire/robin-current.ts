@@ -365,13 +365,6 @@ export function decodeClientGenerateResponseFields(fields: readonly ProtoField[]
   };
 }
 
-/** Decode inner ClientGenerateResponse. Thought contents are not exported.
- * Model identity fields are recorded as evidence and verified by caller policy.
- */
-export function decodeClientGenerateResponse(bytes: Buffer): DecodedClientGenerateResponse {
-  return decodeClientGenerateResponseFields(parse(bytes));
-}
-
 export function optionalString(fields: readonly ProtoField[], number: number): string | null {
   const found = fields.find(f => f.number === number && f.wire === 2);
   if (!found || !found.payload.length) return null;
@@ -519,10 +512,6 @@ export function decodeGeneratedImagesDetailed(fields: readonly ProtoField[]): De
     }
   }
   return { images, malformed, hasGeneratedImageEvidence };
-}
-
-export function decodeGeneratedImagesFromResponseFields(fields: readonly ProtoField[]): GeneratedImage[] {
-  return decodeGeneratedImagesDetailed(fields).images;
 }
 
 export function decodeGeneratedImagesFromClientGenerateResponse(bytes: Buffer): GeneratedImage[] {
@@ -705,14 +694,6 @@ export function decodeGeneratedMusicDetailed(fields: readonly ProtoField[]): Dec
     }
   }
   return { tracks, malformed, hasGeneratedTrackEvidence };
-}
-
-export function decodeGeneratedMusicFromResponseFields(fields: readonly ProtoField[]): GeneratedMusicTrack[] {
-  return decodeGeneratedMusicDetailed(fields).tracks;
-}
-
-export function decodeGeneratedMusicFromClientGenerateResponse(bytes: Buffer): GeneratedMusicTrack[] {
-  return decodeGeneratedMusicDetailed(parse(bytes)).tracks;
 }
 
 /** Extension 1014 wrapper field 1 -> streaming ContinuationIdentifiers

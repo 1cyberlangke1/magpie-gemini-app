@@ -1,7 +1,8 @@
-// Shared read-only unary gRPC-over-HTTP/2 transport helper (no retries or redirects).
+// Shared unary gRPC-over-HTTP/2 transport helpers (no retries or redirects).
 import http2 from 'node:http2';
 import { GrpcMessageReader, frameGrpcMessage } from '../../native-wire/robin-current.ts';
 import { connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
+import { decodeGrpcMessage } from './native-evidence.ts';
 import { bestEffort } from '../best-effort.ts';
 
 export interface UnaryGrpcError extends Error {
@@ -21,6 +22,296 @@ export interface UnaryGrpcResult {
   grpcStatus: number | null;
 }
 
+export type UnaryGrpcRawFailureKind =
+  | 'CANCELLED'
+  | 'TIMEOUT'
+  | 'CONNECTION_FAILED'
+  | 'RESPONSE_TOO_LARGE'
+  | 'INVALID_FRAME'
+  | 'MULTIPLE_FRAMES'
+  | 'STREAM_ABORTED'
+  | 'STREAM_FAILED'
+  | 'STREAM_RESET'
+  | 'STREAM_CLOSED_EARLY'
+  | 'STATUS_REJECTED';
+
+export interface UnaryGrpcRawOutcome {
+  failure: UnaryGrpcRawFailureKind | null;
+  cause?: unknown;
+  httpStatus: number | null;
+  grpcStatus: number | null;
+  grpcMessage: string | null;
+  invalidStatus: boolean;
+  rstCode: number | null;
+  frame: Buffer | null;
+}
+
+export interface SendUnaryGrpcRawOptions {
+  origin: string;
+  rpcPath: string;
+  accessToken: string;
+  payload: Buffer;
+  timeoutMs: number;
+  maxMessageBytes?: number | undefined;
+  maxRawBytes?: number | undefined;
+  signal?: AbortSignal | null | undefined;
+  connect?: typeof connectHttp2 | undefined;
+  userAgent?: string | undefined;
+  failFastStatus?: boolean | undefined;
+  settleOnClose?: boolean | undefined;
+  gracefulClose?: boolean | undefined;
+  watchSocketEarlyClose?: boolean | undefined;
+  unrefTimer?: boolean | undefined;
+}
+
+const DEFAULT_MAX_GRPC_MESSAGE_BYTES = 512 * 1024;
+const DEFAULT_MAX_RAW_RESPONSE_BYTES = 1024 * 1024;
+
+/** Low-level bounded unary gRPC-over-HTTP/2 call with idempotent settlement and cleanup. */
+export function sendUnaryGrpcRaw({
+  origin,
+  rpcPath,
+  accessToken,
+  payload,
+  timeoutMs,
+  maxMessageBytes = DEFAULT_MAX_GRPC_MESSAGE_BYTES,
+  maxRawBytes = DEFAULT_MAX_RAW_RESPONSE_BYTES,
+  signal,
+  connect = connectHttp2,
+  userAgent = resolveOutboundUserAgent(),
+  failFastStatus = false,
+  settleOnClose = false,
+  gracefulClose = false,
+  watchSocketEarlyClose = false,
+  unrefTimer = true,
+}: SendUnaryGrpcRawOptions): Promise<UnaryGrpcRawOutcome> {
+  return new Promise((resolve) => {
+    let client: http2.ClientHttp2Session | undefined;
+    let request: http2.ClientHttp2Stream | undefined;
+    let settled = false;
+    let httpStatus: number | null = null;
+    let grpcStatus: number | null = null;
+    let grpcMessage: string | null = null;
+    let invalidStatus = false;
+    let rstCode: number | null = null;
+    let transportClosedEarly = false;
+    let receivedBytes = 0;
+    let frameCount = 0;
+    let firstFrame: Buffer | null = null;
+    let ended = false;
+    const reader = new GrpcMessageReader({ maxBytes: maxMessageBytes });
+
+    const finish = (failure: UnaryGrpcRawFailureKind | null, cause?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      bestEffort(() => {
+        if (gracefulClose) {
+          request?.close(failure ? http2.constants.NGHTTP2_CANCEL : http2.constants.NGHTTP2_NO_ERROR);
+        } else {
+          request?.close();
+        }
+      });
+      const session = client;
+      if (session) {
+        if (gracefulClose) {
+          const destroySession = (): void => { bestEffort(() => { session.destroy(); }); };
+          bestEffort(() => { session.socket.unref(); });
+          const cleanup = setTimeout(destroySession, 250);
+          cleanup.unref();
+          bestEffort(() => { session.once('close', () => { clearTimeout(cleanup); }); });
+          try {
+            if (typeof session.close === 'function') session.close();
+            else { clearTimeout(cleanup); destroySession(); }
+          } catch {
+            clearTimeout(cleanup);
+            destroySession();
+          }
+        } else {
+          bestEffort(() => { session.destroy(); });
+        }
+      }
+      resolve({
+        failure,
+        ...(cause !== undefined ? { cause } : {}),
+        httpStatus,
+        grpcStatus,
+        grpcMessage,
+        invalidStatus,
+        rstCode,
+        frame: firstFrame,
+      });
+    };
+
+    const onAbort = (): void => { finish('CANCELLED'); };
+
+    const watchSocket = (socket: { prependOnceListener?: unknown } | null | undefined): void => {
+      if (!watchSocketEarlyClose || !socket || typeof socket.prependOnceListener !== 'function') return;
+      (socket.prependOnceListener as (event: string, listener: () => void) => void)('close', () => {
+        if (!settled) transportClosedEarly = true;
+      });
+    };
+
+    const checkReset = (): boolean => {
+      if (transportClosedEarly) {
+        finish('STREAM_CLOSED_EARLY');
+        return true;
+      }
+      const code = request?.rstCode;
+      if (typeof code === 'number' && Number.isInteger(code) && code > 0) {
+        rstCode = code;
+        finish('STREAM_RESET');
+        return true;
+      }
+      return false;
+    };
+
+    const onHeaders = (headers: Record<string, string | string[] | undefined>): void => {
+      if (settled) return;
+      if (headers['grpc-message'] !== undefined) {
+        grpcMessage = decodeGrpcMessage(String(headers['grpc-message']));
+      }
+      if (headers[':status'] !== undefined) {
+        const parsed = Number(headers[':status']);
+        if (Number.isInteger(parsed)) httpStatus = parsed;
+        else invalidStatus = true;
+        if (failFastStatus && (invalidStatus || httpStatus !== 200)) {
+          finish('STATUS_REJECTED');
+          return;
+        }
+      }
+      if (headers['grpc-status'] !== undefined) {
+        const raw = String(headers['grpc-status']);
+        if (/^\d{1,2}$/.test(raw) && Number(raw) <= 16) grpcStatus = Number(raw);
+        else invalidStatus = true;
+        if (failFastStatus && (invalidStatus || grpcStatus !== 0)) {
+          finish('STATUS_REJECTED');
+          return;
+        }
+      }
+    };
+
+    const finalizeStream = (): void => {
+      if (settled || checkReset()) return;
+      try {
+        reader.finish();
+      } catch (err) {
+        finish('INVALID_FRAME', err);
+        return;
+      }
+      finish(null);
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => { finish('TIMEOUT'); }, timeoutMs);
+    if (unrefTimer) timer.unref();
+
+    try {
+      client = connect(origin);
+      watchSocket(client.socket);
+      if (watchSocketEarlyClose) {
+        client.once('connect', (_session: unknown, socket: { prependOnceListener?: unknown }) => {
+          watchSocket(socket);
+        });
+      }
+      client.on('error', (err) => { finish('CONNECTION_FAILED', err); });
+      client.on('close', () => {
+        if (!settled && (!settleOnClose || !ended)) finish('STREAM_CLOSED_EARLY');
+      });
+      request = client.request({
+        ':method': 'POST',
+        ':path': rpcPath,
+        authorization: `Bearer ${accessToken}`,
+        'content-type': 'application/grpc',
+        te: 'trailers',
+        'grpc-timeout': `${String(timeoutMs)}m`,
+        'user-agent': userAgent,
+      });
+      request.on('response', onHeaders);
+      request.on('trailers', onHeaders);
+      request.on('data', (chunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        receivedBytes += buf.length;
+        if (receivedBytes > maxRawBytes) {
+          finish('RESPONSE_TOO_LARGE');
+          return;
+        }
+        try {
+          for (const frame of reader.push(buf)) {
+            frameCount++;
+            if (frameCount > 1) {
+              finish('MULTIPLE_FRAMES');
+              return;
+            }
+            firstFrame = frame;
+          }
+        } catch (err) {
+          finish('INVALID_FRAME', err);
+        }
+      });
+      request.on('aborted', () => { finish('STREAM_ABORTED'); });
+      request.on('error', (err) => { if (!settled && !checkReset()) finish('STREAM_FAILED', err); });
+      request.on('end', () => {
+        ended = true;
+        if (!settleOnClose) finalizeStream();
+      });
+      request.on('close', () => {
+        if (settled) return;
+        if (settleOnClose) {
+          if (checkReset()) return;
+          if (!ended) {
+            finish('STREAM_CLOSED_EARLY');
+            return;
+          }
+          finalizeStream();
+        } else if (!checkReset()) {
+          finish('STREAM_CLOSED_EARLY');
+        }
+      });
+      request.end(frameGrpcMessage(payload));
+    } catch (err) {
+      finish('CONNECTION_FAILED', err);
+    }
+  });
+}
+
+/** Map a raw unary gRPC outcome into a coded `{ suffix, status }` failure, or null when valid. */
+export function classifyUnaryGrpcOutcome(
+  outcome: UnaryGrpcRawOutcome,
+): { suffix: string; status: number } | null {
+  switch (outcome.failure) {
+    case 'CANCELLED': return { suffix: 'CANCELLED', status: 499 };
+    case 'TIMEOUT': return { suffix: 'TIMEOUT', status: 504 };
+    case 'CONNECTION_FAILED': return { suffix: 'CONNECTION_FAILED', status: 502 };
+    case 'RESPONSE_TOO_LARGE': return { suffix: 'RESPONSE_TOO_LARGE', status: 502 };
+    case 'INVALID_FRAME':
+    case 'MULTIPLE_FRAMES': return { suffix: 'INVALID_RESPONSE', status: 502 };
+    case 'STREAM_RESET': return { suffix: 'STREAM_RESET', status: 502 };
+    case 'STREAM_FAILED':
+    case 'STREAM_ABORTED': return { suffix: 'STREAM_FAILED', status: 502 };
+    case 'STREAM_CLOSED_EARLY': return { suffix: 'STREAM_CLOSED_EARLY', status: 502 };
+    case 'STATUS_REJECTED': {
+      if (outcome.httpStatus !== null && outcome.httpStatus !== 200) {
+        if (outcome.httpStatus === 429) return { suffix: 'RATE_LIMITED', status: 429 };
+        if (outcome.httpStatus === 401 || outcome.httpStatus === 403) return { suffix: 'AUTH_REJECTED', status: outcome.httpStatus };
+        return { suffix: 'HTTP_REJECTED', status: 502 };
+      }
+      if (outcome.invalidStatus) return { suffix: 'INVALID_STATUS', status: 502 };
+      if (outcome.grpcStatus === 8) return { suffix: 'RATE_LIMITED', status: 429 };
+      if (outcome.grpcStatus === 7 || outcome.grpcStatus === 16) return { suffix: 'AUTH_REJECTED', status: 403 };
+      if (outcome.grpcStatus === 9) return { suffix: 'PRECONDITION_REQUIRED', status: 502 };
+      return { suffix: 'UPSTREAM_REJECTED', status: 502 };
+    }
+    case null:
+      if (outcome.httpStatus !== 200 || outcome.grpcStatus !== 0 || !outcome.frame) {
+        return { suffix: 'INCOMPLETE_RESPONSE', status: 502 };
+      }
+      return null;
+  }
+}
+
 export interface UnaryGrpcOptions<TError extends UnaryGrpcError = UnaryGrpcError> {
   origin: string;
   rpcPath: string;
@@ -32,9 +323,6 @@ export interface UnaryGrpcOptions<TError extends UnaryGrpcError = UnaryGrpcError
   connect?: typeof connectHttp2 | undefined;
   attachEvidence?: ((error: TError, evidence: UnaryGrpcEvidence) => void) | undefined;
 }
-
-const MAX_GRPC_MESSAGE_BYTES = 512 * 1024;
-const MAX_RAW_RESPONSE_BYTES = 1024 * 1024;
 
 export async function callUnaryGrpc<TError extends UnaryGrpcError = UnaryGrpcError>({
   origin,
@@ -61,128 +349,38 @@ export async function callUnaryGrpc<TError extends UnaryGrpcError = UnaryGrpcErr
     throw failure(code('CANCELLED'), 499);
   }
 
-  return new Promise((resolve, reject) => {
-    let client: http2.ClientHttp2Session | undefined;
-    let request: http2.ClientHttp2Stream | undefined;
-    let settled = false;
-    let httpStatus: number | null = null;
-    let grpcStatus: number | null = null;
-    let received = 0;
-    const payloads: Buffer[] = [];
-    const reader = new GrpcMessageReader({ maxBytes: MAX_GRPC_MESSAGE_BYTES });
+  let payload: Buffer;
+  try {
+    payload = typeof requestPayload === 'function' ? requestPayload() : requestPayload;
+  } catch {
+    const err = failure(code('CONNECTION_FAILED'));
+    attachEvidence?.(err, { httpStatus: null, grpcStatus: null });
+    throw err;
+  }
 
-    const finish = (error: TError | null, result?: UnaryGrpcResult): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', abort);
-      bestEffort(() => {
-        request?.close(error ? http2.constants.NGHTTP2_CANCEL : http2.constants.NGHTTP2_NO_ERROR);
-      });
-      const session = client;
-      if (session) {
-        const destroySession = (): void => { bestEffort(() => { session.destroy(); }); };
-        bestEffort(() => { session.socket.unref(); });
-        const cleanup = setTimeout(destroySession, 250);
-        cleanup.unref();
-        bestEffort(() => { session.once('close', () => { clearTimeout(cleanup); }); });
-        try {
-          if (typeof session.close === 'function') session.close();
-          else { clearTimeout(cleanup); destroySession(); }
-        } catch {
-          clearTimeout(cleanup);
-          destroySession();
-        }
-      }
-      if (error) {
-        attachEvidence?.(error, { httpStatus, grpcStatus });
-        reject(error);
-      } else {
-        resolve(result as UnaryGrpcResult);
-      }
-    };
-
-    const abort = (): void => { finish(failure(code('CANCELLED'), 499)); };
-    const reset = (): boolean => {
-      const rstCode = request?.rstCode;
-      if (Number.isInteger(rstCode) && typeof rstCode === 'number' && rstCode > 0) {
-        finish(failure(code('STREAM_RESET')));
-        return true;
-      }
-      return false;
-    };
-
-    const status = (headers: Record<string, string | string[] | undefined>): void => {
-      if (headers[':status'] !== undefined) {
-        httpStatus = Number(headers[':status']);
-        if (httpStatus === 429) { finish(failure(code('RATE_LIMITED'), 429)); return; }
-        if (httpStatus === 401 || httpStatus === 403) { finish(failure(code('AUTH_REJECTED'), httpStatus)); return; }
-        if (httpStatus !== 200) { finish(failure(code('HTTP_REJECTED'))); return; }
-      }
-      if (headers['grpc-status'] !== undefined) {
-        const raw = String(headers['grpc-status']);
-        if (!/^\d{1,2}$/.test(raw) || Number(raw) > 16) { finish(failure(code('INVALID_STATUS'))); return; }
-        grpcStatus = Number(raw);
-        if (grpcStatus === 8) { finish(failure(code('RATE_LIMITED'), 429)); return; }
-        if (grpcStatus === 7 || grpcStatus === 16) { finish(failure(code('AUTH_REJECTED'), 403)); return; }
-        if (grpcStatus !== 0) {
-          finish(failure(code(grpcStatus === 9 ? 'PRECONDITION_REQUIRED' : 'UPSTREAM_REJECTED')));
-          return;
-        }
-      }
-    };
-
-    signal?.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(() => { finish(failure(code('TIMEOUT'), 504)); }, timeoutMs);
-    timer.unref();
-    try {
-      client = connect(origin);
-      client.on('error', () => { finish(failure(code('CONNECTION_FAILED'))); });
-      request = client.request({
-        ':method': 'POST',
-        ':path': rpcPath,
-        authorization: `Bearer ${accessToken}`,
-        'content-type': 'application/grpc',
-        te: 'trailers',
-        'grpc-timeout': `${String(timeoutMs)}m`,
-        'user-agent': resolveOutboundUserAgent(),
-      });
-      request.on('response', status);
-      request.on('trailers', status);
-      request.on('data', chunk => {
-        if (settled) return;
-        received += chunk.length;
-        if (received > MAX_RAW_RESPONSE_BYTES) { finish(failure(code('RESPONSE_TOO_LARGE'))); return; }
-        try {
-          payloads.push(...reader.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-          if (payloads.length > 1) finish(failure(code('INVALID_RESPONSE')));
-        } catch {
-          finish(failure(code('INVALID_RESPONSE')));
-        }
-      });
-      request.on('error', () => { if (!settled && !reset()) finish(failure(code('STREAM_FAILED'))); });
-      request.on('close', () => { if (!settled && !reset()) finish(failure(code('STREAM_CLOSED_EARLY'))); });
-      request.on('end', () => {
-        if (settled || reset()) return;
-        try {
-          reader.finish();
-          if (httpStatus !== 200 || grpcStatus !== 0 || payloads.length !== 1) {
-            finish(failure(code('INCOMPLETE_RESPONSE')));
-            return;
-          }
-          finish(null, {
-            payload: payloads[0] as Buffer,
-            observedAt: new Date().toISOString(),
-            httpStatus,
-            grpcStatus,
-          });
-        } catch {
-          finish(failure(code('INVALID_RESPONSE')));
-        }
-      });
-      request.end(frameGrpcMessage(typeof requestPayload === 'function' ? requestPayload() : requestPayload));
-    } catch {
-      finish(failure(code('CONNECTION_FAILED')));
-    }
+  const outcome = await sendUnaryGrpcRaw({
+    origin,
+    rpcPath,
+    accessToken,
+    payload,
+    timeoutMs,
+    signal,
+    connect,
+    failFastStatus: true,
+    gracefulClose: true,
   });
+
+  const classified = classifyUnaryGrpcOutcome(outcome);
+  if (classified) {
+    const err = failure(code(classified.suffix), classified.status);
+    attachEvidence?.(err, { httpStatus: outcome.httpStatus, grpcStatus: outcome.grpcStatus });
+    throw err;
+  }
+
+  return {
+    payload: outcome.frame as Buffer,
+    observedAt: new Date().toISOString(),
+    httpStatus: outcome.httpStatus,
+    grpcStatus: outcome.grpcStatus,
+  };
 }

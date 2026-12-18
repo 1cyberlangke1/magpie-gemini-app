@@ -13,7 +13,7 @@ export const SUPPORTED_MCP_PROTOCOL_VERSIONS = Object.freeze([
 export const DEFAULT_MCP_PROTOCOL_VERSION = SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
 export const MAX_MCP_TOOL_IMAGES = 16;
 
-export const MCP_THINKING_LEVEL_MAP = Object.freeze({
+const MCP_THINKING_LEVEL_MAP = Object.freeze({
   off: 0,
   none: 0,
   minimal: 0,

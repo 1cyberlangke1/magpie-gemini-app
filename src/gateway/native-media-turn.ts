@@ -18,7 +18,7 @@ import { bestEffort } from '../best-effort.ts';
 
 import { DEFAULT_MEDIA_POST_ASSET_IDLE_MS, DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS, formatMediaTimeoutMessage, selectMediaIdleDeadline } from './native-media-diagnostics.ts';
 import type { MediaDiagnostics, MediaDiagnosticsSnapshot } from './native-media-diagnostics.ts';
-export { DEFAULT_MEDIA_POST_ASSET_IDLE_MS, DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS, createMediaDiagnostics, formatMediaTimeoutMessage, selectMediaIdleDeadline } from './native-media-diagnostics.ts';
+export { DEFAULT_MEDIA_POST_ASSET_IDLE_MS, DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS, formatMediaTimeoutMessage, selectMediaIdleDeadline } from './native-media-diagnostics.ts';
 export type { MediaDiagnostics, MediaDiagnosticsSnapshot, MediaIdleDeadline, MediaIdleDeadlineState } from './native-media-diagnostics.ts';
 
 const IDLE_TIMEOUT_SENTINEL = Symbol('MEDIA_IDLE_TIMEOUT');

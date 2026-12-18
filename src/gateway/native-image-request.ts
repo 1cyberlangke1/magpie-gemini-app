@@ -4,6 +4,7 @@
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
 import { reject } from './native-image-errors.ts';
+import { resolveMediaModelSpec } from './native-media-errors.ts';
 import {
   isPlainObject,
   MAX_IMAGE_GEN_REFERENCE_IMAGES,
@@ -86,17 +87,7 @@ export interface ImageGenModelSpec {
 
 /** 输入：原始模型名；输出：模型规格；行为：不支持即抛错。 */
 export function resolveImageGenModelSpec(rawModel: unknown = 'nano-banana', { allowAutoModel = false }: { allowAutoModel?: boolean | undefined } = {}): ImageGenModelSpec {
-  const supported = allowAutoModel
-    ? SUPPORTED_IMAGE_GEN_MODELS
-    : SUPPORTED_IMAGE_GEN_MODELS.filter((id) => id !== 'gemini-auto');
-  if (typeof rawModel !== 'string' || !rawModel.trim()) {
-    reject('UNSUPPORTED_MODEL', `Unsupported image generation model. Supported: ${supported.join(', ')}`);
-  }
-  const key = rawModel.trim().toLowerCase();
-  if (!Object.hasOwn(IMAGE_GEN_MODEL_SPECS, key) || (key === 'gemini-auto' && !allowAutoModel)) {
-    reject('UNSUPPORTED_MODEL', `Unsupported image generation model "${rawModel}". Supported: ${supported.join(', ')}`);
-  }
-  return IMAGE_GEN_MODEL_SPECS[key as keyof typeof IMAGE_GEN_MODEL_SPECS];
+  return resolveMediaModelSpec(IMAGE_GEN_MODEL_SPECS, SUPPORTED_IMAGE_GEN_MODELS, rawModel, 'image', { allowAutoModel, trimErrorValue: false });
 }
 
 export function buildImageGenerationPrompt(prompt: string, { aspectRatio = null, hasReferenceImages = false }: { aspectRatio?: string | null | undefined; hasReferenceImages?: boolean | undefined } = {}): string {

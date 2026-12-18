@@ -56,7 +56,6 @@ export function resolveNativeSearchMaxPromptBytes(value: unknown = process.env.G
   }
   return parsed;
 }
-export const REQUEST_MAX_NON_IMAGE_BYTES = PROMPT_MAX_BYTES;
 export const MAX_STRIPPED_REASONING_BYTES = 16 * 1024 * 1024;
 export const MAX_MESSAGES = 8192;
 const REQUEST_MAX_NODES = 131072;
@@ -188,7 +187,7 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
       }
       ancestors.delete(value);
     }
-    if (bytes > REQUEST_MAX_NON_IMAGE_BYTES || imageBytes > MAX_TOTAL_IMAGE_URL_BYTES || strippedReasoningBytes > MAX_STRIPPED_REASONING_BYTES) fail('REQUEST_TOO_LARGE', 413);
+    if (bytes > PROMPT_MAX_BYTES || imageBytes > MAX_TOTAL_IMAGE_URL_BYTES || strippedReasoningBytes > MAX_STRIPPED_REASONING_BYTES) fail('REQUEST_TOO_LARGE', 413);
   };
   visit(root, 0);
 }

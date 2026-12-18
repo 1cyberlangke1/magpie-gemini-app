@@ -60,3 +60,52 @@ export function ensureCommittedMediaError(
   wrapped.generationCommitted = true;
   return wrapped;
 }
+
+/** Shared model-spec resolver for native image/music/video generation requests. */
+export function resolveMediaModelSpec<TSpec>(
+  specs: Readonly<Record<string, TSpec>>,
+  supportedIds: readonly string[],
+  rawModel: unknown,
+  mediaLabel: string,
+  { allowAutoModel = true, trimErrorValue = true }: { allowAutoModel?: boolean; trimErrorValue?: boolean } = {},
+): TSpec {
+  const supported = allowAutoModel ? supportedIds : supportedIds.filter((id) => id !== 'gemini-auto');
+  if (typeof rawModel !== 'string' || !rawModel.trim()) {
+    rejectMediaError('UNSUPPORTED_MODEL', `Unsupported ${mediaLabel} generation model. Supported: ${supported.join(', ')}`);
+  }
+  const key = rawModel.trim().toLowerCase();
+  if (!Object.hasOwn(specs, key) || (!allowAutoModel && key === 'gemini-auto')) {
+    const shown = trimErrorValue ? rawModel.trim() : rawModel;
+    rejectMediaError('UNSUPPORTED_MODEL', `Unsupported ${mediaLabel} generation model "${shown}". Supported: ${supported.join(', ')}`);
+  }
+  return specs[key] as TSpec;
+}
+
+/** Shared request body + allowedKeys + trimmed/UTF-8 prompt validator for music/video generation. */
+export function validateMediaPromptRequest(
+  body: unknown,
+  allowedKeys: ReadonlySet<string>,
+  mediaLabel: string,
+  mediaTitle: string,
+  maxPromptBytes: number,
+  defaultMaxPromptBytes: number,
+  promptMaxCap: number,
+): { body: Record<string, unknown>; prompt: string } {
+  if (!isPlainObject(body)) rejectMediaError('INVALID_REQUEST', 'Request body must be a JSON object.');
+  for (const key of Object.keys(body)) {
+    if (!allowedKeys.has(key)) rejectMediaError('UNSUPPORTED_PARAMETER', `Unsupported parameter "${key}" for ${mediaLabel} generation.`);
+  }
+  if (typeof body.prompt !== 'string' || !body.prompt.trim()) {
+    rejectMediaError('INVALID_PROMPT', '`prompt` must be a non-empty string.');
+  }
+  const prompt = body.prompt.trim();
+  if (!prompt.isWellFormed()) rejectMediaError('INVALID_PROMPT', '`prompt` contains invalid unpaired UTF-16 surrogates.');
+  const limit = Number.isSafeInteger(maxPromptBytes) && maxPromptBytes > 0
+    ? Math.min(maxPromptBytes, promptMaxCap)
+    : defaultMaxPromptBytes;
+  const promptBytes = Buffer.byteLength(prompt, 'utf8');
+  if (promptBytes > limit) {
+    rejectMediaError('PROMPT_TOO_LARGE', `${mediaTitle} generation prompt (${String(promptBytes)} bytes) exceeds maximum (${String(limit)} bytes).`, 413);
+  }
+  return { body, prompt };
+}

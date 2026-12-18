@@ -1,6 +1,4 @@
-import { protocolError } from './tool-protocol.ts';
 
-const fail = (code: string, status: number = 400, param: string | null = null): never => { throw protocolError(code, status, param); };
 export const NATIVE_MODELS: readonly string[] = Object.freeze(['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
 // Temporary compatibility alias while clients migrate from retired gemini-argon to gemini-neon (mode 3). Mode 8 is no longer Argon: it is Gemini 4 Carbon.
 export const MODEL_ALIASES: Readonly<Record<string, string>> = Object.freeze({ 'gemini-argon': 'gemini-neon' });
@@ -52,11 +50,6 @@ export function extractPublicYouTubeVideoId(rawUrl: unknown): string | null {
   }
   const m = /^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{11})\/?$/.exec(u.pathname);
   return m ? m[1] ?? null : null;
-}
-export function normalizePublicYouTubeUrl(rawUrl: unknown): string {
-  const id = extractPublicYouTubeVideoId(rawUrl);
-  if (!id) return fail('INVALID_YOUTUBE_URL', 400, 'url');
-  return `https://www.youtube.com/watch?v=${id}`;
 }
 export function hasPublicYouTubeUrl(text: unknown): boolean {
   if (typeof text !== 'string' || !text) return false;

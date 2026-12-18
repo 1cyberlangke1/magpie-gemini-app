@@ -3,7 +3,8 @@
  * normalization, filename sanitization and request validation.
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
-import { isPlainObject, reject } from './native-video-errors.ts';
+import { reject } from './native-video-errors.ts';
+import { resolveMediaModelSpec, validateMediaPromptRequest } from './native-media-errors.ts';
 import { normalizeReferenceImages } from './native-image-reference.ts';
 import type { NormalizedReferenceImage } from './native-image-reference.ts';
 
@@ -53,14 +54,7 @@ const SAFE_VIDEO_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 
 /** 输入：原始模型名；输出：模型规格；行为：不支持即抛错。 */
 export function resolveVideoGenModelSpec(rawModel: unknown = 'veo'): VideoGenModelSpec {
-  if (typeof rawModel !== 'string' || !rawModel.trim()) {
-    reject('UNSUPPORTED_MODEL', `Unsupported video generation model. Supported: ${SUPPORTED_VIDEO_GEN_MODELS.join(', ')}`);
-  }
-  const key = rawModel.trim().toLowerCase();
-  if (!Object.hasOwn(VIDEO_GEN_MODEL_SPECS, key)) {
-    reject('UNSUPPORTED_MODEL', `Unsupported video generation model "${rawModel.trim()}". Supported: ${SUPPORTED_VIDEO_GEN_MODELS.join(', ')}`);
-  }
-  return VIDEO_GEN_MODEL_SPECS[key as keyof typeof VIDEO_GEN_MODEL_SPECS];
+  return resolveMediaModelSpec(VIDEO_GEN_MODEL_SPECS, SUPPORTED_VIDEO_GEN_MODELS, rawModel, 'video');
 }
 
 /** 输入：原始画幅比；输出：规范化画幅；行为：landscape/portrait 别名映射。 */
@@ -129,54 +123,35 @@ export function normalizeVideoGenerationRequest(
     defaultModel = 'veo',
   }: NormalizeVideoGenerationRequestOptions = {},
 ): NormalizedVideoGenerationRequest {
-  if (!isPlainObject(body)) {
-    reject('INVALID_REQUEST', 'Request body must be a JSON object.');
-  }
-  const allowedKeys = new Set(['prompt', 'model', 'aspect_ratio', 'format', 'include_thumbnail', 'images']);
-  for (const key of Object.keys(body)) {
-    if (!allowedKeys.has(key)) {
-      reject('UNSUPPORTED_PARAMETER', `Unsupported parameter "${key}" for video generation.`);
-    }
-  }
-  if (typeof body.prompt !== 'string' || !body.prompt.trim()) {
-    reject('INVALID_PROMPT', '`prompt` must be a non-empty string.');
-  }
-  const prompt = body.prompt.trim();
-  if (!prompt.isWellFormed()) {
-    reject('INVALID_PROMPT', '`prompt` contains invalid unpaired UTF-16 surrogates.');
-  }
-  const effectiveMaxPromptBytes =
-    Number.isSafeInteger(maxPromptBytes) && maxPromptBytes > 0
-      ? Math.min(maxPromptBytes, PROMPT_MAX_BYTES)
-      : MAX_VIDEO_GEN_PROMPT_BYTES;
-  const promptBytes = Buffer.byteLength(prompt, 'utf8');
-  if (promptBytes > effectiveMaxPromptBytes) {
-    reject(
-      'PROMPT_TOO_LARGE',
-      `Video generation prompt (${String(promptBytes)} bytes) exceeds maximum (${String(effectiveMaxPromptBytes)} bytes).`,
-      413,
-    );
-  }
+  const { body: validatedBody, prompt } = validateMediaPromptRequest(
+    body,
+    new Set(['prompt', 'model', 'aspect_ratio', 'format', 'include_thumbnail', 'images']),
+    'video',
+    'Video',
+    maxPromptBytes,
+    MAX_VIDEO_GEN_PROMPT_BYTES,
+    PROMPT_MAX_BYTES,
+  );
 
-  const rawModel = body.model === undefined || body.model === null ? defaultModel : body.model;
+  const rawModel = validatedBody.model === undefined || validatedBody.model === null ? defaultModel : validatedBody.model;
   const modelSpec = resolveVideoGenModelSpec(rawModel);
-  const aspectRatio = normalizeVideoAspectRatio(body.aspect_ratio);
-  const format = normalizeVideoFormat(body.format);
+  const aspectRatio = normalizeVideoAspectRatio(validatedBody.aspect_ratio);
+  const format = normalizeVideoFormat(validatedBody.format);
   const mimeType = format === 'gif' ? 'image/gif' : 'video/mp4';
 
   let includeThumbnail = false;
-  if (body.include_thumbnail !== undefined && body.include_thumbnail !== null) {
-    if (typeof body.include_thumbnail !== 'boolean') {
+  if (validatedBody.include_thumbnail !== undefined && validatedBody.include_thumbnail !== null) {
+    if (typeof validatedBody.include_thumbnail !== 'boolean') {
       reject('INVALID_REQUEST', '`include_thumbnail` must be a boolean.');
     }
-    includeThumbnail = body.include_thumbnail;
+    includeThumbnail = validatedBody.include_thumbnail;
   }
 
   const effectiveMaxRefs =
     Number.isSafeInteger(maxReferenceImages) && maxReferenceImages > 0
       ? Math.min(maxReferenceImages, MAX_VIDEO_GEN_REFERENCE_IMAGES)
       : MAX_VIDEO_GEN_REFERENCE_IMAGES;
-  const referenceImages = normalizeReferenceImages(body.images, effectiveMaxRefs, {
+  const referenceImages = normalizeReferenceImages(validatedBody.images, effectiveMaxRefs, {
     mediaLabel: 'video generation',
   });
 

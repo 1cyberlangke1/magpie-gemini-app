@@ -7,19 +7,6 @@
 export const DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS = 2_000;
 export const DEFAULT_MEDIA_POST_ASSET_IDLE_MS = 15_000;
 
-const ALLOWED_PHASES = new Set([
-  'init',
-  'auth',
-  'upload',
-  'open',
-  'pre_frame',
-  'generating',
-  'post_asset',
-  'post_complete',
-  'download',
-  'download_auth_refresh',
-]);
-
 /** Safe, non-sensitive timing and phase tracker for native media generation attempts. */
 export interface MediaDiagnosticsSnapshot {
   phase: string;
@@ -48,88 +35,6 @@ export interface MediaDiagnostics {
   markCommitted(): void;
   snapshot(): MediaDiagnosticsSnapshot;
 }
-export function createMediaDiagnostics({ now = Date.now }: { now?: (() => number) | undefined } = {}): MediaDiagnostics {
-  const startedAt = now();
-  let phase = 'init';
-  let uploadStartedAt: number | null = null;
-  let uploadMs: number | null = null;
-  let headersMs: number | null = null;
-  let firstFrameMs: number | null = null;
-  let firstAssetMs: number | null = null;
-  let modelCompletedMs: number | null = null;
-  let frameCount = 0;
-  let modelCompleted = false;
-  let wireEnded = false;
-  let exitReason: string | null = null;
-  let generationCommitted = false;
-
-  const elapsed = (): number => Math.max(0, Math.round(now() - startedAt));
-
-  return {
-    setPhase(next) {
-      if (ALLOWED_PHASES.has(next)) phase = next;
-    },
-    startUpload() {
-      phase = 'upload';
-      uploadStartedAt = now();
-    },
-    finishUpload() {
-      if (uploadStartedAt !== null) {
-        uploadMs = Math.max(0, Math.round(now() - uploadStartedAt));
-      }
-    },
-    recordHeaders() {
-      if (headersMs === null) headersMs = elapsed();
-      if (phase === 'open') phase = 'pre_frame';
-    },
-    recordFrame() {
-      frameCount++;
-      if (firstFrameMs === null) firstFrameMs = elapsed();
-      if (phase === 'open' || phase === 'pre_frame') phase = 'generating';
-    },
-    recordAsset() {
-      if (firstAssetMs === null) firstAssetMs = elapsed();
-      if (phase !== 'post_complete' && phase !== 'download' && phase !== 'download_auth_refresh') {
-        phase = 'post_asset';
-      }
-    },
-    recordModelCompleted() {
-      if (!modelCompleted) {
-        modelCompleted = true;
-        modelCompletedMs = elapsed();
-      }
-      if (phase !== 'download' && phase !== 'download_auth_refresh') {
-        phase = 'post_complete';
-      }
-    },
-    recordWireEnd() {
-      wireEnded = true;
-    },
-    recordExitReason(reason) {
-      exitReason = reason;
-    },
-    markCommitted() {
-      generationCommitted = true;
-    },
-    snapshot() {
-      return {
-        phase,
-        elapsedMs: elapsed(),
-        ...(uploadMs !== null ? { uploadMs } : {}),
-        ...(headersMs !== null ? { headersMs } : {}),
-        ...(firstFrameMs !== null ? { firstFrameMs } : {}),
-        ...(firstAssetMs !== null ? { firstAssetMs } : {}),
-        ...(modelCompletedMs !== null ? { modelCompletedMs } : {}),
-        frameCount,
-        modelCompleted,
-        wireEnded,
-        ...(exitReason ? { exitReason } : {}),
-        generationCommitted,
-      };
-    },
-  };
-}
-
 /** Build a descriptive, non-sensitive publicMessage for a deadline timeout using phase diagnostics. */
 export function formatMediaTimeoutMessage(mediaLabel: string | null | undefined, diag: MediaDiagnosticsSnapshot | null | undefined): string {
   const label = mediaLabel || 'media';
