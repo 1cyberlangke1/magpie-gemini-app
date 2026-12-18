@@ -766,23 +766,49 @@ export class ContinuationCache {
     this.#purgeExpired(now);
 
     const existingConv = this.#byConvId.get(convId);
-    if (existingConv) {
-      if (existingConv.leased) return false;
-      this.#deleteEntry(existingConv, false);
-    }
-
     const key = this.#hmac(owner, partition, nextPrefixHash);
     const existingKey = this.#byKey.get(key);
-    if (existingKey) {
-      if (existingKey.leased) return false;
-      this.#deleteEntry(existingKey, false);
+    if (existingConv?.leased || existingKey?.leased) return false;
+    if (this.maxEntriesPerOwner <= 0 || this.maxEntries <= 0) return false;
+
+    const replaced = new Set<ContinuationEntry>();
+    if (existingConv) replaced.add(existingConv);
+    if (existingKey) replaced.add(existingKey);
+
+    let replacedOwnerCount = 0;
+    for (const entry of replaced) {
+      if (entry.owner === owner) replacedOwnerCount++;
     }
 
-    while ((this.#ownerCounts.get(owner) ?? 0) >= this.maxEntriesPerOwner) {
-      if (!this.#evictOldest(owner)) return false;
+    const ownerCountAfterReplace = (this.#ownerCounts.get(owner) ?? 0) - replacedOwnerCount;
+    const ownerEvictNeeded = Math.max(0, ownerCountAfterReplace - (this.maxEntriesPerOwner - 1));
+    const toEvict = new Set<ContinuationEntry>();
+    if (ownerEvictNeeded > 0) {
+      for (const candidate of this.#byKey.values()) {
+        if (candidate.leased || replaced.has(candidate) || candidate.owner !== owner) continue;
+        toEvict.add(candidate);
+        if (toEvict.size >= ownerEvictNeeded) break;
+      }
+      if (toEvict.size < ownerEvictNeeded) return false;
     }
-    while (this.#byKey.size >= this.maxEntries) {
-      if (!this.#evictOldest(null)) return false;
+
+    const totalCountAfterOwnerEvict = this.#byKey.size - replaced.size - toEvict.size;
+    const globalEvictNeeded = Math.max(0, totalCountAfterOwnerEvict - (this.maxEntries - 1));
+    if (globalEvictNeeded > 0) {
+      const targetEvictCount = toEvict.size + globalEvictNeeded;
+      for (const candidate of this.#byKey.values()) {
+        if (candidate.leased || replaced.has(candidate) || toEvict.has(candidate)) continue;
+        toEvict.add(candidate);
+        if (toEvict.size >= targetEvictCount) break;
+      }
+      if (toEvict.size < targetEvictCount) return false;
+    }
+
+    for (const entry of replaced) {
+      this.#deleteEntry(entry, false);
+    }
+    for (const entry of toEvict) {
+      this.#deleteEntry(entry, true);
     }
 
     const entry = {

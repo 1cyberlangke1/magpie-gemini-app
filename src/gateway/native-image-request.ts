@@ -4,11 +4,15 @@
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
 import { reject } from './native-image-errors.ts';
-import { isPlainObject, normalizeReferenceImages } from './native-image-reference.ts';
+import {
+  isPlainObject,
+  MAX_IMAGE_GEN_REFERENCE_IMAGES,
+  normalizeReferenceImages,
+} from './native-image-reference.ts';
 import type { NormalizedReferenceImage } from './native-image-reference.ts';
 
 export const MAX_IMAGE_GEN_PROMPT_BYTES = 32 * 1024;
-export const MAX_IMAGE_GEN_REFERENCE_IMAGES = 4;
+export { MAX_IMAGE_GEN_REFERENCE_IMAGES };
 
 export const IMAGE_GEN_ASPECT_RATIOS: readonly string[] = Object.freeze([
   '1:1',
@@ -201,7 +205,11 @@ export function normalizeImageGenerationRequest(
   }
 
   const aspectRatio = explicitAspect || sizeAspect || null;
-  const referenceImages = normalizeReferenceImages(body.images, maxReferenceImages);
+  const effectiveMaxReferenceImages =
+    Number.isSafeInteger(maxReferenceImages) && maxReferenceImages > 0
+      ? Math.min(maxReferenceImages, MAX_IMAGE_GEN_REFERENCE_IMAGES)
+      : MAX_IMAGE_GEN_REFERENCE_IMAGES;
+  const referenceImages = normalizeReferenceImages(body.images, effectiveMaxReferenceImages);
   const effectivePrompt = buildImageGenerationPrompt(rawPrompt, {
     aspectRatio,
     hasReferenceImages: referenceImages.length > 0,

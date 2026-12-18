@@ -49,7 +49,7 @@ export interface VideoGenModelSpec {
   smartModelSelection: boolean;
 }
 
-const SAFE_VIDEO_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
+const SAFE_VIDEO_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 
 /** 输入：原始模型名；输出：模型规格；行为：不支持即抛错。 */
 export function resolveVideoGenModelSpec(rawModel: unknown = 'veo'): VideoGenModelSpec {
@@ -145,7 +145,10 @@ export function normalizeVideoGenerationRequest(
   if (!prompt.isWellFormed()) {
     reject('INVALID_PROMPT', '`prompt` contains invalid unpaired UTF-16 surrogates.');
   }
-  const effectiveMaxPromptBytes = Math.max(1, Math.min(maxPromptBytes, PROMPT_MAX_BYTES));
+  const effectiveMaxPromptBytes =
+    Number.isSafeInteger(maxPromptBytes) && maxPromptBytes > 0
+      ? Math.min(maxPromptBytes, PROMPT_MAX_BYTES)
+      : MAX_VIDEO_GEN_PROMPT_BYTES;
   const promptBytes = Buffer.byteLength(prompt, 'utf8');
   if (promptBytes > effectiveMaxPromptBytes) {
     reject(

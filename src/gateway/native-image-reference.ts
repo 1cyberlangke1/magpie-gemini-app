@@ -12,6 +12,7 @@ import { reject } from './native-image-errors.ts';
 import { isPlainObject } from './native-media-errors.ts';
 
 export { isPlainObject };
+export const MAX_IMAGE_GEN_REFERENCE_IMAGES = 4;
 export interface NormalizedReferenceImage {
   data: Buffer;
   mimeType: string;
@@ -25,8 +26,12 @@ export function normalizeReferenceImages(rawImages: unknown, maxReferenceImages:
   if (!Array.isArray(rawImages)) {
     reject('INVALID_IMAGE_INPUT', '`images` must be an array of reference images.');
   }
-  if (rawImages.length > maxReferenceImages) {
-    reject('IMAGE_COUNT_EXCEEDED', `At most ${String(maxReferenceImages)} reference images are supported for ${mediaLabel}.`, 413);
+  const effectiveMax =
+    Number.isSafeInteger(maxReferenceImages) && maxReferenceImages >= 0
+      ? maxReferenceImages
+      : MAX_IMAGE_GEN_REFERENCE_IMAGES;
+  if (rawImages.length > effectiveMax) {
+    reject('IMAGE_COUNT_EXCEEDED', `At most ${String(effectiveMax)} reference images are supported for ${mediaLabel}.`, 413);
   }
   let totalBytes = 0;
   const decoded: NormalizedReferenceImage[] = [];

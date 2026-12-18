@@ -210,17 +210,21 @@ export async function downloadCommittedMediaWithAuthRetry<T>(opts: {
     return Math.max(1, Math.min(left, opts.downloadTimeoutMs));
   };
 
+  const isDownloadAuthError = (err: unknown): boolean => {
+    const code = errorField(err, 'code');
+    return (
+      code === opts.authErrorCode ||
+      (opts.acceptCommittedPermissionAuth === true &&
+        code === 'NATIVE_PERMISSION_OR_AUTH' &&
+        errorField(err, 'generationCommitted') === true)
+    );
+  };
+
   opts.diagnostics?.setPhase('download');
   try {
     return await opts.download(opts.tokenRefresher.getToken(), computeDownloadBudget());
   } catch (err) {
-    const code = errorField(err, 'code');
-    const isDownloadAuth =
-      code === opts.authErrorCode ||
-      (opts.acceptCommittedPermissionAuth === true &&
-        code === 'NATIVE_PERMISSION_OR_AUTH' &&
-        errorField(err, 'generationCommitted') === true);
-    if (!isDownloadAuth || (opts.rethrowAuthWhenAborted === true && opts.signal?.aborted)) {
+    if (!isDownloadAuthError(err) || (opts.rethrowAuthWhenAborted === true && opts.signal?.aborted)) {
       throw opts.ensureCommittedError(err);
     }
     const couldRefresh = opts.tokenRefresher.canRefresh();
@@ -237,7 +241,7 @@ export async function downloadCommittedMediaWithAuthRetry<T>(opts: {
     try {
       return await opts.download(freshToken, computeDownloadBudget());
     } catch (retryErr) {
-      if (errorField(retryErr, 'code') === opts.authErrorCode) {
+      if (isDownloadAuthError(retryErr)) {
         rejectMediaError(
           opts.failedErrorCode,
           `${labelCap} was generated, but Google rejected OAuth authorization on download retry.`,

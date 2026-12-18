@@ -231,6 +231,7 @@ export function createOpenCodeFetch({
     let recoveryCode: string | undefined;
     let recoveryReason: unknown;
     let authRefreshed = false;
+    let needForceRefresh = false;
     let pinnedAccountEpoch: number | undefined;
     let prefixAttempt: PrefixCacheAttempt | null = null;
     let prefixPlan: ContinuationPlan | null = null;
@@ -247,7 +248,9 @@ export function createOpenCodeFetch({
       let currentEpoch: number | undefined;
       let currentAccountKey: string | undefined;
       try {
-        const resolved = await resolveAccessToken({ signal, forceRefresh: authRefreshed });
+        const forceRefresh = needForceRefresh;
+        needForceRefresh = false;
+        const resolved = await resolveAccessToken({ signal, forceRefresh });
         if (typeof resolved === 'string') {
           currentToken = resolved;
           currentTier = getSubscriptionTier();
@@ -274,9 +277,28 @@ export function createOpenCodeFetch({
           });
         }
       } catch (err) {
-        throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
-          code: codedErrorView(err).code || 'OAUTH_REFRESH_FAILED',
-          status: 401,
+        const view = codedErrorView(err);
+        const status =
+          typeof view.status === 'number' &&
+          Number.isFinite(view.status) &&
+          view.status >= 400 &&
+          view.status <= 599
+            ? view.status
+            : 401;
+        const message =
+          err instanceof Error
+            ? err.message
+            : typeof view.message === 'string' && view.message
+              ? view.message
+              : String(err);
+        const publicMessage =
+          err && typeof err === 'object' && 'publicMessage' in err
+            ? (err as { publicMessage?: unknown }).publicMessage
+            : undefined;
+        throw Object.assign(new Error(message, { cause: err }), {
+          code: (typeof view.code === 'string' && view.code) || 'OAUTH_REFRESH_FAILED',
+          status,
+          ...(publicMessage !== undefined ? { publicMessage } : {}),
         });
       }
 
@@ -423,6 +445,7 @@ export function createOpenCodeFetch({
         if (!committed && !signal?.aborted) {
           if ((errView.code === 'NATIVE_PERMISSION_OR_AUTH' || errView.code === 'NATIVE_AUTH_REJECTED') && !authRefreshed) {
             authRefreshed = true;
+            needForceRefresh = true;
             continue;
           }
           const kind = automaticRecoveryKind(err, payload.model as string, { allowAutoModel: isAuto });

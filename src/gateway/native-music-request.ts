@@ -130,7 +130,10 @@ export function normalizeMusicGenerationRequest(
   if (!prompt.isWellFormed()) {
     reject('INVALID_PROMPT', '`prompt` contains invalid unpaired UTF-16 surrogates.');
   }
-  const effectiveMaxPromptBytes = Math.max(1, Math.min(maxPromptBytes, PROMPT_MAX_BYTES));
+  const effectiveMaxPromptBytes =
+    Number.isSafeInteger(maxPromptBytes) && maxPromptBytes > 0
+      ? Math.min(maxPromptBytes, PROMPT_MAX_BYTES)
+      : MAX_MUSIC_GEN_PROMPT_BYTES;
   const promptBytes = Buffer.byteLength(prompt, 'utf8');
   if (promptBytes > effectiveMaxPromptBytes) {
     reject(
