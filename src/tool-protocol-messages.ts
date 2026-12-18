@@ -26,11 +26,13 @@ function serializePrevalidatedCall(call: { id?: unknown; function?: { name?: unk
   if (typeof fn.arguments !== 'string') {
     return JSON.stringify({ id: call.id, name: fn.name, arguments: parseBoundedJson(fn.arguments) });
   }
-  const parts: string[] = [];
-  if (call.id !== undefined) parts.push('"id":' + JSON.stringify(call.id));
-  if (fn.name !== undefined) parts.push('"name":' + JSON.stringify(fn.name));
-  parts.push('"arguments":' + fn.arguments);
-  return '{' + parts.join(',') + '}';
+  if (call.id !== undefined && fn.name !== undefined) {
+    return '{"id":' + JSON.stringify(call.id) + ',"name":' + JSON.stringify(fn.name) + ',"arguments":' + fn.arguments + '}';
+  }
+  let out = '{';
+  if (call.id !== undefined) out += '"id":' + JSON.stringify(call.id) + ',';
+  if (fn.name !== undefined) out += '"name":' + JSON.stringify(fn.name) + ',';
+  return out + '"arguments":' + fn.arguments + '}';
 }
 
 /** Full replay only. Never truncate history (especially call/result links). */
@@ -45,7 +47,7 @@ export function flattenMessages(
     const rawContent = message.content ?? '';
     if (typeof rawContent !== 'string') return fail('INVALID_MESSAGE_CONTENT');
     const content = rawContent;
-    if (typeof message.role === 'string' && ['system', 'developer'].includes(message.role)) { systems.push(content); continue; }
+    if (message.role === 'system' || message.role === 'developer') { systems.push(content); continue; }
     if (message.role === 'user') transcript.push('[User]\n' + content);
     else if (message.role === 'assistant') {
       const rawCalls = message.tool_calls ?? [];

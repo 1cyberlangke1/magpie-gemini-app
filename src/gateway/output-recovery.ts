@@ -46,15 +46,9 @@ const MODEL_MODE_BY_ID: Readonly<Record<string, number>> = MODEL_MODES;
 const EMPTY_REASON_VALUES: readonly unknown[] = ['no_text', 'whitespace_only', 'thoughts_only'];
 
 const thoughtUtf8 = new TextDecoder('utf-8', { fatal: true });
-function hasDisallowedThoughtControl(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
+// eslint-disable-next-line no-control-regex
+const DISALLOWED_THOUGHT_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const hasDisallowedThoughtControl = (text: string): boolean => DISALLOWED_THOUGHT_CONTROL_RE.test(text);
 function decodePlainThoughtUtf8(bytes: Uint8Array): string | null {
   try {
     const text = thoughtUtf8.decode(bytes);
