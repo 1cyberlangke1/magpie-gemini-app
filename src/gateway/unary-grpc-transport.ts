@@ -83,7 +83,7 @@ export function sendUnaryGrpcRaw({
   settleOnClose = false,
   gracefulClose = false,
   watchSocketEarlyClose = false,
-  unrefTimer = true,
+  unrefTimer = false,
 }: SendUnaryGrpcRawOptions): Promise<UnaryGrpcRawOutcome> {
   return new Promise((resolve) => {
     let client: http2.ClientHttp2Session | undefined;

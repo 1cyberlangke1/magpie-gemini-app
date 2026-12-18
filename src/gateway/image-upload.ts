@@ -289,7 +289,6 @@ export async function uploadNativeImages(
     activeSession.on('error', onSessionError);
     activeSession.on('close', onSessionClose);
     timeout = setTimeout(() => { stopAll(protocolError('NATIVE_IMAGE_UPLOAD_TIMEOUT', 504)); bestEffort(() => { activeSession.destroy(); }); }, Math.max(1, deadline - Date.now()));
-    timeout.unref();
     const results = new Array<ImageBlobCacheEntry>(images.length);
     const workerCount = Math.min(concurrency, images.length);
     let nextIndex = 0;
@@ -479,7 +478,6 @@ export async function resolveNativeImageAttachments(
         await new Promise<void>((resolve, reject) => {
           const onAbort = () => { clearTimeout(t); reject(protocolError('NATIVE_IMAGE_UPLOAD_CANCELLED', 499)); };
           const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, retryDelayMs);
-          t.unref();
           signal?.addEventListener('abort', onAbort, { once: true });
         });
       }
