@@ -52,15 +52,24 @@ export async function fetchBoundedMediaBytes({
   if (typeof maxBytes !== 'number' || !Number.isFinite(maxBytes) || maxBytes <= 0) {
     throw new RangeError('Invalid maxBytes: expected a finite positive number');
   }
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError('Invalid timeoutMs: expected a finite positive number');
+  }
   const boundedMaxBytes = Math.max(1, Math.floor(maxBytes));
+  const boundedTimeoutMs = Math.max(1, Math.min(Math.floor(timeoutMs), 2_147_483_647));
   const controller = new AbortController();
   const onAbort = (): void => { controller.abort(signal?.reason || new Error('Aborted')); };
+  if (signal?.aborted) {
+    const abortReason: unknown = signal.reason ?? new Error('Aborted');
+    controller.abort(abortReason);
+    return onError(abortReason, { timedOut: false });
+  }
   signal?.addEventListener('abort', onAbort, { once: true });
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort(new Error(timeoutMessage));
-  }, timeoutMs);
+  }, boundedTimeoutMs);
   timer.unref();
 
   let response: Response | null = null;

@@ -25,12 +25,29 @@ type MediaLabel = 'image' | 'music' | 'video';
 
 const capitalize = (label: string): string => label.charAt(0).toUpperCase() + label.slice(1);
 
+const DEFAULT_MEDIA_DEADLINE_TIMEOUT_MS = 180_000;
+
 export function resolveMediaDeadlineAt(
   deadlineAt: number | null | undefined,
   timeoutMs: number,
   now: () => number = Date.now,
+  defaultTimeoutMs: number = DEFAULT_MEDIA_DEADLINE_TIMEOUT_MS,
 ): number {
-  return typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
+  if (typeof deadlineAt === 'number' && Number.isFinite(deadlineAt)) {
+    return deadlineAt;
+  }
+  const effectiveTimeoutMs =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : defaultTimeoutMs;
+  if (typeof effectiveTimeoutMs !== 'number' || !Number.isFinite(effectiveTimeoutMs) || effectiveTimeoutMs <= 0) {
+    throw new RangeError('Invalid timeoutMs: expected a finite positive number');
+  }
+  const baseNow = now();
+  if (typeof baseNow !== 'number' || !Number.isFinite(baseNow)) {
+    throw new RangeError('Invalid clock timestamp: expected a finite number');
+  }
+  return baseNow + effectiveTimeoutMs;
 }
 
 export interface MediaGenerationBudget {
@@ -59,7 +76,8 @@ export function initMediaGenerationBudget(
   const now = opts.now ?? Date.now;
   const effectiveDeadlineAt = resolveMediaDeadlineAt(opts.deadlineAt, opts.timeoutMs, now);
   const remainingMs = (): number => Math.floor(effectiveDeadlineAt - now());
-  if (remainingMs() <= 0) {
+  const initialRem = remainingMs();
+  if (!Number.isFinite(initialRem) || initialRem <= 0) {
     rejectMediaError('NATIVE_TURN_TIMEOUT', `${labelCap} generation deadline expired before starting.`, 504);
   }
   return { accessToken, effectiveDeadlineAt, remainingMs };
@@ -199,7 +217,7 @@ export async function downloadCommittedMediaWithAuthRetry<T>(opts: {
   const labelCap = capitalize(opts.mediaLabel);
   const computeDownloadBudget = (): number => {
     const left = Math.floor(opts.effectiveDeadlineAt - now());
-    if (left <= 0) {
+    if (!Number.isFinite(left) || left <= 0) {
       rejectMediaError(
         opts.timeoutErrorCode,
         opts.timeoutMessage ?? `${labelCap} generation deadline expired before download completed.`,
@@ -207,7 +225,11 @@ export async function downloadCommittedMediaWithAuthRetry<T>(opts: {
         { generationCommitted: true },
       );
     }
-    return Math.max(1, Math.min(left, opts.downloadTimeoutMs));
+    const maxDownloadMs =
+      typeof opts.downloadTimeoutMs === 'number' && Number.isFinite(opts.downloadTimeoutMs) && opts.downloadTimeoutMs > 0
+        ? Math.floor(opts.downloadTimeoutMs)
+        : left;
+    return Math.max(1, Math.min(left, maxDownloadMs));
   };
 
   const isDownloadAuthError = (err: unknown): boolean => {
@@ -264,14 +286,20 @@ export async function downloadSupplementalImageBestEffort(opts: {
   downloadImage: typeof downloadGeneratedImage;
   allowGgPath?: boolean | undefined;
 }): Promise<DownloadedGeneratedImage | null> {
-  if (!opts.enabled || !opts.url || opts.signal?.aborted || opts.remainingMs() <= 500) {
+  const initialRem = opts.remainingMs();
+  if (!opts.enabled || !opts.url || opts.signal?.aborted || !Number.isFinite(initialRem) || !(initialRem > 500)) {
     return null;
   }
   const url = opts.url;
   const attempt = async (token: unknown): Promise<DownloadedGeneratedImage | null> => {
     const rem = opts.remainingMs();
-    if (rem <= 500) return null;
-    const supplementalBudget = Math.max(500, Math.min(opts.maxTimeoutMs, Math.floor(rem / 2)));
+    if (!Number.isFinite(rem) || !(rem > 500)) return null;
+    const halfRem = Math.floor(rem / 2);
+    const maxBudget =
+      typeof opts.maxTimeoutMs === 'number' && Number.isFinite(opts.maxTimeoutMs) && opts.maxTimeoutMs > 0
+        ? Math.floor(opts.maxTimeoutMs)
+        : halfRem;
+    const supplementalBudget = Math.max(500, Math.min(maxBudget, halfRem));
     const subAbort = new AbortController();
     const timer = setTimeout(() => { subAbort.abort(); }, supplementalBudget);
     timer.unref();

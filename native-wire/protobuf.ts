@@ -63,7 +63,7 @@ export function lengthDelimited(number: number, value: Buffer): Buffer {
 
 export function varintField(number: number, value: number | bigint): Buffer {
   if (!Number.isInteger(number) || number < 1 || number > MAX_FIELD) throw new RangeError('Invalid field number');
-  return Buffer.concat([varint(BigInt(number) * 8n + 0n), varint(BigInt(value))]);
+  return Buffer.concat([varint(BigInt(number) * 8n + 0n), varint(value)]);
 }
 
 // Unknown fields retain their original key/length/value bytes, even noncanonical

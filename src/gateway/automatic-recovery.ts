@@ -36,7 +36,7 @@ const JSON_REASON_HINTS: Readonly<Record<string, string>> = Object.freeze({
 export function toolRecoveryInstruction(code: string, reason: string | null = null): string | null {
   if (TOOL_ERRORS.has(code)) {
     const jsonHint = code === 'INVALID_TOOL_JSON'
-      ? ((reason !== null ? JSON_REASON_HINTS[reason] : undefined) ?? ' The previous tool_call block failed strict JSON parsing: double-escape all backslashes (\\\\) and quotes (\\") inside shell/code strings, use \\n instead of raw newlines inside strings, avoid trailing commas, and never put multiple JSON objects inside one tool_call fence (use a separate ```tool_call block per call).')
+      ? ((reason !== null && Object.hasOwn(JSON_REASON_HINTS, reason) ? JSON_REASON_HINTS[reason] : undefined) ?? ' The previous tool_call block failed strict JSON parsing: double-escape all backslashes (\\\\) and quotes (\\") inside shell/code strings, use \\n instead of raw newlines inside strings, avoid trailing commas, and never put multiple JSON objects inside one tool_call fence (use a separate ```tool_call block per call).')
       : (code === 'MALFORMED_TOOL_CALL' && reason === 'hallucinated_caller_result')
         ? ' The previous attempt echoed a synthetic [Caller tool result] transcript block instead of answering or invoking a tool: never emit [Caller tool result]; either answer the user directly or emit a real ```tool_call block.'
         : '';
@@ -62,7 +62,7 @@ export function automaticRecoveryKind(
   if (isExplicitQuotaFailure(error)) return 'quota';
   if (isVerifiedEmptyResponse(error, resolvedModel, { allowAutoModel })) return 'empty_response';
   const isAuto = allowAutoModel && resolvedModel === 'gemini-auto';
-  const expected = MODEL_MODE_BY_ID[resolvedModel];
+  const expected = Object.hasOwn(MODEL_MODE_BY_ID, resolvedModel) ? MODEL_MODE_BY_ID[resolvedModel] : undefined;
   if (!isAuto && expected === undefined) return null;
   const modeOk = (mode: unknown): boolean => isAuto
     ? (mode === null || mode === undefined || (Number.isSafeInteger(mode) && (mode as number) >= 0 && (mode as number) <= 64))

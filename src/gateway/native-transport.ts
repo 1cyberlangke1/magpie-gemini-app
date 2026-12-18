@@ -207,7 +207,7 @@ export function openDirectTurn(
     if (!queue.push(event)) fail("NATIVE_RECEIVE_LIMIT");
   };
   const fail = (code: string, status: number = 502): void => {
-    if (queue.closed) return;
+    if (queue.closed || ended) return;
     note('transport_failure', { code });
     queue.fail(fault(code, status));
     stop();

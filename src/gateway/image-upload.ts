@@ -136,7 +136,7 @@ export async function uploadNativeImages(
     !Number.isSafeInteger(maxInFlightBytes) ||
     maxInFlightBytes < 1 ||
     (onUploaded !== undefined && typeof onUploaded !== 'function') ||
-    (signal !== undefined && (!signal || typeof signal.addEventListener !== 'function')) ||
+    (signal != null && typeof signal.addEventListener !== 'function') ||
     typeof connect !== 'function'
   ) return fail('INVALID_RESPONSE');
   if (signal?.aborted) fail('CANCELLED', 499);
@@ -371,7 +371,15 @@ export async function resolveNativeImageAttachments(
   }: ResolveNativeImageAttachmentsOptions = {},
 ): Promise<ResolveNativeImageAttachmentsResult> {
   if (!Array.isArray(images) || !images.length) return { attachments: [], usedCachedKeys: [] };
-  const uploadTimeoutMs = Math.max(1, Math.min(Math.floor(timeoutMs), maxUploadTimeoutMs));
+  const safeMaxUploadTimeoutMs =
+    typeof maxUploadTimeoutMs === 'number' && Number.isFinite(maxUploadTimeoutMs) && maxUploadTimeoutMs > 0
+      ? Math.min(Math.floor(maxUploadTimeoutMs), MAX_UPLOAD_TIMEOUT_MS)
+      : 180_000;
+  const safeTimeoutMs =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.floor(timeoutMs)
+      : 60_000;
+  const uploadTimeoutMs = Math.max(1, Math.min(safeTimeoutMs, safeMaxUploadTimeoutMs));
   const cache = !bypassCache ? blobCache : null;
   const scope = `${accountId ? `${accountId}:` : ''}${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}`;
   const cacheKeys: Array<string | null> = images.map(img =>
@@ -438,7 +446,7 @@ export async function resolveNativeImageAttachments(
         if (!completed[slot]) pendingSlots.push(slot);
       }
       if (!pendingSlots.length) break;
-      const remainingMs = Math.max(1, Math.floor(deadline - now()));
+      const remainingMs = Math.max(1, Math.min(Math.floor(deadline - now()), MAX_UPLOAD_TIMEOUT_MS));
       const batch = pendingSlots.map(slot => missImages[slot] as NativeUploadImage);
       try {
         const uploaded = await uploadImages(token, batch, {
