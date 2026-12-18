@@ -156,22 +156,58 @@ function setOwnProp(out: Record<string, unknown>, key: string, value: unknown): 
   if (key === '__proto__') Object.defineProperty(out, key, { value, enumerable: true, configurable: true, writable: true });
   else out[key] = value;
 }
-// Input: unknown JSON-ish value. Output: deeply frozen deep clone.
-function cloneAndFreeze(v: unknown): unknown {
-  if (!v || typeof v !== 'object') return v;
-  if (Array.isArray(v)) {
-    const out = new Array<unknown>(v.length);
-    for (let i = 0; i < v.length; i++) out[i] = cloneAndFreeze(v[i]);
+function validateAndCloneJsonTree(
+  value: unknown,
+  state: JsonTreeState,
+  depth: number,
+  seen: Set<unknown>,
+  maxDepth: number,
+  maxNodes: number,
+  maxBytes: number,
+  paramPrefix: string,
+): unknown {
+  if (++state.nodes > maxNodes) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, paramPrefix ? `${paramPrefix}.nodes` : null);
+  if (depth > maxDepth) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, paramPrefix ? `${paramPrefix}.depth` : null);
+  if (typeof value === 'string') {
+    if (!value.isWellFormed()) throw error('INVALID_TOOL_STRING');
+    addTreeBytes(state, Buffer.byteLength(value), maxBytes, paramPrefix);
+    return value;
+  }
+  if (value === null || typeof value === 'boolean') {
+    addTreeBytes(state, 4, maxBytes, paramPrefix);
+    return value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw declaration('Non-finite JSON number');
+    addTreeBytes(state, 8, maxBytes, paramPrefix);
+    return value;
+  }
+  if (typeof value !== 'object') throw declaration('Value is not plain JSON');
+  if (seen.has(value)) throw declaration('Cyclic JSON value');
+  if (Array.isArray(value)) {
+    seen.add(value);
+    const len = value.length;
+    const out = new Array<unknown>(len);
+    for (let i = 0; i < len; i++) {
+      if (!Object.hasOwn(value, i)) { seen.delete(value); throw declaration('Sparse array'); }
+      out[i] = validateAndCloneJsonTree(value[i], state, depth + 1, seen, maxDepth, maxNodes, maxBytes, paramPrefix);
+    }
+    seen.delete(value);
     return Object.freeze(out);
   }
-  const src = v as Record<string, unknown>;
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) throw declaration('Non-plain JSON object');
+  seen.add(value);
+  const record = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
-  const keys = Object.keys(src);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i] as string;
-    const cloned = cloneAndFreeze(src[k]);
-    setOwnProp(out, k, cloned);
+  for (const key in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    addTreeBytes(state, Buffer.byteLength(key), maxBytes, paramPrefix);
+    const cloned = validateAndCloneJsonTree(record[key], state, depth + 1, seen, maxDepth, maxNodes, maxBytes, paramPrefix);
+    if (key === '__proto__') Object.defineProperty(out, key, { value: cloned, enumerable: true, configurable: true, writable: true });
+    else out[key] = cloned;
   }
+  seen.delete(value);
   return Object.freeze(out);
 }
 const own = (o: unknown, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
@@ -221,14 +257,41 @@ export function stripSchemaAnnotations(value: unknown, seen: Map<unknown, unknow
   return out;
 }
 const types = new Set(['null','boolean','object','array','number','integer','string']);
-function schemaType(s: Record<string, unknown>): string[] | null {
-  if (!own(s, 'type')) return null;
-  const ts: unknown[] = Array.isArray(s.type) ? s.type : [s.type];
-  if (!ts.length || ts.some((t: unknown) => typeof t !== 'string' || !types.has(t)) || new Set(ts).size !== ts.length) throw badSchema('Invalid schema type');
-  return ts as string[];
+const SINGLE_TYPE_ARRAYS: Record<string, readonly string[]> = Object.freeze({
+  null: Object.freeze(['null']),
+  boolean: Object.freeze(['boolean']),
+  object: Object.freeze(['object']),
+  array: Object.freeze(['array']),
+  number: Object.freeze(['number']),
+  integer: Object.freeze(['integer']),
+  string: Object.freeze(['string']),
+});
+function validateTypeValue(raw: unknown): readonly string[] {
+  if (typeof raw === 'string') {
+    const single = own(SINGLE_TYPE_ARRAYS, raw) ? SINGLE_TYPE_ARRAYS[raw] : undefined;
+    if (!single) throw badSchema('Invalid schema type');
+    return single;
+  }
+  if (!Array.isArray(raw) || !raw.length) throw badSchema('Invalid schema type');
+  const arr = raw as unknown[];
+  if (arr.length === 1) {
+    const only = arr[0];
+    const single = typeof only === 'string' && own(SINGLE_TYPE_ARRAYS, only) ? SINGLE_TYPE_ARRAYS[only] : undefined;
+    if (!single) throw badSchema('Invalid schema type');
+    return single;
+  }
+  const seenTypes = new Set<string>();
+  for (let i = 0; i < arr.length; i++) {
+    const t = arr[i];
+    if (typeof t !== 'string' || !types.has(t) || seenTypes.has(t)) throw badSchema('Invalid schema type');
+    seenTypes.add(t);
+  }
+  return arr as string[];
 }
-function nonnegativeInt(s: Record<string, unknown>, k: string): void { const v = s[k]; if (own(s,k) && (!Number.isSafeInteger(v) || (v as number) < 0)) throw badSchema(`Invalid ${k}`); }
-function finite(s: Record<string, unknown>,k: string): void { if (own(s,k) && (typeof s[k] !== 'number' || !Number.isFinite(s[k]))) throw badSchema(`Invalid ${k}`); }
+function schemaType(s: Record<string, unknown>): readonly string[] | null {
+  if (!own(s, 'type')) return null;
+  return validateTypeValue(s.type);
+}
 function literalValid(v: unknown): boolean { try { jsonTree(v,{nodes:0}); return true; } catch { return false; } }
 
 function isCanonicalIndexToken(part: string): boolean {
@@ -315,79 +378,206 @@ const OUTPUT_SCHEMA_METADATA = new Set([
   '$comment',
 ]);
 
-const NONNEG_INT_KEYS = ['minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'] as const;
-const FINITE_NUM_KEYS = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as const;
 const COMBINATOR_KEYS = ['anyOf', 'oneOf', 'allOf'] as const;
-const DEF_KEYS = ['$defs', 'definitions'] as const;
 const MAP_SCHEMA_KEYS = ['properties', '$defs', 'definitions'] as const;
 const DIRECT_CHILD_KEYS = ['items', 'additionalProperties', 'additionalItems', 'not'] as const;
 
-function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rejectUnsupportedKeywords?: boolean } = {}): void {
-  const walkedHeight = new WeakMap<object, number>();
+function checkSchema(root: unknown, { rejectUnsupportedKeywords = false, acyclicTree = false }: { rejectUnsupportedKeywords?: boolean; acyclicTree?: boolean } = {}): void {
+  let walkedHeight: WeakMap<object, number> | null = acyclicTree ? null : new WeakMap<object, number>();
   const refState = { sawRef: false };
-  function walk(sInput: unknown, depth: number = 0, visited: Set<unknown> = new Set()): number {
+  function walk(sInput: unknown, depth: number, visited: Set<unknown> | null): number {
     if (depth > LIMITS.depth) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.depth');
     if (typeof sInput === 'boolean') return 0;
     if (!sInput || typeof sInput !== 'object' || Array.isArray(sInput)) throw badSchema('Schema must be an object');
-    if (visited.has(sInput)) throw badSchema('Cyclic schema');
-    const cachedHeight = walkedHeight.get(sInput);
-    if (cachedHeight !== undefined) {
-      if (depth + cachedHeight > LIMITS.depth) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.depth');
-      return cachedHeight;
-    }
-    visited.add(sInput);
-    const s = sInput as Record<string, unknown>;
-    if (own(s, '$ref')) refState.sawRef = true;
-    if (rejectUnsupportedKeywords) {
-      for (const k of Object.keys(s)) {
-        if (!OUTPUT_SCHEMA_KEYWORDS.has(k) && !OUTPUT_SCHEMA_METADATA.has(k)) {
-          throw badSchema(`Unsupported output schema keyword: ${/^[A-Za-z0-9_$-]{1,64}$/.test(k) ? k : 'unknown'}`);
-        }
+    if (visited !== null && visited.has(sInput)) throw badSchema('Cyclic schema');
+    if (walkedHeight !== null) {
+      const cachedHeight = walkedHeight.get(sInput);
+      if (cachedHeight !== undefined) {
+        if (depth + cachedHeight > LIMITS.depth) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.depth');
+        return cachedHeight;
       }
-      if (own(s, 'description') && typeof s.description !== 'string') throw badSchema('Invalid schema description');
-      if (own(s, '$comment') && typeof s.$comment !== 'string') throw badSchema('Invalid schema $comment');
-      if (own(s, 'additionalItems') && !Array.isArray(s.items)) throw badSchema('additionalItems requires tuple items array');
-      if (own(s, 'prefixItems') && Array.isArray(s.items)) throw badSchema('Cannot combine prefixItems with tuple items array');
     }
-    schemaType(s);
-    if (own(s,'nullable') && typeof s.nullable !== 'boolean') throw badSchema('Invalid nullable');
-    if (own(s,'const') && !literalValid(s.const)) throw badSchema('Invalid const');
-    if (own(s,'enum') && (!Array.isArray(s.enum) || !s.enum.length || s.enum.some((v: unknown) => !literalValid(v)))) throw badSchema('Invalid enum');
-    for (let i = 0; i < NONNEG_INT_KEYS.length; i++) nonnegativeInt(s, NONNEG_INT_KEYS[i] as string);
-    for (let i = 0; i < FINITE_NUM_KEYS.length; i++) finite(s, FINITE_NUM_KEYS[i] as string);
-    if (s.multipleOf !== undefined && (s.multipleOf as number) <= 0) throw badSchema('Invalid multipleOf');
-    if (own(s, 'uniqueItems') && typeof s.uniqueItems !== 'boolean') throw badSchema('Invalid uniqueItems');
-    if (own(s,'required') && (!Array.isArray(s.required) || s.required.some((x: unknown) => typeof x !== 'string') || new Set(s.required).size !== s.required.length)) throw badSchema('Invalid required');
-    if (own(s,'properties') && (!s.properties || typeof s.properties !== 'object' || Array.isArray(s.properties))) throw badSchema('Invalid properties');
-    if (own(s,'additionalProperties') && typeof s.additionalProperties !== 'boolean' && (!s.additionalProperties || typeof s.additionalProperties !== 'object' || Array.isArray(s.additionalProperties))) throw badSchema('Invalid additionalProperties');
-    for (let i = 0; i < COMBINATOR_KEYS.length; i++) { const k = COMBINATOR_KEYS[i] as string; if (own(s,k) && (!Array.isArray(s[k]) || !(s[k] as unknown[]).length)) throw badSchema(`Invalid ${k}`); }
-    if (own(s,'items') && typeof s.items !== 'boolean' && (!s.items || typeof s.items !== 'object')) throw badSchema('Invalid items');
-    if (own(s,'prefixItems') && !Array.isArray(s.prefixItems)) throw badSchema('Invalid prefixItems');
-    for (let i = 0; i < DEF_KEYS.length; i++) { const k = DEF_KEYS[i] as string; if (own(s,k) && (!s[k] || typeof s[k] !== 'object' || Array.isArray(s[k]))) throw badSchema('Invalid definitions'); }
-    if (own(s,'patternProperties') && (!s.patternProperties || typeof s.patternProperties !== 'object' || Array.isArray(s.patternProperties))) throw badSchema('Invalid patternProperties');
+    visited?.add(sInput);
+    const s = sInput as Record<string, unknown>;
+    let hasAdditionalItems = false;
+    let hasPrefixItems = false;
+    let hasTupleItems = false;
     let maxHeight = 0;
-    const visitChild = (child: unknown): void => {
-      const h = walk(child, depth + 1, visited) + 1;
-      if (h > maxHeight) maxHeight = h;
-    };
-    for (let i = 0; i < MAP_SCHEMA_KEYS.length; i++) { const mapObj = s[MAP_SCHEMA_KEYS[i] as string]; if (mapObj && typeof mapObj === 'object') { const vals = Object.values(mapObj as Record<string, unknown>); for (let j = 0; j < vals.length; j++) visitChild(vals[j]); } }
-    for (let i = 0; i < DIRECT_CHILD_KEYS.length; i++) { const k = DIRECT_CHILD_KEYS[i] as string; if (own(s, k)) { const val = s[k]; if (k === 'items' && Array.isArray(val)) { for (let j = 0; j < val.length; j++) visitChild(val[j]); } else { visitChild(val); } } }
-    if (s.prefixItems) for (const child of s.prefixItems as unknown[]) visitChild(child);
-    for (let i = 0; i < COMBINATOR_KEYS.length; i++) { const arr = s[COMBINATOR_KEYS[i] as string]; if (arr) { const list = arr as unknown[]; for (let j = 0; j < list.length; j++) visitChild(list[j]); } }
-    if (s.patternProperties && typeof s.patternProperties==='object' && !Array.isArray(s.patternProperties)) for (const [p,v] of Object.entries(s.patternProperties as Record<string, unknown>)) { if (p !== '^(.*)$' && p !== '^.*$') { if (rejectUnsupportedKeywords) throw badSchema('Unsupported patternProperties pattern'); continue; } visitChild(v); }
-    visited.delete(s);
-    walkedHeight.set(s, maxHeight);
+    const nextDepth = depth + 1;
+    for (const k in s) {
+      if (!own(s, k)) continue;
+      const v = s[k];
+      switch (k) {
+        case 'type':
+          validateTypeValue(v);
+          break;
+        case 'description':
+          if (rejectUnsupportedKeywords && typeof v !== 'string') throw badSchema('Invalid schema description');
+          break;
+        case '$comment':
+          if (rejectUnsupportedKeywords && typeof v !== 'string') throw badSchema('Invalid schema $comment');
+          break;
+        case '$ref':
+          refState.sawRef = true;
+          break;
+        case 'nullable':
+          if (typeof v !== 'boolean') throw badSchema('Invalid nullable');
+          break;
+        case 'uniqueItems':
+          if (typeof v !== 'boolean') throw badSchema('Invalid uniqueItems');
+          break;
+        case 'const':
+          if (!literalValid(v)) throw badSchema('Invalid const');
+          break;
+        case 'enum':
+          if (!Array.isArray(v) || !v.length) throw badSchema('Invalid enum');
+          for (let i = 0; i < v.length; i++) if (!literalValid(v[i])) throw badSchema('Invalid enum');
+          break;
+        case 'minLength':
+        case 'maxLength':
+        case 'minItems':
+        case 'maxItems':
+        case 'minProperties':
+        case 'maxProperties':
+          if (!Number.isSafeInteger(v) || (v as number) < 0) throw badSchema(`Invalid ${k}`);
+          break;
+        case 'minimum':
+        case 'maximum':
+        case 'exclusiveMinimum':
+        case 'exclusiveMaximum':
+          if (typeof v !== 'number' || !Number.isFinite(v)) throw badSchema(`Invalid ${k}`);
+          break;
+        case 'multipleOf':
+          if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) throw badSchema('Invalid multipleOf');
+          break;
+        case 'required': {
+          if (!Array.isArray(v)) throw badSchema('Invalid required');
+          const req = v as unknown[];
+          const rlen = req.length;
+          if (rlen === 1) {
+            if (typeof req[0] !== 'string') throw badSchema('Invalid required');
+          } else if (rlen === 2) {
+            if (typeof req[0] !== 'string' || typeof req[1] !== 'string' || req[0] === req[1]) throw badSchema('Invalid required');
+          } else if (rlen > 2) {
+            const seenReq = new Set<string>();
+            for (let i = 0; i < rlen; i++) {
+              const item = req[i];
+              if (typeof item !== 'string' || seenReq.has(item)) throw badSchema('Invalid required');
+              seenReq.add(item);
+            }
+          }
+          break;
+        }
+        case 'properties': {
+          if (!v || typeof v !== 'object' || Array.isArray(v)) throw badSchema('Invalid properties');
+          const mapObj = v as Record<string, unknown>;
+          for (const pk in mapObj) {
+            if (!own(mapObj, pk)) continue;
+            const h = walk(mapObj[pk], nextDepth, visited) + 1;
+            if (h > maxHeight) maxHeight = h;
+          }
+          break;
+        }
+        case '$defs':
+        case 'definitions': {
+          if (!v || typeof v !== 'object' || Array.isArray(v)) throw badSchema('Invalid definitions');
+          const mapObj = v as Record<string, unknown>;
+          for (const dk in mapObj) {
+            if (!own(mapObj, dk)) continue;
+            const h = walk(mapObj[dk], nextDepth, visited) + 1;
+            if (h > maxHeight) maxHeight = h;
+          }
+          break;
+        }
+        case 'additionalProperties': {
+          if (typeof v !== 'boolean' && (!v || typeof v !== 'object' || Array.isArray(v))) throw badSchema('Invalid additionalProperties');
+          const h = walk(v, nextDepth, visited) + 1;
+          if (h > maxHeight) maxHeight = h;
+          break;
+        }
+        case 'additionalItems': {
+          hasAdditionalItems = true;
+          const h = walk(v, nextDepth, visited) + 1;
+          if (h > maxHeight) maxHeight = h;
+          break;
+        }
+        case 'not': {
+          const h = walk(v, nextDepth, visited) + 1;
+          if (h > maxHeight) maxHeight = h;
+          break;
+        }
+        case 'items': {
+          if (typeof v !== 'boolean' && (!v || typeof v !== 'object')) throw badSchema('Invalid items');
+          if (Array.isArray(v)) {
+            hasTupleItems = true;
+            for (let i = 0; i < v.length; i++) {
+              const h = walk(v[i], nextDepth, visited) + 1;
+              if (h > maxHeight) maxHeight = h;
+            }
+          } else {
+            const h = walk(v, nextDepth, visited) + 1;
+            if (h > maxHeight) maxHeight = h;
+          }
+          break;
+        }
+        case 'prefixItems': {
+          hasPrefixItems = true;
+          if (!Array.isArray(v)) throw badSchema('Invalid prefixItems');
+          for (let i = 0; i < v.length; i++) {
+            const h = walk(v[i], nextDepth, visited) + 1;
+            if (h > maxHeight) maxHeight = h;
+          }
+          break;
+        }
+        case 'anyOf':
+        case 'oneOf':
+        case 'allOf': {
+          if (!Array.isArray(v) || !v.length) throw badSchema(`Invalid ${k}`);
+          for (let i = 0; i < v.length; i++) {
+            const h = walk(v[i], nextDepth, visited) + 1;
+            if (h > maxHeight) maxHeight = h;
+          }
+          break;
+        }
+        case 'patternProperties': {
+          if (!v || typeof v !== 'object' || Array.isArray(v)) throw badSchema('Invalid patternProperties');
+          const pp = v as Record<string, unknown>;
+          for (const pat in pp) {
+            if (!own(pp, pat)) continue;
+            if (pat !== '^(.*)$' && pat !== '^.*$') {
+              if (rejectUnsupportedKeywords) throw badSchema('Unsupported patternProperties pattern');
+              continue;
+            }
+            const h = walk(pp[pat], nextDepth, visited) + 1;
+            if (h > maxHeight) maxHeight = h;
+          }
+          break;
+        }
+        default:
+          if (rejectUnsupportedKeywords && !OUTPUT_SCHEMA_KEYWORDS.has(k) && !OUTPUT_SCHEMA_METADATA.has(k)) {
+            throw badSchema(`Unsupported output schema keyword: ${/^[A-Za-z0-9_$-]{1,64}$/.test(k) ? k : 'unknown'}`);
+          }
+          break;
+      }
+    }
+    if (rejectUnsupportedKeywords) {
+      if (hasAdditionalItems && !hasTupleItems) throw badSchema('additionalItems requires tuple items array');
+      if (hasPrefixItems && hasTupleItems) throw badSchema('Cannot combine prefixItems with tuple items array');
+    }
+    visited?.delete(s);
+    walkedHeight?.set(s, maxHeight);
     return maxHeight;
   }
-  walk(root);
+  walk(root, 0, acyclicTree ? null : new Set());
   if (!refState.sawRef) return;
+  const refHeights = walkedHeight ?? (walkedHeight = new WeakMap<object, number>());
   // Validate all local references syntactically and resolve only known definition pointers.
   function refs(sInput: unknown, seen: Set<unknown> = new Set()): void {
     if (!sInput || typeof sInput!=='object' || seen.has(sInput)) return; seen.add(sInput);
     const s = sInput as Record<string, unknown>;
     if (own(s,'$ref')) {
       const target = definition(root, s.$ref, { strictPointer: rejectUnsupportedKeywords });
-      if (target && typeof target === 'object' && !walkedHeight.has(target)) walk(target, 0, new Set());
+      if (target && typeof target === 'object' && !refHeights.has(target)) walk(target, 0, new Set());
       refs(target, seen);
     }
     for (const k of MAP_SCHEMA_KEYS) if (s[k] && typeof s[k] === 'object') for (const v of Object.values(s[k] as Record<string, unknown>)) refs(v, seen);
@@ -418,6 +608,8 @@ export function compilePromptToolsWithMeta(tools: unknown = [], toolLimits?: Pro
     if (declState.bytes > limits.declarationBytes) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.bytes');
   };
   const out = new Map<string, CompiledTool>();
+  const sharedSeen = new Set<unknown>([tools]);
+  const maxParamDepth = LIMITS.depth * 3 + 1;
   for (let i = 0; i < tools.length; i++) {
     if (!Object.hasOwn(tools, i)) throw declaration('Sparse array');
     const toolRaw: unknown = tools[i];
@@ -449,11 +641,25 @@ export function compilePromptToolsWithMeta(tools: unknown = [], toolLimits?: Pro
     if (own(fn, 'parameters')) {
       const parameters: unknown = fn.parameters;
       const paramState: JsonTreeState = { nodes: 0, bytes: 0 };
-      const seen = new Set<unknown>([tools, toolRaw, fnRaw]);
-      jsonTree(parameters, paramState, 0, seen, LIMITS.depth * 3 + 1, DEFAULT_JSON_TREE_LIMITS);
+      sharedSeen.add(toolRaw);
+      sharedSeen.add(fnRaw);
+      try {
+        compiledParameters = validateAndCloneJsonTree(
+          parameters,
+          paramState,
+          0,
+          sharedSeen,
+          maxParamDepth,
+          LIMITS.nodes,
+          LIMITS.bytes,
+          'tools',
+        ) as SchemaValue;
+      } finally {
+        sharedSeen.delete(fnRaw);
+        sharedSeen.delete(toolRaw);
+      }
       addDecl(paramState.nodes, 10 + (paramState.bytes || 0));
-      checkSchema(parameters);
-      compiledParameters = cloneAndFreeze(parameters) as SchemaValue;
+      checkSchema(compiledParameters, { acyclicTree: true });
       if (compiledParameters && typeof compiledParameters === 'object') {
         compiledToolSchemas.add(compiledParameters);
       }
@@ -482,22 +688,31 @@ export function compileOutputSchema(schema: unknown): SchemaValue {
     return schema as SchemaValue;
   }
   if (!plainObject(schema)) throw error('INVALID_RESPONSE_FORMAT', 'Output schema must be a plain JSON object', 400);
+  let compiled: JsonObject;
   try {
-    jsonTree(schema, { nodes: 0 }, 0, new Set(), LIMITS.depth * 3 + 4);
+    compiled = validateAndCloneJsonTree(
+      schema,
+      { nodes: 0 },
+      0,
+      new Set(),
+      LIMITS.depth * 3 + 4,
+      LIMITS.nodes,
+      LIMITS.bytes,
+      'tools',
+    ) as JsonObject;
   } catch (e) {
     throw mapOutputSchemaError(e);
   }
   let text;
-  try { text = JSON.stringify(schema); } catch { throw error('INVALID_RESPONSE_FORMAT', 'Output schema is not JSON serializable', 400); }
+  try { text = JSON.stringify(compiled); } catch { throw error('INVALID_RESPONSE_FORMAT', 'Output schema is not JSON serializable', 400); }
   if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > LIMITS.bytes) {
     throw error('OUTPUT_SCHEMA_SIZE_LIMIT', 'Output schema exceeds 256 KiB budget', 400);
   }
   try {
-    checkSchema(schema, { rejectUnsupportedKeywords: true });
+    checkSchema(compiled, { rejectUnsupportedKeywords: true, acyclicTree: true });
   } catch (e) {
     throw mapOutputSchemaError(e);
   }
-  const compiled = cloneAndFreeze(schema) as JsonObject;
   compiledOutputSchemas.add(compiled);
   return compiled;
 }
@@ -608,7 +823,7 @@ function validateValueAgainstSchema(value: unknown, schema: SchemaValue, mismatc
       if (!types.has(s.type)) throw badSchema('Unsupported schema type');
       if (!match(s.type)) mismatch();
     } else {
-      let ts: string[] | null = schemaType(s);
+      let ts: readonly string[] | null = schemaType(s);
       if (!ts && !strictApplicability) ts = s.properties || s.required || s.additionalProperties !== undefined || s.patternProperties ? ['object'] : null;
       if (ts && !ts.some(match)) mismatch();
     }

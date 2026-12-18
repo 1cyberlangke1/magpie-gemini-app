@@ -243,17 +243,25 @@ export function parse(input: Buffer): ProtoField[] {
 
 export function decodeBoundedVarint(
   payload: Buffer,
-  max: number | bigint = 0x7fffffffn,
+  max: number | bigint = 0x7fffffff,
   maxBytes: number = 10,
 ): number {
-  const lastByte = payload.at(-1);
-  if (!payload.length || payload.length > maxBytes || (lastByte !== undefined && (lastByte & 128))) {
+  const len = payload.length;
+  if (!len || len > maxBytes || ((payload[len - 1] as number) & 128)) {
     throw new RangeError('Invalid varint');
+  }
+  if (len <= 4) {
+    let val = (payload[0] as number) & 127;
+    if (len >= 2) val |= ((payload[1] as number) & 127) << 7;
+    if (len >= 3) val |= ((payload[2] as number) & 127) << 14;
+    if (len === 4) val |= ((payload[3] as number) & 127) << 21;
+    if (typeof max === 'number' ? val > max : BigInt(val) > max) throw new RangeError('Varint exceeds maximum');
+    return val;
   }
   let value = 0n;
   let shift = 0n;
-  for (const byte of payload) {
-    value |= BigInt(byte & 127) << shift;
+  for (let i = 0; i < len; i++) {
+    value |= BigInt((payload[i] as number) & 127) << shift;
     shift += 7n;
   }
   if (value > BigInt(max)) throw new RangeError('Varint exceeds maximum');
