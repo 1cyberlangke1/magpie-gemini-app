@@ -8,7 +8,9 @@ import { saveGeneratedMediaFile } from '../extensions/mcp/media-attachments.ts';
 import { createOpenCodeFetch } from '../extensions/opencode/fetch.ts';
 import { ContinuationCache } from '../src/gateway/continuation-cache.ts';
 import { decodeNativeSearchMetadata } from '../src/gateway/native-search-metadata.ts';
+import { lengthDelimited as m } from '../native-wire/protobuf.ts';
 import { asParam } from './gateway-fixture-types.ts';
+import { makeFrame } from './opencode-fixture.ts';
 
 void describe('Wave 11 edge-case bugfixes & hot-path guards', () => {
   void it('1. ContinuationCache.acquireLease notifies subscribers and schedules persistence on misses and TTL evictions', () => {
@@ -133,5 +135,64 @@ void describe('Wave 11 edge-case bugfixes & hot-path guards', () => {
       body: JSON.stringify({ model: 'gemini-neon', messages: [] }),
     });
     assert.equal(notifications, 0, 'already-empty disabled cache should not emit clear() notifications');
+  });
+
+  void it('7. disabling prefixCacheEnabled while empty invalidates in-flight seed commits', async () => {
+    const cache = new ContinuationCache();
+    let enabled = true;
+    let callCount = 0;
+    let firstTurnStarted!: () => void;
+    const firstTurnStartedPromise = new Promise<void>((resolve) => { firstTurnStarted = resolve; });
+    let releaseFirstTurn!: () => void;
+    const firstTurnGate = new Promise<void>((resolve) => { releaseFirstTurn = resolve; });
+
+    const contBytes = m(1014, m(1, Buffer.concat([
+      m(1, Buffer.from('conv-stale-seed', 'utf8')),
+      m(2, Buffer.from('cursor-1', 'utf8')),
+    ])));
+
+    const fetchFn = createOpenCodeFetch({
+      resolveAccessToken: () => Promise.resolve({ accessToken: 'tok-1', subscriptionTier: 'pro', accountKey: 'acct-1' }),
+      continuationCache: cache,
+      prefixCacheEnabled: () => enabled,
+      openTurn: asParam(() => {
+        const idx = ++callCount;
+        return {
+          cancel() {},
+          events: (async function* () {
+            if (idx === 1) {
+              firstTurnStarted();
+              await firstTurnGate;
+              yield { type: 'frame', bytes: contBytes };
+              yield { type: 'frame', bytes: makeFrame('reply 1', { mode: 3, thinking: 2 }) };
+            } else {
+              yield { type: 'frame', bytes: makeFrame('reply 2', { mode: 3, thinking: 2 }) };
+            }
+            yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+          })(),
+        };
+      }),
+    });
+
+    const req1 = fetchFn('https://example.test/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-magpie-session': 'sess-a' },
+      body: JSON.stringify({ model: 'gemini-neon', messages: [{ role: 'user', content: 'turn 1' }] }),
+    });
+    await firstTurnStartedPromise;
+    assert.equal(cache.snapshot().entries, 0);
+
+    enabled = false;
+    const res2 = await fetchFn('https://example.test/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-magpie-session': 'sess-a' },
+      body: JSON.stringify({ model: 'gemini-neon', messages: [{ role: 'user', content: 'turn 2' }] }),
+    });
+    assert.equal(res2.status, 200);
+
+    releaseFirstTurn();
+    const res1 = await req1;
+    assert.equal(res1.status, 200);
+    assert.equal(cache.snapshot().entries, 0, 'in-flight seed started before disable must not commit into disabled cache');
   });
 });

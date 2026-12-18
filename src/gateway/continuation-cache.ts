@@ -1024,6 +1024,7 @@ export class ContinuationCache {
   }
 
   clear({ persist = true }: { persist?: boolean } = {}): void {
+    const hadEntries = this.#byKey.size > 0 || this.#leasedCount > 0;
     this.#epoch++;
     for (const entry of this.#byKey.values()) {
       entry.alive = false;
@@ -1034,7 +1035,7 @@ export class ContinuationCache {
     this.#byConvId.clear();
     this.#ownerCounts.clear();
     if (persist) this.#schedulePersist();
-    else this.#notify();
+    else if (hadEntries) this.#notify();
   }
 
   async flushPersistence(): Promise<void> {

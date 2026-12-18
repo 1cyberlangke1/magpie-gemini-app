@@ -390,7 +390,7 @@ export function createOpenCodeFetch({
               captureContinuation: true,
             });
             attempt.markDeltaSuccess(savedBytes);
-            attempt.finish(deltaResult, accountCacheId, prefixCacheEnabled, currentAccountLabel);
+            attempt.finish(deltaResult, accountCacheId, prefixCacheEnabled && resolvePrefixCache(), currentAccountLabel);
             publishPrefixHeader();
             return deltaResult;
           } catch (deltaError) {
@@ -412,7 +412,7 @@ export function createOpenCodeFetch({
               captureContinuation: shouldCaptureSeed,
             });
             attempt.markFullReplay(attemptSeedGuard, shouldCaptureSeed);
-            attempt.finish(fallbackResult, accountCacheId, prefixCacheEnabled, currentAccountLabel);
+            attempt.finish(fallbackResult, accountCacheId, prefixCacheEnabled && resolvePrefixCache(), currentAccountLabel);
             publishPrefixHeader();
             return fallbackResult;
           }
@@ -424,7 +424,7 @@ export function createOpenCodeFetch({
           ...baseContext,
           captureContinuation: shouldCaptureSeed,
         });
-        attempt.finish(turnResult, accountCacheId, prefixCacheEnabled, currentAccountLabel);
+        attempt.finish(turnResult, accountCacheId, prefixCacheEnabled && resolvePrefixCache(), currentAccountLabel);
         publishPrefixHeader();
         return turnResult;
       } catch (err) {
@@ -482,10 +482,7 @@ export function createOpenCodeFetch({
     let effectiveModel = requestedModel;
     const cachePartition = getRequestHeader(input, init, 'x-magpie-session');
     const prefixCacheEnabledNow = resolvePrefixCache();
-    if (!prefixCacheEnabledNow) {
-      const snap = continuationCache.snapshot();
-      if (snap.entries > 0 || snap.leased > 0) continuationCache.clear({ persist: false });
-    }
+    if (!prefixCacheEnabledNow) continuationCache.clear({ persist: false });
     let prefixCacheHeader: string | null = null;
     let prefixCacheBypassReason: string | null = null;
     let cachedPromptChars = 0;
