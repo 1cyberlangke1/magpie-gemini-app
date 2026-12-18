@@ -1,6 +1,7 @@
 import type { CanonicalBody, ProviderResult } from './openai-contract.ts';
 import type { CollectInputMessage, ValidatedImageCache } from './image-input.ts';
 import type { NativeDirectProvider } from './native-provider.ts';
+import type { PromptToolLimits, PromptToolLimitsInput } from './prompt-tool-schema.ts';
 
 export interface NativeTurnEvent {
   type: string;
@@ -39,8 +40,11 @@ export interface NativeTurnContext {
   wireImageOffset?: number | undefined;
   wireRenderMessages?: WireMessageRenderer | undefined;
   incrementalOutput?: boolean | undefined;
+  includeThoughts?: boolean | undefined;
+  nativeSearchMaxPromptBytes?: number | undefined;
+  toolLimits?: PromptToolLimitsInput | PromptToolLimits | null | undefined;
   deferToolCalls?: boolean | undefined;
-  getOutputCommitState?: (() => { publishedBytes: number; toolCallCount: number }) | undefined;
+  getOutputCommitState?: (() => { publishedBytes: number; toolCallCount: number; streamCommitted?: boolean | undefined }) | undefined;
   outputMode?: string | undefined;
   accountTest?: boolean | undefined;
   nativeDiagnostic?: unknown;

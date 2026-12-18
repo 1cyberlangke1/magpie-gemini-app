@@ -34,7 +34,17 @@ void test('MCP async local image preload preserves symlink/regular-file guards, 
   const pngPath = path.join(dir, 'pixel.png');
   fs.writeFileSync(pngPath, makeTinyPng());
   const symPath = path.join(dir, 'link.png');
-  fs.symlinkSync(pngPath, symPath);
+  let hasSymlink = false;
+  try {
+    fs.symlinkSync(pngPath, symPath);
+    hasSymlink = true;
+  } catch (err) {
+    if (process.platform === 'win32' && (err as NodeJS.ErrnoException).code === 'EPERM') {
+      t.diagnostic('Skipping symlink assertion on Windows without Developer Mode / symlink privilege (EPERM)');
+    } else {
+      throw err;
+    }
+  }
   const subDir = path.join(dir, 'subdir');
   fs.mkdirSync(subDir);
 
@@ -74,7 +84,9 @@ void test('MCP async local image preload preserves symlink/regular-file guards, 
   assert.match(must(parts[0]).image_url.url, /^data:image\/png;base64,/);
 
   // 2. Symlink and directory are rejected asynchronously.
-  await assert.rejects(() => handlers.loadLocalOrInlineImagePartsAsync([{ path: symPath }]), { code: 'INVALID_IMAGE_PATH' });
+  if (hasSymlink) {
+    await assert.rejects(() => handlers.loadLocalOrInlineImagePartsAsync([{ path: symPath }]), { code: 'INVALID_IMAGE_PATH' });
+  }
   await assert.rejects(() => handlers.loadLocalOrInlineImagePartsAsync([{ path: subDir }]), { code: 'INVALID_IMAGE_PATH' });
 
   // 3. Invalid model rejects with UNSUPPORTED_MODEL BEFORE touching a missing image path on disk.

@@ -14,7 +14,8 @@ import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts
 import { runNativeToolTurn } from '../../src/gateway/native-search-diagnostic.ts';
 import { bestEffort } from '../../src/best-effort.ts';
 import { normalizeOpenCodeModelId } from './models.ts';
-import { resolvePrefixCacheEnabled } from './options.ts';
+import { DEFAULT_OPENCODE_TIMEOUT_MS, resolvePrefixCacheEnabled } from './options.ts';
+export { DEFAULT_OPENCODE_TIMEOUT_MS };
 import { codedErrorView, getRequestHeader, getRequestSignal, getRequestUrl, jsonErrorResponse, measurePromptChars, readRequestJson } from './fetch-request.ts';
 import type { ChatBodyRecord } from './fetch-request.ts';
 export type { ChatBodyRecord } from './fetch-request.ts';
@@ -31,6 +32,7 @@ export interface DirectToolCall {
 // 输入：直接调用结果；输出：桥接层消费的字段视图；预期：缺失字段按 undefined 处理。
 export interface DirectTurnResult {
   content?: string;
+  reasoning_content?: string | undefined;
   calls?: DirectToolCall[];
   annotations?: unknown[];
   id?: string;
@@ -42,6 +44,7 @@ export interface DirectTurnResult {
 // 输入：直接调用增量事件；输出：桥接层转发的文本/工具增量；预期：未知事件字段忽略。
 export interface DirectDelta {
   content?: string;
+  reasoning_content?: string | undefined;
   call?: DirectToolCall;
   reset?: boolean;
   [key: string]: unknown;
@@ -78,11 +81,12 @@ export type ResolveAccessTokenFunction = (options: {
 // 输入：runTurn 上下文；输出：provider 消费的选项视图；预期：恢复与提交状态回调原样传递。
 interface RunTurnContext {
   incrementalOutput: boolean;
+  includeThoughts?: boolean | undefined;
   deferToolCalls: boolean;
   signal?: AbortSignal | undefined;
   recoveryCode?: string | null | undefined;
   recoveryReason?: unknown;
-  getOutputCommitState: () => { publishedBytes: number; toolCallCount: number };
+  getOutputCommitState: () => { publishedBytes: number; toolCallCount: number; streamCommitted?: boolean | undefined };
   timeoutMs: number;
   preNormalized?: boolean | undefined;
   wireMessages?: unknown[] | undefined;
@@ -157,13 +161,14 @@ export interface OpenCodeFetchDeps {
   keepaliveMs?: number | undefined;
   sseHighWaterBytes?: number | undefined;
   sseMaxBufferedBytes?: number | undefined;
+  streamThoughts?: boolean | undefined;
   prefixCacheEnabled?: boolean | (() => boolean) | undefined;
   prefixCacheStore?: ContinuationStore | null | undefined;
   prefixCachePersist?: boolean | string | null | undefined;
 }
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
-const DEFAULT_TIMEOUT_MS = 300_000;
+const DEFAULT_TIMEOUT_MS = DEFAULT_OPENCODE_TIMEOUT_MS;
 const DEFAULT_SSE_HIGH_WATER_BYTES = 256 * 1024;
 const DEFAULT_SSE_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 const PREFIX_CACHE_OWNER = 'gemini-app';
@@ -189,6 +194,7 @@ export function createOpenCodeFetch({
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
   sseHighWaterBytes = DEFAULT_SSE_HIGH_WATER_BYTES,
   sseMaxBufferedBytes = DEFAULT_SSE_MAX_BUFFERED_BYTES,
+  streamThoughts = false,
   prefixCacheEnabled: prefixCacheEnabledOption,
   prefixCacheStore,
   prefixCachePersist,
@@ -220,11 +226,11 @@ export function createOpenCodeFetch({
     requestedModel: string;
     signal?: AbortSignal | undefined;
     onDelta: (ev: DirectDelta) => void | Promise<void>;
-    getOutputCommitState: () => { publishedBytes: number; toolCallCount: number };
+    getOutputCommitState: () => { publishedBytes: number; toolCallCount: number; streamCommitted?: boolean | undefined };
     onModelResolved?: ((model: string) => void) | undefined;
     cachePartition: string;
     prefixCacheEnabled: boolean;
-    onPrefixCacheHeader?: ((value: string) => void) | undefined;
+    onPrefixCacheHeader?: ((value: string, bypassReason?: string | null) => void) | undefined;
     onCachedPromptChars?: ((chars: number) => void) | undefined;
   }): Promise<DirectTurnResult> {
     let attempts = 0;
@@ -239,7 +245,7 @@ export function createOpenCodeFetch({
     let prefixAttemptPartition: string | null = null;
     const publishPrefixHeader = (): void => {
       const header = prefixAttempt?.header;
-      if (header) onPrefixCacheHeader?.(header);
+      if (header) onPrefixCacheHeader?.(header, prefixAttempt?.bypassReason ?? null);
     };
 
     for (;;) {
@@ -366,6 +372,7 @@ export function createOpenCodeFetch({
       const attemptSeedGuard = attempt.seedGuardFor(accountCacheId);
       const baseContext = {
         incrementalOutput: Boolean(payload.stream),
+        includeThoughts: streamThoughts,
         deferToolCalls: true,
         signal,
         recoveryCode,
@@ -404,7 +411,10 @@ export function createOpenCodeFetch({
             return deltaResult;
           } catch (deltaError) {
             const commitState = getOutputCommitState();
-            const replayBlocked = commitState.publishedBytes > 0 || commitState.toolCallCount > 0;
+            const replayBlocked =
+              commitState.streamCommitted === true ||
+              commitState.publishedBytes > 0 ||
+              commitState.toolCallCount > 0;
             const errView = codedErrorView(deltaError);
             const code = typeof errView.code === 'string' ? errView.code : '';
             const canFallbackInPlace = !replayBlocked && !signal?.aborted && PRE_OUTPUT_CONTINUATION_FALLBACK_CODES.has(code);
@@ -440,7 +450,10 @@ export function createOpenCodeFetch({
       } catch (err) {
         attempt.cleanup();
         const commitState = getOutputCommitState();
-        const committed = commitState.publishedBytes > 0 || commitState.toolCallCount > 0;
+        const committed =
+          commitState.streamCommitted === true ||
+          commitState.publishedBytes > 0 ||
+          commitState.toolCallCount > 0;
         const errView = codedErrorView(err);
         if (!committed && !signal?.aborted) {
           if ((errView.code === 'NATIVE_PERMISSION_OR_AUTH' || errView.code === 'NATIVE_AUTH_REJECTED') && !authRefreshed) {
@@ -496,9 +509,14 @@ export function createOpenCodeFetch({
     const prefixCacheEnabledNow = resolvePrefixCache();
     if (!prefixCacheEnabledNow) continuationCache.clear({ persist: false });
     let prefixCacheHeader: string | null = null;
+    let prefixCacheBypassReason: string | null = null;
     let cachedPromptChars = 0;
-    const onPrefixCacheHeader = (value: string): void => { prefixCacheHeader = value; };
+    const onPrefixCacheHeader = (value: string, bypassReason: string | null = null): void => {
+      prefixCacheHeader = value;
+      prefixCacheBypassReason = value === 'bypass' ? bypassReason : null;
+    };
     const currentPrefixCacheHeader = (): string | null => prefixCacheHeader;
+    const currentPrefixCacheBypassReason = (): string | null => prefixCacheBypassReason;
     const onCachedPromptChars = (chars: number): void => { cachedPromptChars = chars; };
 
     const stream = Boolean(rawBody.stream);
@@ -511,13 +529,29 @@ export function createOpenCodeFetch({
     const completionId = `chatcmpl-${crypto.randomBytes(12).toString('hex')}`;
 
     if (!stream) {
+      const jsonAbort = new AbortController();
+      const onCallerAbort = (): void => {
+        jsonAbort.abort(callerSignal?.reason ?? new Error('Request aborted'));
+      };
+      if (callerSignal?.aborted) {
+        onCallerAbort();
+      } else {
+        callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      let jsonDeadlineTimer: NodeJS.Timeout | null = null;
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        jsonDeadlineTimer = setTimeout(() => {
+          jsonAbort.abort(Object.assign(new Error('OpenCode request timeout'), { code: 'REQUEST_DEADLINE', status: 504 }));
+        }, timeoutMs);
+        jsonDeadlineTimer.unref();
+      }
       try {
         const result = await runWithRetry({
           rawBody,
           requestedModel,
-          signal: callerSignal,
+          signal: jsonAbort.signal,
           onDelta: () => {},
-          getOutputCommitState: () => ({ publishedBytes: 0, toolCallCount: 0 }),
+          getOutputCommitState: () => ({ publishedBytes: 0, toolCallCount: 0, streamCommitted: false }),
           onModelResolved: (m) => { effectiveModel = m; },
           cachePartition,
           prefixCacheEnabled: prefixCacheEnabledNow,
@@ -525,7 +559,9 @@ export function createOpenCodeFetch({
           onCachedPromptChars,
         });
         const outputBytes = Buffer.byteLength(
-          (result.content || '') + (result.calls?.length ? JSON.stringify(result.calls) : ''),
+          (result.content || '') +
+            (result.reasoning_content || '') +
+            (result.calls?.length ? JSON.stringify(result.calls) : ''),
           'utf8',
         );
         const usage = estimateUsage({ promptChars, imageCount, outputBytes, cachedPromptChars });
@@ -533,10 +569,14 @@ export function createOpenCodeFetch({
         const message = {
           role: 'assistant',
           content: result.calls?.length && !result.content ? null : (result.content || ''),
+          ...(typeof result.reasoning_content === 'string' && result.reasoning_content.length > 0
+            ? { reasoning_content: result.reasoning_content }
+            : {}),
           ...(result.calls?.length ? { tool_calls: result.calls } : {}),
           ...(result.annotations?.length ? { annotations: toChatAnnotations(result.annotations) } : {}),
         };
         const prefixCacheHeaderValue = currentPrefixCacheHeader();
+        const prefixCacheBypassReasonValue = currentPrefixCacheBypassReason();
         return new Response(
           JSON.stringify({
             id: result.id || completionId,
@@ -552,11 +592,24 @@ export function createOpenCodeFetch({
             headers: {
               'content-type': 'application/json',
               ...(prefixCacheHeaderValue ? { 'x-gemini-prefix-cache': prefixCacheHeaderValue } : {}),
+              ...(prefixCacheHeaderValue === 'bypass' && prefixCacheBypassReasonValue
+                ? { 'x-gemini-prefix-cache-reason': prefixCacheBypassReasonValue }
+                : {}),
             },
           },
         );
       } catch (err) {
+        if ((jsonAbort.signal.reason as { code?: unknown } | undefined)?.code === 'REQUEST_DEADLINE') {
+          const msg = err instanceof Error && err.message ? err.message : 'OpenCode request timeout';
+          return jsonErrorResponse(Object.assign(new Error(msg), {
+            code: 'NATIVE_TURN_TIMEOUT',
+            status: 504,
+          }));
+        }
         return jsonErrorResponse(err);
+      } finally {
+        if (jsonDeadlineTimer) clearTimeout(jsonDeadlineTimer);
+        callerSignal?.removeEventListener('abort', onCallerAbort);
       }
     }
 
@@ -622,6 +675,7 @@ export function createOpenCodeFetch({
     let streamError: unknown = null;
     let drainWaiters: Array<() => void> = [];
     let publishedBytes = 0;
+    let publishedThoughtBytes = 0;
     let toolCallCount = 0;
     let sentRole = false;
     let emittedAny = false;
@@ -821,14 +875,25 @@ export function createOpenCodeFetch({
           rawBody,
           requestedModel,
           signal: streamAbort.signal,
-          getOutputCommitState: () => ({ publishedBytes, toolCallCount }),
+          getOutputCommitState: () => ({ publishedBytes, toolCallCount, streamCommitted: sentRole }),
           onModelResolved: (m) => { effectiveModel = m; },
           cachePartition,
           prefixCacheEnabled: prefixCacheEnabledNow,
           onPrefixCacheHeader,
           onCachedPromptChars,
           onDelta: async (ev) => {
-            if (ev.reset && !emittedAny) return;
+            if (ev.reset) {
+              if (!emittedAny && !sentRole) return;
+              throw Object.assign(new Error('Upstream stream reset after output already started'), {
+                code: 'NON_MONOTONIC_NATIVE_RESPONSE',
+              });
+            }
+            if (streamThoughts && typeof ev.reasoning_content === 'string' && ev.reasoning_content.length > 0) {
+              ensureRoleSent();
+              emittedAny = true;
+              publishedThoughtBytes += Buffer.byteLength(ev.reasoning_content, 'utf8');
+              await sendDeltaChunk({ reasoning_content: ev.reasoning_content }, null);
+            }
             if (typeof ev.content === 'string' && ev.content.length > 0) {
               ensureRoleSent();
               emittedAny = true;
@@ -850,7 +915,12 @@ export function createOpenCodeFetch({
         const annotations = result.annotations?.length ? toChatAnnotations(result.annotations) : null;
         await sendDeltaChunk(annotations ? { annotations } : {}, finishReason);
         if (includeUsage) {
-          const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes, cachedPromptChars });
+          const usage = estimateUsage({
+            promptChars,
+            imageCount,
+            outputBytes: publishedBytes + publishedThoughtBytes,
+            cachedPromptChars,
+          });
           await sendUsageChunk(usage);
         }
         await pushSse('data: [DONE]\n\n');
@@ -881,7 +951,12 @@ export function createOpenCodeFetch({
           ) {
             await sendDeltaChunk({}, toolCallCount > 0 ? 'tool_calls' : 'stop', { incomplete: true });
             if (includeUsage) {
-              const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes, cachedPromptChars });
+              const usage = estimateUsage({
+                promptChars,
+                imageCount,
+                outputBytes: publishedBytes + publishedThoughtBytes,
+                cachedPromptChars,
+              });
               await sendUsageChunk(usage);
             }
             await pushSse('data: [DONE]\n\n');
@@ -946,12 +1021,16 @@ export function createOpenCodeFetch({
     );
 
     const prefixCacheHeaderValue = currentPrefixCacheHeader();
+    const prefixCacheBypassReasonValue = currentPrefixCacheBypassReason();
     return new Response(sseStream, {
       status: 200,
       headers: {
         'content-type': 'text/event-stream',
         'cache-control': 'no-cache',
         ...(prefixCacheHeaderValue ? { 'x-gemini-prefix-cache': prefixCacheHeaderValue } : {}),
+        ...(prefixCacheHeaderValue === 'bypass' && prefixCacheBypassReasonValue
+          ? { 'x-gemini-prefix-cache-reason': prefixCacheBypassReasonValue }
+          : {}),
       },
     });
   };

@@ -19,6 +19,24 @@ import { fault } from "./oauth-client-defaults.ts";
 
 export const DEFAULT_HTTP2_PING_INTERVAL_MS = 15_000;
 export const DEFAULT_HTTP2_PING_TIMEOUT_MS = 30_000;
+export const MAX_HTTP2_PING_INTERVAL_MS = 300_000;
+export const MIN_HTTP2_PING_INTERVAL_MS = 1_000;
+export const HTTP2_PING_INTERVAL_ENV = "GATEWAY_HTTP2_PING_INTERVAL_MS";
+// Operator override for the keepalive PING cadence. `0` disables periodic PING
+// entirely. Sub-second values and anything above MAX_HTTP2_PING_INTERVAL_MS are
+// rejected rather than silently clamped: `=15` (seconds typo) would otherwise
+// blast ~67 PINGs/s and trip upstream `too_many_pings` on the first silent turn.
+export function parseHttp2PingIntervalEnv(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string" || !/^\d{1,6}$/.test(raw.trim())) throw fault("INVALID_HTTP2_PING_INTERVAL");
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value > MAX_HTTP2_PING_INTERVAL_MS) throw fault("INVALID_HTTP2_PING_INTERVAL");
+  if (value > 0 && value < MIN_HTTP2_PING_INTERVAL_MS) throw fault("INVALID_HTTP2_PING_INTERVAL");
+  return value;
+}
+export function resolveHttp2PingIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
+  return parseHttp2PingIntervalEnv(env[HTTP2_PING_INTERVAL_ENV]) ?? DEFAULT_HTTP2_PING_INTERVAL_MS;
+}
 export const MIN_CONNECT_ATTEMPT_TIMEOUT_MS = 5000;
 // Node v22 defaults Happy Eyeballs per-family attempt timeout to 250ms, which aborts
 // IPv4 connects over high-RTT VPN tunnels when IPv6 returns immediate EHOSTUNREACH.

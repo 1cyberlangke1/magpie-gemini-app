@@ -4,6 +4,7 @@
  * This does not change the legacy provider, shared codecs or research transport.
  */
 import { protocolError } from './tool-protocol.ts';
+import { resolvePromptToolLimits } from './prompt-tool-schema.ts';
 import { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse } from './openai-contract.ts';
 import type { CanonicalBody, ChatRequestPayload, ResponseWriterLike } from './openai-contract.ts';
 import { uploadNativeImages, createImageBlobCache } from './gateway/image-upload.ts';
@@ -100,7 +101,19 @@ export class NativeDirectProvider {
     this.modelAlias = resolvedAlias; this.continuationEnabled = false;
   }
 
-  buildTurn(body: unknown): ReturnType<typeof buildCanonicalPrompt> { return buildCanonicalPrompt(normalizeChatRequest(body as ChatRequestPayload, { allowAutoModel: this.allowAutoModel })); }
+  buildTurn(body: unknown, { nativeSearchMaxPromptBytes }: { nativeSearchMaxPromptBytes?: unknown } = {}): ReturnType<typeof buildCanonicalPrompt> {
+    return buildCanonicalPrompt(
+      normalizeChatRequest(body as ChatRequestPayload, {
+        allowAutoModel: this.allowAutoModel,
+        ...(nativeSearchMaxPromptBytes !== undefined ? { nativeSearchMaxPromptBytes } : {}),
+      }),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      nativeSearchMaxPromptBytes,
+    );
+  }
 
   async runNativeSearch(accountId: string, body: CanonicalBody, onDelta: NativeDeltaHandler, context: NativeTurnContext): Promise<NativeTurnResult> {
     return this.runNativeTool(accountId, body, onDelta, context);
@@ -117,13 +130,25 @@ export class NativeDirectProvider {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
     const preNormalizedBody = canonicalChatBody as CanonicalBody | null | undefined;
     const preNormalizedBuilt = preNormalizedBody?.[CANONICAL_BUILT];
+    const resolvedContextToolLimits = context.toolLimits === undefined ? undefined : resolvePromptToolLimits(context.toolLimits);
+    const effectiveToolLimits = resolvedContextToolLimits ?? preNormalizedBuilt?.toolLimits;
+    const preToolLimitsMatch =
+      resolvedContextToolLimits === undefined ||
+      (preNormalizedBuilt?.toolLimits?.tools === resolvedContextToolLimits.tools &&
+        preNormalizedBuilt.toolLimits.declarationBytes === resolvedContextToolLimits.declarationBytes);
     const body: CanonicalBody =
       context.preNormalized === true &&
       preNormalizedBody != null &&
-      preNormalizedBuilt?.allowAutoModel === this.allowAutoModel
+      preNormalizedBuilt?.allowAutoModel === this.allowAutoModel &&
+      preToolLimitsMatch &&
+      (!preNormalizedBody.native_search ||
+        context.nativeSearchMaxPromptBytes === undefined ||
+        preNormalizedBuilt.nativeSearchMaxPromptBytes === context.nativeSearchMaxPromptBytes)
         ? preNormalizedBody
         : normalizeChatRequest(canonicalChatBody as ChatRequestPayload, {
             allowAutoModel: this.allowAutoModel,
+            ...(context.nativeSearchMaxPromptBytes !== undefined ? { nativeSearchMaxPromptBytes: context.nativeSearchMaxPromptBytes } : {}),
+            ...(effectiveToolLimits !== undefined ? { toolLimits: effectiveToolLimits } : {}),
             ...(context.imageCache ? { _imageCache: context.imageCache } : {}),
           });
     if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
@@ -140,7 +165,10 @@ export class NativeDirectProvider {
    * gateway calls normalizer -> runTurn -> writer itself. */
   async executeChatCompletion(accountId: string, payload: unknown, res: ResponseWriterLike, context: NativeTurnContext = {}): Promise<void> {
     try {
-      const body = normalizeChatRequest(payload as ChatRequestPayload, { allowAutoModel: this.allowAutoModel });
+      const body = normalizeChatRequest(payload as ChatRequestPayload, {
+        allowAutoModel: this.allowAutoModel,
+        ...(context.nativeSearchMaxPromptBytes !== undefined ? { nativeSearchMaxPromptBytes: context.nativeSearchMaxPromptBytes } : {}),
+      });
       const result = await this.runTurn(accountId, body, (): void => {}, { ...context, preNormalized: true });
       writeChatResponse(res, result, { stream: body.stream ?? false, includeUsage: body.stream_options?.include_usage ?? false });
     } catch (error) {

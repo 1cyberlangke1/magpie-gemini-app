@@ -18,6 +18,10 @@ export class NativePingWatchdog {
   private ackTimer: NodeJS.Timeout | null = null;
   private inFlight = false;
   private lastInboundAt = Date.now();
+  // Keepalive reads this, not lastInboundAt: a PING ACK must not count as
+  // application liveness or the idle gate would starve the next PING.
+  private lastApplicationInboundAt = this.lastInboundAt;
+  private pingSentCount = 0;
   private pingSeq = 0;
   private activePingSeq = 0;
   private readonly client: http2.ClientHttp2Session;
@@ -29,54 +33,85 @@ export class NativePingWatchdog {
   start(): void {
     const intervalMs = this.options.intervalMs;
     if (!Number.isInteger(intervalMs) || intervalMs <= 0 || typeof this.client.ping !== 'function') return;
-    this.timer = setInterval(() => {
-      if (this.options.isStopped() || this.client.closed || this.client.destroyed || this.client.connecting || this.inFlight) return;
-      const seq = ++this.pingSeq;
-      this.activePingSeq = seq;
-      const pingStartedAt = Date.now();
-      this.inFlight = true;
-      let pingQueued = true;
-      let sent: boolean;
-      try {
-        sent = this.client.ping((err) => {
-          if (!pingQueued || seq !== this.activePingSeq) return;
-          if (this.ackTimer) {
-            clearTimeout(this.ackTimer);
-            this.ackTimer = null;
-          }
+    // Self-rescheduling timeout, not a fixed-phase setInterval: after headers or a
+    // DATA chunk arriving mid-interval, a fixed tick would delay the first keepalive
+    // PING by up to a full extra interval (2x the documented silence budget).
+    const armPingTimer = (delayMs: number): void => {
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        if (this.options.isStopped()) return;
+        if (this.client.closed || this.client.destroyed || this.client.connecting || this.inFlight) {
+          armPingTimer(intervalMs);
+          return;
+        }
+        // Idle-gated keepalive: inbound application traffic already proves the
+        // connection is alive, so PING only during silent thinking/prefill gaps.
+        const idleMs = Date.now() - this.lastApplicationInboundAt;
+        if (idleMs < intervalMs) {
+          armPingTimer(Math.max(1, intervalMs - idleMs));
+          return;
+        }
+        armPingTimer(intervalMs);
+        const seq = ++this.pingSeq;
+        this.activePingSeq = seq;
+        const pingStartedAt = Date.now();
+        this.inFlight = true;
+        let pingQueued = true;
+        let sent: boolean;
+        try {
+          sent = this.client.ping((err) => {
+            if (!pingQueued || seq !== this.activePingSeq) return;
+            if (this.ackTimer) {
+              clearTimeout(this.ackTimer);
+              this.ackTimer = null;
+            }
+            this.inFlight = false;
+            if (this.options.isStopped()) return;
+            if (err) {
+              if ((err as { code?: unknown }).code === 'ERR_HTTP2_PING_CANCEL') return;
+              this.options.onFailure();
+              return;
+            }
+            this.lastInboundAt = Date.now();
+          });
+        } catch {
+          pingQueued = false;
+          if (this.activePingSeq === seq) this.activePingSeq = 0;
           this.inFlight = false;
-          if (this.options.isStopped()) return;
-          if (err) {
-            if ((err as { code?: unknown }).code === 'ERR_HTTP2_PING_CANCEL') return;
-            this.options.onFailure();
-            return;
-          }
-          this.lastInboundAt = Date.now();
-        });
-      } catch {
-        pingQueued = false;
-        if (this.activePingSeq === seq) this.activePingSeq = 0;
-        this.inFlight = false;
-        return;
-      }
-      if (!sent) {
-        pingQueued = false;
-        if (this.activePingSeq === seq) this.activePingSeq = 0;
-        this.inFlight = false;
-        return;
-      }
-      if (Number.isInteger(this.options.timeoutMs) && this.options.timeoutMs > 0 && !this.options.isStopped() && this.isInFlight() && this.activePingSeq === seq) {
-        this.armAckWatchdog(seq, pingStartedAt, this.options.timeoutMs);
-      }
-    }, intervalMs);
-    this.timer.unref();
+          return;
+        }
+        if (!sent) {
+          pingQueued = false;
+          if (this.activePingSeq === seq) this.activePingSeq = 0;
+          this.inFlight = false;
+          return;
+        }
+        this.pingSentCount++;
+        if (Number.isInteger(this.options.timeoutMs) && this.options.timeoutMs > 0 && !this.options.isStopped() && this.isInFlight() && this.activePingSeq === seq) {
+          this.armAckWatchdog(seq, pingStartedAt, this.options.timeoutMs);
+        }
+      }, delayMs);
+      this.timer.unref();
+    };
+    armPingTimer(intervalMs);
   }
   noteInbound(): void {
     this.lastInboundAt = Date.now();
   }
+  noteApplicationInbound(): void {
+    const now = Date.now();
+    this.lastInboundAt = now;
+    this.lastApplicationInboundAt = now;
+  }
+  getPingSentCount(): number {
+    return this.pingSentCount;
+  }
+  getLastApplicationInboundAt(): number {
+    return this.lastApplicationInboundAt;
+  }
   stop(): void {
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = null;
     }
     if (this.ackTimer) {

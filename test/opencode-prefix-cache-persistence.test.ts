@@ -500,3 +500,50 @@ void test('auth.usage retries once with force-refresh on QUOTA_AUTH_REJECTED and
   await switchHooks.auth.usage(() => runAsync(() => switchedAuth));
   assert.equal(switchPersisted.length, 0, 'usage() must not write back Account A token after concurrent switch to Account B');
 });
+
+void test('ContinuationCache defaults to pure LRU without wall-clock idle/age expiry', () => {
+  let clock = 1_700_000_000_000;
+  const cache = new ContinuationCache({ maxEntries: 2, now: () => clock });
+  const seededA = cache.commitSeed({
+    owner: 'sess-lru',
+    partition: 'acct-1',
+    accountId: 'acct-1',
+    nextPrefixHash: 'hash-a',
+    convId: 'c_lru_a',
+    contBytes: Buffer.from('cont-a'),
+    enabledEpoch: cache.epoch,
+  });
+  const seededB = cache.commitSeed({
+    owner: 'sess-lru',
+    partition: 'acct-1',
+    accountId: 'acct-1',
+    nextPrefixHash: 'hash-b',
+    convId: 'c_lru_b',
+    contBytes: Buffer.from('cont-b'),
+    enabledEpoch: cache.epoch,
+  });
+  assert.equal(seededA, true);
+  assert.equal(seededB, true);
+
+  // Advance clock by 30 days: both entries must still be alive under default pure-LRU policy.
+  clock += 30 * 24 * 60 * 60 * 1000;
+  const leaseA = cache.acquireLease({ owner: 'sess-lru', partition: 'acct-1', prefixHash: 'hash-a' });
+  assert.ok(leaseA, 'entry should not expire by wall-clock idle/maxAge by default');
+  // Committing A promotes it to MRU so B becomes LRU.
+  assert.equal(leaseA.commit({ nextPrefixHash: 'hash-a2', nextConvId: 'c_lru_a', nextContBytes: Buffer.from('cont-a2') }), true);
+
+  // Adding C evicts LRU entry B while keeping MRU entry A.
+  const seededC = cache.commitSeed({
+    owner: 'sess-lru',
+    partition: 'acct-1',
+    accountId: 'acct-1',
+    nextPrefixHash: 'hash-c',
+    convId: 'c_lru_c',
+    contBytes: Buffer.from('cont-c'),
+    enabledEpoch: cache.epoch,
+  });
+  assert.equal(seededC, true);
+  assert.equal(cache.peekAccountId('sess-lru', 'acct-1', 'hash-b'), null);
+  assert.equal(cache.peekAccountId('sess-lru', 'acct-1', 'hash-a2'), 'acct-1');
+  assert.equal(cache.peekAccountId('sess-lru', 'acct-1', 'hash-c'), 'acct-1');
+});

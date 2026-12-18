@@ -1,7 +1,9 @@
 import zlib from 'node:zlib';
 import { protocolError } from './tool-protocol.ts';
 
-const fail = (code: string, status: number = 400): never => { throw protocolError(code, status); };
+function fail(code: string, status: number = 400): never {
+  throw protocolError(code, status);
+}
 export const MAX_GIF_BLOCKS = 16384;
 export const MAX_GIF_SUBBLOCKS = 262144;
 const pngMagic = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -47,7 +49,9 @@ export function hasCanonicalBase64Tail(b64: string): boolean {
   return sextet >= 0 && (sextet & 0x03) === 0;
 }
 // Structural checks only: the gateway never decompresses or renders caller images.
-export function imageDimensions(bytes: Buffer, mimeType: string): [number, number] {
+// Returns [width, height, canonicalEnd] so harmless vendor metadata trailing a
+// valid PNG/JPEG/WebP container can be stripped cleanly before canonicalization.
+export function imageDimensions(bytes: Buffer, mimeType: string): [number, number, number] {
   const byte = (index: number): number => bytes[index] ?? 0;
   if (mimeType === 'image/png') {
     if (bytes.length < 57 || !bytes.subarray(0, 8).equals(pngMagic) || bytes.readUInt32BE(8) !== 13 || bytes.toString('latin1', 12, 16) !== 'IHDR') fail('INVALID_IMAGE_BYTES');
@@ -60,26 +64,58 @@ export function imageDimensions(bytes: Buffer, mimeType: string): [number, numbe
       if ((type === 'IHDR' && offset !== 8) || bytes.readUInt32BE(offset + 8 + length) !== crc32(bytes.subarray(offset + 4, offset + 8 + length))) fail('INVALID_IMAGE_BYTES');
       if (type === 'IDAT' && length) hasData = true;
       offset += length + 12;
-      if (type === 'IEND') { if (length || offset !== bytes.length || !hasData) fail('INVALID_IMAGE_BYTES'); ended = true; break; }
+      if (type === 'IEND') { if (length || !hasData) fail('INVALID_IMAGE_BYTES'); ended = true; break; }
     }
     if (!ended) fail('INVALID_IMAGE_BYTES');
-    return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
+    return [bytes.readUInt32BE(16), bytes.readUInt32BE(20), offset];
   }
   if (mimeType === 'image/jpeg') {
-    if (bytes.length < 12 || byte(0) !== 255 || byte(1) !== 216 || bytes.at(-2) !== 255 || bytes.at(-1) !== 217) fail('INVALID_IMAGE_BYTES');
-    let offset = 2, result: [number, number] | undefined;
-    while (offset + 4 <= bytes.length) {
+    if (bytes.length < 12 || byte(0) !== 255 || byte(1) !== 216) fail('INVALID_IMAGE_BYTES');
+    let offset = 2, result: [number, number] | null = null, hasScan = false, segments = 0;
+    while (offset + 2 <= bytes.length) {
+      if (++segments > 4096) fail('INVALID_IMAGE_BYTES');
       if (byte(offset++) !== 255) fail('INVALID_IMAGE_BYTES');
       while (offset < bytes.length && byte(offset) === 255) offset++;
+      if (offset >= bytes.length) fail('INVALID_IMAGE_BYTES');
       const marker = byte(offset++);
-      if (marker === 217) break;
+      if (marker === 217) {
+        if (!result || !hasScan) fail('INVALID_IMAGE_BYTES');
+        return [result[0], result[1], offset];
+      }
+      if (marker === 0 || marker === 216) fail('INVALID_IMAGE_BYTES');
       if (marker === 1 || (marker >= 208 && marker <= 215)) continue;
       if (offset + 2 > bytes.length) fail('INVALID_IMAGE_BYTES');
       const length = bytes.readUInt16BE(offset);
       if (length < 2 || length > bytes.length - offset) fail('INVALID_IMAGE_BYTES');
       if (marker === 218) {
-        if (!result || length < 6 || offset + length >= bytes.length - 2) fail('INVALID_IMAGE_BYTES');
-        return result as [number, number];
+        if (!result || length < 6) fail('INVALID_IMAGE_BYTES');
+        offset += length;
+        hasScan = true;
+        let scanBytes = 0, foundMarker = false;
+        while (offset < bytes.length) {
+          const idx = bytes.indexOf(255, offset);
+          if (idx < 0 || idx + 1 >= bytes.length) fail('INVALID_IMAGE_BYTES');
+          scanBytes += idx - offset;
+          if (byte(idx + 1) === 0) {
+            scanBytes += 2;
+            offset = idx + 2;
+            continue;
+          }
+          let next = idx + 1;
+          while (next < bytes.length && byte(next) === 255) next++;
+          if (next >= bytes.length) fail('INVALID_IMAGE_BYTES');
+          const b = byte(next);
+          if (b === 0) fail('INVALID_IMAGE_BYTES');
+          if (b >= 208 && b <= 215) {
+            offset = next + 1;
+            continue;
+          }
+          offset = next - 1;
+          foundMarker = true;
+          break;
+        }
+        if (!foundMarker || !scanBytes) fail('INVALID_IMAGE_BYTES');
+        continue;
       }
       if ([192, 193, 194, 195, 197, 198, 199, 201, 202, 203, 205, 206, 207].includes(marker)) {
         if (result || length < 8 || !byte(offset + 7) || length !== 8 + 3 * byte(offset + 7)) fail('INVALID_IMAGE_BYTES');
@@ -90,12 +126,14 @@ export function imageDimensions(bytes: Buffer, mimeType: string): [number, numbe
     fail('INVALID_IMAGE_BYTES');
   }
   if (mimeType === 'image/webp') {
-    if (bytes.length < 26 || bytes.toString('latin1', 0, 4) !== 'RIFF' || bytes.toString('latin1', 8, 12) !== 'WEBP' || bytes.readUInt32LE(4) + 8 !== bytes.length) fail('INVALID_IMAGE_BYTES');
+    if (bytes.length < 26 || bytes.toString('latin1', 0, 4) !== 'RIFF' || bytes.toString('latin1', 8, 12) !== 'WEBP') fail('INVALID_IMAGE_BYTES');
+    const riffEnd = bytes.readUInt32LE(4) + 8;
+    if (riffEnd < 26 || riffEnd > bytes.length) fail('INVALID_IMAGE_BYTES');
     let offset = 12, chunks = 0, canvas: [number, number] | undefined, pixels: [number, number] | undefined;
-    while (offset + 8 <= bytes.length) {
+    while (offset + 8 <= riffEnd) {
       if (++chunks > 2048) fail('INVALID_IMAGE_BYTES');
       const kind = bytes.toString('latin1', offset, offset + 4), size = bytes.readUInt32LE(offset + 4), start = offset + 8;
-      if (size > bytes.length - start || start + size + (size & 1) > bytes.length) fail('INVALID_IMAGE_BYTES');
+      if (size > riffEnd - start || start + size + (size & 1) > riffEnd) fail('INVALID_IMAGE_BYTES');
       if (kind === 'ANIM' || kind === 'ANMF') fail('UNSUPPORTED_ANIMATED_IMAGE');
       if (kind === 'VP8X') {
         if (offset !== 12 || size !== 10) fail('INVALID_IMAGE_BYTES');
@@ -109,8 +147,8 @@ export function imageDimensions(bytes: Buffer, mimeType: string): [number, numbe
       }
       offset = start + size + (size & 1);
     }
-    if (offset !== bytes.length || !pixels || (canvas && (canvas[0] !== pixels[0] || canvas[1] !== pixels[1]))) fail('INVALID_IMAGE_BYTES');
-    return pixels as [number, number];
+    if (offset !== riffEnd || !pixels || (canvas && (canvas[0] !== pixels[0] || canvas[1] !== pixels[1]))) fail('INVALID_IMAGE_BYTES');
+    return [pixels[0], pixels[1], riffEnd];
   }
   if (mimeType === 'image/gif') {
     if (bytes.length < 26) fail('INVALID_IMAGE_BYTES');
@@ -172,10 +210,10 @@ export function imageDimensions(bytes: Buffer, mimeType: string): [number, numbe
       fail('INVALID_IMAGE_BYTES');
     }
     if (!ended) fail('INVALID_IMAGE_BYTES');
-    return [width, height];
+    return [width, height, bytes.length];
   }
   fail('UNSUPPORTED_IMAGE_FORMAT');
-  return [0, 0];
+  return [0, 0, 0];
 }
 const QUICKTIME_ATOMS = new Set(['ftyp', 'moov', 'mdat', 'wide', 'free', 'skip', 'pnot']);
 // Lightweight, bounded binary container/magic-byte verification for audio and video.

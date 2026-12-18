@@ -6,6 +6,8 @@ import { stripControlChars } from '../text-guards.ts';
 /** 输入：任意值与数值区间；输出：区间内整数或 null；行为：不做类型强制转换。 */
 const bounded = (value: unknown, min: number, max: number): number | null =>
   Number.isSafeInteger(value) && typeof value === 'number' && value >= min && value <= max ? value : null;
+// Fixed protocol reason strings only; arbitrary GOAWAY opaque data is never retained.
+export const KNOWN_GOAWAY_REASONS = new Set(['too_many_pings']);
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -71,6 +73,12 @@ export interface SafeNativeEvidence {
   toolCallCount?: number;
   upstreamMessage?: string;
   http2ResetCode?: number;
+  http2GoawayCode?: number;
+  http2GoawayReason?: string;
+  http2FailureScope?: 'session' | 'stream' | 'connection';
+  pingSentCount?: number;
+  lastApplicationDataAgoMs?: number;
+  transportElapsedMs?: number;
   connectionEndObserved?: boolean;
   streamCloseCode?: number;
   [key: string]: unknown;
@@ -155,6 +163,11 @@ export function safeNativeEvidence(value: unknown): SafeNativeEvidence | null {
   const upstreamMessage = sanitizeUpstreamMessage(value.upstreamMessage);
   const http2ResetCode = bounded(value.http2ResetCode, 1, 0xffffffff);
   const streamCloseCode = bounded(value.streamCloseCode, 1, 0xffffffff);
+  // Session-level GOAWAY vs stream-level reset provenance plus keepalive timing.
+  const http2GoawayCode = bounded(value.http2GoawayCode, 0, 0xffffffff);
+  const pingSentCount = bounded(value.pingSentCount, 0, 1_000_000);
+  const lastApplicationDataAgoMs = bounded(value.lastApplicationDataAgoMs, 0, 86_400_000);
+  const transportElapsedMs = bounded(value.transportElapsedMs, 0, 86_400_000);
   const fallback = bounded(value.fallback, 0, 1);
   const downgradeReason = bounded(value.downgradeReason, 0, 0x7fffffff);
   const toolProtocolReason = typeof value.toolProtocolReason === 'string' && TOOL_PROTOCOL_REASONS.has(value.toolProtocolReason) ? value.toolProtocolReason : null;
@@ -211,6 +224,12 @@ export function safeNativeEvidence(value: unknown): SafeNativeEvidence | null {
       .filter(key => typeof value[key] === 'boolean').map(key => [key, value[key]])),
     ...(upstreamMessage ? { upstreamMessage } : {}),
     ...(http2ResetCode !== null ? { http2ResetCode } : {}),
+    ...(http2GoawayCode !== null ? { http2GoawayCode } : {}),
+    ...(typeof value.http2GoawayReason === 'string' && KNOWN_GOAWAY_REASONS.has(value.http2GoawayReason) ? { http2GoawayReason: value.http2GoawayReason } : {}),
+    ...(value.http2FailureScope === 'session' || value.http2FailureScope === 'stream' || value.http2FailureScope === 'connection' ? { http2FailureScope: value.http2FailureScope } : {}),
+    ...(pingSentCount !== null ? { pingSentCount } : {}),
+    ...(lastApplicationDataAgoMs !== null ? { lastApplicationDataAgoMs } : {}),
+    ...(transportElapsedMs !== null ? { transportElapsedMs } : {}),
     ...(typeof value.connectionEndObserved === 'boolean' ? { connectionEndObserved: value.connectionEndObserved } : {}),
     ...(streamCloseCode !== null ? { streamCloseCode } : {}),
   };

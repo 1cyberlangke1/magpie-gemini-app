@@ -1,4 +1,4 @@
-import { decodeGrpcMessage } from "./native-evidence.ts";
+import { decodeGrpcMessage, KNOWN_GOAWAY_REASONS } from "./native-evidence.ts";
 /** Product-only native HTTP2 transport. No App, IPC, research ledger or retry.
  * Prompt tools finish one generation; caller results are new checked API turns.
  */
@@ -9,8 +9,8 @@ import { buildConsumerToolInitial } from "../../native-wire/consumer-tool-codec.
 import {
   GrpcMessageReader,
 } from "../../native-wire/robin-current.ts";
-import { buildTurnWire, DEFAULT_HTTP2_PING_INTERVAL_MS, DEFAULT_HTTP2_PING_TIMEOUT_MS, NATIVE_ORIGIN, NATIVE_RPC, NATIVE_COMPATIBILITY_VERSION } from './native-transport-wire.ts';
-export { DEFAULT_HTTP2_PING_INTERVAL_MS, DEFAULT_HTTP2_PING_TIMEOUT_MS, MIN_CONNECT_ATTEMPT_TIMEOUT_MS, NATIVE_ORIGIN, NATIVE_RPC, NATIVE_COMPATIBILITY_VERSION, ensureConnectAttemptTimeout } from './native-transport-wire.ts';
+import { buildTurnWire, DEFAULT_HTTP2_PING_TIMEOUT_MS, NATIVE_ORIGIN, NATIVE_RPC, NATIVE_COMPATIBILITY_VERSION, resolveHttp2PingIntervalMs } from './native-transport-wire.ts';
+export { DEFAULT_HTTP2_PING_INTERVAL_MS, DEFAULT_HTTP2_PING_TIMEOUT_MS, MAX_HTTP2_PING_INTERVAL_MS, MIN_HTTP2_PING_INTERVAL_MS, HTTP2_PING_INTERVAL_ENV, parseHttp2PingIntervalEnv, resolveHttp2PingIntervalMs, MIN_CONNECT_ATTEMPT_TIMEOUT_MS, NATIVE_ORIGIN, NATIVE_RPC, NATIVE_COMPATIBILITY_VERSION, ensureConnectAttemptTimeout } from './native-transport-wire.ts';
 import { fault } from "./oauth-client-defaults.ts";
 import type { ConsumerToolInitialOptions } from "../../native-wire/consumer-tool-codec.ts";
 import type tls from "node:tls";
@@ -57,8 +57,14 @@ export interface NativeTransportSafeStatus {
   grpcStatus: number | null;
   grpcMessage?: string;
   http2ResetCode?: number;
+  http2GoawayCode?: number;
+  http2GoawayReason?: string;
+  http2FailureScope?: 'session' | 'stream' | 'connection';
   connectionEndObserved?: boolean;
   streamCloseCode?: number;
+  pingSentCount: number;
+  lastApplicationDataAgoMs: number;
+  transportElapsedMs: number;
   ended: boolean;
   receivedBytes: number;
   requestBytes: number;
@@ -80,7 +86,7 @@ export function openDirectTurn(
     temporaryChat = true,
     continuation,
     timeoutMs = 180000,
-    pingIntervalMs = DEFAULT_HTTP2_PING_INTERVAL_MS,
+    pingIntervalMs,
     pingTimeoutMs = DEFAULT_HTTP2_PING_TIMEOUT_MS,
     signal,
     allowNativeTools = false,
@@ -112,6 +118,9 @@ export function openDirectTurn(
     throw fault("INVALID_NATIVE_INPUT");
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000)
     throw fault("INVALID_TIMEOUT");
+  // Resolved lazily so the transport keeps a single keepalive policy source while
+  // callers (and tests) may still pass an explicit cadence.
+  const resolvedPingIntervalMs = pingIntervalMs === undefined ? resolveHttp2PingIntervalMs() : pingIntervalMs;
   if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
   const text = firstMessage.content;
   if (Buffer.byteLength(text, "utf8") > PROMPT_MAX_BYTES) throw fault("PROMPT_TOO_LARGE", 413);
@@ -152,7 +161,11 @@ export function openDirectTurn(
     grpcStatus: number | null = null,
     grpcMessage: string | null = null,
     http2ResetCode: number | null = null,
+    goawayCode: number | null = null,
+    goawayReason: string | null = null,
+    goawayUnprocessed = false,
     received = 0;
+  const transportStartedAt = Date.now();
   let pingWatchdog: NativePingWatchdog | null = null;
   const reader = new GrpcMessageReader({ maxBytes: RESPONSE_LIMITS.frameBytes });
   const queue = new NativeTurnEventQueue(RESPONSE_LIMITS.queuedBytes, { onReturn: () => { cancel(); } });
@@ -279,9 +292,23 @@ export function openDirectTurn(
       detachSocketListeners();
     }
     client.on("error", () => { fail("NATIVE_CONNECTION_FAILED"); });
-    if (diagnostic) client.on('goaway', code => { note('peer_goaway', { goawayCode: code }); });
+    // Record GOAWAY unconditionally: Node forwards a non-zero session error code
+    // into request.rstCode, so without this a session GOAWAY is indistinguishable
+    // from a peer RST_STREAM on the admin surface.
+    client.on("goaway", (code, lastStreamID, opaqueData) => {
+      note('peer_goaway', { goawayCode: code });
+      // A GOAWAY observed after this turn already settled is teardown noise, not
+      // peer evidence for the recorded failure.
+      if (queue.closed || ended) return;
+      if (typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 0xffffffff) goawayCode = code;
+      if (Number.isInteger(lastStreamID) && Number.isInteger(request?.id) && (request?.id as number) > lastStreamID) goawayUnprocessed = true;
+      if (Buffer.isBuffer(opaqueData) && opaqueData.length > 0 && opaqueData.length <= 64) {
+        const reason = opaqueData.toString("utf8");
+        if (KNOWN_GOAWAY_REASONS.has(reason)) goawayReason = reason;
+      }
+    });
     pingWatchdog = new NativePingWatchdog(client, {
-      intervalMs: pingIntervalMs,
+      intervalMs: resolvedPingIntervalMs,
       timeoutMs: pingTimeoutMs,
       isStopped: () => queue.closed || ended,
       onFailure: () => { note('transport_ping_timeout'); fail('NATIVE_CONNECTION_FAILED'); },
@@ -297,7 +324,8 @@ export function openDirectTurn(
       "user-agent": resolveOutboundUserAgent(),
     });
     request.on("response", headers => {
-      pingWatchdog?.noteInbound();
+      if (!queue.closed) pingWatchdog?.noteApplicationInbound();
+      else pingWatchdog?.noteInbound();
       note('peer_headers', { httpStatus: Number(headers[':status']), grpcStatus: Number(headers['grpc-status']) });
       if (typeof onHeaders === 'function') bestEffort(() => { onHeaders(); });
       status(headers);
@@ -315,7 +343,7 @@ export function openDirectTurn(
     });
     request.on("data", (chunk) => {
       if (queue.closed) return;
-      pingWatchdog?.noteInbound();
+      pingWatchdog?.noteApplicationInbound();
       note('peer_data', { bytes: chunk.length });
       try {
         received += chunk.length;
@@ -356,16 +384,38 @@ export function openDirectTurn(
   return {
     events,
     cancel,
-    getSafeStatus: () => ({
-      httpStatus,
-      grpcStatus,
-      ...(grpcMessage ? { grpcMessage } : {}),
-      ...(http2ResetCode !== null ? { http2ResetCode } : {}),
-      ...(connectionEnd ? { connectionEndObserved: true } : {}),
-      ...(streamCloseCode !== null ? { streamCloseCode } : {}),
-      ended,
-      receivedBytes: received,
-      requestBytes,
-    }),
+    getSafeStatus: () => {
+      const now = Date.now();
+      // Provenance: Node forwards a non-zero session GOAWAY code into request.rstCode,
+      // and a GOAWAY(0) whose lastStreamID excludes our stream also fails it
+      // (REFUSED_STREAM). Both are session-level, not per-stream resets.
+      const sessionGoawayFailed = goawayCode !== null && (goawayCode !== 0 || goawayUnprocessed);
+      const failureScope: 'session' | 'stream' | 'connection' | null =
+        sessionGoawayFailed
+          ? "session"
+          : http2ResetCode !== null
+            ? "stream"
+            : streamCloseCode !== null || connectionEnd
+              ? "connection"
+              : null;
+      const lastAppAt = pingWatchdog?.getLastApplicationInboundAt() ?? transportStartedAt;
+      return {
+        httpStatus,
+        grpcStatus,
+        ...(grpcMessage ? { grpcMessage } : {}),
+        ...(http2ResetCode !== null ? { http2ResetCode } : {}),
+        ...(goawayCode !== null ? { http2GoawayCode: goawayCode } : {}),
+        ...(goawayReason ? { http2GoawayReason: goawayReason } : {}),
+        ...(failureScope ? { http2FailureScope: failureScope } : {}),
+        ...(connectionEnd ? { connectionEndObserved: true } : {}),
+        ...(streamCloseCode !== null ? { streamCloseCode } : {}),
+        pingSentCount: pingWatchdog?.getPingSentCount() ?? 0,
+        lastApplicationDataAgoMs: Math.max(0, now - lastAppAt),
+        transportElapsedMs: Math.max(0, now - transportStartedAt),
+        ended,
+        receivedBytes: received,
+        requestBytes,
+      };
+    },
   };
 }

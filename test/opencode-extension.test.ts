@@ -38,7 +38,7 @@ void test('OpenCode config hook registers gemini-app provider from MODEL_SPECS a
   assert.equal(must(cfg.provider[PROVIDER_ID]).options.baseURL, VIRTUAL_BASE_URL);
   assert.equal(must(cfg.provider[PROVIDER_ID]).options.customFlag, true);
   assert.equal(must(must(cfg.provider[PROVIDER_ID]).models['gemini-neon']).name, 'Custom Neon');
-  assert.equal(must(must(must(cfg.provider[PROVIDER_ID]).models['gemini-hydrogen']).limit).context, 512000);
+  assert.equal(must(must(must(cfg.provider[PROVIDER_ID]).models['gemini-hydrogen']).limit).context, 256000);
 
   // Free tier filter keeps only gemini-auto; Pro keeps all models; Plus hides gemini-neon and gemini-carbon
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'free')), ['gemini-auto']);
@@ -55,7 +55,7 @@ void test('OpenCode registers gemini-carbon with Neon-equivalent metadata and li
   assert.equal(must(carbon).reasoning, true);
   assert.equal(must(carbon).tool_call, true);
   assert.equal(must(carbon).attachment, true);
-  assert.equal(must(carbon).limit.context, 512000);
+  assert.equal(must(carbon).limit.context, 256000);
   assert.equal(must(carbon).limit.output, 16384);
   assert.deepEqual(must(carbon).modalities.input, ['text', 'image', 'audio', 'video', 'pdf']);
 

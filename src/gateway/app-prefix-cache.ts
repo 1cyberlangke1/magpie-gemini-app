@@ -7,6 +7,7 @@ import type {
   ContinuationGuard,
   ContinuationLease,
   ContinuationPlan,
+  PrefixCacheBypassReason,
 } from './continuation-cache.ts';
 
 export interface PrefixCacheResultView {
@@ -48,6 +49,10 @@ export class PrefixCacheAttempt {
     this.#active = active;
     this.#plan = plan;
     this.#requestGuard = requestGuard;
+  }
+
+  get bypassReason(): PrefixCacheBypassReason | null {
+    return this.header === "bypass" ? (this.#plan?.bypassReason ?? null) : null;
   }
 
   begin(availableAccountIds: () => Set<string>): void {

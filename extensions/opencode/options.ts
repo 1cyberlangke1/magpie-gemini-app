@@ -15,6 +15,40 @@ export function resolvePrefixCacheEnabled(env: NodeJS.ProcessEnv | null | undefi
   return raw !== '0' && raw !== 'false';
 }
 
+// 输入：环境变量；输出：是否默认流式透传推理文本（reasoning_content）；预期：仅显式 1/true 开启，默认关闭。
+export function resolveOpenCodeStreamThoughts(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
+  const rawValue = env?.GEMINI_OPENCODE_STREAM_THOUGHTS;
+  const raw = typeof rawValue === 'string' ? rawValue.trim().toLowerCase() : '';
+  return raw === '1' || raw === 'true';
+}
+
+export const DEFAULT_OPENCODE_TIMEOUT_MS = 300_000;
+export const MIN_OPENCODE_TIMEOUT_MS = 10_000;
+export const MAX_OPENCODE_TIMEOUT_MS = 600_000;
+export const OPENCODE_TIMEOUT_MS_ENV = 'GEMINI_OPENCODE_TIMEOUT_MS';
+
+// 输入：原始超时配置（数字或纯数字字符串）；输出：10s-600s 范围内的毫秒整数，非法返回 undefined。
+export function parseOpenCodeTimeoutMs(raw: unknown): number | undefined {
+  let n: number;
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw)) return undefined;
+    n = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d{1,6}$/.test(trimmed)) return undefined;
+    n = Number(trimmed);
+  } else {
+    return undefined;
+  }
+  if (n < MIN_OPENCODE_TIMEOUT_MS || n > MAX_OPENCODE_TIMEOUT_MS) return undefined;
+  return n;
+}
+
+// 输入：环境变量；输出：OpenCode 请求超时毫秒数；预期：非法或未设置时回落默认 300_000ms。
+export function resolveOpenCodeTimeoutMs(env: NodeJS.ProcessEnv | null | undefined = process.env): number {
+  return parseOpenCodeTimeoutMs(env?.[OPENCODE_TIMEOUT_MS_ENV]) ?? DEFAULT_OPENCODE_TIMEOUT_MS;
+}
+
 export const DEFAULT_PACKAGE_DEFAULT_MODEL = 'auto';
 export const ALLOWED_DEFAULT_MODELS = Object.freeze([
   DEFAULT_PACKAGE_DEFAULT_MODEL,
@@ -38,10 +72,12 @@ export interface MagpiePackageOptions {
   defaultModel: string;
   acceptTerms: boolean;
   prefixCache: boolean;
+  streamThoughts: boolean;
+  timeoutMs: number;
   tools: Record<MagpieToolName, boolean>;
 }
 
-const KNOWN_PACKAGE_OPTIONS = new Set(['defaultModel', 'acceptTerms', 'prefixCache', 'tools']);
+const KNOWN_PACKAGE_OPTIONS = new Set(['defaultModel', 'acceptTerms', 'prefixCache', 'streamThoughts', 'timeoutMs', 'tools']);
 const KNOWN_TOOL_NAMES: ReadonlySet<string> = new Set(MAGPIE_TOOL_NAMES);
 
 // 输入：任意字符串；输出：是否为插件保留工具名；预期：用于安全收窄工具开关键。
@@ -83,7 +119,7 @@ function parseTools(raw: unknown): Record<MagpieToolName, boolean> {
 // 输入：已校验键的记录、布尔选项键与回落值；输出：布尔设置；预期：缺省用回落，非布尔抛错。
 function parseBooleanOption(
   record: Record<string, unknown>,
-  key: 'acceptTerms' | 'prefixCache',
+  key: 'acceptTerms' | 'prefixCache' | 'streamThoughts',
   fallback: boolean,
 ): boolean {
   if (!Object.hasOwn(record, key) || record[key] === undefined) return fallback;
@@ -104,6 +140,8 @@ export function parseMagpiePackageOptions(
     defaultModel: DEFAULT_PACKAGE_DEFAULT_MODEL,
     acceptTerms: resolveOpenCodeAcceptTerms(env),
     prefixCache: resolvePrefixCacheEnabled(env),
+    streamThoughts: resolveOpenCodeStreamThoughts(env),
+    timeoutMs: resolveOpenCodeTimeoutMs(env),
     tools: defaultTools(),
   };
   if (raw === undefined) return defaults;
@@ -128,10 +166,22 @@ export function parseMagpiePackageOptions(
     }
     defaultModel = trimmed;
   }
+  let timeoutMs = defaults.timeoutMs;
+  if (Object.hasOwn(record, 'timeoutMs') && record.timeoutMs !== undefined) {
+    const parsedTimeout = parseOpenCodeTimeoutMs(record.timeoutMs);
+    if (parsedTimeout === undefined) {
+      throw new Error(
+        `Invalid plugin option timeoutMs: must be an integer between ${String(MIN_OPENCODE_TIMEOUT_MS)} and ${String(MAX_OPENCODE_TIMEOUT_MS)}.`,
+      );
+    }
+    timeoutMs = parsedTimeout;
+  }
   return {
     defaultModel,
     acceptTerms: parseBooleanOption(record, 'acceptTerms', defaults.acceptTerms),
     prefixCache: parseBooleanOption(record, 'prefixCache', defaults.prefixCache),
+    streamThoughts: parseBooleanOption(record, 'streamThoughts', defaults.streamThoughts),
+    timeoutMs,
     tools: parseTools(record.tools),
   };
 }

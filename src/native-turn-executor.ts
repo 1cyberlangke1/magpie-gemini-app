@@ -26,6 +26,7 @@ import type { NativeDirectProvider } from './native-provider.ts';
 import { bestEffort, bestEffortValue } from './best-effort.ts';
 
 const fail = (code: string, status: number = 502): never => { throw protocolError(code, status); };
+const MAX_THOUGHT_STREAM_BYTES = 1024 * 1024;
 // Input: unknown thrown value and property key. Output: property value or undefined. Expected: never throws.
 function errorField(error: unknown, key: string): unknown {
   if (error === null || typeof error !== 'object' || !(key in error)) return undefined;
@@ -106,8 +107,10 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   };
   if (allowTextSnapshotReplacement && body.tools.length) fail('NATIVE_TEXT_SNAPSHOT_TOOLS_FORBIDDEN', 400);
   const built = body[CANONICAL_BUILT];
-  const policy = isCompiledToolPolicy(built?.policy) ? built.policy : compileToolPolicy(body.tools, body.tool_choice);
-  let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy);
+  const effectiveSearchMaxBytes = context.nativeSearchMaxPromptBytes ?? built?.nativeSearchMaxPromptBytes;
+  const effectiveToolLimits = context.toolLimits ?? built?.toolLimits;
+  const policy = isCompiledToolPolicy(built?.policy) ? built.policy : compileToolPolicy(body.tools, body.tool_choice, effectiveToolLimits);
+  let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy, undefined, effectiveSearchMaxBytes, effectiveToolLimits);
   const continuationRequest = context.continuation && Buffer.isBuffer(context.continuation.bytes) && typeof context.continuation.expectedConvId === 'string' && context.continuation.expectedConvId.length > 0
     ? context.continuation
     : null;
@@ -162,6 +165,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   let observedMode: number | bigint | null = null, observedThinking: number | null = null;
   let modelComplete = false, modelCompleteAt: number | null = null, lastTextProgressAt: number | null = null, lastGenerationProgressAt: number | null = null, ended = false, grpc: number | null = null, httpStatus: number | null = null, downgrade = false, phase = 'auth';
   let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
+  const includeThoughts = context.includeThoughts === true && !body.native_search && !body.native_youtube;
+  let reasoningContent = '', thoughtSnapshot = '', reasoningBytes = 0, sentReasoningLength = 0, thoughtEmissionDisabled = false, thoughtWrapped12_1_1 = false;
   let observedFallback: number | bigint | null = null, downgradeReason: number | bigint | null = null, observedAttribution: string | null = null;
   const attributionMatches = (value: string | null | undefined): boolean => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));
   const attributionVerified = (): boolean => attributionMatches(observedAttribution);
@@ -200,12 +205,17 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   };
   // The sink owns the commit boundary: provider-published text may still be held.
   // Missing/invalid feedback is conservative for streaming callers.
-  const committedOutput = (): { publishedBytes: number; toolCallCount: number } => {
+  const committedOutput = (): { publishedBytes: number; toolCallCount: number; streamCommitted?: boolean | undefined } => {
     const state = bestEffortValue(() => context.getOutputCommitState?.());
     if (state && Number.isSafeInteger(state.publishedBytes) && state.publishedBytes >= 0 &&
         Number.isSafeInteger(state.toolCallCount) && state.toolCallCount >= 0) return state;
-    return context.outputMode === 'buffered' ? { publishedBytes: 0, toolCallCount: 0 }
-      : { publishedBytes: Buffer.byteLength(publishedContent), toolCallCount: publishedCalls };
+    return context.outputMode === 'buffered'
+      ? { publishedBytes: 0, toolCallCount: 0, streamCommitted: false }
+      : {
+          publishedBytes: Buffer.byteLength(publishedContent),
+          toolCallCount: publishedCalls,
+          streamCommitted: sentReasoningLength > 0,
+        };
   };
   // Gemini App may revise a same-id snapshot mid-stream, including inside tool_call
   // bodies. With deferToolCalls, calls (and any text after the first call) are held
@@ -298,7 +308,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     const text = visibleText(liveCalls.length > 0, livePreCallContent, liveContent, requireSplitter(), final);
     if (!text.startsWith(publishedContent)) {
       const committed = committedOutput();
-      if (snapshotId === null || committed.publishedBytes || committed.toolCallCount) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
+      if (snapshotId === null || committed.publishedBytes || committed.toolCallCount || committed.streamCommitted === true) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
         phase: 'output', nonMonotonicSite: 'provider_publish', sameResponseIdentity: snapshotId !== null,
         snapshotPriorBytes: Buffer.byteLength(publishedContent), snapshotNextBytes: Buffer.byteLength(text),
         snapshotCommonPrefixBytes: commonPrefixBytes(publishedContent, text), ...committed });
@@ -330,7 +340,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         const renderedMessages = context.wireRenderMessages?.(images);
         if (renderedMessages) messages = renderedMessages;
       } else {
-        ({ messages, images } = buildCanonicalPrompt(body, images, undefined, policy));
+        ({ messages, images } = buildCanonicalPrompt(body, images, undefined, policy, undefined, effectiveSearchMaxBytes, effectiveToolLimits));
         messages = appendRecovery(messages);
       }
     }
@@ -536,7 +546,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
             capturedContinuation = ext1014;
           }
         }
-        const info = frameInfo(event.bytes);
+        const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1 });
+        if (info?.thoughtWrapped) thoughtWrapped12_1_1 = true;
         if (captureContinuation && info?.conversationId) {
           if (continuationRequest) {
             if (info.conversationId !== continuationRequest.expectedConvId) {
@@ -606,7 +617,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
               phase: 'decode', nonMonotonicSite: 'snapshot_identity', sameResponseIdentity: false,
               snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(info.text),
               snapshotCommonPrefixBytes: commonPrefixBytes(rawText, info.text), ...committed });
-            if (incremental && (committed.publishedBytes || committed.toolCallCount)) {
+            if (incremental && (committed.publishedBytes || committed.toolCallCount || committed.streamCommitted === true)) {
               if (!tryRebaseLive(info.text)) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
                 phase: 'decode', nonMonotonicSite: 'snapshot_stream', sameResponseIdentity: true,
                 snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(info.text),
@@ -623,6 +634,12 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
             revisionCount++;
             thoughtHighWaterBytes = 0;
             allowThoughtRebase = false;
+            if (sentReasoningLength === 0) {
+              reasoningContent = '';
+              thoughtSnapshot = '';
+              reasoningBytes = 0;
+              thoughtEmissionDisabled = false;
+            }
           }
           if (info.text !== rawText) {
             const progressAt = Date.now();
@@ -643,6 +660,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           modelComplete ||= info.completed;
           if (!wasComplete && modelComplete) modelCompleteAt = Date.now();
         }
+        const hadAllowThoughtRebase = allowThoughtRebase;
         const frameThoughtBytes = info.outputShape.nativeThoughtBytes;
         if (textProgressed) {
           // Keep allowThoughtRebase armed if this text-progress frame also carried the tail
@@ -663,6 +681,58 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
             thoughtHighWaterBytes = frameThoughtBytes;
             allowThoughtRebase = false;
           }
+        }
+        if (includeThoughts && !thoughtEmissionDisabled && typeof info.thoughtText === 'string' && info.thoughtText.length > 0 && info.thoughtText !== thoughtSnapshot) {
+          const nextThought = info.thoughtText;
+          if (sentReasoningLength === 0 && lastTextProgressAt === null) {
+            const nextBytes = Buffer.byteLength(nextThought, 'utf8');
+            if (nextBytes <= MAX_THOUGHT_STREAM_BYTES) {
+              reasoningContent = nextThought;
+              reasoningBytes = nextBytes;
+              thoughtSnapshot = nextThought;
+            } else {
+              reasoningContent = '';
+              thoughtSnapshot = '';
+              reasoningBytes = 0;
+              thoughtEmissionDisabled = true;
+            }
+          } else {
+            let thoughtDelta = '';
+            if (nextThought.startsWith(thoughtSnapshot)) {
+              thoughtDelta = nextThought.slice(thoughtSnapshot.length);
+            } else if (thoughtSnapshot.startsWith(nextThought)) {
+              thoughtDelta = '';
+            } else if (hadAllowThoughtRebase && lastTextProgressAt !== null) {
+              thoughtDelta = (reasoningContent ? '\n\n' : '') + nextThought;
+            } else {
+              thoughtEmissionDisabled = true;
+            }
+            if (thoughtDelta) {
+              const deltaBytes = Buffer.byteLength(thoughtDelta, 'utf8');
+              if (reasoningBytes + deltaBytes <= MAX_THOUGHT_STREAM_BYTES) {
+                reasoningContent += thoughtDelta;
+                reasoningBytes += deltaBytes;
+                thoughtSnapshot = nextThought;
+              } else {
+                thoughtEmissionDisabled = true;
+              }
+            }
+          }
+        }
+        const thoughtVerified =
+          includeThoughts &&
+          incremental &&
+          !downgrade &&
+          !outputShape.nativeRefusalPresent &&
+          !liveToolError &&
+          continuationVerified &&
+          (isAutoModel
+            ? (observedMode !== null && Number(observedMode) > 0)
+            : (modeMatches(observedMode) && attributionVerified()));
+        if (thoughtVerified && reasoningContent.length > sentReasoningLength) {
+          const delta = reasoningContent.slice(sentReasoningLength);
+          sentReasoningLength = reasoningContent.length;
+          await deliver({ reasoning_content: delta, response: { ...identity, thinkingLevel: observedThinking } });
         }
         if (!firstVerifiedTextMarked && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified() && rawText.trim().length > 0) {
           firstVerifiedTextMarked = true;
@@ -844,6 +914,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       ...identity,
       resolvedModeCategory: observedMode,
       ...(observedAttribution !== null ? { attribution: observedAttribution } : {}),
+      ...(includeThoughts && reasoningContent ? { reasoning_content: reasoningContent } : {}),
       content,
       calls,
       frames,
@@ -862,6 +933,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,
       nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
     phase = 'output';
+    if (!incremental && includeThoughts && reasoningContent && context.incrementalOutput === true) {
+      await deliver({ reasoning_content: reasoningContent, response: { ...identity, thinkingLevel: observedThinking } });
+    }
     if (!incremental) await deliverNonIncremental(items, content, calls, { includeMeta: context.incrementalOutput === true || calls.length > 0 });
     note('provider_success');
     return result;
@@ -914,6 +988,12 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       phase, upstreamHttpStatus: transport.httpStatus ?? httpStatus,
       grpcStatus: transport.grpcStatus ?? grpc,
       http2ResetCode: transport.http2ResetCode,
+      http2GoawayCode: transport.http2GoawayCode,
+      http2GoawayReason: transport.http2GoawayReason,
+      http2FailureScope: transport.http2FailureScope,
+      pingSentCount: transport.pingSentCount,
+      lastApplicationDataAgoMs: transport.lastApplicationDataAgoMs,
+      transportElapsedMs: transport.transportElapsedMs,
       connectionEndObserved: transport.connectionEndObserved,
       streamCloseCode: transport.streamCloseCode,
       upstreamMessage: transport.grpcMessage,
