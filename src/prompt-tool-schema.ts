@@ -116,15 +116,22 @@ export function stripSchemaAnnotations(value: unknown, seen: Map<unknown, unknow
   seen.set(value, out);
   for (const [key, child] of Object.entries(value)) {
     if (SCHEMA_ANNOTATIONS.has(key)) continue;
+    let nextValue: unknown;
     if (['properties', '$defs', 'definitions', 'patternProperties'].includes(key) && isPlainObject(child)) {
-      out[key] = Object.fromEntries(Object.entries(child).map(([name, schema]) => [name, stripSchemaAnnotations(schema, seen)]));
+      nextValue = Object.fromEntries(Object.entries(child).map(([name, schema]) => [name, stripSchemaAnnotations(schema, seen)]));
     } else if (['items', 'additionalProperties', 'additionalItems', 'not', 'if', 'then', 'else'].includes(key)) {
-      out[key] = Array.isArray(child) ? child.map((item) => stripSchemaAnnotations(item, seen)) : stripSchemaAnnotations(child, seen);
+      nextValue = Array.isArray(child) ? child.map((item) => stripSchemaAnnotations(item, seen)) : stripSchemaAnnotations(child, seen);
     } else if (['anyOf', 'oneOf', 'allOf', 'prefixItems'].includes(key) && Array.isArray(child)) {
-      out[key] = child.map((item) => stripSchemaAnnotations(item, seen));
+      nextValue = child.map((item) => stripSchemaAnnotations(item, seen));
     } else {
-      out[key] = child;
+      nextValue = child;
     }
+    Object.defineProperty(out, key, {
+      value: nextValue,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out;
 }
