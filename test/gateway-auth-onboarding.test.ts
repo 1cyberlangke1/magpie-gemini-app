@@ -16,7 +16,7 @@ import {
   fetchGoogleSubscription,
   SUBSCRIPTION_RPC,
   type SubscriptionFailure,
-} from '../src/gateway/subscription-transport.ts';
+} from '../src/gateway/subscription.ts';
 import { decodeSubscription } from '../src/gateway/subscription.ts';
 import {
   identifyGoogleAccount,

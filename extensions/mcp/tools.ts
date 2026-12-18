@@ -21,8 +21,14 @@ import {
 } from '../../src/gateway/native-video-generation.ts';
 import { createValidatedImageCache } from '../../src/image-input.ts';
 import { createImageBlobCache } from '../../src/gateway/image-upload.ts';
+import { MODEL_SPECS } from '../../src/openai-contract.ts';
 import { isModelExcludedForTier } from '../../src/gateway/subscription.ts';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts';
+import {
+  buildMcpToolDefinitions,
+  MAX_MCP_TOOL_IMAGES,
+  type McpToolDefinition,
+} from '../../src/gateway/mcp-tool-definitions.ts';
 import {
   normalizeAskGeminiArgs,
   normalizeGeminiSearchArgs,
@@ -30,11 +36,39 @@ import {
   normalizeGeminiGenerateImageArgs,
   normalizeGeminiGenerateMusicArgs,
   normalizeGeminiGenerateVideoArgs,
-  formatMcpCitationsMarkdown,
-  MAX_MCP_TOOL_IMAGES,
-} from '../../src/gateway/mcp-core.ts';
-import { ALLOWED_DIRECT_MODELS, buildMagpieToolDefinitions } from './tool-definitions.ts';
-export { MCP_TOOL_DEFINITIONS } from './tool-definitions.ts';
+} from '../../src/gateway/mcp-normalize.ts';
+
+export type { McpToolDefinition };
+
+const ALLOWED_DIRECT_MODELS = Object.freeze(Object.keys(MODEL_SPECS));
+
+export function buildMagpieToolDefinitions({ includeYoutube = false }: { includeYoutube?: boolean | undefined } = {}): ReadonlyArray<McpToolDefinition> {
+  return Object.freeze(
+    buildMcpToolDefinitions({
+      includeYoutube,
+      models: ALLOWED_DIRECT_MODELS,
+    }),
+  );
+}
+
+function formatMcpCitationsMarkdown(annotations: unknown): string {
+  if (!Array.isArray(annotations) || !annotations.length) return '';
+  const items: unknown[] = annotations;
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const item of items) {
+    const itemRecord = item !== null && typeof item === 'object' ? item as Record<string, unknown> : null;
+    if (!itemRecord) continue;
+    const rawCitation = itemRecord.url_citation;
+    const citation = rawCitation !== null && typeof rawCitation === 'object' ? rawCitation as Record<string, unknown> : itemRecord;
+    const url = typeof citation.url === 'string' ? citation.url.trim() : '';
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    const title = (typeof citation.title === 'string' ? citation.title.trim() : '') || url;
+    lines.push(`- [${title}](${url})`);
+  }
+  return lines.length ? `\n\n### Sources\n${lines.join('\n')}` : '';
+}
 import type { McpCredential } from './tool-types.ts';
 import {
   MAX_INLINE_MCP_IMAGE_BYTES,

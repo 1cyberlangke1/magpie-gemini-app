@@ -1,5 +1,4 @@
-import type { McpToolHandlersDeps, McpToolResult } from '../mcp/tools.ts';
-import { buildMagpieToolDefinitions, type McpToolDefinition } from '../mcp/tool-definitions.ts';
+import { buildMagpieToolDefinitions, type McpToolDefinition, type McpToolHandlersDeps, type McpToolResult } from '../mcp/tools.ts';
 import { createMagpieToolAuth, type MagpieToolAuthClient } from './tool-auth.ts';
 import { MAGPIE_TOOL_NAMES, type MagpieToolName } from './options.ts';
 

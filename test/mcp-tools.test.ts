@@ -9,7 +9,8 @@ import path from 'node:path';
 
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 
-import { createMcpToolHandlers, MCP_TOOL_DEFINITIONS } from '../extensions/mcp/tools.ts';
+import { createMcpToolHandlers, buildMagpieToolDefinitions } from '../extensions/mcp/tools.ts';
+const MCP_TOOL_DEFINITIONS = buildMagpieToolDefinitions({ includeYoutube: false });
 import { normalizeMcpThinkingLevel } from '../src/gateway/mcp-normalize.ts';
 
 

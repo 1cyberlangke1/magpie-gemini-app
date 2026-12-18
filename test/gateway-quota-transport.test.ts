@@ -2,8 +2,8 @@ import test from "node:test";
 import { asParam } from "./gateway-fixture-types.ts";
 import assert from "node:assert/strict";
 import {EventEmitter} from "node:events";
-import {fetchGoogleUsageInfo,QUOTA_ORIGIN,QUOTA_RPC} from "../src/gateway/quota-transport.ts";
-import type { FetchGoogleUsageInfoOptions } from "../src/gateway/quota-transport.ts";
+import {fetchGoogleUsageInfo,QUOTA_ORIGIN,QUOTA_RPC} from "../src/gateway/quota.ts";
+import type { FetchGoogleUsageInfoOptions } from "../src/gateway/quota.ts";
 import {frameGrpcMessage} from "../native-wire/robin-current.ts";
 import type { UntypedRecord } from "./gateway-fixture-types.ts";
 // 输入：测试回调 emit；输出：模拟 http2 会话/请求与 connect；预期行为：仅类型收口，事件时序与断言不变。

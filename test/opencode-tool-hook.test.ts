@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 import { buildMagpieToolHook, type MagpieToolHandlerSource } from '../extensions/opencode/tool-hook.ts';
-import type { McpToolDefinition } from '../extensions/mcp/tool-definitions.ts';
+import type { McpToolDefinition } from '../extensions/mcp/tools.ts';
 import { makeFrame } from './opencode-fixture.ts';
 import { asParam } from './gateway-fixture-types.ts';
 import { asyncFromSync, must, runAsync, textValue, throwingAsyncIterable } from './strict-helpers.ts';

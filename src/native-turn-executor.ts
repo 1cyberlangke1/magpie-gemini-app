@@ -19,7 +19,7 @@ import { frameInfo, extractContinuationHandle } from './native-response-frame.ts
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './gateway/native-response-limits.ts';
 import { selectIdleDeadline, validateIdleMs } from './native-idle-deadline.ts';
 import { safeFailure, failWithEvidence, commonPrefixBytes } from './native-error-recovery.ts';
-import { resolveProviderImageAttachments } from './native-image-attachments.ts';
+import { resolveNativeImageAttachments } from './gateway/image-upload.ts';
 import type { NativeTurnContext, NativeDeltaHandler, NativeTurnResult, NativeTurnEvent, NativeTurnHandle } from './native-turn-types.ts';
 import type { NativeDirectProvider } from './native-provider.ts';
 import { bestEffort, bestEffortValue } from './best-effort.ts';
@@ -368,7 +368,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     if (images.length) {
       const uploadStart = performance.now();
       try {
-        ({ attachments, usedCachedKeys } = await bounded(resolveProviderImageAttachments(provider, accountId, token, images, { signal: controller.signal, timeoutMs })));
+        ({ attachments, usedCachedKeys } = await bounded(resolveNativeImageAttachments(token, images, { accountId, blobCache: provider.blobCache, uploadImages: provider.uploadImages, signal: controller.signal, timeoutMs })));
       } finally {
         observeNative(context.timing, 'imageUpload', performance.now() - uploadStart);
       }
@@ -869,7 +869,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         observeNative(context.timing, 'blobRetry');
         const retryUploadStart = performance.now();
         try {
-          ({ attachments, usedCachedKeys } = await bounded(resolveProviderImageAttachments(provider, accountId, token, images, { signal: controller.signal, timeoutMs, bypassCache: true })));
+          ({ attachments, usedCachedKeys } = await bounded(resolveNativeImageAttachments(token, images, { accountId, blobCache: provider.blobCache, uploadImages: provider.uploadImages, signal: controller.signal, timeoutMs, bypassCache: true })));
         } finally {
           observeNative(context.timing, 'imageUpload', performance.now() - retryUploadStart);
         }

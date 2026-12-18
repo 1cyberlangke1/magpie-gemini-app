@@ -10,7 +10,7 @@ import {
   MAX_IMAGE_BYTES,
   MAX_TOTAL_IMAGE_BYTES,
 } from '../../src/image-input.ts';
-import { MAX_MCP_TOOL_IMAGES } from '../../src/gateway/mcp-core.ts';
+import { MAX_MCP_TOOL_IMAGES } from '../../src/gateway/mcp-tool-definitions.ts';
 
 // 输入：附件字节预算；输出：累计消费视图；预期：usedBytes 只增不减。
 export interface AttachmentByteBudget {

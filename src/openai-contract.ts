@@ -8,17 +8,17 @@ import { plainObject, parseBoundedJson, compileToolPolicy, getCompiledSerialized
 import { normalizeChatResponseFormat } from './gateway/structured-output.ts';
 import type { NormalizedResponseFormat } from './gateway/structured-output.ts';
 import { MAX_IMAGES, createValidatedImageCache, resolveMaxImages } from './image-input.ts';
-import type { ValidatedImageCache, CollectInputMessage, CollectedImage } from './image-input.ts';
+import type { ValidatedImageCache } from './image-input.ts';
 import { PROMPT_TOOL_LIMITS, resolvePromptToolLimits } from './prompt-tool-schema.ts';
 import type { PromptToolLimits, PromptToolLimitsInput } from './prompt-tool-schema.ts';
 import { isNativeSearchModeAllowed, isNativeYoutubeModeAllowed } from './openai-models.ts';
 import { fail, keys, requestBudget, content, settings, compatibility, validateInertOpenAIFields, validateToolCallExtraContent, MAX_MESSAGES, validBoundedChars, strippedText, validateReplayAnnotations, id } from './openai-request-validation.ts';
 import { hasControlChars } from './text-guards.ts';
 import { stripToolAnnotations, buildCanonicalPrompt } from './openai-canonical-prompt.ts';
-import { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from './openai-canonical-types.ts';
+import { CANONICAL_BUILT } from './openai-canonical-types.ts';
 import type { CanonicalBody, CanonicalMessage, CanonicalToolCall, ChatRequestPayload } from './openai-canonical-types.ts';
 
-export { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from './openai-canonical-types.ts';
+export { CANONICAL_BUILT } from './openai-canonical-types.ts';
 export type { RequestRecord, ChatRequestPayload, UrlCitationAnnotation, CanonicalContentPart, CanonicalToolCall, CanonicalMessage, CanonicalBuilt, CanonicalBody, ProviderResult, ResponseWriterLike } from './openai-canonical-types.ts';
 export { NATIVE_MODELS, MODEL_ALIASES, MODEL_MODES, NATIVE_SEARCH_THINKING_LEVELS, NATIVE_YOUTUBE_THINKING_LEVELS, isNativeSearchModeAllowed, isNativeYoutubeModeAllowed, isNativeToolThinkingPromotionAllowed, extractPublicYouTubeVideoId, hasPublicYouTubeUrl, MODEL_SPECS, canonicalModel, REASONING_EFFORT_LEVELS } from './openai-models.ts';
 export type { ModelSpec } from './openai-models.ts';
@@ -123,8 +123,6 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
     }
   }
   const built = buildCanonicalPrompt(body, undefined, imageCache, policy, imageLimit, nativeSearchMaxPromptBytes, resolvedToolLimits, true); // Validate budgets BEFORE any account reservation.
-  body[CANONICAL_PROMPT_CHARS] = built.messages.reduce((sum: number, m: CollectInputMessage) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
-  body[CANONICAL_IMAGE_COUNT] = built.images.filter((item: CollectedImage) => !item.kind || item.kind === 'image').length;
   Object.defineProperty(body, CANONICAL_BUILT, {
     value: Object.freeze({
       messages: built.messages,

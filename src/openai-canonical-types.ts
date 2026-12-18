@@ -7,8 +7,6 @@ export type RequestRecord = Record<string, unknown>;
 export type ChatRequestPayload = Record<string, unknown>;
 
 export const CANONICAL_BUILT = Symbol('canonicalBuilt');
-export const CANONICAL_PROMPT_CHARS = Symbol('canonicalPromptChars');
-export const CANONICAL_IMAGE_COUNT = Symbol('canonicalImageCount');
 
 export interface UrlCitationAnnotation {
   url: string;
@@ -55,8 +53,6 @@ export type CanonicalBody = {
   reasoning?: Record<string, unknown> | undefined;
   stream_options?: { include_usage?: boolean | undefined } | undefined;
   [CANONICAL_BUILT]?: CanonicalBuilt | undefined;
-  [CANONICAL_PROMPT_CHARS]?: number | undefined;
-  [CANONICAL_IMAGE_COUNT]?: number | undefined;
   [key: string]: unknown;
 };
 export interface ProviderResult {

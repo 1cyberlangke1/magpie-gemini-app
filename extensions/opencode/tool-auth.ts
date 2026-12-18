@@ -1,5 +1,5 @@
 import { refreshNativeCredential as defaultRefreshNativeCredential } from '../../native-wire/oauth-loopback.ts';
-import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.ts';
+import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription.ts';
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.ts';
 import {
   computeExpiresAtMs,

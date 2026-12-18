@@ -1,3 +1,6 @@
+import type { connectHttp2 } from './outbound-proxy.ts';
+import { callUnaryGrpc } from './unary-grpc-transport.ts';
+import type { UnaryGrpcError, UnaryGrpcResult } from './unary-grpc-transport.ts';
 // GetUserStatusResponse.user_subscription_tier (wire field 21) uses the native UserSubscriptionTier enum.
 // Requires RequestMetadata.clientCapabilities (field 6.2) with CapabilityType.ENABLE_USER_SUBSCRIPTION_TIER (529).
 // GetUsageInfo.user_tier (field 2) is unreliable on upstream (reports TIER1 even for Free accounts).
@@ -104,4 +107,32 @@ export function decodeSubscription(payload: unknown): SafeSubscription {
     const isForced = forcedField ? decodeBoundedVarint(forcedField.payload, 1n) === 1 : null;
     return safeSubscription({ source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: nativeTier !== null && TIERS[nativeTier] ? 'ok' : 'missing', nativeTier, isForced });
   } catch { throw fault('INVALID_SUBSCRIPTION_METADATA', 502); }
+}
+
+export const SUBSCRIPTION_ORIGIN = 'https://robinfrontend-pa.googleapis.com';
+export const SUBSCRIPTION_RPC = '/assistant.mobile.robin.RobinService/GetUserStatus';
+
+/** 输入：错误码与状态；输出：订阅传输错误；行为：仅作结算拒绝原因。 */
+export type SubscriptionFailure = UnaryGrpcError;
+export type SubscriptionTransportResult = UnaryGrpcResult;
+export interface FetchGoogleSubscriptionOptions {
+  signal?: AbortSignal | null | undefined;
+  timeoutMs?: number | undefined;
+  connect?: typeof connectHttp2 | undefined;
+}
+
+export function fetchGoogleSubscription(
+  accessToken: string,
+  { signal, timeoutMs = 10000, connect }: FetchGoogleSubscriptionOptions = {},
+): Promise<SubscriptionTransportResult> {
+  return callUnaryGrpc({
+    origin: SUBSCRIPTION_ORIGIN,
+    rpcPath: SUBSCRIPTION_RPC,
+    accessToken,
+    errorPrefix: 'SUBSCRIPTION',
+    requestPayload: buildSubscriptionRequest,
+    signal,
+    timeoutMs,
+    connect,
+  });
 }

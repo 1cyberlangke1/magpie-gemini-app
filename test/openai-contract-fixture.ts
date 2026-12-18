@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import OpenAI from 'openai';
 import { NativeDirectProvider, normalizeChatRequest as normalizeChatSource, writeChatResponse } from '../src/native-provider.ts';
 import { buildCanonicalPrompt as buildCanonicalSource } from '../src/openai-contract.ts';
-import type { CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.ts';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 import { asParam } from './gateway-fixture-types.ts';
 import { asyncFromSync, must, parseJson, runAsync, textValue } from './strict-helpers.ts';
@@ -14,7 +13,6 @@ export interface ChatBody {
   stream_options?: { include_usage?: boolean } | null;
   messages: ChatMessage[];
   tools: Array<{ function: { name: string; description: string; [key: string]: unknown }; [key: string]: unknown }>;
-  [CANONICAL_PROMPT_CHARS]: number; [CANONICAL_IMAGE_COUNT]: number;
   [key: string]: unknown;
 }
 export function normalizeChatRequest(input: unknown, options?: Record<string, unknown>): ChatBody {

@@ -6,7 +6,6 @@ import { TextDecoder } from 'node:util';
 import { hasControlChars } from '../src/text-guards.ts';
 
 export const NATIVE_VERSION = '1.135.1.1291';
-export const GATEWAY_USER_AGENT = 'node';
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 /**
  * 输入：未知值；输出：UTF-8 Buffer；预期：非字符串抛 TypeError、超限抛 RangeError。
