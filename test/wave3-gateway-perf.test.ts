@@ -18,7 +18,6 @@ import {
 import { startNativeVideoGeneration } from '../src/gateway/native-video-generation.ts';
 import type { NormalizedVideoGenerationRequest } from '../src/gateway/native-video-request.ts';
 import { createImageBlobCache } from '../src/gateway/image-upload.ts';
-import { createMcpDispatcher } from '../src/gateway/mcp-dispatcher.ts';
 import {
   createAttachmentByteBudget,
   loadLocalOrInlineImageParts,
@@ -449,75 +448,4 @@ void test('startNativeVideoGeneration uses resolveNativeImageAttachments for ded
   const secondTurnImages = observedTurnImages[1];
   assert.ok(secondTurnImages);
   assert.deepEqual(secondTurnImages.map((img) => img.blobId), ['blob-0', 'blob-0']);
-});
-
-// 6. mcp-dispatcher pre-aborted signal + initialize capability reset
-void test('mcp-dispatcher skips callTool on pre-aborted signal and resets clientSupportsMcpApps on initialize', async () => {
-  let callToolInvocations = 0;
-  const dispatcher = createMcpDispatcher({
-    toolHandlers: {
-      tools: [
-        { name: 'public_tool', description: 'Public', inputSchema: { type: 'object', properties: {} } },
-        {
-          name: 'app_only_tool',
-          description: 'App only',
-          inputSchema: { type: 'object', properties: {} },
-          _meta: { ui: { visibility: ['app'] } },
-        },
-      ],
-      callTool: () => {
-        callToolInvocations++;
-        return Promise.resolve({ content: [{ type: 'text', text: 'ok' }] });
-      },
-    },
-  });
-
-  // Pre-aborted signal must return null without calling toolHandlers.callTool
-  const preAborted = new AbortController();
-  preAborted.abort(new Error('already aborted'));
-  const abortedResult = await dispatcher.handleMessage(
-    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'public_tool', arguments: {} } },
-    { signal: preAborted.signal },
-  );
-  assert.equal(abortedResult, null);
-  assert.equal(callToolInvocations, 0);
-
-  // Initialize WITH MCP Apps capability -> app_only_tool visible
-  await dispatcher.handleMessage({
-    jsonrpc: '2.0',
-    id: 2,
-    method: 'initialize',
-    params: { capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } } },
-  });
-  const listWithApps = await dispatcher.handleMessage({ jsonrpc: '2.0', id: 3, method: 'tools/list' }) as {
-    result: { tools: Array<{ name: string }> };
-  };
-  assert.deepEqual(
-    listWithApps.result.tools.map((t) => t.name),
-    ['public_tool', 'app_only_tool'],
-  );
-
-  // Re-initialize WITHOUT MCP Apps capability -> resets clientSupportsMcpApps to false
-  await dispatcher.handleMessage({
-    jsonrpc: '2.0',
-    id: 4,
-    method: 'initialize',
-    params: { capabilities: {} },
-  });
-  const listAfterReset = await dispatcher.handleMessage({ jsonrpc: '2.0', id: 5, method: 'tools/list' }) as {
-    result: { tools: Array<{ name: string }> };
-  };
-  assert.deepEqual(
-    listAfterReset.result.tools.map((t) => t.name),
-    ['public_tool'],
-  );
-
-  const blockedCall = await dispatcher.handleMessage({
-    jsonrpc: '2.0',
-    id: 6,
-    method: 'tools/call',
-    params: { name: 'app_only_tool', arguments: {} },
-  }) as { result: { isError: boolean } };
-  assert.equal(blockedCall.result.isError, true);
-  assert.equal(callToolInvocations, 0);
 });

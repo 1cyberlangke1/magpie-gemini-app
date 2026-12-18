@@ -4,13 +4,6 @@ import { IMAGE_GEN_ASPECT_RATIOS, MAX_IMAGE_GEN_REFERENCE_IMAGES } from './nativ
 import { MUSIC_GEN_FORMATS } from './native-music-generation.ts';
 import { MAX_VIDEO_GEN_REFERENCE_IMAGES, VIDEO_GEN_ASPECT_RATIOS, VIDEO_GEN_FORMATS } from './native-video-generation.ts';
 
-export const SUPPORTED_MCP_PROTOCOL_VERSIONS = Object.freeze([
-  '2025-11-25',
-  '2025-06-18',
-  '2025-03-26',
-  '2024-11-05',
-]);
-export const DEFAULT_MCP_PROTOCOL_VERSION = SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
 export const MAX_MCP_TOOL_IMAGES = 16;
 
 const MCP_THINKING_LEVEL_MAP = Object.freeze({

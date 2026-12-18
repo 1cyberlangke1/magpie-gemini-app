@@ -11,7 +11,6 @@ import type {
   ContinuationLease,
   ContinuationPlan,
 } from '../src/gateway/continuation-cache.ts';
-import { createMcpDispatcher } from '../src/gateway/mcp-dispatcher.ts';
 import { getRequestHeader } from '../extensions/opencode/fetch-request.ts';
 import { asParam } from './gateway-fixture-types.ts';
 
@@ -202,95 +201,6 @@ void describe('Bug 2: app-prefix-cache lease settlement on declined delta and fi
       releaseCalls: 1,
       commitSeedCalls: 1,
     });
-  });
-});
-
-void describe('Bug 3: mcp-dispatcher inflight tracking with duplicate and null request IDs', () => {
-  void it('keeps cancelling active concurrent request when an earlier request with the same id finishes', async () => {
-    const resolvers: Array<() => void> = [];
-    const signals: AbortSignal[] = [];
-
-    const dispatcher = createMcpDispatcher({
-      toolHandlers: {
-        tools: [{ name: 'slow_tool', description: 'slow', inputSchema: { type: 'object', properties: {} } }],
-        callTool: (_name, _args, { signal }) => {
-          signals.push(signal);
-          return new Promise((resolve) => {
-            resolvers.push(() => { resolve({ content: [{ type: 'text', text: 'done' }] }); });
-            signal.addEventListener('abort', () => { resolve({ content: [{ type: 'text', text: 'aborted' }] }); }, { once: true });
-          });
-        },
-      },
-    });
-
-    const p1 = dispatcher.handleMessage({
-      jsonrpc: '2.0',
-      id: 'dup-1',
-      method: 'tools/call',
-      params: { name: 'slow_tool', arguments: {} },
-    });
-    const p2 = dispatcher.handleMessage({
-      jsonrpc: '2.0',
-      id: 'dup-1',
-      method: 'tools/call',
-      params: { name: 'slow_tool', arguments: {} },
-    });
-
-    assert.equal(signals.length, 2);
-
-    // Finish Request 1 first; Request 2 is still in flight with the same id.
-    resolvers[0]?.();
-    const r1 = await p1;
-    assert.ok(r1 !== null);
-
-    // Now cancel id 'dup-1' -> Request 2 must still be aborted.
-    await dispatcher.handleMessage({
-      jsonrpc: '2.0',
-      method: 'notifications/cancelled',
-      params: { requestId: 'dup-1', reason: 'client cancel' },
-    });
-
-    assert.equal(signals[1]?.aborted, true);
-    const r2 = await p2;
-    assert.equal(r2, null);
-  });
-
-  void it('cancelAll aborts all concurrent requests sharing id: null', async () => {
-    const signals: AbortSignal[] = [];
-
-    const dispatcher = createMcpDispatcher({
-      toolHandlers: {
-        tools: [{ name: 'slow_tool', description: 'slow', inputSchema: { type: 'object', properties: {} } }],
-        callTool: (_name, _args, { signal }) => {
-          signals.push(signal);
-          return new Promise((resolve) => {
-            signal.addEventListener('abort', () => { resolve({ content: [{ type: 'text', text: 'aborted' }] }); }, { once: true });
-          });
-        },
-      },
-    });
-
-    const p1 = dispatcher.handleMessage({
-      jsonrpc: '2.0',
-      id: null,
-      method: 'tools/call',
-      params: { name: 'slow_tool', arguments: {} },
-    });
-    const p2 = dispatcher.handleMessage({
-      jsonrpc: '2.0',
-      id: null,
-      method: 'tools/call',
-      params: { name: 'slow_tool', arguments: {} },
-    });
-
-    assert.equal(signals.length, 2);
-
-    dispatcher.cancelAll();
-
-    assert.equal(signals[0]?.aborted, true);
-    assert.equal(signals[1]?.aborted, true);
-    assert.equal(await p1, null);
-    assert.equal(await p2, null);
   });
 });
 
