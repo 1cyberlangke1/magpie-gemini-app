@@ -12,17 +12,15 @@ export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 256;
 export const DEFAULT_CONTINUATION_IDLE_TTL_MS = Number.POSITIVE_INFINITY;
 export const DEFAULT_CONTINUATION_MAX_AGE_MS = Number.POSITIVE_INFINITY;
 export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 512;
-export const PREFIX_CACHE_BYPASS_REASONS = Object.freeze([
-  "invalid_request",
-  "native_search",
-  "native_youtube",
-  "response_format",
-  "unsupported_model",
-  "media",
-  "tool_id_collision",
-  "trailing_assistant",
-] as const);
-export type PrefixCacheBypassReason = (typeof PREFIX_CACHE_BYPASS_REASONS)[number];
+export type PrefixCacheBypassReason =
+  | "invalid_request"
+  | "native_search"
+  | "native_youtube"
+  | "response_format"
+  | "unsupported_model"
+  | "media"
+  | "tool_id_collision"
+  | "trailing_assistant";
 export { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH };
 
 export interface ContinuationToolCallView {
@@ -304,14 +302,17 @@ export function buildContinuationPlan(
   const deltaImageCount = Math.max(0, totalMediaParts - deltaImageOffset);
 
   const runningHash = createContinuationPrefixHash(policyHash);
-  const prefixEnd = lastAssistantIdx >= 0 ? lastAssistantIdx + 1 : 0;
-  if (prefixEnd > 0) {
-    const prefixChunks = new Array<string>(prefixEnd);
-    for (let i = 0; i < prefixEnd; i++) {
-      prefixChunks[i] = JSON.stringify(normalizeMessageForPrefixKey(body.messages[i] as ContinuationMessageView, prevalidatedArgs));
+  const messages = body.messages;
+  const appendNormalizedRange = (start: number, end: number): void => {
+    if (start >= end) return;
+    const chunks = new Array<string>(end - start);
+    for (let i = start; i < end; i++) {
+      chunks[i - start] = JSON.stringify(normalizeMessageForPrefixKey(messages[i] as ContinuationMessageView, prevalidatedArgs));
     }
-    runningHash.update("\0" + prefixChunks.join("\0"));
-  }
+    runningHash.update("\0" + chunks.join("\0"));
+  };
+  const prefixEnd = lastAssistantIdx >= 0 ? lastAssistantIdx + 1 : 0;
+  appendNormalizedRange(0, prefixEnd);
 
   let canHit = false;
   let prefixHash: string | null = null;
@@ -379,13 +380,7 @@ export function buildContinuationPlan(
     }
   }
 
-  if (prefixEnd < body.messages.length) {
-    const tailChunks = new Array<string>(body.messages.length - prefixEnd);
-    for (let i = prefixEnd; i < body.messages.length; i++) {
-      tailChunks[i - prefixEnd] = JSON.stringify(normalizeMessageForPrefixKey(body.messages[i] as ContinuationMessageView, prevalidatedArgs));
-    }
-    runningHash.update("\0" + tailChunks.join("\0"));
-  }
+  appendNormalizedRange(prefixEnd, body.messages.length);
 
   return {
     eligible: true,
@@ -634,21 +629,14 @@ export class ContinuationCache {
       if (this.#isExpired(entry, now)) continue;
       if (this.#byKey.has(entry.key) || this.#byConvId.has(entry.convId)) continue;
       while ((this.#byOwner.get(entry.owner)?.size ?? 0) >= this.maxEntriesPerOwner) {
-        if (!this.#evictOldest(entry.owner, false)) break;
+        if (!this.#evictOldest(entry.owner)) break;
       }
       if ((this.#byOwner.get(entry.owner)?.size ?? 0) >= this.maxEntriesPerOwner) continue;
       while (this.#byKey.size >= this.maxEntries) {
-        if (!this.#evictOldest(null, false)) break;
+        if (!this.#evictOldest(null)) break;
       }
       if (this.#byKey.size >= this.maxEntries) continue;
-      if (entry.lastUsedAt < this.#lastKeyTs) this.#byKeyOrderDirty = true;
-      else this.#lastKeyTs = entry.lastUsedAt;
-      if (entry.createdAt < this.#lastCreatedTs) this.#byCreatedAtOrderDirty = true;
-      else this.#lastCreatedTs = entry.createdAt;
-      this.#byKey.set(entry.key, entry);
-      this.#byConvId.set(entry.convId, entry);
-      this.#byCreatedAt.add(entry);
-      this.#addOwnerEntry(entry);
+      this.#insertEntry(entry);
     }
   }
 
@@ -770,15 +758,29 @@ export class ContinuationCache {
     if (bucket.size === 0) this.#byOwner.delete(entry.owner);
   }
 
+  #insertEntry(entry: ContinuationEntry): void {
+    if (entry.lastUsedAt < this.#lastKeyTs) this.#byKeyOrderDirty = true;
+    else this.#lastKeyTs = entry.lastUsedAt;
+    if (entry.createdAt < this.#lastCreatedTs) this.#byCreatedAtOrderDirty = true;
+    else this.#lastCreatedTs = entry.createdAt;
+    this.#byKey.set(entry.key, entry);
+    this.#byConvId.set(entry.convId, entry);
+    this.#byCreatedAt.add(entry);
+    this.#addOwnerEntry(entry);
+  }
+
+  #releaseLease(entry: ContinuationEntry): void {
+    if (!entry.leased) return;
+    entry.leased = false;
+    this.#leasedCount = Math.max(0, this.#leasedCount - 1);
+  }
+
   #deleteEntry(entry: ContinuationEntry, countEviction = false): void {
     const existed = this.#byKey.get(entry.key) === entry;
     if (existed) { this.#byKey.delete(entry.key); this.#byCreatedAt.delete(entry); }
     if (this.#byConvId.get(entry.convId) === entry) this.#byConvId.delete(entry.convId);
     if (existed) {
-      if (entry.leased) {
-        entry.leased = false;
-        this.#leasedCount = Math.max(0, this.#leasedCount - 1);
-      }
+      this.#releaseLease(entry);
       this.#deleteOwnerEntry(entry);
       if (countEviction) this.#evictions++;
     }
@@ -809,11 +811,11 @@ export class ContinuationCache {
     }
   }
 
-  #evictOldest(owner: string | null = null, countEviction = true): boolean {
+  #evictOldest(owner: string | null = null): boolean {
     const iter = owner === null ? this.#byKey.values() : (this.#byOwner.get(owner)?.values() ?? []);
     for (const entry of iter) {
       if (entry.leased) continue;
-      this.#deleteEntry(entry, countEviction);
+      this.#deleteEntry(entry, false);
       return true;
     }
     return false;
@@ -912,10 +914,7 @@ export class ContinuationCache {
         if (commitNow < this.#lastKeyTs) this.#byKeyOrderDirty = true;
         else this.#lastKeyTs = commitNow;
         entry.lastUsedAt = commitNow;
-        if (entry.leased) {
-          entry.leased = false;
-          this.#leasedCount = Math.max(0, this.#leasedCount - 1);
-        }
+        this.#releaseLease(entry);
         if (typeof accountLabel === "string" && accountLabel.trim()) {
           entry.accountLabel = accountLabel.trim();
         }
@@ -939,10 +938,7 @@ export class ContinuationCache {
         if (finished) return;
         finished = true;
         if (entry.alive && entry.generation === generation) {
-          if (entry.leased) {
-            entry.leased = false;
-            this.#leasedCount = Math.max(0, this.#leasedCount - 1);
-          }
+          this.#releaseLease(entry);
           this.#schedulePersist();
         }
       },
@@ -1024,14 +1020,7 @@ export class ContinuationCache {
       generation: 0,
       alive: true,
     };
-    if (now < this.#lastKeyTs) this.#byKeyOrderDirty = true;
-    else this.#lastKeyTs = now;
-    if (now < this.#lastCreatedTs) this.#byCreatedAtOrderDirty = true;
-    else this.#lastCreatedTs = now;
-    this.#byKey.set(key, entry);
-    this.#byCreatedAt.add(entry);
-    this.#byConvId.set(convId, entry);
-    this.#addOwnerEntry(entry);
+    this.#insertEntry(entry);
     this.#seeds++;
     this.#schedulePersist();
     return true;

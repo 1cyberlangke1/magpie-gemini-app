@@ -44,9 +44,8 @@ export function flattenMessages(
   const systems: string[] = [], transcript: string[] = [];
   for (const messageRaw of messages as unknown[]) {
     const message = messageRaw as FlattenMessage;
-    const rawContent = message.content ?? '';
-    if (typeof rawContent !== 'string') return fail('INVALID_MESSAGE_CONTENT');
-    const content = rawContent;
+    const content = message.content ?? '';
+    if (typeof content !== 'string') return fail('INVALID_MESSAGE_CONTENT');
     if (message.role === 'system' || message.role === 'developer') { systems.push(content); continue; }
     if (message.role === 'user') transcript.push('[User]\n' + content);
     else if (message.role === 'assistant') {

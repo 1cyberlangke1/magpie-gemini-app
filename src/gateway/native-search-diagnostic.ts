@@ -303,31 +303,21 @@ export async function runNativeSearchDiagnostic({
                   try {
                     const idsField = one(fields, 2);
                     if (idsField) {
-                      if (idsField.payload.length > 1024) {
-                        throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
-                      }
+                      if (idsField.payload.length > 1024) invalidNativeResponse();
                       const convField = one(parse(idsField.payload), 1);
                       if (convField && convField.payload.length > 0) {
-                        if (convField.payload.length > 256) {
-                          throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
-                        }
-                        if (hasLeadingUtf8Bom(convField.payload)) {
-                          throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
+                        if (convField.payload.length > 256 || hasLeadingUtf8Bom(convField.payload)) {
+                          invalidNativeResponse();
                         }
                         const decodedId = rawAnswerDecoder.decode(convField.payload);
-                        if (!isValidConversationId(decodedId)) {
-                          throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
-                        }
-                        if (observedConversationId === null) {
-                          observedConversationId = decodedId;
-                        } else if (observedConversationId !== decodedId) {
-                          throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
-                        }
+                        if (!isValidConversationId(decodedId)) invalidNativeResponse();
+                        if (observedConversationId === null) observedConversationId = decodedId;
+                        else if (observedConversationId !== decodedId) invalidNativeResponse();
                       }
                     }
                   } catch {
                     conversationIdAmbiguous = true;
-                    throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
+                    invalidNativeResponse();
                   }
                 }
                 one(fields, 6);
@@ -352,10 +342,7 @@ export async function runNativeSearchDiagnostic({
                   const toolFields = parse(processing.payload),
                     idField = one(toolFields, 1),
                     stateField = one(toolFields, 3, 0);
-                  if (idField && idField.payload.length > 128)
-                    throw Object.assign(new Error(), {
-                      code: "INVALID_NATIVE_RESPONSE",
-                    });
+                  if (idField && idField.payload.length > 128) invalidNativeResponse();
                   let toolId: string | null = null;
                   if (idField) {
                     const decodedToolId = rawAnswerDecoder.decode(idField.payload);

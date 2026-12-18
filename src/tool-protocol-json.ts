@@ -2,20 +2,19 @@ import { TOOL_LIMITS } from '../native-wire/consumer-tool-codec.ts';
 import { protocolError } from './tool-protocol-errors.ts';
 import type { JsonValue } from './prompt-tool-schema.ts';
 
-export type { JsonValue };
 const JSON_SCALAR_RE = /(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/y;
 const HEX4_RE = /[0-9a-fA-F]{4}/y;
 
 /** Bounded JSON parser: rejects duplicate keys, non-finite numbers and deep or
  * oversized trees, rather than silently overwriting ambiguous arguments. */
 export function parseBoundedJson(textInput: unknown, { status = 400 }: { status?: number } = {}): JsonValue {
-  const bad = (reason: string = 'invalid_syntax'): never => {
+  const bad: (reason?: string) => never = (reason = 'invalid_syntax') => {
     const error = protocolError('INVALID_TOOL_JSON', status);
     error.toolProtocolReason = reason;
     throw error;
   };
   if (typeof textInput !== 'string') bad('invalid_syntax');
-  const text: string = textInput as string;
+  const text = textInput;
   if (Buffer.byteLength(text) > TOOL_LIMITS.bytes) bad('limit_exceeded');
   let pos = 0, nodes = 0;
   const ws = (): void => {
@@ -40,7 +39,7 @@ export function parseBoundedJson(textInput: unknown, { status = 400 }: { status?
         let result: unknown;
         try { result = JSON.parse(text.slice(start, pos)); } catch { bad('invalid_syntax'); }
         if (typeof result !== 'string' || !result.isWellFormed()) bad('invalid_surrogate');
-        return result as string;
+        return result;
       }
       if (code === 10 || code === 13) bad('raw_newline_in_string');
       if (code < 0x20) bad('control_char_in_string');
@@ -62,7 +61,6 @@ export function parseBoundedJson(textInput: unknown, { status = 400 }: { status?
       }
     }
     bad('unterminated_json');
-    return '';
   };
   const value = (depth: number): JsonValue => {
     if (++nodes > TOOL_LIMITS.nodes || depth > TOOL_LIMITS.depth) bad('limit_exceeded');
@@ -102,7 +100,7 @@ export function parseBoundedJson(textInput: unknown, { status = 400 }: { status?
     JSON_SCALAR_RE.lastIndex = pos;
     const token = JSON_SCALAR_RE.exec(text);
     if (!token) bad('invalid_syntax');
-    const tokenText = token?.[0] ?? '';
+    const tokenText = token[0];
     pos += tokenText.length;
     if (tokenText === 'true') return true;
     if (tokenText === 'false') return false;

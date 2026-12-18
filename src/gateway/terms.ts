@@ -45,7 +45,6 @@ export async function termsRpc(accessToken: string, rpc: string, payload: Buffer
     userAgent,
     failFastStatus: true,
     watchSocketEarlyClose: true,
-    unrefTimer: false,
   });
   const classified = classifyUnaryGrpcOutcome(outcome);
   if (classified) {

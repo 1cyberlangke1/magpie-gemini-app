@@ -5,25 +5,20 @@
  */
 import { protocolError } from './tool-protocol.ts';
 import { resolvePromptToolLimits } from './prompt-tool-schema.ts';
-import { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, writeChatResponse } from './openai-contract.ts';
+import { NATIVE_MODELS, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, writeChatResponse } from './openai-contract.ts';
 import type { CanonicalBody, ChatRequestPayload, ResponseWriterLike } from './openai-contract.ts';
 import { uploadNativeImages, createImageBlobCache } from './gateway/image-upload.ts';
 import type { ImageBlobCache } from './gateway/image-upload.ts';
 import { downloadRemoteImages } from './gateway/image-download.ts';
-import { validateIdleMs, selectIdleDeadline } from './native-idle-deadline.ts';
+import { validateIdleMs } from './native-idle-deadline.ts';
 import { safeFailure } from './native-error-recovery.ts';
 import { executeNativeTurn } from './native-turn-executor.ts';
 import type { AuthManagerLike, NativeTurnContext, NativeDeltaHandler, NativeTurnResult, NativeDeleteConversation, NativeToolRunner, OpenTurnFunction } from './native-turn-types.ts';
 
-export { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, canonicalModel, normalizeChatRequest, writeChatResponse };
-export { selectIdleDeadline };
-export type { IdleDeadlineFacts, IdleDeadlineSelection } from './native-idle-deadline.ts';
-export type { NativeTurnEvent, NativeTurnHandle, OpenTurnFunction, AuthManagerLike, NativeTurnContext, NativeDeltaHandler, NativeToolRunnerRequest, NativeToolRunner, NativeDeleteConversation, NativeTurnResult } from './native-turn-types.ts';
-export type { NativeFrameInfo } from './native-response-frame.ts';
+export { NATIVE_MODELS, normalizeChatRequest, writeChatResponse };
+export type { NativeTurnEvent, NativeTurnHandle, OpenTurnFunction, AuthManagerLike, NativeTurnContext, NativeTurnResult } from './native-turn-types.ts';
 
 export const EXECUTE_NATIVE_TURN = Symbol('executeNativeTurn');
-
-const fail = (code: string, status: number = 502): never => { throw protocolError(code, status); };
 
 export interface NativeDirectProviderOptions {
   openTurn: OpenTurnFunction;
@@ -108,7 +103,7 @@ export class NativeDirectProvider {
   /** Product callers opt into incremental output; terminal validation still determines completion. */
   async runTurn(accountId: string, canonicalChatBody: unknown, onDelta: NativeDeltaHandler = (): void => {}, context: NativeTurnContext = {}): Promise<NativeTurnResult> {
     const timeoutMs = context.timeoutMs ?? this.timeoutMs;
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) throw protocolError('INVALID_TIMEOUT', 400);
     const preNormalizedBody = canonicalChatBody as CanonicalBody | null | undefined;
     const preNormalizedBuilt = preNormalizedBody?.[CANONICAL_BUILT];
     const resolvedContextToolLimits = context.toolLimits === undefined ? undefined : resolvePromptToolLimits(context.toolLimits);

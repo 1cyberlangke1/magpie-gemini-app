@@ -174,39 +174,39 @@ export function canonicalWebUrlKey(urlString: unknown, { stripHash = false }: { 
   }
 }
 
-export interface FieldSchemaRule { name: string; expectedWire: number; maxCount: number }
+interface FieldSchemaRule { name: string; expectedWire: number }
 export type FieldSchema = Record<number, FieldSchemaRule | undefined>;
 
 const CITATION_FIELD_SCHEMA: FieldSchema = Object.freeze({
-  1: { name: "startIndex", expectedWire: 0, maxCount: 1 },
-  2: { name: "endIndex", expectedWire: 0, maxCount: 1 },
-  3: { name: "link", expectedWire: 2, maxCount: 1 },
-  4: { name: "citationType", expectedWire: 0, maxCount: 1 },
-  5: { name: "htmlTitle", expectedWire: 2, maxCount: 1 },
-  6: { name: "citationId", expectedWire: 2, maxCount: 1 },
-  7: { name: "faviconURL", expectedWire: 2, maxCount: 1 },
+  1: { name: "startIndex", expectedWire: 0 },
+  2: { name: "endIndex", expectedWire: 0 },
+  3: { name: "link", expectedWire: 2 },
+  4: { name: "citationType", expectedWire: 0 },
+  5: { name: "htmlTitle", expectedWire: 2 },
+  6: { name: "citationId", expectedWire: 2 },
+  7: { name: "faviconURL", expectedWire: 2 },
 });
 
 const SOURCE_FIELD_SCHEMA: FieldSchema = Object.freeze({
-  1: { name: "sourceId", expectedWire: 2, maxCount: 1 },
-  2: { name: "iconURL", expectedWire: 2, maxCount: 1 },
-  3: { name: "attributionTitle", expectedWire: 2, maxCount: 1 },
-  4: { name: "attributionSubtitle", expectedWire: 2, maxCount: 1 },
-  5: { name: "sourceTitle", expectedWire: 2, maxCount: 1 },
-  6: { name: "snippet", expectedWire: 2, maxCount: 1 },
-  7: { name: "categoryName", expectedWire: 2, maxCount: 1 },
-  8: { name: "webAction", expectedWire: 2, maxCount: 1 },
-  9: { name: "openConversation", expectedWire: 2, maxCount: 1 },
-  10: { name: "previewUploadedFile", expectedWire: 2, maxCount: 1 },
-  11: { name: "openGmailAction", expectedWire: 2, maxCount: 1 },
-  12: { name: "openByAppFunctionsAction", expectedWire: 2, maxCount: 1 },
-  18: { name: "navigateToGeminiManageExtensions", expectedWire: 2, maxCount: 1 },
-  25: { name: "openPersonalCurationDocumentAction", expectedWire: 2, maxCount: 1 },
+  1: { name: "sourceId", expectedWire: 2 },
+  2: { name: "iconURL", expectedWire: 2 },
+  3: { name: "attributionTitle", expectedWire: 2 },
+  4: { name: "attributionSubtitle", expectedWire: 2 },
+  5: { name: "sourceTitle", expectedWire: 2 },
+  6: { name: "snippet", expectedWire: 2 },
+  7: { name: "categoryName", expectedWire: 2 },
+  8: { name: "webAction", expectedWire: 2 },
+  9: { name: "openConversation", expectedWire: 2 },
+  10: { name: "previewUploadedFile", expectedWire: 2 },
+  11: { name: "openGmailAction", expectedWire: 2 },
+  12: { name: "openByAppFunctionsAction", expectedWire: 2 },
+  18: { name: "navigateToGeminiManageExtensions", expectedWire: 2 },
+  25: { name: "openPersonalCurationDocumentAction", expectedWire: 2 },
 });
 
 const WEB_ACTION_FIELD_SCHEMA: FieldSchema = Object.freeze({
-  1: { name: "URL", expectedWire: 2, maxCount: 1 },
-  2: { name: "forceAccount", expectedWire: 0, maxCount: 1 },
+  1: { name: "URL", expectedWire: 2 },
+  2: { name: "forceAccount", expectedWire: 0 },
 });
 
 const NON_WEB_ACTION_FIELD_NUMBERS = new Set([9, 10, 11, 12, 18, 25]);

@@ -61,7 +61,6 @@ export interface SendUnaryGrpcRawOptions {
   settleOnClose?: boolean | undefined;
   gracefulClose?: boolean | undefined;
   watchSocketEarlyClose?: boolean | undefined;
-  unrefTimer?: boolean | undefined;
 }
 
 const DEFAULT_MAX_GRPC_MESSAGE_BYTES = 512 * 1024;
@@ -83,7 +82,6 @@ export function sendUnaryGrpcRaw({
   settleOnClose = false,
   gracefulClose = false,
   watchSocketEarlyClose = false,
-  unrefTimer = false,
 }: SendUnaryGrpcRawOptions): Promise<UnaryGrpcRawOutcome> {
   return new Promise((resolve) => {
     let client: http2.ClientHttp2Session | undefined;
@@ -196,7 +194,6 @@ export function sendUnaryGrpcRaw({
     if (signal?.aborted) { finish('CANCELLED'); return; }
     signal?.addEventListener('abort', onAbort, { once: true });
     timer = setTimeout(() => { finish('TIMEOUT'); }, timeoutMs);
-    if (unrefTimer) timer.unref();
 
     try {
       client = connect(origin);
