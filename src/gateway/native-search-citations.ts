@@ -60,7 +60,93 @@ interface FilteredReportMetadata {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
-function filterReportMetadata(report: unknown): FilteredReportMetadata {
+type CanonicalUrlKeyFn = (url: string, options?: { stripHash?: boolean | undefined }) => string;
+
+function createCanonicalUrlMemo(): CanonicalUrlKeyFn {
+  const fullCache = new Map<string, string>();
+  const baseCache = new Map<string, string>();
+  return (url: string, options?: { stripHash?: boolean | undefined }): string => {
+    const stripHash = options?.stripHash === true;
+    const cache = stripHash ? baseCache : fullCache;
+    const cached = cache.get(url);
+    if (cached !== undefined) return cached;
+    const computed = canonicalWebUrlKey(url, stripHash ? { stripHash: true } : undefined);
+    cache.set(url, computed);
+    return computed;
+  };
+}
+
+/** Single O(L) forward scan mapping sorted unique UTF-8 byte offsets in `buf` to UTF-16 code-unit lengths. */
+function buildUtf8ToUtf16Map(buf: Buffer, offsets: Iterable<number>): Map<number, number> {
+  const unique = Array.from(new Set(offsets))
+    .filter((n) => Number.isSafeInteger(n) && n >= 0 && n <= buf.length)
+    .sort((a, b) => a - b);
+  const map = new Map<number, number>();
+  if (!unique.length) return map;
+
+  let targetIdx = 0;
+  let bytePos = 0;
+  let utf16Pos = 0;
+
+  while (targetIdx < unique.length && unique[targetIdx] === 0) {
+    map.set(0, 0);
+    targetIdx++;
+  }
+
+  while (bytePos < buf.length && targetIdx < unique.length) {
+    const b0 = buf[bytePos] as number;
+    let seqLen = 1;
+    let utf16Step = 1;
+    if (b0 < 0x80) {
+      seqLen = 1;
+      utf16Step = 1;
+    } else if ((b0 & 0xe0) === 0xc0) {
+      seqLen = 2;
+      utf16Step = 1;
+    } else if ((b0 & 0xf0) === 0xe0) {
+      seqLen = 3;
+      utf16Step = 1;
+    } else if ((b0 & 0xf8) === 0xf0) {
+      seqLen = 4;
+      utf16Step = 2;
+    }
+    const complete = bytePos + seqLen <= buf.length;
+    const nextBytePos = complete ? bytePos + seqLen : buf.length;
+    while (targetIdx < unique.length && (unique[targetIdx] as number) < nextBytePos) {
+      map.set(unique[targetIdx] as number, utf16Pos + 1);
+      targetIdx++;
+    }
+    bytePos = nextBytePos;
+    utf16Pos += complete ? utf16Step : 1;
+    while (targetIdx < unique.length && unique[targetIdx] === bytePos) {
+      map.set(bytePos, utf16Pos);
+      targetIdx++;
+    }
+  }
+  return map;
+}
+
+function collectCitationOffsets(citations: readonly NativeSearchCitationInput[], maxByteLen: number): number[] {
+  const offsets: number[] = [];
+  for (const citation of citations) {
+    const start = citation.startIndex;
+    const end = citation.endIndex;
+    if (
+      typeof start === 'number' &&
+      typeof end === 'number' &&
+      Number.isSafeInteger(start) &&
+      Number.isSafeInteger(end) &&
+      start >= 0 &&
+      end >= start &&
+      end <= maxByteLen
+    ) {
+      offsets.push(start, end);
+    }
+  }
+  return offsets;
+}
+
+function filterReportMetadata(report: unknown, canonicalUrl: CanonicalUrlKeyFn = createCanonicalUrlMemo()): FilteredReportMetadata {
   const reportRecord: Record<string, unknown> = isRecord(report) ? report : {};
   const lastTextFrameIndex = reportRecord.lastTextFrameIndex;
   const minFrame = Number.isInteger(lastTextFrameIndex) && typeof lastTextFrameIndex === 'number' ? lastTextFrameIndex : 0;
@@ -77,10 +163,10 @@ function filterReportMetadata(report: unknown): FilteredReportMetadata {
   const excludedBaseUrls = new Set<string>();
   const addExcludedUrl = (url: unknown): void => {
     if (typeof url !== 'string' || !url) return;
-    excludedUrls.add(canonicalWebUrlKey(url));
+    excludedUrls.add(canonicalUrl(url));
     let parsed: URL;
     try { parsed = new URL(url.trim()); } catch { return; }
-    if (!parsed.hash) excludedBaseUrls.add(canonicalWebUrlKey(url, { stripHash: true }));
+    if (!parsed.hash) excludedBaseUrls.add(canonicalUrl(url, { stripHash: true }));
   };
   for (const srcRaw of rawSources) {
     const src: Record<string, unknown> = isRecord(srcRaw) ? srcRaw : {};
@@ -92,8 +178,8 @@ function filterReportMetadata(report: unknown): FilteredReportMetadata {
     addExcludedUrl(url);
   }
   const isExcludedUrl = (url: string): boolean => (
-    excludedUrls.has(canonicalWebUrlKey(url))
-    || excludedBaseUrls.has(canonicalWebUrlKey(url, { stripHash: true }))
+    excludedUrls.has(canonicalUrl(url))
+    || excludedBaseUrls.has(canonicalUrl(url, { stripHash: true }))
   );
 
   const webSources: NativeSearchWebSourceInput[] = [];
@@ -113,7 +199,7 @@ function filterReportMetadata(report: unknown): FilteredReportMetadata {
 
   const sourceTitles = new Map<string, string>();
   for (const src of webSources) {
-    const key = canonicalWebUrlKey(src.url);
+    const key = canonicalUrl(src.url);
     if (sourceTitles.has(key)) continue;
     const title = cleanPlainTitle(src.sourceTitle)
       || cleanPlainTitle(src.title)
@@ -124,9 +210,17 @@ function filterReportMetadata(report: unknown): FilteredReportMetadata {
   return { citations, webSources, sourceTitles };
 }
 
-function resolveTitle(url: string, { sourceTitles, directTitle, untrustedHtmlTitle }: { sourceTitles?: Map<string, string> | undefined; directTitle?: unknown; untrustedHtmlTitle?: unknown } = {}): string {
+function resolveTitle(
+  url: string,
+  { sourceTitles, directTitle, untrustedHtmlTitle, canonicalUrl = canonicalWebUrlKey }: {
+    sourceTitles?: Map<string, string> | undefined;
+    directTitle?: unknown;
+    untrustedHtmlTitle?: unknown;
+    canonicalUrl?: CanonicalUrlKeyFn | undefined;
+  } = {},
+): string {
   return cleanPlainTitle(directTitle)
-    || sourceTitles?.get(canonicalWebUrlKey(url))
+    || sourceTitles?.get(canonicalUrl(url))
     || cleanPlainTitle(untrustedHtmlTitle, { stripHtml: true })
     || hostnameFallback(url);
 }
@@ -135,7 +229,7 @@ export interface RawSpanMapper {
   mode: string;
   remap: ((start: number, end: number) => [number, number] | null) | null;
 }
-function buildRawSpanMapper(answerText: string, report: unknown): RawSpanMapper {
+function buildRawSpanMapper(answerText: string, report: unknown, citations: readonly NativeSearchCitationInput[] = []): RawSpanMapper {
   const rawAnswer = isRecord(report) ? (report as { [key: symbol]: unknown })[INTERNAL_RAW_ANSWER] : undefined;
   if (typeof rawAnswer !== 'string' || rawAnswer === answerText) {
     return { mode: 'identity', remap: null };
@@ -151,6 +245,8 @@ function buildRawSpanMapper(answerText: string, report: unknown): RawSpanMapper 
   }
   const rawBuf = Buffer.from(rawAnswer, 'utf8');
   const rawByteLen = rawBuf.length;
+  const rawIsAscii = rawByteLen === rawAnswer.length;
+  const rawOffsetMap = rawIsAscii ? null : buildUtf8ToUtf16Map(rawBuf, collectCitationOffsets(citations, rawByteLen));
   const ranges = stripped.strippedRanges;
   const isUtf8Boundary = (offset: number): boolean => offset === 0 || offset === rawByteLen || ((rawBuf[offset] as number) & 0xc0) !== 0x80;
   const mapRawChar = (rawIdx: number): number => {
@@ -165,8 +261,8 @@ function buildRawSpanMapper(answerText: string, report: unknown): RawSpanMapper 
     mode: 'mapped',
     remap(start: number, end: number): [number, number] | null {
       if (end > rawByteLen || !isUtf8Boundary(start) || !isUtf8Boundary(end)) return null;
-      const rawStartChar = rawBuf.subarray(0, start).toString('utf8').length;
-      const rawEndChar = rawBuf.subarray(0, end).toString('utf8').length;
+      const rawStartChar = rawIsAscii ? start : (rawOffsetMap?.get(start) ?? rawBuf.subarray(0, start).toString('utf8').length);
+      const rawEndChar = rawIsAscii ? end : (rawOffsetMap?.get(end) ?? rawBuf.subarray(0, end).toString('utf8').length);
       const startUtf16 = mapRawChar(rawStartChar);
       const endUtf16 = mapRawChar(rawEndChar);
       if (startUtf16 < 0 || endUtf16 < startUtf16 || endUtf16 > answerText.length) return null;
@@ -175,7 +271,14 @@ function buildRawSpanMapper(answerText: string, report: unknown): RawSpanMapper 
   };
 }
 
-function resolveSpan(answerText: string, answerBuf: Buffer, citation: { startIndex?: unknown; endIndex?: unknown } | null, url: string, spanMapper: RawSpanMapper | null = null): [number, number] {
+function resolveSpan(
+  answerText: string,
+  answerBuf: Buffer,
+  citation: { startIndex?: unknown; endIndex?: unknown } | null,
+  url: string,
+  spanMapper: RawSpanMapper | null = null,
+  utf16OffsetMap: Map<number, number> | null = null,
+): [number, number] {
   const literalIndex = answerText.indexOf(url);
   const fallback: [number, number] = literalIndex >= 0
     ? [literalIndex, literalIndex + url.length]
@@ -203,8 +306,8 @@ function resolveSpan(answerText: string, answerBuf: Buffer, citation: { startInd
   const isUtf8Boundary = (offset: number): boolean => offset === 0 || offset === byteLen || ((answerBuf[offset] as number) & 0xc0) !== 0x80;
   if (!isUtf8Boundary(start) || !isUtf8Boundary(end)) return fallback;
 
-  const startUtf16 = answerBuf.subarray(0, start).toString('utf8').length;
-  const endUtf16 = answerBuf.subarray(0, end).toString('utf8').length;
+  const startUtf16 = utf16OffsetMap?.get(start) ?? answerBuf.subarray(0, start).toString('utf8').length;
+  const endUtf16 = utf16OffsetMap?.get(end) ?? answerBuf.subarray(0, end).toString('utf8').length;
   if (endUtf16 < startUtf16 || endUtf16 > answerText.length) return fallback;
   return [startUtf16, endUtf16];
 }
@@ -220,8 +323,13 @@ export interface NativeSearchAnnotation {
 export function mapNativeSearchAnnotations(answerText: unknown, report: unknown): NativeSearchAnnotation[] {
   const text = typeof answerText === 'string' ? answerText : '';
   const answerBuf = Buffer.from(text, 'utf8');
-  const { citations, webSources, sourceTitles } = filterReportMetadata(report);
-  const spanMapper = citations.length ? buildRawSpanMapper(text, report) : null;
+  const canonicalUrl = createCanonicalUrlMemo();
+  const { citations, webSources, sourceTitles } = filterReportMetadata(report, canonicalUrl);
+  const spanMapper = citations.length ? buildRawSpanMapper(text, report, citations) : null;
+  const utf16OffsetMap =
+    citations.length && spanMapper?.mode === 'identity' && answerBuf.length !== text.length
+      ? buildUtf8ToUtf16Map(answerBuf, collectCitationOffsets(citations, answerBuf.length))
+      : null;
 
   const out: NativeSearchAnnotation[] = [];
   const seen = new Set<string>();
@@ -229,11 +337,11 @@ export function mapNativeSearchAnnotations(answerText: unknown, report: unknown)
 
   const pushAnnotation = (url: string, title: string, [start_index, end_index]: [number, number]): void => {
     if (out.length >= CITATION_LIMITS.MAX_ANNOTATIONS) return;
-    const canonicalUrl = canonicalWebUrlKey(url);
-    const key = `${canonicalUrl}\0${String(start_index)}\0${String(end_index)}`;
+    const canonical = canonicalUrl(url);
+    const key = `${canonical}\0${String(start_index)}\0${String(end_index)}`;
     if (seen.has(key)) return;
     seen.add(key);
-    citedUrls.add(canonicalUrl);
+    citedUrls.add(canonical);
     out.push({ type: 'url_citation', url, title, start_index, end_index });
   };
 
@@ -244,16 +352,18 @@ export function mapNativeSearchAnnotations(answerText: unknown, report: unknown)
       sourceTitles,
       directTitle: citation.title,
       untrustedHtmlTitle: citation.untrustedHtmlTitle,
+      canonicalUrl,
     });
-    pushAnnotation(url, title, resolveSpan(text, answerBuf, citation, url, spanMapper));
+    pushAnnotation(url, title, resolveSpan(text, answerBuf, citation, url, spanMapper, utf16OffsetMap));
   }
 
   for (const src of webSources) {
     if (out.length >= CITATION_LIMITS.MAX_ANNOTATIONS) break;
-    if (citedUrls.has(canonicalWebUrlKey(src.url))) continue;
+    if (citedUrls.has(canonicalUrl(src.url))) continue;
     const title = resolveTitle(src.url, {
       sourceTitles,
       directTitle: src.sourceTitle || src.title || src.attributionTitle,
+      canonicalUrl,
     });
     pushAnnotation(src.url, title, resolveSpan(text, answerBuf, null, src.url));
   }
@@ -264,14 +374,15 @@ export function mapNativeSearchAnnotations(answerText: unknown, report: unknown)
 /** Extract sanitized public web sources list (<= 64 unique URLs) from final-frame metadata. */
 export interface NativeSearchSourceEntry { url: string; title: string }
 export function extractNativeSearchSources(report: unknown): NativeSearchSourceEntry[] {
-  const { citations, webSources, sourceTitles } = filterReportMetadata(report);
+  const canonicalUrl = createCanonicalUrlMemo();
+  const { citations, webSources, sourceTitles } = filterReportMetadata(report, canonicalUrl);
   const sources: NativeSearchSourceEntry[] = [];
   const seenUrls = new Set<string>();
 
   const pushSource = (url: string, title: string): void => {
-    const canonicalUrl = canonicalWebUrlKey(url);
-    if (sources.length >= CITATION_LIMITS.MAX_ANNOTATIONS || seenUrls.has(canonicalUrl)) return;
-    seenUrls.add(canonicalUrl);
+    const canonical = canonicalUrl(url);
+    if (sources.length >= CITATION_LIMITS.MAX_ANNOTATIONS || seenUrls.has(canonical)) return;
+    seenUrls.add(canonical);
     sources.push({ url, title });
   };
 
@@ -281,6 +392,7 @@ export function extractNativeSearchSources(report: unknown): NativeSearchSourceE
       sourceTitles,
       directTitle: citation.title,
       untrustedHtmlTitle: citation.untrustedHtmlTitle,
+      canonicalUrl,
     }));
   }
 
@@ -289,6 +401,7 @@ export function extractNativeSearchSources(report: unknown): NativeSearchSourceE
     pushSource(src.url, resolveTitle(src.url, {
       sourceTitles,
       directTitle: src.sourceTitle || src.title || src.attributionTitle,
+      canonicalUrl,
     }));
   }
 

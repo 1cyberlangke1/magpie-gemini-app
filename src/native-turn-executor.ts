@@ -42,6 +42,8 @@ const HYDROGEN_ATTRIBUTION = /\bhydrogen\b/i;
 const NEON_ATTRIBUTION = /\bneon\b/i;
 const CARBON_ATTRIBUTION = /\bcarbon\b/i;
 const ASYNC_DEEP_THINK_PLACEHOLDER_RE = /^\s*I'm on it\.\s*Responses with Deep Think can take some time, so check back in a bit\.\s*https?:\/\/googleusercontent\.com\/agentic_processing_chip\/\d+\s*$/i;
+const ASYNC_DEEP_THINK_MAX_LENGTH = 256;
+const NON_WHITESPACE_RE = /\S/;
 const CLOSING_FENCE_LINE_RE = /^ {0,3}`{3,}/;
 const PENDING_TOOL_OPEN_RE = /^ {0,3}`{3,}[ \t]*t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?[ \t]*$/;
 
@@ -161,7 +163,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   const requiresHydrogen = body.model === 'gemini-hydrogen';
   const requiresNeon = body.model === 'gemini-neon';
   const requiresCarbon = body.model === 'gemini-carbon';
-  let rawText = '', frames = 0, received = 0;
+  let rawText = '', hasNonWhitespaceRawText = false, frames = 0, received = 0;
   let observedMode: number | bigint | null = null, observedThinking: number | null = null;
   let modelComplete = false, modelCompleteAt: number | null = null, lastTextProgressAt: number | null = null, lastGenerationProgressAt: number | null = null, ended = false, grpc: number | null = null, httpStatus: number | null = null, downgrade = false, phase = 'auth';
   let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
@@ -181,10 +183,20 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     [RESPONSE_TOOL_IDENTITIES]: body[RESPONSE_TOOL_IDENTITIES],
     requestedThinkingLevel: body.thinking_level, ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter((key: string) => body[key] !== undefined),
     ...((body.reasoning_effort ?? body.reasoning?.effort) === undefined ? {} : { requestedReasoningEffort: (body.reasoning_effort ?? body.reasoning?.effort) as string }) };
+  let cachedResponseMetaThinking: number | null = observedThinking;
+  let cachedResponseMeta: Record<string, unknown> = { ...identity, thinkingLevel: observedThinking };
+  const getResponseMeta = (): Record<string, unknown> => {
+    if (cachedResponseMetaThinking !== observedThinking) {
+      cachedResponseMetaThinking = observedThinking;
+      cachedResponseMeta = { ...identity, thinkingLevel: observedThinking };
+    }
+    return cachedResponseMeta;
+  };
   const makeSplitter = (): ToolCallSplitter => createToolCallSplitter({ policy, stripGroundingSpans: !body.response_format });
   let liveSplitter: ToolCallSplitter | null = incremental ? makeSplitter() : null;
   const requireSplitter = (): ToolCallSplitter => liveSplitter as ToolCallSplitter;
-  let liveItems: SplitterEvent[] = [], liveContent = '', livePreCallContent = '', liveCalls: SplitterToolCall[] = [], publishedContent = '', publishedCalls = 0, liveSyncedLength = 0;
+  let liveItems: SplitterEvent[] = [], liveContent = '', hasNonWhitespaceLiveContent = false, livePreCallContent = '', liveCalls: SplitterToolCall[] = [], publishedContent = '', publishedCalls = 0, liveSyncedLength = 0;
+  const hasLiveNonWhitespace = (): boolean => hasNonWhitespaceLiveContent;
   let liveToolError: ProtocolError | null = null, liveToolErrorTailStart = 0, liveToolErrorDeadline: number | null = null;
   let validatedIdleOutput: ProbeSnapshot | null = null, readExit = 'none';
   const sink = { failed: false };
@@ -194,7 +206,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     catch (error) { sink.failed = true; throw error; }
   };
   const deliverNonIncremental = async (items: SplitterEvent[], content: string, calls: SplitterToolCall[], { includeMeta = false }: { includeMeta?: boolean } = {}): Promise<void> => {
-    const extra = includeMeta ? { response: { ...identity, thinkingLevel: observedThinking } } : {};
+    const extra = includeMeta ? { response: getResponseMeta() } : {};
     if (body.response_format && !calls.length) {
       if (content) await deliver({ content, ...extra });
     } else {
@@ -281,6 +293,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     liveSplitter = splitter;
     liveItems = items;
     liveContent = content;
+    hasNonWhitespaceLiveContent = NON_WHITESPACE_RE.test(content);
     livePreCallContent = preCallContent;
     liveCalls = calls;
     liveSyncedLength = nextText.length;
@@ -300,6 +313,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       liveItems.push(item);
       if (item.type === 'content') {
         liveContent += item.text;
+        if (!hasNonWhitespaceLiveContent && NON_WHITESPACE_RE.test(item.text)) {
+          hasNonWhitespaceLiveContent = true;
+        }
         if (liveCalls.length === 0) livePreCallContent += item.text;
       } else {
         liveCalls.push(item.call);
@@ -317,13 +333,13 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     }
     if (text.length > publishedContent.length) {
       const content = text.slice(publishedContent.length);
-      await deliver({ content, response: { ...identity, thinkingLevel: observedThinking } });
+      await deliver({ content, response: getResponseMeta() });
       publishedContent = text;
     }
     while ((!deferCalls || final) && publishedCalls < liveCalls.length) {
       if (body.parallel_tool_calls === false && publishedCalls >= 1) fail('PARALLEL_TOOL_CALLS_DISABLED');
       const call = liveCalls[publishedCalls];
-      await deliver({ call, response: { ...identity, thinkingLevel: observedThinking } });
+      await deliver({ call, response: getResponseMeta() });
       publishedCalls++;
     }
   };
@@ -385,7 +401,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       cachedFallbackText = rawText;
       cachedFallbackRevision = revisionCount;
       cachedFallbackComplete = modelComplete;
-      if (!rawText.trim() || ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText)) {
+      if (!hasNonWhitespaceRawText || (rawText.length <= ASYNC_DEEP_THINK_MAX_LENGTH && ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText))) {
         return (cachedFallbackResult = { kind: 'none' });
       }
       let probeItems: SplitterEvent[];
@@ -416,7 +432,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     // O(1) incremental idle classification for streaming turns via liveSplitter.state;
     // only falls back to full probe when a pending closing fence lacks trailing LF or !incremental.
     const classifyIdleSnapshot = (): ProbeSnapshot => {
-      if (!rawText.trim() || ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText)) return { kind: 'none' };
+      if (!hasNonWhitespaceRawText || (rawText.length <= ASYNC_DEEP_THINK_MAX_LENGTH && ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText))) return { kind: 'none' };
       if (!liveSplitter) return probeFullRawText();
       const state = liveSplitter.state;
       const lastLf = rawText.lastIndexOf('\n');
@@ -430,8 +446,11 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       }
       if (liveCalls.length > 0) return { kind: 'none' };
       if (policy.choice === 'required' || policy.forced) return { kind: 'none' };
+      if (hasNonWhitespaceLiveContent && liveContent.length > 1024) {
+        return { kind: 'clean_output', hasCalls: false };
+      }
       const candidateText = liveContent + liveSplitter.preview();
-      if (!candidateText.trim()) return { kind: 'none' };
+      if (!hasNonWhitespaceLiveContent && !NON_WHITESPACE_RE.test(candidateText)) return { kind: 'none' };
       if (!outputShape.nativeStructuredOutputPresent && softErrorReason(candidateText, body, 0)) return { kind: 'none' };
       return { kind: 'clean_output', hasCalls: false };
     };
@@ -442,7 +461,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       const awaitingOptionalTool = policy.enabled && policy.choice === 'auto' && !hasParsedCalls;
       const { kind: idleKind, ms: idleMs } = selectIdleDeadline({
         verified,
-        hasText: rawText.trim().length > 0,
+        hasText: hasNonWhitespaceRawText,
         hasLiveToolError: Boolean(liveToolError),
         hasClosedToolError: snap.kind === 'closed_tool_error',
         modelComplete,
@@ -481,7 +500,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       const item = await nextEventWithIdle();
       if (isIdleTimeoutItem(item)) {
         const idleKind = item[IDLE_TIMEOUT_SENTINEL];
-        if (idleKind === 'post_complete' && item.verified && rawText.trim().length > 0) {
+        if (idleKind === 'post_complete' && item.verified && hasNonWhitespaceRawText) {
           note('post_complete_idle_finish', { bytes: Buffer.byteLength(rawText) });
           bestEffort(() => { turn?.cancel?.(); });
           readExit = 'complete_grace';
@@ -626,7 +645,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
               rebased = true;
             } else if (incremental) {
               if (liveSyncedLength > 0) await deliver({ reset: true, sameResponseIdentity: true, response: identity });
-              liveSplitter = makeSplitter(); liveItems = []; liveContent = ''; livePreCallContent = ''; liveCalls = []; publishedContent = ''; publishedCalls = 0; liveSyncedLength = 0; liveToolError = null; liveToolErrorTailStart = 0; liveToolErrorDeadline = null;
+              liveSplitter = makeSplitter(); liveItems = []; liveContent = ''; hasNonWhitespaceLiveContent = false; livePreCallContent = ''; liveCalls = []; publishedContent = ''; publishedCalls = 0; liveSyncedLength = 0; liveToolError = null; liveToolErrorTailStart = 0; liveToolErrorDeadline = null;
             }
           }
           if (id) snapshotId = id;
@@ -649,6 +668,11 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
             lastGenerationProgressAt = progressAt;
             allowThoughtRebase = true;
             textProgressed = true;
+            if (!extendsPrior) {
+              hasNonWhitespaceRawText = NON_WHITESPACE_RE.test(info.text);
+            } else if (!hasNonWhitespaceRawText) {
+              hasNonWhitespaceRawText = NON_WHITESPACE_RE.test(info.text.slice(rawText.length));
+            }
           }
           rawText = info.text;
         } else if (snapshotId !== null && info.responseId && info.responseId !== snapshotId) {
@@ -732,9 +756,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         if (thoughtVerified && reasoningContent.length > sentReasoningLength) {
           const delta = reasoningContent.slice(sentReasoningLength);
           sentReasoningLength = reasoningContent.length;
-          await deliver({ reasoning_content: delta, response: { ...identity, thinkingLevel: observedThinking } });
+          await deliver({ reasoning_content: delta, response: getResponseMeta() });
         }
-        if (!firstVerifiedTextMarked && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified() && rawText.trim().length > 0) {
+        if (!firstVerifiedTextMarked && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified() && hasNonWhitespaceRawText) {
           firstVerifiedTextMarked = true;
           observeNative(context.timing, 'firstVerifiedText');
         }
@@ -762,7 +786,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           // Once valid output or tool_call(s) have been parsed and the model begins hallucinating
           // a fake [Caller tool result], stop upstream immediately instead of waiting
           // minutes for the model to finish generating discarded text.
-          if (!liveToolError && requireSplitter().suppressed && (liveCalls.length > 0 || liveContent.trim().length > 0) && !downgrade && !outputShape.nativeRefusalPresent) {
+          if (!liveToolError && requireSplitter().suppressed && (liveCalls.length > 0 || hasLiveNonWhitespace()) && !downgrade && !outputShape.nativeRefusalPresent) {
             note('early_stop_post_tool_hallucination', { calls: liveCalls.length });
             bestEffort(() => { turn?.cancel?.(); });
             readExit = liveCalls.length > 0 ? 'suppressed_after_valid_call' : 'suppressed_after_valid_text';
@@ -857,11 +881,11 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     if (!ended) fail('INCOMPLETE_NATIVE_RESPONSE');
     // An ordinary RPC close is not model completion. Async UI placeholders
     // must be non-retryable or PI will repeatedly submit fresh generations.
-    if (ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText)) fail('NATIVE_ASYNC_RESPONSE_UNSUPPORTED', 422);
+    if (rawText.length <= ASYNC_DEEP_THINK_MAX_LENGTH && ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText)) fail('NATIVE_ASYNC_RESPONSE_UNSUPPORTED', 422);
     if (!modelComplete) fail('INCOMPLETE_NATIVE_RESPONSE');
     if (!modeMatches(observedMode)) fail('MISSING_NATIVE_MODE_EVIDENCE');
     if (!attributionVerified()) fail('MODEL_DOWNGRADE_REJECTED');
-    if (!rawText.trim()) {
+    if (!hasNonWhitespaceRawText) {
       if (outputShape.nativeShareableTextBytes || outputShape.nativeStructuredOutputPresent) fail('NATIVE_OUTPUT_NOT_TEXT', 422);
       emptyResponseReason = rawText.length ? 'whitespace_only' : outputShape.nativeThoughtsPresent ? 'thoughts_only' : 'no_text';
       fail('EMPTY_NATIVE_RESPONSE');
@@ -934,7 +958,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
     phase = 'output';
     if (!incremental && includeThoughts && reasoningContent && context.incrementalOutput === true) {
-      await deliver({ reasoning_content: reasoningContent, response: { ...identity, thinkingLevel: observedThinking } });
+      await deliver({ reasoning_content: reasoningContent, response: getResponseMeta() });
     }
     if (!incremental) await deliverNonIncremental(items, content, calls, { includeMeta: context.incrementalOutput === true || calls.length > 0 });
     note('provider_success');

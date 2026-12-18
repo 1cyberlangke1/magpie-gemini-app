@@ -68,6 +68,7 @@ export async function downloadRemoteImages(images: RemoteImageInput[], { signal,
   const abort = (): void => { stop(protocolError('IMAGE_DOWNLOAD_ABORTED', 499)); };
   signal?.addEventListener('abort', abort, { once: true });
   const timer = setTimeout(() => { stop(protocolError('IMAGE_DOWNLOAD_TIMEOUT', 504)); }, timeoutMs);
+  timer.unref();
   const bounded = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, stopped]);
   let sharedRemaining = MAX_TOTAL_IMAGE_BYTES - images.reduce((sum, image) => sum + (image.data?.length ?? 0), 0);
   try {

@@ -4,6 +4,7 @@ export const commonPrefixBytes = (prior: string, next: string): number => {
   const limit = Math.min(prior.length, next.length);
   let i = 0;
   while (i < limit && prior.charCodeAt(i) === next.charCodeAt(i)) i++;
+  if (i > 0 && prior.charCodeAt(i - 1) >= 0xd800 && prior.charCodeAt(i - 1) <= 0xdbff) i--;
   return Buffer.byteLength(prior.slice(0, i));
 };
 export const failWithEvidence = (code: string, evidence: Record<string, unknown>): never => {

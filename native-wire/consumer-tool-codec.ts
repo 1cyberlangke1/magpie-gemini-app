@@ -30,25 +30,35 @@ function string(value: unknown, max = TOOL_LIMITS.bytes, empty = true): string {
   if (typeof value !== 'string' || (!empty && !value.length) || Buffer.byteLength(value) > max || !isWellFormedString(value) || value.charCodeAt(0) === 0xfeff) rejectTool('INVALID_TOOL_STRING');
   return value;
 }
-function keys(value: unknown, allowed: readonly string[]): void { if (!object(value) || Object.keys(value).some(key => !allowed.includes(key))) rejectTool('UNSUPPORTED_TOOL_SCHEMA'); }
+function checkAllowedKeys(value: unknown, allowed: ReadonlySet<string>): void {
+  if (!object(value)) rejectTool('UNSUPPORTED_TOOL_SCHEMA');
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) rejectTool('UNSUPPORTED_TOOL_SCHEMA');
+  }
+}
 interface ToolBudget {
   nodes: number;
 }
 function tick(budget: ToolBudget, depth: number): void { if (++budget.nodes > TOOL_LIMITS.nodes || depth > TOOL_LIMITS.depth) rejectTool('TOOL_SIZE_LIMIT'); }
 const SCHEMA_ANNOTATIONS = ['\u0024schema', '\u0024id', 'title', 'default', 'examples', 'deprecated', 'readOnly', 'writeOnly', 'format'];
-function schemaKeys(value: unknown, allowed: readonly string[]): void { keys(value, [...allowed, ...SCHEMA_ANNOTATIONS]); }
+const TOOL_OUTER_KEYS: ReadonlySet<string> = new Set(['type', 'function']);
+const TOOL_FN_KEYS: ReadonlySet<string> = new Set(['name', 'description', 'parameters', 'strict']);
+const ANY_OF_SCHEMA_KEYS: ReadonlySet<string> = new Set(['anyOf', 'description', 'nullable', 'type', ...SCHEMA_ANNOTATIONS]);
+const ANY_OF_BRANCH_KEYS: ReadonlySet<string> = new Set(['type', 'const', ...SCHEMA_ANNOTATIONS]);
+const CONST_SCHEMA_KEYS: ReadonlySet<string> = new Set(['type', 'const', 'description', 'nullable', ...SCHEMA_ANNOTATIONS]);
+const WIRE_SCHEMA_KEYS: ReadonlySet<string> = new Set(['type', 'description', 'nullable', 'enum', 'items', 'properties', 'required', 'additionalProperties', 'minimum', 'maximum', ...SCHEMA_ANNOTATIONS]);
 const types: Readonly<Record<string, number>> = Object.freeze({ string: 1, number: 2, integer: 3, boolean: 4, array: 5, object: 6, null: 7 });
 // TypeBox/PI represents string options as anyOf string const branches.
 // Only this exact enum-equivalent form is supported, not arbitrary unions.
 function literalSchema(schema: unknown): Record<string, unknown> {
   if (!object(schema)) return schema as Record<string, unknown>;
   if (Object.hasOwn(schema, 'anyOf')) {
-    schemaKeys(schema, ['anyOf', 'description', 'nullable', 'type']);
+    checkAllowedKeys(schema, ANY_OF_SCHEMA_KEYS);
     const anyOf: unknown = schema.anyOf;
     if ((schema.type !== undefined && schema.type !== 'string') || !Array.isArray(anyOf) || !anyOf.length || anyOf.length > 128) rejectTool('UNSUPPORTED_TOOL_SCHEMA');
     const branches: readonly unknown[] = anyOf;
     const values = branches.map((branch: unknown): string => {
-      schemaKeys(branch, ['type', 'const']);
+      checkAllowedKeys(branch, ANY_OF_BRANCH_KEYS);
       if (!object(branch)) rejectTool('UNSUPPORTED_TOOL_SCHEMA');
       const branchConst: unknown = branch.const;
       if (branch.type !== 'string' || typeof branchConst !== 'string') rejectTool('UNSUPPORTED_TOOL_SCHEMA');
@@ -60,7 +70,7 @@ function literalSchema(schema: unknown): Record<string, unknown> {
     return { ...rest, type: 'string', enum: values };
   }
   if (Object.hasOwn(schema, 'const')) {
-    schemaKeys(schema, ['type', 'const', 'description', 'nullable']);
+    checkAllowedKeys(schema, CONST_SCHEMA_KEYS);
     if (schema.type !== 'string' || typeof schema.const !== 'string') rejectTool('UNSUPPORTED_TOOL_SCHEMA');
     const { const: value, ...rest } = schema;
     return { ...rest, enum: [value] };
@@ -70,7 +80,7 @@ function literalSchema(schema: unknown): Record<string, unknown> {
 function schemaWire(inputSchema: unknown, budget: ToolBudget, depth = 0): Buffer {
   tick(budget, depth);
   const schema: Record<string, unknown> = literalSchema(inputSchema);
-  schemaKeys(schema, ['type', 'description', 'nullable', 'enum', 'items', 'properties', 'required', 'additionalProperties', 'minimum', 'maximum']);
+  checkAllowedKeys(schema, WIRE_SCHEMA_KEYS);
   const schemaType: unknown = schema.type;
   if (typeof schemaType !== 'string' || !Object.hasOwn(types, schemaType)) rejectTool('UNSUPPORTED_TOOL_SCHEMA');
   // Numeric bounds are retained in the prompt/registry and enforced locally;
@@ -128,26 +138,29 @@ export type ConsumerToolRegistry = Map<string, CompiledConsumerTool>;
 export function compileConsumerTools(tools: readonly unknown[] = [], toolChoice: string = 'auto'): ConsumerToolRegistry {
   if (!['auto', 'none'].includes(toolChoice)) rejectTool('UNSUPPORTED_TOOL_CHOICE');
   if (!Array.isArray(tools) || tools.length > TOOL_LIMITS.tools) rejectTool('TOOL_SIZE_LIMIT');
-  const registry: ConsumerToolRegistry = new Map(), budget: ToolBudget = { nodes: 0 }; let size = 0;
+  const registry: ConsumerToolRegistry = new Map(), seenNames = new Set<string>(), budget: ToolBudget = { nodes: 0 }; let size = 0;
+  const skipRegistry = toolChoice === 'none';
   for (const tool of tools) {
-    keys(tool, ['type', 'function']);
+    checkAllowedKeys(tool, TOOL_OUTER_KEYS);
     if (!object(tool)) rejectTool('UNSUPPORTED_TOOL_SCHEMA');
     if (tool.type !== 'function') rejectTool('UNSUPPORTED_TOOL_TYPE');
-    const fnValue: unknown = tool.function; keys(fnValue, ['name', 'description', 'parameters', 'strict']);
+    const fnValue: unknown = tool.function; checkAllowedKeys(fnValue, TOOL_FN_KEYS);
     if (!object(fnValue)) rejectTool('UNSUPPORTED_TOOL_SCHEMA');
     const fn: Record<string, unknown> = fnValue;
     const toolName: unknown = fn.name;
-    if (typeof toolName !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(toolName) || registry.has(toolName)) rejectTool('INVALID_TOOL_DECLARATION');
+    if (typeof toolName !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(toolName) || seenNames.has(toolName)) rejectTool('INVALID_TOOL_DECLARATION');
+    seenNames.add(toolName);
     if (fn.strict !== undefined && fn.strict !== false) rejectTool('UNSUPPORTED_TOOL_SCHEMA');
     const parameters: unknown = fn.parameters === undefined ? { type: 'object', properties: {} } : fn.parameters;
     if (!object(parameters) || parameters.type !== 'object') rejectTool('UNSUPPORTED_TOOL_SCHEMA');
     const parameterBytes = schemaWire(parameters, budget);
     const declaration = cat(s(1, toolName), ...(fn.description === undefined ? [] : [s(2, string(fn.description))]), m(3, parameterBytes));
     size += declaration.length; if (size > TOOL_LIMITS.bytes) rejectTool('TOOL_SIZE_LIMIT');
+    if (skipRegistry) continue;
     const clonedParameters: unknown = JSON.parse(JSON.stringify(parameters));
     registry.set(toolName, { name: toolName, parameters: clonedParameters, declaration });
   }
-  return toolChoice === 'none' ? new Map<string, CompiledConsumerTool>() : registry;
+  return skipRegistry ? new Map<string, CompiledConsumerTool>() : registry;
 }
 function safeParse(bytes: Uint8Array, code: string): ProtoField[] {
   try {
@@ -156,14 +169,18 @@ function safeParse(bytes: Uint8Array, code: string): ProtoField[] {
     rejectTool(code, 502);
   }
 }
-function one(bytes: Buffer, number: number, wire = 2, required = true): Buffer | undefined {
-  const found = safeParse(bytes, 'INVALID_NATIVE_TOOL_EVENT').filter(field => field.number === number);
-  const first = found[0];
-  if (found.length > 1 || (required && !found.length) || (first !== undefined && first.wire !== wire)) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
-  return first?.payload;
+function findOneField(fields: readonly ProtoField[], number: number, wire = 2, required = true): Buffer | undefined {
+  let match: ProtoField | undefined;
+  for (const field of fields) {
+    if (field.number !== number) continue;
+    if (match !== undefined || field.wire !== wire) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
+    match = field;
+  }
+  if (required && match === undefined) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
+  return match?.payload;
 }
-function nativeText(bytes: Buffer, number: number, max = TOOL_LIMITS.bytes, empty = false): string {
-  try { return string(utf8.decode(one(bytes, number)), max, empty); } catch { rejectTool('INVALID_NATIVE_TOOL_EVENT', 502); }
+function nativeTextFromFields(fields: readonly ProtoField[], number: number, max = TOOL_LIMITS.bytes, empty = false): string {
+  try { return string(utf8.decode(findOneField(fields, number)), max, empty); } catch { rejectTool('INVALID_NATIVE_TOOL_EVENT', 502); }
 }
 function scalar(bytes: Buffer): number { let value = 0n; for (const [i, byte] of bytes.entries()) value |= BigInt(byte & 127) << BigInt(7 * i); if (value > BigInt(Number.MAX_SAFE_INTEGER)) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502); return Number(value); }
 function googleValue(bytes: Buffer, budget: ToolBudget, depth: number): unknown {
@@ -183,9 +200,10 @@ function googleStruct(bytes: Buffer, budget: ToolBudget = { nodes: 0 }, depth = 
   tick(budget, depth); const result: Record<string, unknown> = {};
   for (const item of safeParse(bytes, 'INVALID_NATIVE_ARGUMENTS')) {
     if (item.number !== 1 || item.wire !== 2) rejectTool('INVALID_NATIVE_ARGUMENTS', 502);
-    const name = nativeText(item.payload, 1, 256, true);
+    const itemFields = safeParse(item.payload, 'INVALID_NATIVE_TOOL_EVENT');
+    const name = nativeTextFromFields(itemFields, 1, 256, true);
     if (Object.hasOwn(result, name)) rejectTool('INVALID_NATIVE_ARGUMENTS', 502);
-    const valueBytes = one(item.payload, 2);
+    const valueBytes = findOneField(itemFields, 2);
     if (valueBytes === undefined) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
     Object.defineProperty(result, name, { value: googleValue(valueBytes, budget, depth + 1), enumerable: true, writable: true, configurable: true });
   }
@@ -232,20 +250,23 @@ export type DecodedConsumerOperation = DecodedConsumerOperationEnded | DecodedCo
 /** PRIVATE result: operationId/functionId are never consumer-visible/loggable. */
 export function decodeConsumerOperation(bytes: Buffer, registry: ConsumerToolRegistry): DecodedConsumerOperation {
   if (!Buffer.isBuffer(bytes) || bytes.length > TOOL_LIMITS.frameBytes) rejectTool('TOOL_SIZE_LIMIT', 502);
-  const request = one(bytes, 1, 2, false), end = one(bytes, 2, 2, false);
+  const outerFields = safeParse(bytes, 'INVALID_NATIVE_TOOL_EVENT');
+  const request = findOneField(outerFields, 1, 2, false), end = findOneField(outerFields, 2, 2, false);
   if (request !== undefined && end !== undefined) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
   if (request === undefined) { if (end?.length === 0) return { ended: true }; rejectTool('INVALID_NATIVE_TOOL_EVENT', 502); }
-  const id = one(request, 1);
+  const requestFields = safeParse(request, 'INVALID_NATIVE_TOOL_EVENT');
+  const id = findOneField(requestFields, 1);
   if (id === undefined) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
-  const idFields = safeParse(id, 'INVALID_NATIVE_TOOL_EVENT'), binary = one(id, 1);
+  const idFields = safeParse(id, 'INVALID_NATIVE_TOOL_EVENT'), binary = findOneField(idFields, 1);
   if (binary === undefined) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
   if (idFields.length !== 1 || !binary.length || binary.length > 4096) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
-  if (safeParse(request, 'INVALID_NATIVE_TOOL_EVENT').some(field => field.number === 2)) rejectTool('UNSUPPORTED_OPERATION_DEPENDENCIES', 502);
-  const skip = one(request, 4, 0, false);
+  if (requestFields.some(field => field.number === 2)) rejectTool('UNSUPPORTED_OPERATION_DEPENDENCIES', 502);
+  const skip = findOneField(requestFields, 4, 0, false);
   if (skip && scalar(skip) !== 0) rejectTool('UNSUPPORTED_SKIP_RESULTS', 502);
-  const argsBytes = one(request, 3);
+  const argsBytes = findOneField(requestFields, 3);
   if (argsBytes === undefined) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
-  const callBytes = one(argsBytes, 1082);
+  const argsFields = safeParse(argsBytes, 'INVALID_NATIVE_TOOL_EVENT');
+  const callBytes = findOneField(argsFields, 1082);
   if (callBytes === undefined) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
   const calls = decodeClientFunctionCallArgs(callBytes, registry);
   return { ended: false, operationId: Buffer.from(id), calls };
@@ -257,10 +278,11 @@ export function decodeClientFunctionCallArgs(bytes: Buffer, registry: ConsumerTo
   if (!callFields.length || callFields.length > TOOL_LIMITS.calls || callFields.some(field => field.number !== 1 || field.wire !== 2)) rejectTool('INVALID_NATIVE_TOOL_EVENT', 502);
   const ids = new Set<string>();
   return callFields.map(field => {
-    const name = nativeText(field.payload, 1, 64), functionId = nativeText(field.payload, 2, 4096);
+    const entryFields = safeParse(field.payload, 'INVALID_NATIVE_TOOL_EVENT');
+    const name = nativeTextFromFields(entryFields, 1, 64), functionId = nativeTextFromFields(entryFields, 2, 4096);
     if (!registry.has(name)) rejectTool('UNDECLARED_NATIVE_TOOL', 502);
     if (ids.has(functionId)) rejectTool('DUPLICATE_NATIVE_TOOL_ID', 502); ids.add(functionId);
-    const argumentsValue = googleStruct(one(field.payload, 3, 2, false) ?? Buffer.alloc(0));
+    const argumentsValue = googleStruct(findOneField(entryFields, 3, 2, false) ?? Buffer.alloc(0));
     const entry = registry.get(name);
     if (entry === undefined) rejectTool('UNDECLARED_NATIVE_TOOL', 502);
     validateArguments(argumentsValue, entry.parameters);

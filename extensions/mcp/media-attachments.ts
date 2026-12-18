@@ -24,7 +24,7 @@ export type MediaEntryKind = { kind: 'url'; value: string } | { kind: 'path'; va
 
 // 输入：已验证图片缓存；输出：data URL 视图；预期：size 为当前条目数。
 export type ValidatedImageCache = {
-  decodeDataUrl: (url: string) => { url: string };
+  decodeDataUrl: (url: string) => { url: string; data?: Buffer | undefined };
   encodeBytes: (bytes: Buffer, mimeType: string) => { url: string };
   encodeDocumentBytes: (bytes: Buffer, mimeType: string) => { url: string };
   readonly size: number;
@@ -143,9 +143,9 @@ function assertLocalImageStat(stat: fs.Stats, filePath: string, byteBudget: Atta
   assertWithinAttachmentBudget(byteBudget, stat.size);
 }
 
-function createBoundedChunkCollector(byteBudget: AttachmentByteBudget | null) {
-  const chunks: Buffer[] = [];
-  let total = 0;
+function createBoundedChunkCollector(byteBudget: AttachmentByteBudget | null, initialChunk?: Buffer) {
+  const chunks: Buffer[] = initialChunk ? [initialChunk] : [];
+  let total = initialChunk ? initialChunk.length : 0;
   return {
     push(buf: Buffer, bytesRead: number): void {
       total += bytesRead;
@@ -176,9 +176,29 @@ export function readLocalImageBounded(filePath: string, byteBudget: AttachmentBy
     throw openLocalImageError(filePath, err);
   }
   try {
-    assertLocalImageStat(fs.fstatSync(fd), filePath, byteBudget);
-    // Bounded read directly from the validated fd to prevent TOCTOU swaps/growth.
-    const collector = createBoundedChunkCollector(byteBudget);
+    const stat = fs.fstatSync(fd);
+    assertLocalImageStat(stat, filePath, byteBudget);
+    // Pre-allocate exact stat.size buffer for regular files and perform a 1-byte trailing read for TOCTOU growth protection.
+    const target = Buffer.allocUnsafe(stat.size);
+    let offset = 0;
+    while (offset < target.length) {
+      const n = fs.readSync(fd, target, offset, target.length - offset, null);
+      if (n === 0) break;
+      offset += n;
+    }
+    if (offset === 0) {
+      throw Object.assign(new Error('Image file is empty'), { code: 'INVALID_IMAGE_BYTES' });
+    }
+    if (offset < target.length) {
+      return target.subarray(0, offset);
+    }
+    const probe = Buffer.allocUnsafe(1);
+    const extra = fs.readSync(fd, probe, 0, 1, null);
+    if (extra === 0) {
+      return target;
+    }
+    const collector = createBoundedChunkCollector(byteBudget, target);
+    collector.push(probe, extra);
     const buf = Buffer.allocUnsafe(64 * 1024);
     for (;;) {
       const n = fs.readSync(fd, buf, 0, buf.length, null);
@@ -201,9 +221,29 @@ export async function readLocalImageBoundedAsync(filePath: string, byteBudget: A
     throw openLocalImageError(filePath, err);
   }
   try {
-    assertLocalImageStat(await handle.stat(), filePath, byteBudget);
-    // Bounded read directly from the validated FileHandle to prevent TOCTOU swaps/growth.
-    const collector = createBoundedChunkCollector(byteBudget);
+    const stat = await handle.stat();
+    assertLocalImageStat(stat, filePath, byteBudget);
+    // Pre-allocate exact stat.size buffer for regular files and perform a 1-byte trailing read for TOCTOU growth protection.
+    const target = Buffer.allocUnsafe(stat.size);
+    let offset = 0;
+    while (offset < target.length) {
+      const { bytesRead } = await handle.read(target, offset, target.length - offset, null);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset === 0) {
+      throw Object.assign(new Error('Image file is empty'), { code: 'INVALID_IMAGE_BYTES' });
+    }
+    if (offset < target.length) {
+      return target.subarray(0, offset);
+    }
+    const probe = Buffer.allocUnsafe(1);
+    const { bytesRead: extra } = await handle.read(probe, 0, 1, null);
+    if (extra === 0) {
+      return target;
+    }
+    const collector = createBoundedChunkCollector(byteBudget, target);
+    collector.push(probe, extra);
     const buf = Buffer.allocUnsafe(64 * 1024);
     for (;;) {
       const { bytesRead } = await handle.read(buf, 0, buf.length, null);
@@ -312,14 +352,32 @@ async function loadMediaPartsAsync(entries: unknown, { imageCache, byteBudget }:
   return parts;
 }
 
+function decodedDataUrlByteLength(url: string): number {
+  const comma = url.indexOf(',');
+  if (comma < 0) return Buffer.byteLength(url, 'utf8');
+  const b64Len = url.length - comma - 1;
+  if (b64Len <= 0) return 0;
+  const pad = url.charCodeAt(url.length - 1) === 61
+    ? (b64Len >= 2 && url.charCodeAt(url.length - 2) === 61 ? 2 : 1)
+    : 0;
+  return Math.max(0, Math.floor((b64Len * 3) / 4) - pad);
+}
+
 const IMAGE_PART_ADAPTER: MediaPartAdapter = {
   validateList: (entries) => validateImageEntryList(entries),
   parseEntry: parseImageEntry,
   buildInlinePart(urlValue, budget, imageCache) {
+    if (imageCache) {
+      const cached = imageCache.decodeDataUrl(urlValue);
+      const byteLength = Buffer.isBuffer(cached.data)
+        ? cached.data.length
+        : decodedDataUrlByteLength(cached.url);
+      consumeAttachmentBytes(budget, byteLength);
+      return { type: 'image_url', image_url: { url: cached.url, detail: 'auto' } };
+    }
     const decoded = decodeImageDataUrl(urlValue);
     consumeAttachmentBytes(budget, decoded.data.length);
-    const url = imageCache ? imageCache.decodeDataUrl(decoded.url).url : decoded.url;
-    return { type: 'image_url', image_url: { url, detail: 'auto' } };
+    return { type: 'image_url', image_url: { url: decoded.url, detail: 'auto' } };
   },
   buildLocalPart(bytes, filePath, budget, imageCache) {
     consumeAttachmentBytes(budget, bytes.length);

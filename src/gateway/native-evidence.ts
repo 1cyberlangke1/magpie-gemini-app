@@ -237,7 +237,7 @@ export function safeNativeEvidence(value: unknown): SafeNativeEvidence | null {
 }
 
 const MAX_THOUGHT_SUMMARY_BYTES = 16384;
-const strictThoughtUtf8 = new TextDecoder('utf-8', { fatal: true });
+const strictThoughtUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 // Gemini 4 Neon emits non-tool thought-summary entries on field 6/8 when answering
 // without invoking a tool: strictly { 1: <utf8 text>, 6: { 1: <identical utf8 text> } }
@@ -251,7 +251,8 @@ export function isThoughtSummaryStatus(statusFields: readonly ReturnType<typeof 
     !wrapper ||
     label.payload.length === 0 ||
     label.payload.length > MAX_THOUGHT_SUMMARY_BYTES ||
-    wrapper.payload.length > label.payload.length + 16
+    wrapper.payload.length > label.payload.length + 16 ||
+    (label.payload.length >= 3 && label.payload[0] === 0xef && label.payload[1] === 0xbb && label.payload[2] === 0xbf)
   ) {
     return false;
   }
@@ -259,7 +260,6 @@ export function isThoughtSummaryStatus(statusFields: readonly ReturnType<typeof 
     const text = strictThoughtUtf8.decode(label.payload);
     if (
       !text.trim() ||
-      !Buffer.from(text, 'utf8').equals(label.payload) ||
       hasNonWhitespaceControlChars(text) ||
       !/[^\s\p{Cf}]/u.test(text)
     ) {

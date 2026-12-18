@@ -642,8 +642,15 @@ function boundedOptions(optionsInput: unknown): BoundedNativeSearchMetadataOptio
 }
 
 /** 输入：模型响应字节与上限选项；输出：引用/来源元数据；行为：纯解码不执行搜索。 */
-export function decodeNativeSearchMetadata(modelResponseBytes: unknown, optionsInput: unknown = {}): NativeSearchMetadataResult {
-  const options = boundedOptions(optionsInput);
+export function decodeNativeSearchMetadata(
+  modelResponseBytes: unknown,
+  optionsOrFields: unknown = {},
+  optionsArg?: unknown,
+): NativeSearchMetadataResult {
+  const preParsedFields: ProtoFieldList | null = Array.isArray(optionsOrFields)
+    ? (optionsOrFields as ProtoFieldList)
+    : null;
+  const options = boundedOptions(preParsedFields ? optionsArg : optionsOrFields);
   let bytes: Buffer;
   if (!Buffer.isBuffer(modelResponseBytes)) {
     if (modelResponseBytes instanceof Uint8Array) {
@@ -667,13 +674,17 @@ export function decodeNativeSearchMetadata(modelResponseBytes: unknown, optionsI
   }
 
   let fields!: ProtoFieldList;
-  try {
-    fields = parse(bytes);
-  } catch {
-    fail(
-      METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-      "Failed to parse model response protobuf wire format",
-    );
+  if (preParsedFields !== null) {
+    fields = preParsedFields;
+  } else {
+    try {
+      fields = parse(bytes);
+    } catch {
+      fail(
+        METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
+        "Failed to parse model response protobuf wire format",
+      );
+    }
   }
 
   const maxCitations = options.maxCitations;

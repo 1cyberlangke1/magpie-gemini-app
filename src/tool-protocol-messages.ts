@@ -21,8 +21,23 @@ export interface FlattenMessage {
   [key: string]: unknown;
 }
 
+function serializePrevalidatedCall(call: { id?: unknown; function?: { name?: unknown; arguments?: unknown } }): string {
+  const fn = call.function as { name?: unknown; arguments?: unknown };
+  if (typeof fn.arguments !== 'string') {
+    return JSON.stringify({ id: call.id, name: fn.name, arguments: parseBoundedJson(fn.arguments) });
+  }
+  const parts: string[] = [];
+  if (call.id !== undefined) parts.push('"id":' + JSON.stringify(call.id));
+  if (fn.name !== undefined) parts.push('"name":' + JSON.stringify(fn.name));
+  parts.push('"arguments":' + fn.arguments);
+  return '{' + parts.join(',') + '}';
+}
+
 /** Full replay only. Never truncate history (especially call/result links). */
-export function flattenMessages(messages: unknown = [], { maxChars = 3_500_000 }: { maxChars?: number } = {}): { systemText: string; userText: string } {
+export function flattenMessages(
+  messages: unknown = [],
+  { maxChars = 3_500_000, prevalidatedToolArgs = false }: { maxChars?: number; prevalidatedToolArgs?: boolean } = {},
+): { systemText: string; userText: string } {
   if (!Array.isArray(messages) || !messages.length) fail('MESSAGES_REQUIRED');
   const systems: string[] = [], transcript: string[] = [];
   for (const messageRaw of messages as unknown[]) {
@@ -33,8 +48,15 @@ export function flattenMessages(messages: unknown = [], { maxChars = 3_500_000 }
     if (typeof message.role === 'string' && ['system', 'developer'].includes(message.role)) { systems.push(content); continue; }
     if (message.role === 'user') transcript.push('[User]\n' + content);
     else if (message.role === 'assistant') {
-      const calls = (message.tool_calls ?? []).map((call) => ({ id: call.id, name: (call.function as { name?: unknown }).name, arguments: parseBoundedJson((call.function as { arguments?: unknown }).arguments) }));
-      transcript.push('[Assistant]\n' + content + (calls.length ? '\n[Prior markdown tool_call fence requests; not execution proof]\n' + JSON.stringify(calls) : ''));
+      const rawCalls = message.tool_calls ?? [];
+      let callsSuffix = '';
+      if (rawCalls.length) {
+        const serializedCalls = prevalidatedToolArgs
+          ? '[' + rawCalls.map(serializePrevalidatedCall).join(',') + ']'
+          : JSON.stringify(rawCalls.map((call) => ({ id: call.id, name: (call.function as { name?: unknown }).name, arguments: parseBoundedJson((call.function as { arguments?: unknown }).arguments) })));
+        callsSuffix = '\n[Prior markdown tool_call fence requests; not execution proof]\n' + serializedCalls;
+      }
+      transcript.push('[Assistant]\n' + content + callsSuffix);
     } else if (message.role === 'tool') {
       // JSON quoting prevents caller text from escaping delimiters; the caller is
       // still the source, not an assertion that the provider executed anything.

@@ -7,6 +7,7 @@
 import { TOOL_LIMITS } from '../native-wire/consumer-tool-codec.ts';
 import { plainObject, parseBoundedJson, compileToolPolicy, getCompiledSerializedTools, validateToolCall } from './tool-protocol.ts';
 import { normalizeChatResponseFormat, normalizeResponsesText } from './gateway/structured-output.ts';
+import type { NormalizedResponseFormat } from './gateway/structured-output.ts';
 import { MAX_IMAGES, createValidatedImageCache, resolveMaxImages, collectImageInputs } from './image-input.ts';
 import type { ValidatedImageCache, CollectInputMessage, CollectedImage } from './image-input.ts';
 import { PROMPT_TOOL_LIMITS, resolvePromptToolLimits } from './prompt-tool-schema.ts';
@@ -27,7 +28,7 @@ export { PROMPT_MAX_BYTES, DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES, NATIVE_YOUTUB
 export { buildToolTailReminder, buildCanonicalPrompt } from './openai-canonical-prompt.ts';
 export { toChatAnnotations, writeChatResponse, writeResponsesResponse } from './openai-response-writers.ts';
 
-export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoModel = false, maxImages = MAX_IMAGES, nativeSearchMaxPromptBytes, toolLimits, _imageCache }: { allowAutoModel?: boolean; maxImages?: number | null; nativeSearchMaxPromptBytes?: unknown; toolLimits?: PromptToolLimitsInput | PromptToolLimits | null | undefined; _imageCache?: ValidatedImageCache } = {}): CanonicalBody {
+export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoModel = false, maxImages = MAX_IMAGES, nativeSearchMaxPromptBytes, toolLimits, _imageCache, _responseFormat }: { allowAutoModel?: boolean; maxImages?: number | null; nativeSearchMaxPromptBytes?: unknown; toolLimits?: PromptToolLimitsInput | PromptToolLimits | null | undefined; _imageCache?: ValidatedImageCache; _responseFormat?: NormalizedResponseFormat | undefined } = {}): CanonicalBody {
   const imageLimit = resolveMaxImages(maxImages);
   const resolvedToolLimits = toolLimits === undefined ? undefined : resolvePromptToolLimits(toolLimits);
   const imageCache = _imageCache ?? createValidatedImageCache();
@@ -36,7 +37,7 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
   validateInertOpenAIFields(payload);
   const compat = compatibility(payload);
   const resolved = settings(payload, { allowAutoModel });
-  const response_format = normalizeChatResponseFormat(payload.response_format);
+  const response_format = _responseFormat !== undefined ? _responseFormat : normalizeChatResponseFormat(payload.response_format);
   if (resolved.native_search && resolved.native_youtube) fail('NATIVE_TOOL_CONFLICT');
   if (resolved.native_search || resolved.native_youtube) {
     const prefix = resolved.native_youtube ? 'NATIVE_YOUTUBE' : 'NATIVE_SEARCH';
@@ -124,7 +125,7 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
       body.stream_options = { include_usage: streamOptions.include_usage as boolean };
     }
   }
-  const built = buildCanonicalPrompt(body, undefined, imageCache, policy, imageLimit, nativeSearchMaxPromptBytes, resolvedToolLimits); // Validate budgets BEFORE any account reservation.
+  const built = buildCanonicalPrompt(body, undefined, imageCache, policy, imageLimit, nativeSearchMaxPromptBytes, resolvedToolLimits, true); // Validate budgets BEFORE any account reservation.
   body[CANONICAL_PROMPT_CHARS] = built.messages.reduce((sum: number, m: CollectInputMessage) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
   body[CANONICAL_IMAGE_COUNT] = built.images.filter((item: CollectedImage) => !item.kind || item.kind === 'image').length;
   Object.defineProperty(body, CANONICAL_BUILT, {
@@ -312,7 +313,7 @@ export function normalizeResponsesRequest(payload: RequestRecord, { allowAutoMod
   if (messages.length > MAX_MESSAGES) fail('REQUEST_TOO_LARGE', 413, 'input');
   const inertCompat: Record<string, unknown> = { ...compat };
   delete inertCompat.include;
-  const body = normalizeChatRequest({ ...resolved, ...inertCompat, ...(response_format ? { response_format } : {}), messages, tools, tool_choice: choice, [RESPONSE_TOOL_IDENTITIES]: identities }, { allowAutoModel, maxImages: imageLimit, nativeSearchMaxPromptBytes, toolLimits: resolvedToolLimits, _imageCache: imageCache });
+  const body = normalizeChatRequest({ ...resolved, ...inertCompat, ...(response_format ? { response_format } : {}), messages, tools, tool_choice: choice, [RESPONSE_TOOL_IDENTITIES]: identities }, { allowAutoModel, maxImages: imageLimit, nativeSearchMaxPromptBytes, toolLimits: resolvedToolLimits, _imageCache: imageCache, _responseFormat: response_format });
   if (!includePrompts) return { body };
   const projected = collectImageInputs(body.messages, undefined, imageCache, imageLimit).messages;
   return {

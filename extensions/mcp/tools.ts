@@ -1016,6 +1016,8 @@ export function createMcpToolHandlers({
         signal,
         deadlineAt,
         timeoutMs: remainingTimeoutMs(),
+        accountId: cred.accountKey || 'mcp',
+        blobCache: imageBlobCache,
         ...(videoPollIntervalMs !== undefined ? { pollIntervalMs: videoPollIntervalMs } : {}),
         ...(refreshAccessToken ? { refreshAccessToken } : {}),
         ...(uploadImages ? { uploadImages } : {}),

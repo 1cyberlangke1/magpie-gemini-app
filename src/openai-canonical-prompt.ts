@@ -45,6 +45,7 @@ export function buildCanonicalPrompt(
   maxImages: number | null | undefined = MAX_IMAGES,
   nativeSearchMaxPromptBytes?: unknown,
   toolLimits?: PromptToolLimitsInput | PromptToolLimits | null,
+  prevalidatedToolArgs: boolean = false,
 ): { messages: CollectInputMessage[]; images: CollectedImage[]; toolCount: number; nativeSearchMaxPromptBytes: number } {
   const { messages: transcript, images } = collectImageInputs(body.messages, resolvedImages, decodedImageCache, resolveMaxImages(maxImages));
   const isNativeTool = Boolean(body.native_search || body.native_youtube);
@@ -52,7 +53,7 @@ export function buildCanonicalPrompt(
   const searchMaxBytes = resolveNativeSearchMaxPromptBytes(nativeSearchMaxPromptBytes);
   if (body.native_search && images.some((item: CollectedImage) => item.kind !== 'image')) fail('NATIVE_SEARCH_MEDIA_UNSUPPORTED');
   if (body.native_youtube && images.length) fail('NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
-  const { systemText, userText } = flattenMessages(transcript, { maxChars });
+  const { systemText, userText } = flattenMessages(transcript, { maxChars, prevalidatedToolArgs: prevalidatedToolArgs || Boolean(body[CANONICAL_BUILT]) });
   if (body.native_search && Buffer.byteLength(userText) > searchMaxBytes) fail('NATIVE_SEARCH_PROMPT_TOO_LARGE', 413);
   if (body.native_youtube) {
     if (Buffer.byteLength(userText) > NATIVE_YOUTUBE_PROMPT_MAX_BYTES) fail('NATIVE_YOUTUBE_PROMPT_TOO_LARGE', 413);

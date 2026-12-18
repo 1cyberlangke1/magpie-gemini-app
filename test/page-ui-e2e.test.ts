@@ -378,9 +378,11 @@ void test(
         const pageErrors: string[] = [];
         page.on('pageerror', (err) => pageErrors.push(err.message));
 
-        await page.goto(mockHost.url, { waitUntil: 'networkidle' });
+        await page.goto(mockHost.url, { waitUntil: 'domcontentloaded' });
         const frame = await getPluginFrame(page);
+        await frame.waitForLoadState('load');
         await frame.waitForSelector('#settings-form');
+        await frame.waitForSelector('#tools-list input');
         assert.equal(await frame.textContent('#page-title'), 'Gemini App');
         assert.equal(await frame.isVisible('#panel-config'), true);
         assert.equal(await frame.isVisible('#panel-cache'), false);
@@ -446,9 +448,11 @@ void test(
         const pageErrors: string[] = [];
         page.on('pageerror', (err) => pageErrors.push(err.message));
 
-        await page.goto(mockHost.url, { waitUntil: 'networkidle' });
+        await page.goto(mockHost.url, { waitUntil: 'domcontentloaded' });
         const frame = await getPluginFrame(page);
+        await frame.waitForLoadState('load');
         await frame.waitForSelector('#settings-form');
+        await frame.waitForSelector('#tools-list input');
         await frame.selectOption('#default-model', 'gemini-neon');
         await frame.click('#save');
         await waitForText(frame, '#status', '已保存');
@@ -504,9 +508,11 @@ void test(
         const pageErrors: string[] = [];
         page.on('pageerror', (err) => pageErrors.push(err.message));
 
-        await page.goto(mockHost.url, { waitUntil: 'networkidle' });
+        await page.goto(mockHost.url, { waitUntil: 'domcontentloaded' });
         let frame = await getPluginFrame(page);
+        await frame.waitForLoadState('load');
         await frame.waitForSelector('#settings-form');
+        await frame.waitForSelector('#tools-list input');
 
         // Zero overhead while on Settings tab.
         assert.equal(liveServer.subscriberCount(), 0);
@@ -704,9 +710,11 @@ void test(
           const pageErrors: string[] = [];
           page.on('pageerror', (err) => pageErrors.push(err.message));
 
-          await page.goto(mockHost.url, { waitUntil: 'networkidle' });
+          await page.goto(mockHost.url, { waitUntil: 'domcontentloaded' });
           let frame = await getPluginFrame(page);
+          await frame.waitForLoadState('load');
           await frame.waitForSelector('#settings-form');
+          await frame.waitForSelector('#tools-list input');
           await frame.click('#tab-cache');
           await waitUntil(() => directServer.subscriberCount() === 1);
 
@@ -811,9 +819,11 @@ void test(
           const pageErrors: string[] = [];
           page.on('pageerror', (err) => pageErrors.push(err.message));
 
-          await page.goto(mockHost.url, { waitUntil: 'networkidle' });
+          await page.goto(mockHost.url, { waitUntil: 'domcontentloaded' });
           let frame = await getPluginFrame(page);
+          await frame.waitForLoadState('load');
           await frame.waitForSelector('#settings-form');
+          await frame.waitForSelector('#tools-list input');
           await frame.click('#tab-cache');
           await waitUntil(() => negativeServer.subscriberCount() === 1);
 

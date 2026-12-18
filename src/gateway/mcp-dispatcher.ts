@@ -190,6 +190,7 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
         return jsonRpcError(id, -32602, 'Invalid params: `arguments` must be an object');
       }
       const toolArgs = toolArgsRaw as Record<string, unknown>;
+      if (outerSignal?.aborted) return null;
       const controller = new AbortController();
       const onOuterAbort = (): void => { controller.abort(outerSignal?.reason); };
       if (outerSignal) {

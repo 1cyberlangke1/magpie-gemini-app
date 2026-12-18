@@ -22,20 +22,26 @@ export function hasNonWhitespaceControlChars(value: string): boolean {
 // Expected: printable text and TAB/LF/newlines stay intact for later whitespace folding.
 export function replaceControlCharsWithSpace(value: string): string {
   let out = '';
+  let spanStart = 0;
   let inRun = false;
+  let dirty = false;
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     const removed = code <= 0x1f || (code >= 0x7f && code <= 0x9f);
     if (removed) {
       if (!inRun) {
+        if (i > spanStart) out += value.slice(spanStart, i);
         out += ' ';
         inRun = true;
+        dirty = true;
       }
+      spanStart = i + 1;
       continue;
     }
     inRun = false;
-    out += value.charAt(i);
   }
+  if (!dirty) return value;
+  if (spanStart < value.length) out += value.slice(spanStart);
   return out;
 }
 
@@ -43,10 +49,17 @@ export function replaceControlCharsWithSpace(value: string): string {
 // Expected: preserves printable text and TAB/LF while safely filtering control characters.
 export function stripControlChars(value: string): string {
   let out = '';
+  let spanStart = 0;
+  let dirty = false;
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
-    if (code <= 0x08 || (code >= 0x0b && code <= 0x1f) || (code >= 0x7f && code <= 0x9f)) continue;
-    out += value.charAt(i);
+    if (code <= 0x08 || (code >= 0x0b && code <= 0x1f) || (code >= 0x7f && code <= 0x9f)) {
+      if (i > spanStart) out += value.slice(spanStart, i);
+      spanStart = i + 1;
+      dirty = true;
+    }
   }
+  if (!dirty) return value;
+  if (spanStart < value.length) out += value.slice(spanStart);
   return out;
 }

@@ -132,6 +132,9 @@ function one(fields: ProtoFieldList, n: number, wire: number = 2): ProtoFieldLis
   return found[0];
 }
 const rawAnswerDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+function hasLeadingUtf8Bom(buf: Buffer): boolean {
+  return buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+}
 
 /** Bounded diagnostic over the same validation path as product native turns.
  * Requires explicit model completion and stable response identity for whole-text updates.
@@ -316,9 +319,11 @@ export async function runNativeSearchDiagnostic({
                         if (convField.payload.length > 256) {
                           throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
                         }
-                        const decodedId = strictUtf8.decode(convField.payload);
-                        const exactRoundTrip = Buffer.from(decodedId, "utf8").equals(convField.payload);
-                        if (!exactRoundTrip || !isValidConversationId(decodedId)) {
+                        if (hasLeadingUtf8Bom(convField.payload)) {
+                          throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
+                        }
+                        const decodedId = rawAnswerDecoder.decode(convField.payload);
+                        if (!isValidConversationId(decodedId)) {
                           throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
                         }
                         if (observedConversationId === null) {
@@ -359,13 +364,11 @@ export async function runNativeSearchDiagnostic({
                     throw Object.assign(new Error(), {
                       code: "INVALID_NATIVE_RESPONSE",
                     });
-                  const decodedToolId = idField
-                    ? strictUtf8.decode(idField.payload)
-                    : null;
-                  const toolId =
-                    decodedToolId !== null && Buffer.from(decodedToolId, "utf8").equals((idField as ProtoFieldList[number]).payload)
-                      ? decodedToolId
-                      : null;
+                  let toolId: string | null = null;
+                  if (idField) {
+                    const decodedToolId = rawAnswerDecoder.decode(idField.payload);
+                    toolId = hasLeadingUtf8Bom(idField.payload) ? null : decodedToolId;
+                  }
                   let stateEnum: number | null = null;
                   if (stateField) {
                     let value = 0n,
@@ -406,8 +409,8 @@ export async function runNativeSearchDiagnostic({
                       lastRawTextPayload = displayText.payload;
                     }
                   }
-                  if (!isYoutubeMode) {
-                    const metadata = decodeNativeSearchMetadata(model.payload);
+                  if (!isYoutubeMode && modelFields.some((f) => f.number === 6 || f.number === 14)) {
+                    const metadata = decodeNativeSearchMetadata(model.payload, modelFields);
                     rawSourceCount += metadata.counts.totalRawSources;
                     const excludedUrls = Array.isArray(metadata.excludedUrls) ? metadata.excludedUrls : [];
                     if (metadata.citations.length || metadata.webSources.length || excludedUrls.length) {

@@ -283,6 +283,7 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
   const cleanup = () => { dependencies.signal?.removeEventListener('abort', abort); };
   done.then(cleanup, cleanup);
   const timer = setTimeout(() => { close('LOGIN_TIMEOUT'); }, config.loginTimeoutMs ?? 10 * 60 * 1000);
+  timer.unref();
   if (dependencies.signal?.aborted) close();
   return { authorizationUrl: url.href, redirectUri, done, close, completeCallbackUrl };
 }

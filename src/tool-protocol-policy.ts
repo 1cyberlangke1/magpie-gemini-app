@@ -1,4 +1,4 @@
-import { compilePromptTools, validatePromptToolArguments, errorCode } from './prompt-tool-schema.ts';
+import { compilePromptToolsWithMeta, HISTORICAL_OBJECT_SCHEMA, validatePromptToolArguments, errorCode } from './prompt-tool-schema.ts';
 import type { CompiledTool, PromptToolLimits, PromptToolLimitsInput } from './prompt-tool-schema.ts';
 import { plainObject, protocolError, errorParam, fail } from './tool-protocol-errors.ts';
 
@@ -39,7 +39,8 @@ function readOnlyRegistry(map: Map<string, CompiledTool>): ToolRegistry {
  */
 export function compileToolPolicy(tools: unknown = [], choice: unknown = 'auto', toolLimits?: PromptToolLimitsInput | PromptToolLimits | null): ToolPolicy {
   let registry: Map<string, CompiledTool>;
-  try { registry = compilePromptTools(tools, toolLimits); }
+  let serializedTools: string;
+  try { ({ registry, serializedTools } = compilePromptToolsWithMeta(tools, toolLimits)); }
   catch (error) { throw protocolError(errorCode(error) || 'INVALID_TOOLS', 400, errorParam(error)); }
   let forced: string | null = null;
   if (plainObject(choice)) {
@@ -50,7 +51,6 @@ export function compileToolPolicy(tools: unknown = [], choice: unknown = 'auto',
   } else if (!['none', 'auto', 'required'].includes(choice as string)) fail('UNSUPPORTED_TOOL_CHOICE');
   if ((choice === 'required' || forced) && !registry.size) fail('TOOLS_REQUIRED');
   const frozenChoice: ToolChoice = forced ? Object.freeze({ type: 'function' as const, function: Object.freeze({ name: forced }) }) : choice as ToolChoice;
-  const serializedTools: string = JSON.stringify(tools);
   const policy: ToolPolicy = Object.freeze({
     registry: readOnlyRegistry(registry),
     choice: frozenChoice,
@@ -76,7 +76,7 @@ export function validateToolCall(name: unknown, args: unknown, policy: ToolPolic
     // Current declarations/choice/schema cannot retroactively authorize them.
     if (typeof name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) fail('INVALID_TOOL_CALL', status);
     if (!plainObject(args)) fail('INVALID_TOOL_ARGUMENTS', status);
-    try { validatePromptToolArguments(args, { type: 'object' }); }
+    try { validatePromptToolArguments(args, HISTORICAL_OBJECT_SCHEMA); }
     catch { fail('INVALID_TOOL_ARGUMENTS', status); }
     return;
   }

@@ -134,6 +134,7 @@ export async function callUnaryGrpc<TError extends UnaryGrpcError = UnaryGrpcErr
 
     signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => { finish(failure(code('TIMEOUT'), 504)); }, timeoutMs);
+    timer.unref();
     try {
       client = connect(origin);
       client.on('error', () => { finish(failure(code('CONNECTION_FAILED'))); });

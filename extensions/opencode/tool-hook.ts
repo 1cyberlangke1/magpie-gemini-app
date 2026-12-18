@@ -1,5 +1,5 @@
-import { createMcpToolHandlers, type McpToolHandlersDeps, type McpToolResult } from '../mcp/tools.ts';
-import type { McpToolDefinition } from '../mcp/tool-definitions.ts';
+import type { McpToolHandlersDeps, McpToolResult } from '../mcp/tools.ts';
+import { buildMagpieToolDefinitions, type McpToolDefinition } from '../mcp/tool-definitions.ts';
 import { createMagpieToolAuth, type MagpieToolAuthClient } from './tool-auth.ts';
 import { MAGPIE_TOOL_NAMES, type MagpieToolName } from './options.ts';
 
@@ -85,7 +85,7 @@ export function buildMagpieToolHook(
 }
 
 // 输入：Magpie client 与可注入工具依赖；输出：可挂到 provider 插件上的 tool hook。
-// 行为：按设置页保存的工具开关过滤工具，未配置的工具默认开启。
+// 行为：按设置页保存的工具开关过滤工具，未配置的工具默认开启；全部关闭时不实例化处理器，否则在首次 execute 时懒加载。
 export function createMagpiePluginToolHook({
   client,
   deps = {},
@@ -97,12 +97,36 @@ export function createMagpiePluginToolHook({
   defaultModel?: string | undefined;
   tools?: Readonly<Partial<Record<MagpieToolName, boolean>>> | undefined;
 } = {}): Record<string, MagpieToolDefinition> {
-  const authManager = createMagpieToolAuth(client);
-  const handlers = createMcpToolHandlers({
-    ...deps,
-    ...(defaultModel !== undefined ? { defaultModel } : {}),
-    authManager,
-    enableYoutube: true,
-  });
-  return buildMagpieToolHook(handlers, tools);
+  const hasEnabledTool = MAGPIE_TOOL_NAMES.some((name) => tools?.[name] !== false);
+  if (!hasEnabledTool) return {};
+
+  let handlersPromise: Promise<MagpieToolHandlerSource> | null = null;
+  const getHandlers = (): Promise<MagpieToolHandlerSource> => {
+    if (!handlersPromise) {
+      handlersPromise = import('../mcp/tools.ts')
+        .then(({ createMcpToolHandlers }) => {
+          const authManager = createMagpieToolAuth(client);
+          return createMcpToolHandlers({
+            ...deps,
+            ...(defaultModel !== undefined ? { defaultModel } : {}),
+            authManager,
+            enableYoutube: true,
+          });
+        })
+        .catch((err: unknown) => {
+          handlersPromise = null;
+          throw err;
+        });
+    }
+    return handlersPromise;
+  };
+
+  const lazyHandlers: MagpieToolHandlerSource = {
+    getTools: () => buildMagpieToolDefinitions({ includeYoutube: true }),
+    callTool: async (name, args, options) => {
+      const handlers = await getHandlers();
+      return await handlers.callTool(name, args, options);
+    },
+  };
+  return buildMagpieToolHook(lazyHandlers, tools);
 }

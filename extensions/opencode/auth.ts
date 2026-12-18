@@ -417,6 +417,38 @@ export function createOpenCodeAuthHook({
     let inflightRefreshIdentity: string | null = null;
     let inflightTierProbe: Promise<string> | null = null;
     let inflightTierProbeIdentity: string | null = null;
+    let cachedAccountIdentity: { identityKey: string; accountKey: string; accountLabel?: string | undefined } | null = null;
+
+    const resolveAccountIdentity = (
+      record: StoredAuthRecord,
+      fallbackRefresh: string,
+    ): { accountKey: string; accountLabel?: string | undefined } => {
+      const label = typeof record.accountId === 'string' && record.accountId.trim()
+        ? record.accountId.trim()
+        : undefined;
+      const identityKey = label
+        ? `acct:${label.toLowerCase()}`
+        : `ref:${record.refresh || fallbackRefresh}`;
+      if (cachedAccountIdentity && cachedAccountIdentity.identityKey === identityKey) {
+        if (label && cachedAccountIdentity.accountLabel !== label) {
+          cachedAccountIdentity = { ...cachedAccountIdentity, accountLabel: label };
+          knownAccountLabels.set(cachedAccountIdentity.accountKey, label);
+        }
+        return {
+          accountKey: cachedAccountIdentity.accountKey,
+          ...(cachedAccountIdentity.accountLabel ? { accountLabel: cachedAccountIdentity.accountLabel } : {}),
+        };
+      }
+      const accountKey = crypto.createHash('sha256').update(identityKey).digest('hex').slice(0, 24);
+      if (label) {
+        knownAccountLabels.set(accountKey, label);
+      }
+      cachedAccountIdentity = { identityKey, accountKey, ...(label ? { accountLabel: label } : {}) };
+      return {
+        accountKey,
+        ...(label ? { accountLabel: label } : {}),
+      };
+    };
 
     const verifyIdentityMatches = async (expectedRefresh: string): Promise<StoredAuthRecord> => {
       const current = await getAuth();
@@ -565,29 +597,12 @@ export function createOpenCodeAuthHook({
         }
       }
 
-      const accountLabels = new Map<string, string>();
-      const computeAccountKey = (record: StoredAuthRecord, fallbackRefresh: string): string => {
-        const label = typeof record.accountId === 'string' && record.accountId.trim()
-          ? record.accountId.trim()
-          : undefined;
-        const identityKey = label
-          ? `acct:${label.toLowerCase()}`
-          : `ref:${record.refresh || fallbackRefresh}`;
-        const key = crypto.createHash('sha256').update(identityKey).digest('hex').slice(0, 24);
-        if (label) {
-          accountLabels.set(key, label);
-          knownAccountLabels.set(key, label);
-        }
-        return key;
-      };
-
       const activeEpoch = accountEpoch;
       if (!forceRefresh && liveCred.access && liveCred.expires > now() + 60_000) {
         const currentIdentity = liveCred.refresh;
         const currentAccess = liveCred.access;
         const subscriptionTier = await resolveTierForIdentity(currentAccess, currentIdentity, activeEpoch, { signal });
-        const accountKey = computeAccountKey(latest, currentIdentity);
-        const accountLabel = accountLabels.get(accountKey);
+        const { accountKey, accountLabel } = resolveAccountIdentity(latest, currentIdentity);
         return {
           accessToken: currentAccess,
           subscriptionTier,
@@ -672,8 +687,7 @@ export function createOpenCodeAuthHook({
           tierState = { identity: nextCred.refresh, tier };
           displayTierState = { identity: nextCred.refresh, tier };
         }
-        const accountKey = computeAccountKey({ ...current, refresh: nextCred.refresh }, nextCred.refresh);
-        const accountLabel = accountLabels.get(accountKey);
+        const { accountKey, accountLabel } = resolveAccountIdentity({ ...current, refresh: nextCred.refresh }, nextCred.refresh);
         return {
           accessToken: nextCred.access,
           subscriptionTier: tier,

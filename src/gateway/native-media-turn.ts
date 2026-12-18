@@ -180,6 +180,7 @@ export async function consumeNativeMediaTurn(
             timeout.timer = setTimeout(() => {
               resolve({ [IDLE_TIMEOUT_SENTINEL]: waitKind });
             }, waitMs);
+            timeout.timer.unref();
           }
         }),
       ]);

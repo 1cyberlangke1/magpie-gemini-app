@@ -22,8 +22,8 @@ import type { DecodedGeneratedVideos, GeneratedGif, GeneratedVideo, PendingVideo
 import { fault } from './oauth-client-defaults.ts';
 import { openDirectTurn as defaultOpenDirectTurn } from './native-transport.ts';
 import type { NativeTransportEvent } from './native-transport.ts';
-import { uploadNativeImages as defaultUploadNativeImages } from './image-upload.ts';
-import type { ImageBlobCacheEntry } from './image-upload.ts';
+import { uploadNativeImages as defaultUploadNativeImages, resolveNativeImageAttachments } from './image-upload.ts';
+import type { ImageBlobCache, ImageBlobCacheEntry } from './image-upload.ts';
 import { isThoughtSummaryStatus, sanitizeUpstreamMessage } from './native-evidence.ts';
 import {
   deleteNativeConversation as defaultDeleteNativeConversation,
@@ -56,16 +56,21 @@ export { MAX_VIDEO_POLL_RESPONSE_BYTES, DEFAULT_VIDEO_POLL_INTERVAL_MS, pollNati
 export type { PollNativeVideoTurnIdentifiers, PollNativeVideoTurnOptions } from './native-video-poll.ts';
 
 const ALLOWED_VIDEO_TOOL_IDS = new Set(['video_generation', 'veo', 'veo_tool', 'generate_video']);
-const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
+const STALE_BLOB_REJECTION_CODES = new Set([
+  'NATIVE_HTTP_REJECTED',
+  'NATIVE_INVALID_STATUS',
+  'NATIVE_PRECONDITION_REQUIRED',
+  'NATIVE_TURN_FAILED',
+]);
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 type ProtoFieldList = ReturnType<typeof parse>;
 
 function decodeStrictUtf8(buf: Buffer | null | undefined): string | null {
   if (!buf || !buf.length) return null;
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return null;
   try {
-    const decoded = strictUtf8.decode(buf);
-    if (!Buffer.from(decoded, 'utf8').equals(buf)) return null;
-    return decoded;
+    return strictUtf8.decode(buf);
   } catch {
     return null;
   }
@@ -271,6 +276,8 @@ export interface StartNativeVideoGenerationOptions {
   signal?: AbortSignal | null | undefined;
   deadlineAt?: number | null | undefined;
   timeoutMs?: number | undefined;
+  accountId?: string | null | undefined;
+  blobCache?: ImageBlobCache | null | undefined;
   uploadImages?: typeof defaultUploadNativeImages | undefined;
   openTurn?: typeof defaultOpenDirectTurn | undefined;
   onGenerationCommitted?: (() => void) | undefined;
@@ -294,6 +301,8 @@ export async function startNativeVideoGeneration(
     signal,
     deadlineAt,
     timeoutMs = DEFAULT_VIDEO_GEN_TIMEOUT_MS,
+    accountId = null,
+    blobCache = null,
     uploadImages = defaultUploadNativeImages,
     openTurn = defaultOpenDirectTurn,
     onGenerationCommitted,
@@ -310,12 +319,20 @@ export async function startNativeVideoGeneration(
   const targetFormat = normalizedRequest.format === 'gif' ? 'gif' : 'mp4';
 
   let uploadedImages: ImageBlobCacheEntry[] = [];
+  let usedCachedKeys: string[] = [];
   if (Array.isArray(normalizedRequest.images) && normalizedRequest.images.length > 0) {
     const uploadTimeoutMs = Math.max(1, Math.min(budget.remainingMs(), 60_000));
-    uploadedImages = await uploadImages(budget.accessToken, normalizedRequest.images, {
+    const resolved = await resolveNativeImageAttachments(budget.accessToken, normalizedRequest.images, {
+      accountId,
+      blobCache,
+      uploadImages,
       ...(signal ? { signal } : {}),
       timeoutMs: uploadTimeoutMs,
+      maxUploadTimeoutMs: 60_000,
+      now,
     });
+    uploadedImages = resolved.attachments;
+    usedCachedKeys = resolved.usedCachedKeys;
   }
 
   const turnRemaining = budget.remainingMs();
@@ -349,8 +366,25 @@ export async function startNativeVideoGeneration(
   let unexpectedToolSeen: UnexpectedVideoToolCheck | null = null;
   let endEvent: NativeTransportEvent | null = null;
   let hadMalformedFrame = false;
+  let observedFrames = 0;
   let committed = false;
   const isCommitted = (): boolean => committed;
+
+  const evictStaleCachedBlobs = (err: unknown): void => {
+    const errCode = errorField(err, 'code');
+    if (
+      blobCache &&
+      usedCachedKeys.length > 0 &&
+      !isCommitted() &&
+      observedFrames === 0 &&
+      typeof errCode === 'string' &&
+      STALE_BLOB_REJECTION_CODES.has(errCode)
+    ) {
+      for (const key of usedCachedKeys) {
+        bestEffort(() => { blobCache.delete(key); });
+      }
+    }
+  };
 
   const markCommitted = (): void => {
     if (isCommitted()) return;
@@ -364,6 +398,7 @@ export async function startNativeVideoGeneration(
   try {
     for await (const ev of turn.events) {
       if (ev.type === 'frame') {
+        observedFrames++;
         const extracted = extractClientGeneratePayload(ev.bytes);
         if (extracted.status === 'malformed') {
           hadMalformedFrame = true;
@@ -442,6 +477,7 @@ export async function startNativeVideoGeneration(
       }
     }
   } catch (err) {
+    evictStaleCachedBlobs(err);
     const cid = safeCleanupId();
     const outErr = isCommitted() ? ensureCommittedError(err) : err;
     if (outErr && typeof outErr === 'object' && cid) {
@@ -455,6 +491,7 @@ export async function startNativeVideoGeneration(
   const cid = safeCleanupId();
   const terminalError = classifyNativeTurnEnd(endEvent, { signal, mediaLabel: 'video' });
   if (terminalError) {
+    evictStaleCachedBlobs(terminalError);
     const terminalErrorWithId = terminalError as VideoGenerationError;
     if (cid) terminalErrorWithId.conversationId = cid;
     if (isCommitted()) terminalErrorWithId.generationCommitted = true;
@@ -539,6 +576,8 @@ export interface RunNativeVideoGenerationOptions {
   downloadTimeoutMs?: number | undefined;
   thumbnailTimeoutMs?: number | undefined;
   maxBytes?: number | undefined;
+  accountId?: string | null | undefined;
+  blobCache?: ImageBlobCache | null | undefined;
   refreshAccessToken?: (() => Promise<string> | string) | undefined;
   uploadImages?: typeof defaultUploadNativeImages | undefined;
   openTurn?: typeof defaultOpenDirectTurn | undefined;
@@ -579,6 +618,8 @@ export async function runNativeVideoGeneration(
     downloadTimeoutMs = DEFAULT_GENERATED_VIDEO_DOWNLOAD_TIMEOUT_MS,
     thumbnailTimeoutMs = MAX_SUPPLEMENTAL_THUMBNAIL_TIMEOUT_MS,
     maxBytes,
+    accountId = null,
+    blobCache = null,
     refreshAccessToken,
     uploadImages = defaultUploadNativeImages,
     openTurn = defaultOpenDirectTurn,
@@ -609,6 +650,8 @@ export async function runNativeVideoGeneration(
       signal,
       deadlineAt: effectiveDeadlineAt,
       timeoutMs,
+      accountId,
+      blobCache,
       uploadImages,
       openTurn,
       onGenerationCommitted,

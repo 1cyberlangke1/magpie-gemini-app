@@ -178,7 +178,13 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => v !== null &
 const SCHEMA_ANNOTATIONS = new Set([
   '$schema', '$id', 'title', 'default', 'examples', 'deprecated', 'readOnly', 'writeOnly', 'format',
 ]);
-export function stripSchemaAnnotations(value: unknown, seen: Map<unknown, unknown> = new Map()): unknown {
+const DIRECT_SCHEMA_STEP_KEYS = new Set(['not', 'additionalProperties', 'additionalItems']);
+const MAPPED_SCHEMA_STEP_KEYS = new Set(['properties', '$defs', 'definitions', 'patternProperties']);
+const ARRAY_SCHEMA_STEP_KEYS = new Set(['anyOf', 'oneOf', 'allOf', 'prefixItems']);
+const STRIP_DIRECT_SCHEMA_KEYS = new Set(['items', 'additionalProperties', 'additionalItems', 'not', 'if', 'then', 'else']);
+const MAX_STRIP_SCHEMA_DEPTH = LIMITS.depth * 3 + 4;
+export function stripSchemaAnnotations(value: unknown, seen: Map<unknown, unknown> = new Map(), depth: number = 0): unknown {
+  if (depth > MAX_STRIP_SCHEMA_DEPTH) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.depth');
   if (!isPlainObject(value)) return value;
   if (seen.has(value)) return seen.get(value);
   const out: Record<string, unknown> = {};
@@ -186,12 +192,12 @@ export function stripSchemaAnnotations(value: unknown, seen: Map<unknown, unknow
   for (const [key, child] of Object.entries(value)) {
     if (SCHEMA_ANNOTATIONS.has(key)) continue;
     let nextValue: unknown;
-    if (['properties', '$defs', 'definitions', 'patternProperties'].includes(key) && isPlainObject(child)) {
-      nextValue = Object.fromEntries(Object.entries(child).map(([name, schema]) => [name, stripSchemaAnnotations(schema, seen)]));
-    } else if (['items', 'additionalProperties', 'additionalItems', 'not', 'if', 'then', 'else'].includes(key)) {
-      nextValue = Array.isArray(child) ? child.map((item) => stripSchemaAnnotations(item, seen)) : stripSchemaAnnotations(child, seen);
-    } else if (['anyOf', 'oneOf', 'allOf', 'prefixItems'].includes(key) && Array.isArray(child)) {
-      nextValue = child.map((item) => stripSchemaAnnotations(item, seen));
+    if (MAPPED_SCHEMA_STEP_KEYS.has(key) && isPlainObject(child)) {
+      nextValue = Object.fromEntries(Object.entries(child).map(([name, schema]) => [name, stripSchemaAnnotations(schema, seen, depth + 1)]));
+    } else if (STRIP_DIRECT_SCHEMA_KEYS.has(key)) {
+      nextValue = Array.isArray(child) ? child.map((item) => stripSchemaAnnotations(item, seen, depth + 1)) : stripSchemaAnnotations(child, seen, depth + 1);
+    } else if (ARRAY_SCHEMA_STEP_KEYS.has(key) && Array.isArray(child)) {
+      nextValue = child.map((item) => stripSchemaAnnotations(item, seen, depth + 1));
     } else {
       nextValue = child;
     }
@@ -214,9 +220,6 @@ function schemaType(s: Record<string, unknown>): string[] | null {
 function nonnegativeInt(s: Record<string, unknown>, k: string): void { const v = s[k]; if (own(s,k) && (!Number.isSafeInteger(v) || (v as number) < 0)) throw badSchema(`Invalid ${k}`); }
 function finite(s: Record<string, unknown>,k: string): void { if (own(s,k) && (typeof s[k] !== 'number' || !Number.isFinite(s[k]))) throw badSchema(`Invalid ${k}`); }
 function literalValid(v: unknown): boolean { try { jsonTree(v,{nodes:0}); return true; } catch { return false; } }
-const DIRECT_SCHEMA_STEP_KEYS = new Set(['not', 'additionalProperties', 'additionalItems']);
-const MAPPED_SCHEMA_STEP_KEYS = new Set(['properties', '$defs', 'definitions', 'patternProperties']);
-const ARRAY_SCHEMA_STEP_KEYS = new Set(['anyOf', 'oneOf', 'allOf', 'prefixItems']);
 
 function isCanonicalIndexToken(part: string): boolean {
   return /^(?:0|[1-9]\d*)$/.test(part);
@@ -303,7 +306,6 @@ const OUTPUT_SCHEMA_METADATA = new Set([
 ]);
 
 function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rejectUnsupportedKeywords?: boolean } = {}): void {
-  const defs = new Map<string, unknown>();
   const walked = new WeakSet<object>();
   function walk(sInput: unknown, depth: number = 0, visited: Set<unknown> = new Set()): void {
     if (depth > LIMITS.depth) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.depth');
@@ -338,8 +340,6 @@ function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rej
     if (own(s,'prefixItems') && !Array.isArray(s.prefixItems)) throw badSchema('Invalid prefixItems');
     for (const k of ['$defs','definitions']) if (own(s,k) && (!s[k] || typeof s[k] !== 'object' || Array.isArray(s[k]))) throw badSchema('Invalid definitions');
     if (own(s,'patternProperties') && (!s.patternProperties || typeof s.patternProperties !== 'object' || Array.isArray(s.patternProperties))) throw badSchema('Invalid patternProperties');
-    if (own(s,'$defs') && s.$defs && typeof s.$defs==='object') for (const [k,v] of Object.entries(s.$defs as Record<string, unknown>)) defs.set(`/$defs/${k}`,v);
-    if (own(s,'definitions') && s.definitions && typeof s.definitions==='object') for (const [k,v] of Object.entries(s.definitions as Record<string, unknown>)) defs.set(`/definitions/${k}`,v);
     for (const k of ['properties','$defs','definitions']) if (s[k] && typeof s[k]==='object') for (const v of Object.values(s[k] as Record<string, unknown>)) walk(v,depth+1,visited);
     for (const k of ['items','additionalProperties','additionalItems','not']) if (own(s,k)) { const children = k === 'items' && Array.isArray(s[k]) ? (s[k] as unknown[]) : [s[k]]; for (const child of children) walk(child,depth+1,visited); }
     if (s.prefixItems) for (const child of s.prefixItems as unknown[]) walk(child,depth+1,visited);
@@ -370,6 +370,8 @@ function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rej
 // constraints above are checked strictly. Arbitrary regex/pattern hints are never executed.
 const compiledToolSchemas = new WeakSet();
 const compiledOutputSchemas = new WeakSet();
+export const HISTORICAL_OBJECT_SCHEMA: SchemaValue = Object.freeze({ type: 'object' });
+compiledToolSchemas.add(HISTORICAL_OBJECT_SCHEMA);
 
 function deepFreeze(value: unknown): unknown {
   if (!value || typeof value !== 'object') return value;
@@ -381,47 +383,77 @@ function deepFreeze(value: unknown): unknown {
   return value;
 }
 
-export function compilePromptTools(tools: unknown = [], toolLimits?: PromptToolLimitsInput | PromptToolLimits | null): Map<string, CompiledTool> {
+export function compilePromptToolsWithMeta(tools: unknown = [], toolLimits?: PromptToolLimitsInput | PromptToolLimits | null): { registry: Map<string, CompiledTool>; serializedTools: string } {
   if (!Array.isArray(tools)) throw declaration('Tools must be an array');
   const limits = toolLimits === undefined ? LIMITS : resolvePromptToolLimits(toolLimits);
   if (tools.length > limits.tools) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.count');
-  const state = { nodes: 0 };
-  jsonTree(tools, state, 0, new Set(), LIMITS.depth * 3 + 4, {
-    maxNodes: limits.declarationNodes,
-    maxBytes: limits.declarationBytes,
-    paramPrefix: 'tools',
-  });
-  let text; try { text = JSON.stringify(tools); } catch { throw declaration('Tools are not JSON serializable'); }
-  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > limits.declarationBytes) {
-    throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.bytes');
-  }
+  const declState: JsonTreeState = { nodes: 1, bytes: 0 };
+  const addDecl = (nodes: number, bytes: number): void => {
+    declState.nodes += nodes;
+    if (declState.nodes > limits.declarationNodes) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.nodes');
+    declState.bytes = (declState.bytes || 0) + bytes;
+    if (declState.bytes > limits.declarationBytes) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.bytes');
+  };
   const out = new Map<string, CompiledTool>();
-  for (const toolRaw of tools as unknown[]) {
-    if (!toolRaw || typeof toolRaw !== 'object' || Array.isArray(toolRaw) || (toolRaw as Record<string, unknown>).type !== 'function') throw error('UNSUPPORTED_TOOL_TYPE');
+  for (let i = 0; i < tools.length; i++) {
+    if (!Object.hasOwn(tools, i)) throw declaration('Sparse array');
+    const toolRaw: unknown = tools[i];
+    if (toolRaw === tools) throw declaration('Cyclic JSON value');
+    if (toolRaw === null || typeof toolRaw !== 'object') throw error('UNSUPPORTED_TOOL_TYPE');
+    if (Array.isArray(toolRaw)) throw error('UNSUPPORTED_TOOL_TYPE');
+    if (Object.getPrototypeOf(toolRaw) !== Object.prototype && Object.getPrototypeOf(toolRaw) !== null) throw declaration('Non-plain JSON object');
     const tool = toolRaw as Record<string, unknown>;
-    for (const k of Object.keys(tool)) if (!['type','function'].includes(k)) throw declaration(`Unexpected tool key ${k}`);
-    const fnRaw=tool.function;
-    if (!fnRaw || typeof fnRaw!=='object' || Array.isArray(fnRaw)) throw declaration('Invalid function declaration');
+    if (tool.type !== 'function') throw error('UNSUPPORTED_TOOL_TYPE');
+    for (const k of Object.keys(tool)) if (!['type', 'function'].includes(k)) throw declaration(`Unexpected tool key ${k}`);
+    const fnRaw = tool.function;
+    if (fnRaw === tools || fnRaw === toolRaw) throw declaration('Cyclic JSON value');
+    if (!fnRaw || typeof fnRaw !== 'object' || Array.isArray(fnRaw)) throw declaration('Invalid function declaration');
+    if (Object.getPrototypeOf(fnRaw) !== Object.prototype && Object.getPrototypeOf(fnRaw) !== null) throw declaration('Non-plain JSON object');
     const fn = fnRaw as Record<string, unknown>;
-    for(const k of Object.keys(fn)) if(!['name','description','parameters','strict'].includes(k)) throw declaration(`Unexpected function key ${k}`);
-    if(typeof fn.name!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(fn.name)) throw declaration('Invalid function name');
-    if(out.has(fn.name)) throw declaration('Duplicate function name');
-    if(own(fn,'description')&&typeof fn.description!=='string') throw declaration('Invalid description');
-    if(own(fn,'strict')&&typeof fn.strict!=='boolean') throw declaration('Invalid strict hint');
-    const parameters: unknown=own(fn,'parameters')?fn.parameters:{type:'object'};
-    jsonTree(parameters, { nodes: 0 }, 0, new Set(), LIMITS.depth * 3 + 4, {
-      maxNodes: LIMITS.nodes,
-      maxBytes: LIMITS.bytes,
-      paramPrefix: 'tools',
-    });
-    checkSchema(parameters);
-    const compiledParameters = deepFreeze(clone(parameters)) as SchemaValue;
-    if (compiledParameters && typeof compiledParameters === 'object') {
-      compiledToolSchemas.add(compiledParameters);
+    for (const k of Object.keys(fn)) if (!['name', 'description', 'parameters', 'strict'].includes(k)) throw declaration(`Unexpected function key ${k}`);
+    if (typeof fn.name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(fn.name)) throw declaration('Invalid function name');
+    if (out.has(fn.name)) throw declaration('Duplicate function name');
+    addDecl(4, 4 + 8 + 8 + 4 + Buffer.byteLength(fn.name));
+    if (own(fn, 'description')) {
+      if (typeof fn.description !== 'string') throw declaration('Invalid description');
+      if (!fn.description.isWellFormed()) throw error('INVALID_TOOL_STRING');
+      addDecl(1, 11 + Buffer.byteLength(fn.description));
+    }
+    if (own(fn, 'strict')) {
+      if (typeof fn.strict !== 'boolean') throw declaration('Invalid strict hint');
+      addDecl(1, 6 + 4);
+    }
+    let compiledParameters: SchemaValue;
+    if (own(fn, 'parameters')) {
+      const parameters: unknown = fn.parameters;
+      const paramState: JsonTreeState = { nodes: 0, bytes: 0 };
+      const seen = new Set<unknown>([tools, toolRaw, fnRaw]);
+      jsonTree(parameters, paramState, 0, seen, LIMITS.depth * 3 + 1, {
+        maxNodes: LIMITS.nodes,
+        maxBytes: LIMITS.bytes,
+        paramPrefix: 'tools',
+      });
+      addDecl(paramState.nodes, 10 + (paramState.bytes || 0));
+      checkSchema(parameters);
+      compiledParameters = deepFreeze(clone(parameters)) as SchemaValue;
+      if (compiledParameters && typeof compiledParameters === 'object') {
+        compiledToolSchemas.add(compiledParameters);
+      }
+    } else {
+      compiledParameters = HISTORICAL_OBJECT_SCHEMA;
     }
     out.set(fn.name, Object.freeze({ name: fn.name, parameters: compiledParameters }));
   }
-  return out;
+  let text: unknown;
+  try { text = JSON.stringify(tools); } catch { throw declaration('Tools are not JSON serializable'); }
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > limits.declarationBytes) {
+    throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.bytes');
+  }
+  return { registry: out, serializedTools: text };
+}
+
+export function compilePromptTools(tools: unknown = [], toolLimits?: PromptToolLimitsInput | PromptToolLimits | null): Map<string, CompiledTool> {
+  return compilePromptToolsWithMeta(tools, toolLimits).registry;
 }
 
 function mapOutputSchemaError(e: unknown): ToolSchemaError {
@@ -432,6 +464,9 @@ function mapOutputSchemaError(e: unknown): ToolSchemaError {
 
 /** Validate and clone a standalone structured output JSON Schema object. */
 export function compileOutputSchema(schema: unknown): SchemaValue {
+  if (schema && typeof schema === 'object' && compiledOutputSchemas.has(schema)) {
+    return schema as SchemaValue;
+  }
   if (!isPlainObject(schema)) throw error('INVALID_RESPONSE_FORMAT', 'Output schema must be a plain JSON object', 400);
   try {
     jsonTree(schema, { nodes: 0 }, 0, new Set(), LIMITS.depth * 3 + 4);
@@ -480,6 +515,19 @@ function isExactMultipleOf(value: number, multiple: number): boolean {
   return mCoeff !== 0n && vCoeff % mCoeff === 0n;
 }
 
+function codePointLength(value: string): number {
+  let count = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+    }
+    count++;
+  }
+  return count;
+}
+
 function validateValueAgainstSchema(value: unknown, schema: SchemaValue, mismatchCode: string, mismatchMessage: string, { strictApplicability = false }: { strictApplicability?: boolean } = {}): boolean {
   let work=LIMITS.work, exhausted=false;
   const mismatch=(): never=>{ throw error(mismatchCode,mismatchMessage,502); };
@@ -516,7 +564,7 @@ function validateValueAgainstSchema(value: unknown, schema: SchemaValue, mismatc
     let ts: string[] | null = schemaType(s);if(!ts&&!strictApplicability)ts=s.properties||s.required||s.additionalProperties!==undefined||s.patternProperties?['object']:null;
     const match=(t: string): boolean=>t==='null'?v===null:t==='boolean'?typeof v==='boolean':t==='string'?typeof v==='string':t==='number'?typeof v==='number'&&Number.isFinite(v):t==='integer'?Number.isSafeInteger(v):t==='array'?Array.isArray(v):t==='object'?v!==null&&typeof v==='object'&&!Array.isArray(v):false;
     if(ts&&!ts.some(match))mismatch();
-    if(typeof v==='string'){const n=Array.from(v).length;if(s.minLength!==undefined&&n<(s.minLength as number)||s.maxLength!==undefined&&n>(s.maxLength as number))mismatch();}
+    if(typeof v==='string'&&(s.minLength!==undefined||s.maxLength!==undefined)){const n=codePointLength(v);if(s.minLength!==undefined&&n<(s.minLength as number)||s.maxLength!==undefined&&n>(s.maxLength as number))mismatch();}
     if(typeof v==='number'){if(s.minimum!==undefined&&v<(s.minimum as number)||s.maximum!==undefined&&v>(s.maximum as number)||s.exclusiveMinimum!==undefined&&v<=(s.exclusiveMinimum as number)||s.exclusiveMaximum!==undefined&&v>=(s.exclusiveMaximum as number)||s.multipleOf!==undefined&&!isExactMultipleOf(v,s.multipleOf as number))mismatch();}
     if(Array.isArray(v)){
       if(s.minItems!==undefined&&v.length<(s.minItems as number)||s.maxItems!==undefined&&v.length>(s.maxItems as number))mismatch();
@@ -532,7 +580,7 @@ function validateValueAgainstSchema(value: unknown, schema: SchemaValue, mismatc
       for(const[k,x]of Object.entries(v as Record<string, unknown>)){
         let covered=false;
         if(s.properties&&own(s.properties,k)){visit(x,(s.properties as Record<string, SchemaValue>)[k] as SchemaValue,depth+1);covered=true;}
-        for(const[p,ps]of Object.entries((s.patternProperties as Record<string, SchemaValue>|undefined)||{}))if(p==='^(.*)$'||p==='^.*$'){visit(x,ps,depth+1);covered=true;}
+        if(s.patternProperties){for(const[p,ps]of Object.entries(s.patternProperties as Record<string, SchemaValue>))if(p==='^(.*)$'||p==='^.*$'){visit(x,ps,depth+1);covered=true;}}
         if(!covered&&s.additionalProperties!==undefined)visit(x,s.additionalProperties as SchemaValue,depth+1);
       }
     }

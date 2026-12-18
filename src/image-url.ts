@@ -38,6 +38,6 @@ export function parseRemoteImageUrl(value: unknown): URL {
   const parsedUrl = url as URL;
   if (!['http:', 'https:'].includes(parsedUrl.protocol) || !/^https?:\/\//i.test(value as string) || parsedUrl.username || parsedUrl.password || parsedUrl.hash || parsedUrl.port || !parsedUrl.hostname) fail();
   const host = parsedUrl.hostname.replace(/^\[|\]$/g, '');
-  if ((isIP(host) && !isPublicImageAddress(host)) || host.endsWith('.') || (!host.includes('.') && !isIP(host)) || /(?:^|\.)(?:localhost|local|internal|home|lan|invalid|test|onion)$/.test(host)) fail();
+  if ((isIP(host) && !isPublicImageAddress(host)) || host.endsWith('.') || (!host.includes('.') && !isIP(host)) || NON_PUBLIC_WEB_HOST_SUFFIX.test(host)) fail();
   return parsedUrl;
 }
