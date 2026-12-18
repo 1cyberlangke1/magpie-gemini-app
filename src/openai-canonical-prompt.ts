@@ -73,8 +73,8 @@ export function buildCanonicalPrompt(
   const preamble = [systemText, instruction, structuredInstruction].filter(Boolean).join('\n\n');
   const tailReminder = buildToolTailReminder(policy, isNativeTool);
   const prompt = '[System Instructions]\n' + preamble + '\n\n' + userText + tailReminder;
-  if (body.native_search && Buffer.byteLength(prompt) > searchMaxBytes) fail('NATIVE_SEARCH_PROMPT_TOO_LARGE', 413);
-  if (body.native_youtube && Buffer.byteLength(prompt) > NATIVE_YOUTUBE_PROMPT_MAX_BYTES) fail('NATIVE_YOUTUBE_PROMPT_TOO_LARGE', 413);
-  if (prompt.length > maxChars || Buffer.byteLength(prompt) > PROMPT_MAX_BYTES) fail('PROMPT_TOO_LARGE', 413);
+  if (body.native_search && prompt.length * 3 > searchMaxBytes && Buffer.byteLength(prompt) > searchMaxBytes) fail('NATIVE_SEARCH_PROMPT_TOO_LARGE', 413);
+  if (body.native_youtube && prompt.length * 3 > NATIVE_YOUTUBE_PROMPT_MAX_BYTES && Buffer.byteLength(prompt) > NATIVE_YOUTUBE_PROMPT_MAX_BYTES) fail('NATIVE_YOUTUBE_PROMPT_TOO_LARGE', 413);
+  if (prompt.length > maxChars || (prompt.length * 3 > PROMPT_MAX_BYTES && Buffer.byteLength(prompt) > PROMPT_MAX_BYTES)) fail('PROMPT_TOO_LARGE', 413);
   return { messages: [{ role: 'user', content: prompt }], images, toolCount: body.tools.length, nativeSearchMaxPromptBytes: searchMaxBytes };
 }

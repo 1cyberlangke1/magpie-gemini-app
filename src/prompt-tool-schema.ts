@@ -525,7 +525,9 @@ function isExactMultipleOf(value: number, multiple: number): boolean {
   return mCoeff !== 0n && vCoeff % mCoeff === 0n;
 }
 
+const HIGH_SURROGATE_RE = /[\ud800-\udbff]/;
 export function codePointLength(value: string): number {
+  if (!HIGH_SURROGATE_RE.test(value)) return value.length;
   let count = 0;
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);

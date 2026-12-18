@@ -172,14 +172,14 @@ export function text(value: unknown, { nullable = false }: { nullable?: boolean 
   if (nullable && value === null) return null;
   if (typeof value !== 'string' || !value.isWellFormed()) fail('INVALID_TEXT');
   const textValue = value as string;
-  if (textValue.length > resolveMaxPromptChars() || Buffer.byteLength(textValue) > PROMPT_MAX_BYTES) fail('PROMPT_TOO_LARGE', 413);
+  if (textValue.length > resolveMaxPromptChars() || (textValue.length * 3 > PROMPT_MAX_BYTES && Buffer.byteLength(textValue) > PROMPT_MAX_BYTES)) fail('PROMPT_TOO_LARGE', 413);
   return textValue;
 }
 // Validate UTF-8 and hard byte bounds for stripped replay scratchpad fields
 // without enforcing GEMINI_PROMPT_MAX_CHARS (which bounds rendered prompt text).
 export function strippedText(value: unknown, param: string | null = null): string {
   if (typeof value !== 'string') fail('INVALID_TEXT', 400, param);
-  if (Buffer.byteLength(value as string) > PROMPT_MAX_BYTES) fail('REQUEST_TOO_LARGE', 413, param);
+  if ((value as string).length * 3 > PROMPT_MAX_BYTES && Buffer.byteLength(value as string) > PROMPT_MAX_BYTES) fail('REQUEST_TOO_LARGE', 413, param);
   if (!(value as string).isWellFormed()) fail('INVALID_TEXT', 400, param);
   return value as string;
 }

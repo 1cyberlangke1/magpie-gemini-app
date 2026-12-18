@@ -16,6 +16,9 @@ const CALLER_RESULT_MARKER = '[Caller tool result]';
 // - 'none'    : definitely ordinary text (safe to stream immediately)
 type CallerResultWireState = 'match' | 'pending' | 'none';
 function classifyCallerResultWire(str: string, { jsonOnly = false }: { jsonOnly?: boolean } = {}): CallerResultWireState {
+  if (!str.length) return 'pending';
+  const first = str.charCodeAt(0);
+  if (first !== 32 && first !== (jsonOnly ? 123 : 91)) return 'none';
   let i = 0;
   const skipIndent = (): void => {
     let spaces = 0;
@@ -85,6 +88,7 @@ function callerResultPreviewCut(str: string): number {
 const URL_PREVIEW_TRIGGERS = ['http://', 'https://', 'www.', '[http://', '[https://', '[www.'];
 const BLOCK_PREFIX_RE = /^(?: {4}|\t| {0,3}(?:>|[-+*][ \t]|\d+[.)][ \t]))/;
 const TILDE_FENCE_OPEN_RE = /^ {0,3}~{3,}/;
+const OPENING_FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
 const SPAN_OPEN_PREFIX = '[span_';
 const SPAN_START_SUFFIX = 'start_span)';
 const SPAN_END_SUFFIX = 'end_span)';
@@ -133,6 +137,8 @@ export function matchGroundingSpanMarker(str: string, i: number): SpanMarkerMatc
   return { kind: 'full', length: pos + suffix.length - i };
 }
 function matchUrlPreviewTrigger(str: string, i: number): 'none' | 'partial' | 'full' {
+  const c0 = str.charCodeAt(i);
+  if (c0 !== 104 && c0 !== 72 && c0 !== 119 && c0 !== 87 && c0 !== 91) return 'none';
   if (i > 0 && isAsciiAlnum(str.charCodeAt(i - 1))) return 'none';
   const rem = str.length - i;
   let partial = false;
@@ -190,7 +196,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       leadingWhitespace = '';
       return;
     }
-    if (chunk.trim().length > 0) hasVisibleContent = true;
+    if (!hasVisibleContent && chunk.trim().length > 0) hasVisibleContent = true;
     events.push({ type: 'content', text: chunk });
   };
   const malformed = (reason: string, offset?: number): never => {
@@ -318,12 +324,13 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       scanInlineText(text, raw, eol, events, { interrupted, allowToolFence: false, persistTicks: false, rawOffset: lineStartOffset });
       return;
     }
-    if (!text.trim()) inlineTicks = 0;
+    if (inlineTicks && !text.trim()) inlineTicks = 0;
     scanInlineText(text, raw, eol, events, { interrupted, allowToolFence: true, persistTicks: true, rawOffset: lineStartOffset });
   };
   const line = (raw: string, final: boolean, events: SplitterEvent[], lineStartOffset: number = consumedChars, interrupted: boolean = false): void => {
     if (suppressed) return;
-    const eol = /\r?\n$/.exec(raw)?.[0] ?? '';
+    const rawLen = raw.length;
+    const eol = rawLen > 0 && raw.charCodeAt(rawLen - 1) === 10 ? (rawLen > 1 && raw.charCodeAt(rawLen - 2) === 13 ? '\r\n' : '\n') : '';
     const text = eol ? raw.slice(0, -eol.length) : raw;
     if (heldMarkerLine !== null) {
       if (mode === 'text' && !inlineTicks && seen === 0 && classifyCallerResultWire(text, { jsonOnly: true }) === 'match') {
@@ -335,7 +342,8 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       heldMarkerOffset = 0;
     }
     // Prefix-only matching avoids backtracking across long untrusted lines.
-    const opening = /^ {0,3}(`{3,}|~{3,})/.exec(text);
+    const c0 = text.charCodeAt(0);
+    const opening = (c0 === 96 || c0 === 126 || c0 === 32) ? OPENING_FENCE_RE.exec(text) : null;
     const openingMatchLength = opening?.[0].length ?? 0;
     const run = opening?.[1], info = opening ? text.slice(openingMatchLength) : '';
     if (mode === 'tool') {

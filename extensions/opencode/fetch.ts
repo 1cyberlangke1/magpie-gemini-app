@@ -777,19 +777,34 @@ export function createOpenCodeFetch({
       wakeDrainWaiters();
     };
 
+    let cachedSseModel = '';
+    let ssePrefix = '';
+    const sseNullSuffix = includeUsage ? ',"finish_reason":null}],"usage":null}\n\n' : ',"finish_reason":null}]}\n\n';
+    const getSsePrefix = (): string => {
+      if (cachedSseModel !== effectiveModel) {
+        cachedSseModel = effectiveModel;
+        ssePrefix = `data: {"id":${JSON.stringify(completionId)},"object":"chat.completion.chunk","created":${String(created)},"model":${JSON.stringify(effectiveModel)},"choices":[{"index":0,"delta":`;
+      }
+      return ssePrefix;
+    };
     const sendDeltaChunk = (
       delta: Record<string, unknown>,
       finishReason: string | null = null,
-      extra: Record<string, unknown> = {},
-    ): Promise<void> => pushSse(`data: ${JSON.stringify({
-      id: completionId,
-      object: 'chat.completion.chunk',
-      created,
-      model: effectiveModel,
-      choices: [{ index: 0, delta, finish_reason: finishReason }],
-      ...(includeUsage ? { usage: null } : {}),
-      ...extra,
-    })}\n\n`);
+      extra?: Record<string, unknown>,
+    ): Promise<void> => {
+      if (finishReason === null && extra === undefined) {
+        return pushSse(`${getSsePrefix()}${JSON.stringify(delta)}${sseNullSuffix}`);
+      }
+      return pushSse(`data: ${JSON.stringify({
+        id: completionId,
+        object: 'chat.completion.chunk',
+        created,
+        model: effectiveModel,
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+        ...(includeUsage ? { usage: null } : {}),
+        ...extra,
+      })}\n\n`);
+    };
 
     const maybeSendUsageChunk = (): Promise<void> => {
       if (!includeUsage) return Promise.resolve();
@@ -846,13 +861,13 @@ export function createOpenCodeFetch({
               ensureRoleSent();
               emittedAny = true;
               publishedThoughtBytes += Buffer.byteLength(ev.reasoning_content, 'utf8');
-              await sendDeltaChunk({ reasoning_content: ev.reasoning_content }, null);
+              await pushSse(`${getSsePrefix()}{"reasoning_content":${JSON.stringify(ev.reasoning_content)}}${sseNullSuffix}`);
             }
             if (typeof ev.content === 'string' && ev.content.length > 0) {
               ensureRoleSent();
               emittedAny = true;
               publishedBytes += Buffer.byteLength(ev.content, 'utf8');
-              await sendDeltaChunk({ content: ev.content }, null);
+              await pushSse(`${getSsePrefix()}{"content":${JSON.stringify(ev.content)}}${sseNullSuffix}`);
             }
             if (ev.call) {
               ensureRoleSent();

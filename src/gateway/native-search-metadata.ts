@@ -112,6 +112,16 @@ function decodeVarint(bytes: Buffer): bigint {
 
 /** Decode a non-negative int32 varint (rejecting negative two's complement and > 2147483647). */
 function decodeNonNegativeInt32(bytes: Buffer, label: string): number {
+  const len = bytes.length;
+  if (len >= 1 && len <= 4 && ((bytes[len - 1] as number) & 0x80) === 0) {
+    let val = 0;
+    for (let i = 0; i < len - 1; i++) {
+      const b = bytes[i] as number;
+      if ((b & 0x80) === 0) fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Trailing bytes in varint payload");
+      val |= (b & 0x7f) << (i * 7);
+    }
+    return val | (((bytes[len - 1] as number) & 0x7f) << ((len - 1) * 7));
+  }
   const raw = decodeVarint(bytes);
   if (BigInt.asIntN(64, raw) < 0n || raw > 2147483647n) {
     fail(METADATA_ERROR_CODES.INVALID_RANGE, `${label} is negative or exceeds int32 range`);
@@ -121,6 +131,7 @@ function decodeNonNegativeInt32(bytes: Buffer, label: string): number {
 
 /** Decode a boolean varint (must be 0 or 1). */
 function decodeBool(bytes: Buffer): boolean {
+  if (bytes.length === 1 && (bytes[0] as number) <= 1) return bytes[0] === 1;
   const raw = decodeVarint(bytes);
   if (raw === 0n) return false;
   if (raw === 1n) return true;
@@ -208,7 +219,7 @@ function parseAndValidate(payload: Buffer, schema: FieldSchema, containerName: s
   } catch {
     fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, parseErrorMessage);
   }
-  const counts = new Map<number, number>();
+  let seen = 0;
   for (const f of fields) {
     const rule = schema[f.number];
     if (!rule) continue;
@@ -218,11 +229,11 @@ function parseAndValidate(payload: Buffer, schema: FieldSchema, containerName: s
         `Field ${rule.name} (number ${String(f.number)}) in ${containerName} has invalid wire type ${String(f.wire)}, expected ${String(rule.expectedWire)}`,
       );
     }
-    const count = (counts.get(f.number) || 0) + 1;
-    if (count > rule.maxCount) {
+    const bit = 1 << f.number;
+    if (seen & bit) {
       fail(METADATA_ERROR_CODES.DUPLICATE_FIELD, `Duplicate field ${rule.name} (number ${String(f.number)}) in ${containerName}`);
     }
-    counts.set(f.number, count);
+    seen |= bit;
   }
   return fields;
 }
@@ -352,38 +363,38 @@ export interface BoundedNativeSearchMetadataOptions {
   maxSources: number;
 }
 
+const DEFAULT_METADATA_OPTIONS: Readonly<BoundedNativeSearchMetadataOptions> = Object.freeze({
+  maxInputBytes: METADATA_LIMITS.MAX_INPUT_BYTES,
+  maxCitations: METADATA_LIMITS.MAX_CITATIONS,
+  maxSources: METADATA_LIMITS.MAX_SOURCES,
+});
+
 function boundedOptions(optionsInput: unknown): BoundedNativeSearchMetadataOptions {
-  const options: unknown = optionsInput === undefined ? {} : optionsInput;
-  if (!options || typeof options !== "object" || Array.isArray(options)) {
+  if (optionsInput === undefined) return DEFAULT_METADATA_OPTIONS;
+  if (!optionsInput || typeof optionsInput !== "object" || Array.isArray(optionsInput)) {
     fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Invalid metadata limits");
   }
-  const optionsRecord = options as Record<string, unknown>;
-  const allowed: Record<keyof BoundedNativeSearchMetadataOptions, number> = {
-    maxInputBytes: METADATA_LIMITS.MAX_INPUT_BYTES,
-    maxCitations: METADATA_LIMITS.MAX_CITATIONS,
-    maxSources: METADATA_LIMITS.MAX_SOURCES,
-  };
+  const optionsRecord = optionsInput as Record<string, unknown>;
+  let result: BoundedNativeSearchMetadataOptions | null = null;
   for (const key of Object.keys(optionsRecord)) {
-    if (!Object.hasOwn(allowed, key)) {
+    if (!Object.hasOwn(DEFAULT_METADATA_OPTIONS, key)) {
       fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Invalid metadata limits");
     }
-  }
-  const result = { ...allowed };
-  for (const key of Object.keys(allowed) as Array<keyof BoundedNativeSearchMetadataOptions>) {
-    if (!Object.hasOwn(optionsRecord, key)) continue;
-    const value = optionsRecord[key];
-    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > allowed[key]) {
+    const k = key as keyof BoundedNativeSearchMetadataOptions;
+    const value = optionsRecord[k];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > DEFAULT_METADATA_OPTIONS[k]) {
       fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Invalid metadata limits");
     }
-    result[key] = value;
+    result ??= { ...DEFAULT_METADATA_OPTIONS };
+    result[k] = value;
   }
-  return result;
+  return result ?? DEFAULT_METADATA_OPTIONS;
 }
 
 /** 输入：模型响应字节与上限选项；输出：引用/来源元数据；行为：纯解码不执行搜索。 */
 export function decodeNativeSearchMetadata(
   modelResponseBytes: unknown,
-  optionsInput: unknown = {},
+  optionsInput?: unknown,
 ): NativeSearchMetadataResult {
   return decodeNativeSearchMetadataInternal(modelResponseBytes, null, optionsInput);
 }
@@ -392,7 +403,7 @@ export function decodeNativeSearchMetadata(
 export function decodeNativeSearchMetadataFromFields(
   modelResponseBytes: unknown,
   preParsedFields: ProtoFieldList,
-  optionsInput: unknown = {},
+  optionsInput?: unknown,
 ): NativeSearchMetadataResult {
   return decodeNativeSearchMetadataInternal(modelResponseBytes, preParsedFields, optionsInput);
 }
@@ -400,7 +411,7 @@ export function decodeNativeSearchMetadataFromFields(
 function decodeNativeSearchMetadataInternal(
   modelResponseBytes: unknown,
   preParsedFields: ProtoFieldList | null,
-  optionsInput: unknown = {},
+  optionsInput?: unknown,
 ): NativeSearchMetadataResult {
   const options = boundedOptions(optionsInput);
   let bytes: Buffer;
@@ -452,22 +463,27 @@ function decodeNativeSearchMetadataInternal(
   const citations: NativeSearchCitation[] = [];
   const webSources: NativeSearchWebSource[] = [];
   const excludedUrls: string[] = [];
-  const excludedSeen = new Set<string>();
+  let excludedSeen: Set<string> | null = null;
 
-  for (const f of fields) {
-    if (f.number === 6) {
-      citations.push(decodeCitation(f.payload));
-    } else if (f.number === 14) {
-      const source = decodeRenderableSource(f.payload);
-      if (source === null) continue;
-      if ("excludedUrl" in source) {
-        const canonicalExcluded = canonicalWebUrlKey(source.excludedUrl);
-        if (canonicalExcluded && !excludedSeen.has(canonicalExcluded)) {
-          excludedSeen.add(canonicalExcluded);
-          excludedUrls.push(canonicalExcluded);
+  if (rawCitationCount > 0 || rawSourceCount > 0) {
+    for (const f of fields) {
+      if (f.number === 6) {
+        citations.push(decodeCitation(f.payload));
+      } else if (f.number === 14) {
+        const source = decodeRenderableSource(f.payload);
+        if (source === null) continue;
+        if ("excludedUrl" in source) {
+          const canonicalExcluded = canonicalWebUrlKey(source.excludedUrl);
+          if (canonicalExcluded) {
+            excludedSeen ??= new Set<string>();
+            if (!excludedSeen.has(canonicalExcluded)) {
+              excludedSeen.add(canonicalExcluded);
+              excludedUrls.push(canonicalExcluded);
+            }
+          }
+        } else {
+          webSources.push(source);
         }
-      } else {
-        webSources.push(source);
       }
     }
   }

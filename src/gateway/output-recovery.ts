@@ -1,7 +1,7 @@
 // Only a fully completed, verified empty ordinary turn is recoverable automatically.
 // Never promote thoughts/shareable/structured output to an assistant answer.
 import { MODEL_MODES, canonicalModel } from '../openai-contract.ts';
-import { findUniqueField, parse, type ProtoField } from '../../native-wire/protobuf.ts';
+import { parse, type ProtoField } from '../../native-wire/protobuf.ts';
 import { protocolError } from '../tool-protocol.ts';
 
 // Shared structural views for gateway error objects. Unknown fields are kept
@@ -90,50 +90,66 @@ export interface InspectNativeOutputOptions {
   preferWrappedThought?: boolean | undefined;
   onThoughtText?: ((value: string, meta: { wrapped: boolean }) => void) | null | undefined;
 }
+const invalidNativeResponse = (): never => { throw protocolError('INVALID_NATIVE_RESPONSE', 502); };
+function safeParse(bytes: Buffer): ProtoField[] {
+  try { return parse(bytes); } catch { return invalidNativeResponse(); }
+}
 export function inspectNativeOutput(
   fields: ProtoField[],
   preParsedModelFields: ProtoField[] | null = null,
   { includeThoughts = false, preferWrappedThought = false, onThoughtText = null }: InspectNativeOutputOptions = {},
 ): NativeOutputInspection {
-  const singular = (list: ProtoField[], number: number, wire = 2): ProtoField | undefined =>
-    findUniqueField(list, number, () => { throw protocolError('INVALID_NATIVE_RESPONSE', 502); }, wire);
-  const refusal = [13, 17].some(number => singular(fields, number) !== undefined);
-  const safeParse = (bytes: Buffer): ProtoField[] => {
-    try { return parse(bytes); } catch { throw protocolError('INVALID_NATIVE_RESPONSE', 502); }
-  };
-  const model = singular(fields, 1);
+  let model: ProtoField | undefined, refusal13: ProtoField | undefined, refusal17: ProtoField | undefined, refusal17Invalid = false;
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
+    if (f === undefined) continue;
+    if (f.number === 1) { if (f.wire !== 2 || model !== undefined) invalidNativeResponse(); model = f; }
+    else if (f.number === 13) { if (f.wire !== 2 || refusal13 !== undefined) invalidNativeResponse(); refusal13 = f; }
+    else if (f.number === 17) { if (f.wire !== 2 || refusal17 !== undefined) refusal17Invalid = true; else refusal17 = f; }
+  }
+  if (refusal13 === undefined && refusal17Invalid) invalidNativeResponse();
   const mf = model ? (Array.isArray(preParsedModelFields) ? preParsedModelFields : safeParse(model.payload)) : [];
-  const shareable = singular(mf, 7), thoughts = singular(mf, 12);
-  const tf = thoughts ? safeParse(thoughts.payload) : [];
-  const thoughtText = singular(tf, 1);
-  if (includeThoughts && typeof onThoughtText === 'function' && thoughtText?.payload.length) {
-    const decodedThought = decodeThoughtPayloadWithMeta(thoughtText.payload, { preferWrapped: preferWrappedThought });
-    if (decodedThought !== null) onThoughtText(decodedThought.text, { wrapped: decodedThought.wrapped });
+  let shareable: ProtoField | undefined, thoughts: ProtoField | undefined, structuredThoughtHeaderBytes = 0;
+  let completenessField: ProtoField | undefined, completenessCount = 0, structured = false;
+  for (let i = 0; i < mf.length; i++) {
+    const f = mf[i];
+    if (f === undefined) continue;
+    switch (f.number) {
+      case 7: if (f.wire !== 2 || shareable !== undefined) invalidNativeResponse(); shareable = f; break;
+      case 12: if (f.wire !== 2 || thoughts !== undefined) invalidNativeResponse(); thoughts = f; break;
+      case 16: if (f.wire === 2 && f.payload.length > 0) structuredThoughtHeaderBytes += f.payload.length; break;
+      case 19: completenessCount++; completenessField = f; break;
+      case 4: case 5: case 13: case 21: case 23: case 24: case 25: if (f.payload.length > 0) structured = true; break;
+    }
   }
-  let thoughtBytes = thoughtText?.payload.length ?? 0;
-  for (const field of tf) {
-    if (field.number === 3 && field.wire === 2 && field.payload.length > 0) thoughtBytes += field.payload.length;
+  let thoughtText: ProtoField | undefined, thoughtBytes = 0;
+  if (thoughts) {
+    const tf = safeParse(thoughts.payload);
+    for (let i = 0; i < tf.length; i++) {
+      const f = tf[i];
+      if (f === undefined) continue;
+      if (f.number === 1) { if (f.wire !== 2 || thoughtText !== undefined) invalidNativeResponse(); thoughtText = f; thoughtBytes += f.payload.length; }
+      else if (f.number === 3 && f.wire === 2 && f.payload.length > 0) thoughtBytes += f.payload.length;
+    }
+    if (includeThoughts && typeof onThoughtText === 'function' && thoughtText?.payload.length) {
+      const decodedThought = decodeThoughtPayloadWithMeta(thoughtText.payload, { preferWrapped: preferWrappedThought });
+      if (decodedThought !== null) onThoughtText(decodedThought.text, { wrapped: decodedThought.wrapped });
+    }
   }
-  // Structured thought headers (ModelResponse field 16) can repeat; sum wire===2 payloads without singular().
-  let structuredThoughtHeaderBytes = 0;
-  for (const field of mf) {
-    if (field.number === 16 && field.wire === 2 && field.payload.length > 0) structuredThoughtHeaderBytes += field.payload.length;
+  let completenessState: number | null = null;
+  if (completenessCount === 1 && completenessField !== undefined && completenessField.wire === 0 && completenessField.payload.length <= 5) {
+    let val = 0, mult = 1;
+    for (let i = 0; i < completenessField.payload.length; i++) { val += ((completenessField.payload[i] as number) & 127) * mult; mult *= 128; }
+    completenessState = val;
   }
-  const nativeThoughtBytes = thoughtBytes + structuredThoughtHeaderBytes;
-  const thoughtsPresent = thoughtBytes > 0;
-  // Descriptor model field19 is completenessState. Retain only the bounded raw
-  // enum for diagnostics; its values are not established as acceptance rules.
-  const completeness = mf.filter(field => field.number === 19);
-  const onlyCompleteness = completeness[0];
-  const cf = completeness.length === 1 && onlyCompleteness !== undefined && onlyCompleteness.wire === 0 ? onlyCompleteness : null;
-  const completenessState = cf && cf.payload.length <= 5
-    ? cf.payload.reduce((value: number, byte: number, i: number) => value + (byte & 127) * 2 ** (7 * i), 0) : null;
-  // Native media/tree/artifact/goal channels are not caller-owned prompt tools.
-  const structured = [4, 5, 13, 21, 23, 24, 25].some(number => mf.some(field => field.number === number && field.payload.length > 0));
-  return { nativeShareableTextBytes: shareable?.payload.length ?? 0, nativeThoughtsPresent: thoughtsPresent,
-    nativeThoughtBytes,
-    nativeStructuredOutputPresent: structured, nativeRefusalPresent: refusal,
-    ...(completenessState !== null && Number.isSafeInteger(completenessState) && completenessState >= 0 && completenessState <= 0x7fffffff ? { nativeCompletenessState: completenessState } : {}) };
+  return {
+    nativeShareableTextBytes: shareable?.payload.length ?? 0,
+    nativeThoughtsPresent: thoughtBytes > 0,
+    nativeThoughtBytes: thoughtBytes + structuredThoughtHeaderBytes,
+    nativeStructuredOutputPresent: structured,
+    nativeRefusalPresent: refusal13 !== undefined || refusal17 !== undefined,
+    ...(completenessState !== null && Number.isSafeInteger(completenessState) && completenessState >= 0 && completenessState <= 0x7fffffff ? { nativeCompletenessState: completenessState } : {}),
+  };
 }
 export function isVerifiedEmptyResponse(error: CodedErrorView | null | undefined, model: unknown, { allowAutoModel = false }: { allowAutoModel?: boolean | undefined } = {}): boolean {
   const resolvedModel = canonicalModel(model);
