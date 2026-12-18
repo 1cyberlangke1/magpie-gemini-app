@@ -188,7 +188,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   const makeSplitter = (): ToolCallSplitter => createToolCallSplitter({ policy, stripGroundingSpans: !body.response_format });
   let liveSplitter: ToolCallSplitter | null = incremental ? makeSplitter() : null;
   const requireSplitter = (): ToolCallSplitter => liveSplitter as ToolCallSplitter;
-  let liveItems: SplitterEvent[] = [], liveContent = '', hasNonWhitespaceLiveContent = false, livePreCallContent = '', liveCalls: SplitterToolCall[] = [], publishedContent = '', publishedCalls = 0, liveSyncedLength = 0;
+  let liveItems: SplitterEvent[] = [], liveContent = '', hasNonWhitespaceLiveContent = false, livePreCallContent = '', liveCalls: SplitterToolCall[] = [], publishedContent = '', publishedCalls = 0, liveSyncedLength = 0, publishedBaseLen = 0, publishedPreview = '', publishedMode: 'content' | 'pre' | 'pre_only' | '' = '';
   const hasLiveNonWhitespace = (): boolean => hasNonWhitespaceLiveContent;
   let liveToolError: ProtocolError | null = null, liveToolErrorTailStart = 0, liveToolErrorDeadline: number | null = null;
   let validatedIdleOutput: ProbeSnapshot | null = null, readExit = 'none';
@@ -285,7 +285,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     }
     liveSplitter = splitter;
     liveItems = items;
-    liveContent = content;
+    liveContent = content; publishedBaseLen = -1;
     hasNonWhitespaceLiveContent = NON_WHITESPACE_RE.test(content);
     livePreCallContent = preCallContent;
     liveCalls = calls;
@@ -314,20 +314,46 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         liveCalls.push(item.call);
       }
     }
-    const text = visibleText(liveCalls.length > 0, livePreCallContent, liveContent, requireSplitter(), final);
-    if (!text.startsWith(publishedContent)) {
+    const nextMode: 'content' | 'pre' | 'pre_only' = (!deferCalls || final) ? 'content' : (liveCalls.length > 0 ? 'pre_only' : 'pre');
+    const base = nextMode === 'content' ? liveContent : livePreCallContent;
+    const preview = nextMode === 'pre_only' ? '' : requireSplitter().preview();
+    const textLen = base.length + preview.length;
+    let isMonotonic: boolean;
+    if (publishedContent.length === 0) {
+      isMonotonic = true;
+    } else if (publishedBaseLen >= 0 && nextMode === publishedMode && base.length >= publishedBaseLen) {
+      if (publishedPreview.length === 0) {
+        isMonotonic = true;
+      } else {
+        const grown = base.length - publishedBaseLen;
+        if (grown >= publishedPreview.length) {
+          isMonotonic = base.startsWith(publishedPreview, publishedBaseLen);
+        } else {
+          isMonotonic = base.startsWith(publishedPreview.slice(0, grown), publishedBaseLen) &&
+            preview.startsWith(publishedPreview.slice(grown));
+        }
+      }
+    } else {
+      isMonotonic = (preview.length ? base + preview : base).startsWith(publishedContent);
+    }
+    if (!isMonotonic) {
+      const text = preview.length ? base + preview : base;
       const committed = committedOutput();
       if (snapshotId === null || committed.publishedBytes || committed.toolCallCount || committed.streamCommitted === true) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
         phase: 'output', nonMonotonicSite: 'provider_publish', sameResponseIdentity: snapshotId !== null,
         snapshotPriorBytes: Buffer.byteLength(publishedContent), snapshotNextBytes: Buffer.byteLength(text),
         snapshotCommonPrefixBytes: commonPrefixBytes(publishedContent, text), ...committed });
       await deliver({ reset: true, sameResponseIdentity: true, response: identity });
-      publishedContent = ''; publishedCalls = 0;
+      publishedContent = ''; publishedCalls = 0; publishedBaseLen = 0; publishedPreview = ''; publishedMode = '';
     }
-    if (text.length > publishedContent.length) {
+    if (textLen > publishedContent.length) {
+      const text = preview.length ? base + preview : base;
       const content = text.slice(publishedContent.length);
       await deliver({ content, response: getResponseMeta() });
       publishedContent = text;
+      publishedBaseLen = base.length;
+      publishedPreview = preview;
+      publishedMode = nextMode;
     }
     while ((!deferCalls || final) && publishedCalls < liveCalls.length) {
       if (body.parallel_tool_calls === false && publishedCalls >= 1) fail('PARALLEL_TOOL_CALLS_DISABLED');
@@ -462,7 +488,18 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         if (idleSplitter.state === 'text' && trailingLine && PENDING_TOOL_OPEN_RE.test(trailingLine)) {
           return { kind: 'streaming_tool' };
         }
-        if (idleSplitter.toolCallCount > 0 || body.response_format || policy.choice === 'required' || policy.forced) {
+        if (idleSplitter.toolCallCount > 0 || policy.choice === 'required' || policy.forced) {
+          return probeFullRawText();
+        }
+        if (body.response_format) {
+          if (!modelComplete) {
+            const tail = (trailingLine || rawText).trimEnd();
+            const lastChar = tail ? tail.charCodeAt(tail.length - 1) : 0;
+            // Defer full re-split/JSON parse until completion or a plausible JSON value terminator.
+            if (lastChar !== 125 && lastChar !== 93 && lastChar !== 34 && lastChar !== 101 && lastChar !== 108 && (lastChar < 48 || lastChar > 57)) {
+              return { kind: 'none' };
+            }
+          }
           return probeFullRawText();
         }
         if (idleHasNonWs && idleContent.length > 1024) return { kind: 'clean_output', hasCalls: false };
@@ -680,7 +717,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
               rebased = true;
             } else if (incremental) {
               if (liveSyncedLength > 0) await deliver({ reset: true, sameResponseIdentity: true, response: identity });
-              liveSplitter = makeSplitter(); liveItems = []; liveContent = ''; hasNonWhitespaceLiveContent = false; livePreCallContent = ''; liveCalls = []; publishedContent = ''; publishedCalls = 0; liveSyncedLength = 0; liveToolError = null; liveToolErrorTailStart = 0; liveToolErrorDeadline = null;
+              liveSplitter = makeSplitter(); liveItems = []; liveContent = ''; hasNonWhitespaceLiveContent = false; livePreCallContent = ''; liveCalls = []; publishedContent = ''; publishedCalls = 0; liveSyncedLength = 0; publishedBaseLen = 0; publishedPreview = ''; publishedMode = ''; liveToolError = null; liveToolErrorTailStart = 0; liveToolErrorDeadline = null;
             }
           }
           if (id) snapshotId = id;

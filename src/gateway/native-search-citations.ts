@@ -390,18 +390,33 @@ export function extractNativeSearchAnnotationsAndSources(
     if (needSrc) pushSource(url, title);
   }
 
-  let urlPositions: number[] | null = null;
+  let urlIndex: Map<string, number[]> | null = null;
+  const originEndRe = /[/?#]/;
+  const originScanRe = /https?:\/\/[^/?#\s<>()[\]{}"'`,;]+/g;
   const findUrlOffset = (targetUrl: string): number => {
     if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
       return text.indexOf(targetUrl);
     }
-    if (urlPositions === null) {
-      urlPositions = [];
-      const re = /https?:\/\//g;
-      for (let m = re.exec(text); m !== null; m = re.exec(text)) urlPositions.push(m.index);
+    const schemeEnd = targetUrl.indexOf('://') + 3;
+    const relEnd = originEndRe.exec(targetUrl.slice(schemeEnd));
+    const origin = relEnd ? targetUrl.slice(0, schemeEnd + relEnd.index) : targetUrl;
+    if (/[\s<>()[\]{}"'`,;]/.test(origin)) {
+      return text.indexOf(targetUrl);
     }
-    for (let i = 0; i < urlPositions.length; i++) {
-      const pos = urlPositions[i] as number;
+    if (urlIndex === null) {
+      urlIndex = new Map<string, number[]>();
+      originScanRe.lastIndex = 0;
+      for (let m = originScanRe.exec(text); m !== null; m = originScanRe.exec(text)) {
+        const key = m[0];
+        let bucket = urlIndex.get(key);
+        if (!bucket) { bucket = []; urlIndex.set(key, bucket); }
+        bucket.push(m.index);
+      }
+    }
+    const bucket = urlIndex.get(origin);
+    if (!bucket) return -1;
+    for (let i = 0; i < bucket.length; i++) {
+      const pos = bucket[i] as number;
       if (text.startsWith(targetUrl, pos)) return pos;
     }
     return -1;

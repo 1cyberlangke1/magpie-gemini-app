@@ -525,6 +525,11 @@ export class ContinuationCache {
   #byKey = new Map<string, ContinuationEntry>();
   #byConvId = new Map<string, ContinuationEntry>();
   #byOwner = new Map<string, Set<ContinuationEntry>>();
+  #byCreatedAt = new Set<ContinuationEntry>();
+  #byKeyOrderDirty = false;
+  #byCreatedAtOrderDirty = false;
+  #lastKeyTs = Number.NEGATIVE_INFINITY;
+  #lastCreatedTs = Number.NEGATIVE_INFINITY;
   #epoch = 0;
   #hits = 0;
   #misses = 0;
@@ -636,8 +641,13 @@ export class ContinuationCache {
         if (!this.#evictOldest(null, false)) break;
       }
       if (this.#byKey.size >= this.maxEntries) continue;
+      if (entry.lastUsedAt < this.#lastKeyTs) this.#byKeyOrderDirty = true;
+      else this.#lastKeyTs = entry.lastUsedAt;
+      if (entry.createdAt < this.#lastCreatedTs) this.#byCreatedAtOrderDirty = true;
+      else this.#lastCreatedTs = entry.createdAt;
       this.#byKey.set(entry.key, entry);
       this.#byConvId.set(entry.convId, entry);
+      this.#byCreatedAt.add(entry);
       this.#addOwnerEntry(entry);
     }
   }
@@ -762,7 +772,7 @@ export class ContinuationCache {
 
   #deleteEntry(entry: ContinuationEntry, countEviction = false): void {
     const existed = this.#byKey.get(entry.key) === entry;
-    if (existed) this.#byKey.delete(entry.key);
+    if (existed) { this.#byKey.delete(entry.key); this.#byCreatedAt.delete(entry); }
     if (this.#byConvId.get(entry.convId) === entry) this.#byConvId.delete(entry.convId);
     if (existed) {
       if (entry.leased) {
@@ -777,9 +787,24 @@ export class ContinuationCache {
 
   #purgeExpired(now: number = this.now()): void {
     if (this.idleTtlMs === Number.POSITIVE_INFINITY && this.maxAgeMs === Number.POSITIVE_INFINITY) return;
-    for (const entry of this.#byKey.values()) {
-      if (!entry.leased && this.#isExpired(entry, now)) {
-        this.#deleteEntry(entry, true);
+    if (this.#byKeyOrderDirty || this.#byCreatedAtOrderDirty) {
+      for (const entry of this.#byKey.values()) {
+        if (!entry.leased && this.#isExpired(entry, now)) {
+          this.#deleteEntry(entry, true);
+        }
+      }
+      return;
+    }
+    if (this.idleTtlMs !== Number.POSITIVE_INFINITY) {
+      for (const entry of this.#byKey.values()) {
+        if (now - entry.lastUsedAt <= this.idleTtlMs) break;
+        if (!entry.leased) this.#deleteEntry(entry, true);
+      }
+    }
+    if (this.maxAgeMs !== Number.POSITIVE_INFINITY) {
+      for (const entry of this.#byCreatedAt.values()) {
+        if (now - entry.createdAt <= this.maxAgeMs) break;
+        if (!entry.leased) this.#deleteEntry(entry, true);
       }
     }
   }
@@ -884,6 +909,8 @@ export class ContinuationCache {
         entry.contBytes = nextContBuf;
         entry.contBytesBase64 = nextContBuf.toString("base64");
         entry.turns = nextTurns;
+        if (commitNow < this.#lastKeyTs) this.#byKeyOrderDirty = true;
+        else this.#lastKeyTs = commitNow;
         entry.lastUsedAt = commitNow;
         if (entry.leased) {
           entry.leased = false;
@@ -997,7 +1024,12 @@ export class ContinuationCache {
       generation: 0,
       alive: true,
     };
+    if (now < this.#lastKeyTs) this.#byKeyOrderDirty = true;
+    else this.#lastKeyTs = now;
+    if (now < this.#lastCreatedTs) this.#byCreatedAtOrderDirty = true;
+    else this.#lastCreatedTs = now;
     this.#byKey.set(key, entry);
+    this.#byCreatedAt.add(entry);
     this.#byConvId.set(convId, entry);
     this.#addOwnerEntry(entry);
     this.#seeds++;
@@ -1026,6 +1058,11 @@ export class ContinuationCache {
     this.#byKey.clear();
     this.#byConvId.clear();
     this.#byOwner.clear();
+    this.#byCreatedAt.clear();
+    this.#byKeyOrderDirty = false;
+    this.#byCreatedAtOrderDirty = false;
+    this.#lastKeyTs = Number.NEGATIVE_INFINITY;
+    this.#lastCreatedTs = Number.NEGATIVE_INFINITY;
     if (persist) this.#schedulePersist();
     else if (hadEntries) this.#notify();
   }
