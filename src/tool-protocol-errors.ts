@@ -3,11 +3,9 @@
  * Tool-call blocks outside quoted/ordinary code request execution, including examples.
  * Inline code references are text; legacy prose-prefixed opening blocks are supported.
  */
-import { errorCode, plainObject } from './prompt-tool-schema.ts';
-import type { JsonValue } from './prompt-tool-schema.ts';
-
-export { plainObject };
-export type { JsonValue };
+import { errorStringProp } from './prompt-tool-schema.ts';
+export { errorCode, plainObject } from './prompt-tool-schema.ts';
+export type { JsonValue } from './prompt-tool-schema.ts';
 
 export class ProtocolError extends Error {
   code: string;
@@ -32,13 +30,6 @@ export const protocolError = (code: string, status: number = 400, param: string 
 export const fail = (code: string, status: number = 400, param: string | null = null): never => { throw protocolError(code, status, param); };
 
 // Input: unknown thrown value. Output: string `param` field or null. Expected: never throws.
-export function errorParam(errorValue: unknown): string | null {
-  if (errorValue && typeof errorValue === 'object' && 'param' in errorValue) {
-    const param = (errorValue as { param?: unknown }).param;
-    return typeof param === 'string' ? param : null;
-  }
-  return null;
-}
-export { errorCode };
+export const errorParam = (errorValue: unknown): string | null => errorStringProp(errorValue, 'param') ?? null;
 
 

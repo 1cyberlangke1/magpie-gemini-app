@@ -3,7 +3,7 @@ import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from "./native-res
 import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, formatCallerToolResult, buildToolInstruction } from "../tool-protocol.ts";
 import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.ts";
 import { formatAttachmentMarker } from "../image-input.ts";
-import type { ContinuationStore, PersistedContinuationEntry, PersistedContinuationState } from "./continuation-store.ts";
+import type { ContinuationStore, PersistedContinuationEntry, PersistedContinuationState, PersistedContinuationStats } from "./continuation-store.ts";
 
 export const DEFAULT_MAX_CONTINUATION_ENTRIES = 512;
 export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 256;
@@ -176,8 +176,9 @@ function normalizeContentForPrefixKey(content: unknown): NormalizedContent {
       parts.push({ type: "text", text: partRaw.text });
       continue;
     }
-    if (isMediaContentPart(partRaw)) {
-      parts.push({ type: "media", mediaType: contentPartType(partRaw), digest: digestValue(partRaw) });
+    const mediaType = contentPartType(partRaw);
+    if (MEDIA_CONTENT_PART_TYPES.has(mediaType)) {
+      parts.push({ type: "media", mediaType, digest: digestValue(partRaw) });
       continue;
     }
     parts.push({ type: "other", digest: digestValue(partRaw) });
@@ -258,14 +259,15 @@ export function buildContinuationPlan(
   let lastAssistantIdx = -1;
   let deltaImageOffset = 0;
   let hasToolIdCollision = false;
-  const seenNormalizedCallIds = new Map<string, string>();
+  let seenNormalizedCallIds: Map<string, string> | null = null;
   for (let i = 0; i < body.messages.length; i++) {
     const msg = body.messages[i] as ContinuationMessageView;
     totalMediaParts += countMediaParts(msg.content);
     if (msg.role === "assistant") {
       lastAssistantIdx = i;
       deltaImageOffset = totalMediaParts;
-      if (!hasToolIdCollision && Array.isArray(msg.tool_calls)) {
+      if (!hasToolIdCollision && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+        seenNormalizedCallIds ??= new Map();
         for (const call of msg.tool_calls) {
           const rawId = call.id;
           if (typeof rawId !== "string") continue;
@@ -462,46 +464,29 @@ export interface ContinuationCacheOptions {
   store?: ContinuationStore | null | undefined;
 }
 
-export interface ContinuationSnapshot {
+type ContinuationEntryMetadata = Omit<PersistedContinuationEntry, "contBytes">;
+
+function normalizeAccountLabel(label: unknown): string | undefined {
+  if (typeof label !== "string") return undefined;
+  const trimmed = label.trim();
+  return trimmed || undefined;
+}
+
+export interface ContinuationSnapshot extends PersistedContinuationStats {
   enabled: boolean;
   entries: number;
   maxEntries: number;
   leased: number;
-  hits: number;
-  misses: number;
-  seeds: number;
-  fallbacks: number;
-  bypasses: number;
-  evictions: number;
-  savedWireBytes: number;
 }
 
-export interface ContinuationEntryView {
-  key: string;
-  owner: string;
-  partition: string;
-  accountId: string;
-  accountLabel?: string | undefined;
-  convId: string;
-  createdAt: number;
-  lastUsedAt: number;
-  turns: number;
+export interface ContinuationEntryView extends ContinuationEntryMetadata {
   leased: boolean;
   contBytesLength: number;
 }
 
-interface ContinuationEntry {
-  key: string;
-  owner: string;
-  partition: string;
-  accountId: string;
-  accountLabel?: string | undefined;
-  convId: string;
+interface ContinuationEntry extends ContinuationEntryMetadata {
   contBytes: Buffer;
   contBytesBase64: string;
-  createdAt: number;
-  lastUsedAt: number;
-  turns: number;
   leased: boolean;
   generation: number;
   alive: boolean;
@@ -570,26 +555,38 @@ export class ContinuationCache {
   }
 
   #hmac(owner: string, partition: string | null | undefined, prefixHash: string): string {
+    const payload = `${owner}\0${partition ?? ""}\0${prefixHash}`;
     if (this.#store) {
-      return crypto
-        .createHash("sha256")
-        .update("v2\0")
-        .update(owner)
-        .update("\0")
-        .update(partition ?? "")
-        .update("\0")
-        .update(prefixHash)
-        .digest("hex");
+      return crypto.createHash("sha256").update(`v2\0${payload}`).digest("hex");
     }
     this.#secret ??= crypto.randomBytes(32);
-    return crypto
-      .createHmac("sha256", this.#secret)
-      .update(owner)
-      .update("\0")
-      .update(partition ?? "")
-      .update("\0")
-      .update(prefixHash)
-      .digest("hex");
+    return crypto.createHmac("sha256", this.#secret).update(payload).digest("hex");
+  }
+
+  #entryMetadata(entry: ContinuationEntry): ContinuationEntryMetadata {
+    return {
+      key: entry.key,
+      owner: entry.owner,
+      partition: entry.partition,
+      accountId: entry.accountId,
+      ...(entry.accountLabel ? { accountLabel: entry.accountLabel } : {}),
+      convId: entry.convId,
+      createdAt: entry.createdAt,
+      lastUsedAt: entry.lastUsedAt,
+      turns: entry.turns,
+    };
+  }
+
+  #statsSnapshot(): PersistedContinuationStats {
+    return {
+      hits: this.#hits,
+      misses: this.#misses,
+      seeds: this.#seeds,
+      fallbacks: this.#fallbacks,
+      bypasses: this.#bypasses,
+      evictions: this.#evictions,
+      savedWireBytes: this.#savedWireBytes,
+    };
   }
 
   #hydrateFromStore(): void {
@@ -615,7 +612,7 @@ export class ContinuationCache {
         owner: e.owner,
         partition: e.partition,
         accountId: e.accountId,
-        ...(typeof e.accountLabel === "string" && e.accountLabel.trim() ? { accountLabel: e.accountLabel.trim() } : {}),
+        ...(normalizeAccountLabel(e.accountLabel) ? { accountLabel: normalizeAccountLabel(e.accountLabel) } : {}),
         convId: e.convId,
         contBytes: contBuf,
         contBytesBase64: contBuf.toString("base64"),
@@ -645,18 +642,7 @@ export class ContinuationCache {
     const entries: PersistedContinuationEntry[] = [];
     for (const entry of this.#byKey.values()) {
       if (!entry.alive || this.#isExpired(entry, now)) continue;
-      entries.push({
-        key: entry.key,
-        owner: entry.owner,
-        partition: entry.partition,
-        accountId: entry.accountId,
-        ...(entry.accountLabel ? { accountLabel: entry.accountLabel } : {}),
-        convId: entry.convId,
-        contBytes: entry.contBytesBase64,
-        createdAt: entry.createdAt,
-        lastUsedAt: entry.lastUsedAt,
-        turns: entry.turns,
-      });
+      entries.push({ ...this.#entryMetadata(entry), contBytes: entry.contBytesBase64 });
     }
     return entries;
   }
@@ -664,15 +650,7 @@ export class ContinuationCache {
   #exportPersistedState(): PersistedContinuationState {
     return {
       entries: this.#exportPersistedEntries(),
-      stats: {
-        hits: this.#hits,
-        misses: this.#misses,
-        seeds: this.#seeds,
-        fallbacks: this.#fallbacks,
-        bypasses: this.#bypasses,
-        evictions: this.#evictions,
-        savedWireBytes: this.#savedWireBytes,
-      },
+      stats: this.#statsSnapshot(),
     };
   }
 
@@ -708,19 +686,7 @@ export class ContinuationCache {
     const out: ContinuationEntryView[] = [];
     for (const entry of this.#byKey.values()) {
       if (!entry.alive) continue;
-      out.push({
-        key: entry.key,
-        owner: entry.owner,
-        partition: entry.partition,
-        accountId: entry.accountId,
-        ...(entry.accountLabel ? { accountLabel: entry.accountLabel } : {}),
-        convId: entry.convId,
-        createdAt: entry.createdAt,
-        lastUsedAt: entry.lastUsedAt,
-        turns: entry.turns,
-        leased: entry.leased,
-        contBytesLength: entry.contBytes.length,
-      });
+      out.push({ ...this.#entryMetadata(entry), leased: entry.leased, contBytesLength: entry.contBytes.length });
     }
     out.reverse();
     return out;
@@ -892,11 +858,11 @@ export class ContinuationCache {
         const nextTurns = entry.turns + 1;
         // Check expiry BEFORE removing old key from #byKey so #deleteEntry
         // accurately removes the entry from #byOwner without leaking owner quota.
+        if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
+          this.#savedWireBytes += Math.floor(savedWireBytes);
+        }
         if (commitNow - entry.createdAt > this.maxAgeMs || nextTurns >= this.maxTurnsPerConversation) {
           this.#deleteEntry(entry, true);
-          if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
-            this.#savedWireBytes += Math.floor(savedWireBytes);
-          }
           this.#schedulePersist();
           return false;
         }
@@ -915,14 +881,10 @@ export class ContinuationCache {
         else this.#lastKeyTs = commitNow;
         entry.lastUsedAt = commitNow;
         this.#releaseLease(entry);
-        if (typeof accountLabel === "string" && accountLabel.trim()) {
-          entry.accountLabel = accountLabel.trim();
-        }
+        const nextLabel = normalizeAccountLabel(accountLabel);
+        if (nextLabel) entry.accountLabel = nextLabel;
         this.#byKey.set(nextKey, entry);
         this.#touchOwnerEntry(entry);
-        if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
-          this.#savedWireBytes += Math.floor(savedWireBytes);
-        }
         this.#schedulePersist();
         return true;
       },
@@ -952,14 +914,19 @@ export class ContinuationCache {
       return false;
     }
     if (!owner || !accountId || !nextPrefixHash || !validHandle(convId, contBytes)) return false;
+    if (this.maxEntriesPerOwner <= 0 || this.maxEntries <= 0 || this.maxTurnsPerConversation <= 1) return false;
     const now = this.now();
+    const evictionsBefore = this.#evictions;
     this.#purgeExpired(now);
+    const persistIfPurged = (): false => {
+      if (this.#evictions > evictionsBefore) this.#schedulePersist();
+      return false;
+    };
 
     const existingConv = this.#byConvId.get(convId);
     const key = this.#hmac(owner, partition, nextPrefixHash);
     const existingKey = this.#byKey.get(key);
-    if (existingConv?.leased || existingKey?.leased) return false;
-    if (this.maxEntriesPerOwner <= 0 || this.maxEntries <= 0 || this.maxTurnsPerConversation <= 1) return false;
+    if (existingConv?.leased || existingKey?.leased) return persistIfPurged();
 
     const replaced = new Set<ContinuationEntry>();
     if (existingConv) replaced.add(existingConv);
@@ -980,7 +947,7 @@ export class ContinuationCache {
         toEvict.add(candidate);
         if (toEvict.size >= ownerEvictNeeded) break;
       }
-      if (toEvict.size < ownerEvictNeeded) return false;
+      if (toEvict.size < ownerEvictNeeded) return persistIfPurged();
     }
 
     const totalCountAfterOwnerEvict = this.#byKey.size - replaced.size - toEvict.size;
@@ -992,7 +959,7 @@ export class ContinuationCache {
         toEvict.add(candidate);
         if (toEvict.size >= targetEvictCount) break;
       }
-      if (toEvict.size < targetEvictCount) return false;
+      if (toEvict.size < targetEvictCount) return persistIfPurged();
     }
 
     for (const entry of replaced) {
@@ -1002,7 +969,7 @@ export class ContinuationCache {
       this.#deleteEntry(entry, true);
     }
 
-    const normalizedLabel = typeof accountLabel === "string" && accountLabel.trim() ? accountLabel.trim() : undefined;
+    const normalizedLabel = normalizeAccountLabel(accountLabel);
     const contBuf = Buffer.from(contBytes);
     const entry: ContinuationEntry = {
       key,
@@ -1070,13 +1037,7 @@ export class ContinuationCache {
       entries: this.#byKey.size,
       maxEntries: this.maxEntries,
       leased: this.#leasedCount,
-      hits: this.#hits,
-      misses: this.#misses,
-      seeds: this.#seeds,
-      fallbacks: this.#fallbacks,
-      bypasses: this.#bypasses,
-      evictions: this.#evictions,
-      savedWireBytes: this.#savedWireBytes,
+      ...this.#statsSnapshot(),
     };
   }
 }

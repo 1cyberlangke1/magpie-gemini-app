@@ -33,14 +33,17 @@ export const VIDEO_MIME_ALIASES: Readonly<Record<string, string>> = Object.freez
   'video/mpeg': 'video/mpeg',
 });
 const MAX_PIXELS = 40_000_000;
-const fail = (code: string, status: number = 400): never => { throw protocolError(code, status); };
+const MEDIA_DATA_URL_HEADER_RE = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64$/i;
+function fail(code: string, status: number = 400): never {
+  throw protocolError(code, status);
+}
 function decodeStrictBase64(b64: string, invalidCode: string, tooLargeCode: string): Buffer {
   if (typeof b64 !== 'string' || !b64.length) fail(invalidCode);
   if (Buffer.byteLength(b64) > MAX_IMAGE_URL_BYTES) fail(tooLargeCode, 413);
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || !hasCanonicalBase64Tail(b64)) fail(invalidCode);
   const pad = b64.charCodeAt(b64.length - 1) === 61 ? (b64.charCodeAt(b64.length - 2) === 61 ? 2 : 1) : 0;
   const expectedBytes = (b64.length / 4) * 3 - pad;
-  if (!expectedBytes || expectedBytes > MAX_IMAGE_BYTES) fail(expectedBytes > MAX_IMAGE_BYTES ? tooLargeCode : invalidCode, expectedBytes > MAX_IMAGE_BYTES ? 413 : 400);
+  if (expectedBytes > MAX_IMAGE_BYTES) fail(tooLargeCode, 413);
   const data = Buffer.from(b64, 'base64');
   if (data.length !== expectedBytes) fail(invalidCode);
   return data;
@@ -71,27 +74,24 @@ export type ValidatedImageCache = {
 }
 
 const validatedImageCaches = new WeakMap<object, Map<string, ValidatedCacheRecord>>();
+const getCacheStore = (cacheHandle: unknown): Map<string, ValidatedCacheRecord> | undefined =>
+  cacheHandle && typeof cacheHandle === 'object' ? validatedImageCaches.get(cacheHandle) : undefined;
 
 function lookupValidatedCache(cacheHandle: unknown, url: unknown, expectedKind: ValidatedCacheKind = 'image'): ValidatedCacheLookup | null {
   if (typeof url !== 'string' || !url.startsWith('data:')) return null;
-  const store = cacheHandle && typeof cacheHandle === 'object' ? validatedImageCaches.get(cacheHandle) : undefined;
-  if (!store) return null;
-  const rec = store.get(url);
+  const rec = getCacheStore(cacheHandle)?.get(url);
   if (!rec) return null;
   const recKind: ValidatedCacheKind = rec.kind ?? 'image';
   if (recKind !== expectedKind) return null;
-  if (rec.url === url || rec.rawUrl === url) return { kind: recKind, mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
   const comma = rec.url.indexOf(',');
-  if (
+  const matched = rec.url === url || rec.rawUrl === url || (
     comma > 0 &&
     url.length === rec.url.length &&
     url.indexOf(',') === comma &&
     url.slice(0, comma).toLowerCase() === rec.url.slice(0, comma) &&
     url.slice(comma) === rec.url.slice(comma)
-  ) {
-    return { kind: recKind, mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
-  }
-  return null;
+  );
+  return matched ? { kind: recKind, mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url } : null;
 }
 
 function storeValidatedImageRecord(
@@ -178,17 +178,14 @@ export type DecodedDocumentDataUrl = { kind: 'document'; mimeType: string; data:
 /** Inline decoder only; remote downloads separately reuse decodeImageBytes. */
 export function decodeImageDataUrl(urlInput: unknown): DecodedImageDataUrl {
   if (typeof urlInput !== 'string') fail('INVALID_IMAGE_URL');
-  const url: string = urlInput as string;
-  if (!url.startsWith('data:')) fail('UNSUPPORTED_IMAGE_URL');
-  if (Buffer.byteLength(url) > MAX_IMAGE_URL_BYTES) fail('IMAGE_TOO_LARGE', 413);
-  const match = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/]*={0,2})$/i.exec(url);
-  const mimeRaw = match?.[1];
-  const b64Raw = match?.[2];
-  if (!match || mimeRaw === undefined || b64Raw === undefined || !SUPPORTED_IMAGE_MIME_SET.has(mimeRaw.toLowerCase()) || !hasCanonicalBase64Tail(b64Raw)) fail('INVALID_IMAGE_DATA_URL');
-  const b64: string = b64Raw as string;
-  const pad = b64.charCodeAt(b64.length - 1) === 61 ? (b64.charCodeAt(b64.length - 2) === 61 ? 2 : 1) : 0;
-  const mimeType = (mimeRaw as string).toLowerCase(), data = Buffer.from(b64, 'base64');
-  if (!data.length || data.length !== (b64.length / 4) * 3 - pad) fail('INVALID_IMAGE_DATA_URL');
+  if (!urlInput.startsWith('data:')) fail('UNSUPPORTED_IMAGE_URL');
+  if (Buffer.byteLength(urlInput) > MAX_IMAGE_URL_BYTES) fail('IMAGE_TOO_LARGE', 413);
+  const comma = urlInput.indexOf(',');
+  const headerMatch = comma > 0 ? MEDIA_DATA_URL_HEADER_RE.exec(urlInput.slice(0, comma)) : null;
+  const mimeType = headerMatch?.[1]?.toLowerCase() ?? '';
+  if (!SUPPORTED_IMAGE_MIME_SET.has(mimeType)) fail('INVALID_IMAGE_DATA_URL');
+  const b64 = urlInput.slice(comma + 1);
+  const data = decodeStrictBase64(b64, 'INVALID_IMAGE_DATA_URL', 'IMAGE_TOO_LARGE');
   const decoded = decodeImageBytes(data, mimeType);
   const canonicalB64 = decoded.data.length === data.length ? b64 : decoded.data.toString('base64');
   return { ...decoded, url: `data:${mimeType};base64,${canonicalB64}` };
@@ -208,7 +205,7 @@ export function decodeMediaBytes(data: Buffer, mimeType: string): DecodedMediaBy
   const kind = attachmentKindForMime(mimeType);
   if (kind !== 'audio' && kind !== 'video' && kind !== 'document') fail('UNSUPPORTED_MEDIA_FORMAT');
   validateMediaContainer(data, mimeType);
-  return { kind: kind as NativeAttachmentKind, mimeType, data };
+  return { kind, mimeType, data };
 }
 export function decodeAudioInput(inputAudio: unknown, decodedCache?: unknown): DecodedAudioInput {
   if (!inputAudio || typeof inputAudio !== 'object' || Array.isArray(inputAudio)) fail('INVALID_AUDIO_DATA');
@@ -216,9 +213,8 @@ export function decodeAudioInput(inputAudio: unknown, decodedCache?: unknown): D
   const rawFormat = typeof audio.format === 'string' && audio.format === audio.format.trim() ? audio.format.toLowerCase() : '';
   const mimeType: string = Object.hasOwn(AUDIO_FORMAT_MIMES, rawFormat) ? AUDIO_FORMAT_MIMES[rawFormat] as string : '';
   if (!mimeType) fail('UNSUPPORTED_AUDIO_FORMAT');
-  const b64Raw = audio.data;
-  if (typeof b64Raw !== 'string' || !b64Raw.length || b64Raw.startsWith('data:')) fail('INVALID_AUDIO_DATA');
-  const b64: string = b64Raw as string;
+  const b64 = audio.data;
+  if (typeof b64 !== 'string' || !b64.length || b64.startsWith('data:')) fail('INVALID_AUDIO_DATA');
   const cacheKey = `data:${mimeType};base64,${b64}`;
   const cached = lookupValidatedCache(decodedCache, cacheKey, 'audio');
   if (cached && cached.mimeType === mimeType) {
@@ -226,7 +222,7 @@ export function decodeAudioInput(inputAudio: unknown, decodedCache?: unknown): D
   }
   const bytes = decodeStrictBase64(b64, 'INVALID_AUDIO_DATA', 'MEDIA_TOO_LARGE');
   const decoded = decodeMediaBytes(bytes, mimeType);
-  const store = decodedCache && typeof decodedCache === 'object' ? validatedImageCaches.get(decodedCache) : undefined;
+  const store = getCacheStore(decodedCache);
   if (store) {
     const record = Object.freeze({ kind: 'audio', mimeType: decoded.mimeType, data: decoded.data, url: cacheKey });
     store.set(cacheKey, record);
@@ -237,8 +233,6 @@ export function normalizeAudioInput(inputAudio: unknown, decodedCache?: unknown)
   const decoded = decodeAudioInput(inputAudio, decodedCache);
   return { data: decoded.base64, format: decoded.format };
 }
-const MEDIA_DATA_URL_HEADER_RE = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64$/i;
-
 function decodeMediaDataUrl<K extends 'video' | 'document'>(
   urlInput: unknown,
   decodedCache: unknown,
@@ -252,7 +246,7 @@ function decodeMediaDataUrl<K extends 'video' | 'document'>(
   },
 ): { kind: K; mimeType: string; data: Buffer; url: string } {
   if (typeof urlInput !== 'string') fail(config.invalidUrlCode);
-  const url: string = urlInput as string;
+  const url = urlInput;
   if (!url.startsWith('data:')) fail(config.unsupportedUrlCode);
   if (Buffer.byteLength(url) > MAX_IMAGE_URL_BYTES) fail('MEDIA_TOO_LARGE', 413);
   const cached = lookupValidatedCache(decodedCache, url, config.kind);
@@ -262,7 +256,7 @@ function decodeMediaDataUrl<K extends 'video' | 'document'>(
   const comma = url.indexOf(',');
   if (comma < 0) fail(config.invalidDataUrlCode);
   const headerMatch = MEDIA_DATA_URL_HEADER_RE.exec(url.slice(0, comma));
-  if (!headerMatch) return fail(config.invalidDataUrlCode);
+  if (!headerMatch) fail(config.invalidDataUrlCode);
   const rawMime = (headerMatch[1] ?? '').toLowerCase();
   const b64 = url.slice(comma + 1);
   if (!b64.length) fail(config.invalidDataUrlCode);
@@ -275,7 +269,7 @@ function decodeMediaDataUrl<K extends 'video' | 'document'>(
   }
   const bytes = decodeStrictBase64(b64, config.invalidDataUrlCode, 'MEDIA_TOO_LARGE');
   const decoded = decodeMediaBytes(bytes, mimeType);
-  const store = decodedCache && typeof decodedCache === 'object' ? validatedImageCaches.get(decodedCache) : undefined;
+  const store = getCacheStore(decodedCache);
   if (store) {
     const record = Object.freeze({ kind: config.kind, mimeType: decoded.mimeType, data: decoded.data, url: canonicalUrl });
     if (url.length === canonicalUrl.length) store.set(url, record);
@@ -322,7 +316,7 @@ export function normalizeDocumentFile(file: unknown, decodedCache?: unknown): { 
     ) {
       fail('INVALID_DOCUMENT_FILENAME');
     }
-    filename = (fileRecord.filename as string).trim();
+    filename = fileRecord.filename.trim();
   }
   return { file_data: decoded.url, ...(filename ? { filename } : {}) };
 }
@@ -335,7 +329,7 @@ export function normalizeImageUrl(url: unknown, detail: unknown, decodedCache?: 
   if (typeof url === 'string' && /^https?:/i.test(url)) return parseRemoteImageUrl(url).href;
   const cached = lookupValidatedCache(decodedCache, url);
   if (cached) return cached.url;
-  const store = decodedCache && typeof decodedCache === 'object' ? validatedImageCaches.get(decodedCache) : undefined;
+  const store = getCacheStore(decodedCache);
   const decoded = decodeImageDataUrl(url);
   if (store) storeValidatedImageRecord(store, url as string, decoded);
   return decoded.url;
@@ -394,7 +388,7 @@ export function collectImageInputs(messages: CollectInputMessage[], resolvedImag
         decoded = resolvedImages[images.length] as DecodedCollectable;
       } else if (part.type === 'image_url') {
         const url = (part.image_url as Record<string, unknown> | undefined)?.url;
-        decoded = /^https?:/i.test(url as string) ? { kind: 'image', url: parseRemoteImageUrl(url).href } : (lookupValidatedCache(decodedCache, url) ?? decodeImageDataUrl(url));
+        decoded = typeof url === 'string' && /^https?:/i.test(url) ? { kind: 'image', url: parseRemoteImageUrl(url).href } : (lookupValidatedCache(decodedCache, url) ?? decodeImageDataUrl(url));
       } else if (part.type === 'input_audio') {
         decoded = decodeAudioInput(part.input_audio, decodedCache);
       } else if (part.type === 'video_url') {

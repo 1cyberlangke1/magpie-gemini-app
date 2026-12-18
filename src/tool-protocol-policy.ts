@@ -1,4 +1,4 @@
-import { compilePromptToolsWithMeta, HISTORICAL_OBJECT_SCHEMA, validatePromptToolArguments, errorCode } from './prompt-tool-schema.ts';
+import { compilePromptToolsWithMeta, HISTORICAL_OBJECT_SCHEMA, validatePromptToolArguments, errorCode, TOOL_NAME_RE } from './prompt-tool-schema.ts';
 import type { CompiledTool, PromptToolLimits, PromptToolLimitsInput } from './prompt-tool-schema.ts';
 import { plainObject, protocolError, errorParam, fail } from './tool-protocol-errors.ts';
 
@@ -45,11 +45,11 @@ export function compileToolPolicy(tools: unknown = [], choice: unknown = 'auto',
   let forced: string | null = null;
   if (plainObject(choice)) {
     const fnRaw = choice.function;
-    if (Object.keys(choice).some((k: string) => !['type', 'function'].includes(k)) || choice.type !== 'function' || !plainObject(fnRaw) || Object.keys(fnRaw).some((k: string) => k !== 'name') || typeof fnRaw.name !== 'string') fail('UNSUPPORTED_TOOL_CHOICE');
+    if (Object.keys(choice).some((k: string) => k !== 'type' && k !== 'function') || choice.type !== 'function' || !plainObject(fnRaw) || Object.keys(fnRaw).some((k: string) => k !== 'name') || typeof fnRaw.name !== 'string') fail('UNSUPPORTED_TOOL_CHOICE');
     forced = (fnRaw as Record<string, unknown>).name as string;
     if (!registry.has(forced)) fail('UNDECLARED_TOOL');
   } else if (!['none', 'auto', 'required'].includes(choice as string)) fail('UNSUPPORTED_TOOL_CHOICE');
-  if ((choice === 'required' || forced) && !registry.size) fail('TOOLS_REQUIRED');
+  if (choice === 'required' && !registry.size) fail('TOOLS_REQUIRED');
   const frozenChoice: ToolChoice = forced ? Object.freeze({ type: 'function' as const, function: Object.freeze({ name: forced }) }) : choice as ToolChoice;
   const policy: ToolPolicy = Object.freeze({
     registry: readOnlyRegistry(registry),
@@ -74,7 +74,7 @@ export function validateToolCall(name: unknown, args: unknown, policy: ToolPolic
   if (historical) {
     // Replayed calls are caller-supplied history, not fresh execution requests.
     // Current declarations/choice/schema cannot retroactively authorize them.
-    if (typeof name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) fail('INVALID_TOOL_CALL', status);
+    if (typeof name !== 'string' || !TOOL_NAME_RE.test(name)) fail('INVALID_TOOL_CALL', status);
     if (!plainObject(args)) fail('INVALID_TOOL_ARGUMENTS', status);
     try { validatePromptToolArguments(args, HISTORICAL_OBJECT_SCHEMA); }
     catch { fail('INVALID_TOOL_ARGUMENTS', status); }

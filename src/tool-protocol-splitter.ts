@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { TOOL_LIMITS } from '../native-wire/consumer-tool-codec.ts';
+import { TOOL_NAME_RE } from './prompt-tool-schema.ts';
 import { parseBoundedJson } from './tool-protocol-json.ts';
 import { compileToolPolicy, validateToolCall } from './tool-protocol-policy.ts';
 import type { ToolPolicy } from './tool-protocol-policy.ts';
@@ -32,30 +33,25 @@ function classifyCallerResultWire(str: string, { jsonOnly = false }: { jsonOnly?
     i += literal.length;
     return 'ok';
   };
+  skipIndent();
+  if (i >= str.length) return 'pending';
   if (!jsonOnly) {
-    skipIndent();
-    if (i >= str.length) return 'pending';
     const m = matchLiteral(CALLER_RESULT_MARKER);
     if (m !== 'ok') return m;
     let sawSep = false;
     while (i < str.length && (str[i] === ' ' || str[i] === '\t')) { i++; sawSep = true; }
-    if (i < str.length && str[i] === '\r') {
-      i++;
-      if (i === str.length) return 'pending';
-      if (str[i] !== '\n') return 'none';
-      i++;
-      sawSep = true;
-      skipIndent();
-    } else if (i < str.length && str[i] === '\n') {
+    if (i < str.length && (str[i] === '\r' || str[i] === '\n')) {
+      if (str[i] === '\r') {
+        i++;
+        if (i === str.length) return 'pending';
+        if (str[i] !== '\n') return 'none';
+      }
       i++;
       sawSep = true;
       skipIndent();
     }
     if (i === str.length) return 'pending';
     if (!sawSep) return 'none';
-  } else {
-    skipIndent();
-    if (i >= str.length) return 'pending';
   }
   const j = matchLiteral('{"tool_call_id"');
   if (j !== 'ok') return j;
@@ -87,13 +83,22 @@ export interface SpanMarkerMatch {
   kind: 'none' | 'partial' | 'full';
   length: number;
 }
+const SPAN_MATCH_NONE: Readonly<SpanMarkerMatch> = Object.freeze({ kind: 'none', length: 0 });
+function isToolCallFenceTail(text: string, from: number): boolean {
+  let p = from;
+  while (p < text.length && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p++;
+  if (!text.startsWith('tool_call', p)) return false;
+  p += 9;
+  while (p < text.length && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p++;
+  return p === text.length;
+}
 export function matchGroundingSpanMarker(str: string, i: number): SpanMarkerMatch {
   const len = str.length;
-  if (i >= len || str.charCodeAt(i) !== 91 /* '[' */) return { kind: 'none', length: 0 };
+  if (i >= len || str.charCodeAt(i) !== 91 /* '[' */) return SPAN_MATCH_NONE;
   const rem = len - i;
   const prefixCheck = rem < 6 ? rem : 6;
   for (let k = 1; k < prefixCheck; k++) {
-    if (str.charCodeAt(i + k) !== SPAN_OPEN_PREFIX.charCodeAt(k)) return { kind: 'none', length: 0 };
+    if (str.charCodeAt(i + k) !== SPAN_OPEN_PREFIX.charCodeAt(k)) return SPAN_MATCH_NONE;
   }
   if (rem <= 6) return { kind: 'partial', length: rem };
   let pos = i + 6;
@@ -104,21 +109,21 @@ export function matchGroundingSpanMarker(str: string, i: number): SpanMarkerMatc
     pos++;
     digits++;
   }
-  if (digits === 0) return { kind: 'none', length: 0 };
+  if (digits === 0) return SPAN_MATCH_NONE;
   if (pos === len) return { kind: 'partial', length: len - i };
-  if (str.charCodeAt(pos) !== 93 /* ']' */) return { kind: 'none', length: 0 };
+  if (str.charCodeAt(pos) !== 93 /* ']' */) return SPAN_MATCH_NONE;
   pos++;
   if (pos === len) return { kind: 'partial', length: len - i };
-  if (str.charCodeAt(pos) !== 40 /* '(' */) return { kind: 'none', length: 0 };
+  if (str.charCodeAt(pos) !== 40 /* '(' */) return SPAN_MATCH_NONE;
   pos++;
   if (pos === len) return { kind: 'partial', length: len - i };
   const first = str.charCodeAt(pos);
   const suffix = first === 115 /* 's' */ ? SPAN_START_SUFFIX : first === 101 /* 'e' */ ? SPAN_END_SUFFIX : null;
-  if (suffix === null) return { kind: 'none', length: 0 };
+  if (suffix === null) return SPAN_MATCH_NONE;
   const suffixRem = len - pos;
   const suffixCheck = suffixRem < suffix.length ? suffixRem : suffix.length;
   for (let k = 1; k < suffixCheck; k++) {
-    if (str.charCodeAt(pos + k) !== suffix.charCodeAt(k)) return { kind: 'none', length: 0 };
+    if (str.charCodeAt(pos + k) !== suffix.charCodeAt(k)) return SPAN_MATCH_NONE;
   }
   if (suffixRem < suffix.length) return { kind: 'partial', length: len - i };
   return { kind: 'full', length: pos + suffix.length - i };
@@ -195,8 +200,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
     throw error;
   };
   const handleZeroCallHallucination = (offset: number): void => {
-    heldMarkerLine = null;
-    heldMarkerOffset = 0;
+    clearHeldMarker();
     if (!hasVisibleContent) {
       leadingWhitespace = '';
       malformed('hallucinated_caller_result', offset);
@@ -205,7 +209,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
   };
   const emitCall = (events: SplitterEvent[]): void => {
     const parsed = parseBoundedJson(toolBody.trim(), { status: 502 });
-    if (!plainObject(parsed) || Object.keys(parsed).some((k: string) => !['name', 'arguments'].includes(k)) || typeof parsed.name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(parsed.name) || !plainObject(parsed.arguments)) fail('INVALID_TOOL_CALL', 502);
+    if (!plainObject(parsed) || Object.keys(parsed).some((k: string) => k !== 'name' && k !== 'arguments') || typeof parsed.name !== 'string' || !TOOL_NAME_RE.test(parsed.name) || !plainObject(parsed.arguments)) fail('INVALID_TOOL_CALL', 502);
     const parsedRecord = parsed as Record<string, unknown>;
     validateToolCall(parsedRecord.name, parsedRecord.arguments, policy);
     if (++seen > TOOL_LIMITS.calls) fail('TOOL_SIZE_LIMIT', 502);
@@ -229,20 +233,20 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
     let lastBacktickRun: Map<number, number> | null = null;
     let out: string | null = null;
     let copyFrom = 0;
-    const sliceStripped = (endIdx: number): string => (out !== null ? out + text.slice(copyFrom, endIdx) : text.slice(0, endIdx));
+    const flushPrefixAndReset = (endIdx: number): void => {
+      const prefix = out !== null ? out + text.slice(copyFrom, endIdx) : text.slice(0, endIdx);
+      if (prefix) pushContent(events, prefix);
+      if (persistTicks) inlineTicks = 0;
+    };
     for (let i = 0; i < text.length;) {
       if (seen > 0 && !ticks) {
         if (text.startsWith(CALLER_RESULT_MARKER, i)) {
-          const prefix = sliceStripped(i);
-          if (prefix) pushContent(events, prefix);
           suppressed = true;
-          if (persistTicks) inlineTicks = 0;
+          flushPrefixAndReset(i);
           return;
         }
         if (interrupted && text[i] === '[' && CALLER_RESULT_MARKER.startsWith(text.slice(i))) {
-          const prefix = sliceStripped(i);
-          if (prefix) pushContent(events, prefix);
-          if (persistTicks) inlineTicks = 0;
+          flushPrefixAndReset(i);
           return;
         }
       }
@@ -261,16 +265,12 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
           continue;
         }
         if (interrupted && span.kind === 'partial') {
-          const prefix = sliceStripped(i);
-          if (prefix) pushContent(events, prefix);
-          if (persistTicks) inlineTicks = 0;
+          flushPrefixAndReset(i);
           return;
         }
       }
       if (interrupted && !ticks && matchUrlPreviewTrigger(text, i) !== 'none') {
-        const prefix = sliceStripped(i);
-        if (prefix) pushContent(events, prefix);
-        if (persistTicks) inlineTicks = 0;
+        flushPrefixAndReset(i);
         return;
       }
       if (text[i] !== '`') { i++; continue; }
@@ -278,18 +278,9 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       const length = end - i;
       // Historical successful responses may append an actual block after prose.
       // It still needs an exact label/newline and cannot be inside inline code.
-      if (allowToolFence && !ticks && length >= 3 && eol && (() => {
-        let p = end;
-        while (p < text.length && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p++;
-        if (!text.startsWith('tool_call', p)) return false;
-        p += 9;
-        while (p < text.length && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p++;
-        return p === text.length;
-      })()) {
-        const prefix = sliceStripped(i);
-        if (prefix) pushContent(events, prefix);
+      if (allowToolFence && !ticks && length >= 3 && eol && isToolCallFenceTail(text, end)) {
+        flushPrefixAndReset(i);
         mode = 'tool'; fenceLength = length; headerBytes = Buffer.byteLength(text.slice(i) + eol);
-        if (persistTicks) inlineTicks = 0;
         return;
       }
       if (!ticks) {
@@ -412,20 +403,26 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       consumed = end + 1; from = consumed;
       if (suppressed) { consumedChars += consumed; clearPending(); return events; }
     }
-    if (consumed) { consumedChars += consumed; pendingBytes -= Buffer.byteLength(pending.slice(0, consumed)); pending = pending.slice(consumed); if (!pending) { pendingEndsHighSurrogate = false; pendingHasNonWs = false; } else { pendingHasNonWs = pending.trim().length > 0; } }
-    scanned = pending.length;
+    if (consumed) {
+      consumedChars += consumed;
+      if (consumed === pending.length) {
+        clearPending();
+      } else {
+        pendingBytes -= Buffer.byteLength(pending.slice(0, consumed));
+        pending = pending.slice(consumed);
+        pendingHasNonWs = pending.trim().length > 0;
+        scanned = pending.length;
+      }
+    } else {
+      scanned = pending.length;
+    }
     if (!final && !suppressed && mode === 'text' && !inlineTicks && seen === 0 && pending) {
-      if (heldMarkerLine !== null) {
-        if (classifyCallerResultWire(pending, { jsonOnly: true }) === 'match') {
-          handleZeroCallHallucination(heldMarkerOffset);
-          consumedChars += pending.length; clearPending(); return events;
-        } else if (classifyCallerResultWire(pending) === 'match') {
-          pushContent(events, heldMarkerLine);
-          clearHeldMarker();
-          handleZeroCallHallucination(consumedChars);
-          consumedChars += pending.length; clearPending(); return events;
-        }
-      } else if (classifyCallerResultWire(pending) === 'match') {
+      if (heldMarkerLine !== null && classifyCallerResultWire(pending, { jsonOnly: true }) === 'match') {
+        handleZeroCallHallucination(heldMarkerOffset);
+        consumedChars += pending.length; clearPending(); return events;
+      }
+      if (classifyCallerResultWire(pending) === 'match') {
+        if (heldMarkerLine !== null) { pushContent(events, heldMarkerLine); clearHeldMarker(); }
         handleZeroCallHallucination(consumedChars);
         consumedChars += pending.length; clearPending(); return events;
       }
@@ -435,31 +432,18 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       // `[Caller tool result]` wire prefix or held marker line as visible content.
       // (For `seen > 0`, `inlineText()` handles per-character backtick-aware partial-marker trimming.)
       if (interrupted && mode === 'text' && !inlineTicks && seen === 0) {
-        if (heldMarkerLine !== null) {
-          if (classifyCallerResultWire(pending, { jsonOnly: true }) !== 'none') {
-            clearHeldMarker();
-            clearPending();
-            return events;
-          }
-          // heldMarkerLine is confirmed prose; still guard pending if it starts a new wire prefix.
-          if (classifyCallerResultWire(pending) !== 'none') {
-            pushContent(events, heldMarkerLine);
-            clearHeldMarker();
-            clearPending();
-            return events;
-          }
-        } else if (classifyCallerResultWire(pending) !== 'none') {
-          clearPending();
-          return events;
+        if (heldMarkerLine !== null && classifyCallerResultWire(pending, { jsonOnly: true }) !== 'none') {
+          clearHeldMarker(); clearPending(); return events;
+        }
+        if (classifyCallerResultWire(pending) !== 'none') {
+          if (heldMarkerLine !== null) { pushContent(events, heldMarkerLine); clearHeldMarker(); }
+          clearPending(); return events;
         }
       }
-      if (pending) {
-        const lineStartOffset = consumedChars;
-        runLine(pending, true, lineStartOffset, interrupted);
-        consumedChars += pending.length;
-        clearPending();
-        if (suppressed) return events;
-      }
+      runLine(pending, true, consumedChars, interrupted);
+      consumedChars += pending.length;
+      clearPending();
+      if (suppressed) return events;
     }
     if (final && heldMarkerLine !== null) {
       if (!interrupted) pushContent(events, heldMarkerLine);
@@ -590,25 +574,15 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
           const urlMatch = matchUrlPreviewTrigger(str, i);
           if (urlMatch === 'full') { flushClean(i); pHoldOut = pOut.length; pIdx = i; return pOut; }
           if (urlMatch === 'partial') { flushClean(i); pIdx = i; return pOut; }
-        } else {
+        } else if (pTickHoldOut < 0) {
           if (stripGroundingSpans && str.charCodeAt(i) === 91 /* '[' */) {
             const span = matchGroundingSpanMarker(str, i);
-            if (span.kind === 'partial') {
-              flushClean(i);
-              pIdx = i;
-              return pTickHoldOut >= 0 ? pOut.slice(0, pTickHoldOut) : pOut;
-            }
-            if (span.kind === 'full') {
-              if (pTickHoldOut < 0) pTickHoldOut = pOut.length + (i - copyFrom);
-              i += span.length;
-              continue;
-            }
+            if (span.kind === 'partial') { flushClean(i); pIdx = i; return pOut; }
+            if (span.kind === 'full') { pTickHoldOut = pOut.length + (i - copyFrom); i += span.length; continue; }
           }
-          if (pTickHoldOut < 0) {
-            const urlMatch = matchUrlPreviewTrigger(str, i);
-            if (urlMatch === 'full') { pTickHoldOut = pOut.length + (i - copyFrom); }
-            else if (urlMatch === 'partial') { flushClean(i); pIdx = i; return pOut; }
-          }
+          const urlMatch = matchUrlPreviewTrigger(str, i);
+          if (urlMatch === 'full') { pTickHoldOut = pOut.length + (i - copyFrom); }
+          else if (urlMatch === 'partial') { flushClean(i); pIdx = i; return pOut; }
         }
         i++;
         continue;
@@ -674,15 +648,14 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       }
       if (!pendingHasNonWs && pending.length <= 3) return '';
       if (!hasVisibleContent && seen === 0 && !pendingHasNonWs) return '';
+      if (seen === 0 && !inlineTicks && classifyCallerResultWire(pending) !== 'none') return '';
       let safe = safePendingPreview(pending);
       if (seen > 0) {
         const cut = incrementalCallerCut(safe);
         if (cut >= 0) safe = safe.slice(0, cut);
-      } else if (!inlineTicks && classifyCallerResultWire(pending) !== 'none') {
-        return '';
       }
       if (!hasVisibleContent && seen === 0) {
-        if (!pendingHasNonWs || (safe !== pending && !safe.trim())) return '';
+        if (safe !== pending && !safe.trim()) return '';
         return leadingWhitespace + safe;
       }
       return safe;

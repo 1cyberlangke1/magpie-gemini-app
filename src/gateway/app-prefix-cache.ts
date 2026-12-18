@@ -112,16 +112,18 @@ export class PrefixCacheAttempt {
     this.winningSeedGuard = null;
   }
 
-  invalidateAfterDeltaFailure(): void {
-    this.lease?.invalidate();
+  #settleLease(action?: (lease: ContinuationLease) => void): void {
+    if (this.lease && !this.leaseSettled) action?.(this.lease);
     this.leaseSettled = true;
     this.lease = null;
   }
 
+  invalidateAfterDeltaFailure(): void {
+    this.#settleLease((lease) => { lease.invalidate(); });
+  }
+
   releaseAfterTransientFailure(): void {
-    this.lease?.releaseWithoutCommit();
-    this.leaseSettled = true;
-    this.lease = null;
+    this.#settleLease((lease) => { lease.releaseWithoutCommit(); });
   }
 
   markFallback(): void {
@@ -143,33 +145,38 @@ export class PrefixCacheAttempt {
     accountLabel?: string | null,
   ): void {
     if (!this.#active || !this.#plan) return;
-    const nextPrefixHash = this.#plan.computeNextPrefixHash({
-      role: "assistant",
-      content: result.content ?? "",
-      tool_calls: result.calls ?? [],
-    } as Parameters<ContinuationPlan['computeNextPrefixHash']>[0]);
-    if (result.continuationHandle && nextPrefixHash && enabled) {
-      if (this.winningUsedDelta && this.lease && !this.leaseSettled) {
-        this.lease.commit({
-          nextPrefixHash,
-          nextContBytes: result.continuationHandle.bytes,
-          nextConvId: result.continuationHandle.conversationId,
-          savedWireBytes: this.winningSavedWireBytes,
-          ...(accountLabel ? { accountLabel } : {}),
-        });
-        this.leaseSettled = true;
-        this.lease = null;
-      } else if (this.winningShouldSeed && this.winningSeedGuard) {
-        this.#cache.commitSeed({
-          owner: this.#owner,
-          partition: this.#partition,
-          accountId: accountId as string,
-          ...(accountLabel ? { accountLabel } : {}),
-          nextPrefixHash,
-          contBytes: result.continuationHandle.bytes,
-          convId: result.continuationHandle.conversationId,
-          guard: this.winningSeedGuard,
-        });
+    const handle = result.continuationHandle;
+    const canCommitDelta = Boolean(enabled && handle && this.winningUsedDelta && this.lease && !this.leaseSettled);
+    const canCommitSeed = Boolean(enabled && handle && !canCommitDelta && this.winningShouldSeed && this.winningSeedGuard);
+    if (canCommitDelta || canCommitSeed) {
+      const nextPrefixHash = this.#plan.computeNextPrefixHash({
+        role: "assistant",
+        content: result.content ?? "",
+        tool_calls: result.calls ?? [],
+      } as Parameters<ContinuationPlan['computeNextPrefixHash']>[0]);
+      if (nextPrefixHash && handle) {
+        if (canCommitDelta) {
+          this.#settleLease((lease) => lease.commit({
+            nextPrefixHash,
+            nextContBytes: handle.bytes,
+            nextConvId: handle.conversationId,
+            savedWireBytes: this.winningSavedWireBytes,
+            ...(accountLabel ? { accountLabel } : {}),
+          }));
+        } else if (this.winningSeedGuard) {
+          this.cleanup();
+          this.#cache.commitSeed({
+            owner: this.#owner,
+            partition: this.#partition,
+            accountId: accountId as string,
+            ...(accountLabel ? { accountLabel } : {}),
+            nextPrefixHash,
+            contBytes: handle.bytes,
+            convId: handle.conversationId,
+            guard: this.winningSeedGuard,
+          });
+          return;
+        }
       }
     }
     this.cleanup();
@@ -177,10 +184,8 @@ export class PrefixCacheAttempt {
 
   cleanup(): void {
     if (this.lease && !this.leaseSettled) {
-      if (this.deltaAttempted) this.lease.invalidate();
-      else this.lease.releaseWithoutCommit();
-      this.leaseSettled = true;
-      this.lease = null;
+      if (this.deltaAttempted) this.invalidateAfterDeltaFailure();
+      else this.releaseAfterTransientFailure();
     }
   }
 }

@@ -101,9 +101,9 @@ export function normalizeMcpThinkingLevel(raw: unknown): number {
     if (key === '0' || key === '1' || key === '2') return Number(key);
   }
   throw codedError(
-    'Invalid `thinking_level`: expected 0..2 or one of off, none, minimal, low, medium, high, xhigh',
+    `Invalid \`thinking_level\`: expected 0..2 or one of ${Object.keys(MCP_THINKING_LEVELS).join(', ')}`,
     'INVALID_THINKING_LEVEL',
-);
+  );
 }
 
 export interface McpMessage {
@@ -135,25 +135,21 @@ export function normalizeAskGeminiArgs(
     throw codedError(`Unsupported model "${rawModel}". Supported: ${allowedModels.join(', ')}`, 'UNSUPPORTED_MODEL');
   }
   const thinkingLevel = normalizeMcpThinkingLevel(args.thinking_level);
-  if (
-    Array.isArray(args.images) &&
-    Array.isArray(args.documents) &&
-    args.images.length + args.documents.length > MAX_MCP_TOOL_IMAGES
-) {
-    throw codedError(
-      `Too many attachments (max ${String(MAX_MCP_TOOL_IMAGES)} combined images and PDF documents)`,
-      'IMAGE_COUNT_EXCEEDED',
-  );
+  const assertAttachmentCount = (count: number): void => {
+    if (count > MAX_MCP_TOOL_IMAGES) {
+      throw codedError(
+        `Too many attachments (max ${String(MAX_MCP_TOOL_IMAGES)} combined images and PDF documents)`,
+        'IMAGE_COUNT_EXCEEDED',
+      );
+    }
+  };
+  if (Array.isArray(args.images) && Array.isArray(args.documents)) {
+    assertAttachmentCount(args.images.length + args.documents.length);
   }
   const imageParts = loadImages ? loadImages(args.images) : [];
   const documentParts = loadDocuments ? loadDocuments(args.documents) : [];
   const attachments = [...imageParts, ...documentParts];
-  if (attachments.length > MAX_MCP_TOOL_IMAGES) {
-    throw codedError(
-      `Too many attachments (max ${String(MAX_MCP_TOOL_IMAGES)} combined images and PDF documents)`,
-      'IMAGE_COUNT_EXCEEDED',
-  );
-  }
+  assertAttachmentCount(attachments.length);
   const messages = buildUserMessages(
     system,
     attachments.length ? [{ type: 'text', text: prompt }, ...attachments] : prompt,
@@ -265,6 +261,24 @@ export function normalizeGeminiGenerateImageArgs(
   return { ...normalized, outputPath };
 }
 
+function prepareSupplementalMediaArgs(
+  args: Record<string, unknown>,
+  allowModel: boolean,
+  supplementalPathKey: string,
+  supplementalFlagKey: string,
+): { outputPath: string | null; supplementalPath: string | null; nativeBody: Record<string, unknown> } {
+  assertArgsObject(args);
+  const outputPath = parseOptionalOutputPath(args.output_path, 'output_path');
+  const supplementalPath = parseOptionalOutputPath(args[supplementalPathKey], supplementalPathKey);
+  const nativeBody: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (k !== 'output_path' && k !== supplementalPathKey) nativeBody[k] = v;
+  }
+  assertModelArgAllowed(nativeBody, allowModel);
+  reconcileSupplementalOutputFlag(nativeBody, supplementalPath, supplementalPathKey, supplementalFlagKey);
+  return { outputPath, supplementalPath, nativeBody };
+}
+
 export function normalizeGeminiGenerateMusicArgs(
   args: Record<string, unknown>,
   {
@@ -279,14 +293,12 @@ export function normalizeGeminiGenerateMusicArgs(
     defaultModel?: string | undefined;
   } = {},
 ): Record<string, unknown> & { outputPath: string | null; coverOutputPath: string | null; model: string; modelSpec: { routingModel: string }; images?: unknown[] | undefined } {
-  assertArgsObject(args);
-  const outputPath = parseOptionalOutputPath(args.output_path, 'output_path');
-  const coverOutputPath = parseOptionalOutputPath(args.cover_output_path, 'cover_output_path');
-  const nativeBody = { ...args };
-  delete nativeBody.output_path;
-  delete nativeBody.cover_output_path;
-  assertModelArgAllowed(nativeBody, allowModel);
-  reconcileSupplementalOutputFlag(nativeBody, coverOutputPath, 'cover_output_path', 'include_cover');
+  const { outputPath, supplementalPath: coverOutputPath, nativeBody } = prepareSupplementalMediaArgs(
+    args,
+    allowModel,
+    'cover_output_path',
+    'include_cover',
+  );
   const normalized = normalizeMusicGenerationRequest(nativeBody, {
     defaultModel,
     allowAutoModel,
@@ -311,18 +323,16 @@ export function normalizeGeminiGenerateVideoArgs(
     loadReferenceImages?: ((images: unknown) => string[]) | undefined;
   } = {},
 ): Record<string, unknown> & { outputPath: string | null; thumbnailOutputPath: string | null; model: string; modelSpec: { routingModel: string }; images?: unknown[] | undefined } {
-  assertArgsObject(args);
-  const outputPath = parseOptionalOutputPath(args.output_path, 'output_path');
-  const thumbnailOutputPath = parseOptionalOutputPath(args.thumbnail_output_path, 'thumbnail_output_path');
+  const { outputPath, supplementalPath: thumbnailOutputPath, nativeBody } = prepareSupplementalMediaArgs(
+    args,
+    allowModel,
+    'thumbnail_output_path',
+    'include_thumbnail',
+  );
   const effectiveMaxRefs = resolveEffectiveMaxRefs(maxReferenceImages, MAX_VIDEO_GEN_REFERENCE_IMAGES);
-  const nativeBody = { ...args };
-  delete nativeBody.output_path;
-  delete nativeBody.thumbnail_output_path;
-  assertModelArgAllowed(nativeBody, allowModel);
   if (nativeBody.images !== undefined) {
     nativeBody.images = normalizeReferenceImageList(nativeBody.images, effectiveMaxRefs, loadReferenceImages);
   }
-  reconcileSupplementalOutputFlag(nativeBody, thumbnailOutputPath, 'thumbnail_output_path', 'include_thumbnail');
   const normalized = normalizeVideoGenerationRequest(nativeBody, {
     defaultModel,
     maxReferenceImages: effectiveMaxRefs,

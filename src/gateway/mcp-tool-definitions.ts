@@ -6,7 +6,7 @@ import { MAX_VIDEO_GEN_REFERENCE_IMAGES, VIDEO_GEN_ASPECT_RATIOS, VIDEO_GEN_FORM
 
 export const MAX_MCP_TOOL_IMAGES = 16;
 
-const MCP_THINKING_LEVEL_MAP = Object.freeze({
+export const MCP_THINKING_LEVELS: Readonly<Record<string, number>> = Object.freeze({
   off: 0,
   none: 0,
   minimal: 0,
@@ -29,7 +29,32 @@ export interface McpToolDefinitionsOptions {
   includeYoutube?: boolean | undefined;
 }
 
-export const MCP_THINKING_LEVELS: Readonly<Record<string, number>> = MCP_THINKING_LEVEL_MAP;
+function thinkingLevelSchema(description: string): Record<string, unknown> {
+  return {
+    oneOf: [
+      { type: 'integer', minimum: 0, maximum: 2 },
+      { type: 'string', enum: ['0', '1', '2', ...Object.keys(MCP_THINKING_LEVELS)] },
+    ],
+    description,
+  };
+}
+
+function attachmentArraySchema(
+  maxItems: number,
+  description: string,
+  properties: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    type: 'array',
+    maxItems,
+    description,
+    items: {
+      type: 'object',
+      additionalProperties: false,
+      properties,
+    },
+  };
+}
 
 export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), includeYoutube = false }: McpToolDefinitionsOptions = {}): ReadonlyArray<McpToolDefinition> {
   const imageItemProperties = {
@@ -78,33 +103,17 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
               'Model ID (omit to use default): gemini-neon (256k), gemini-carbon (Pro/Ultra, 256k), gemini-hydrogen (fast, 256k), gemini-flash-lite (128k)' +
               (models.includes('gemini-auto') ? ', gemini-auto (Free/dynamic).' : '.'),
           },
-          thinking_level: {
-            oneOf: [
-              { type: 'integer', minimum: 0, maximum: 2 },
-              { type: 'string', enum: ['0', '1', '2', 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] },
-            ],
-            description: 'Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2).',
-          },
-          images: {
-            type: 'array',
-            maxItems: MAX_MCP_TOOL_IMAGES,
-            description: 'Optional PNG/JPEG/WebP/GIF files or data URLs (max 16 combined with documents).',
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: imageItemProperties,
-            },
-          },
-          documents: {
-            type: 'array',
-            maxItems: MAX_MCP_TOOL_IMAGES,
-            description: 'Optional PDF files or data:application/pdf;base64,... URLs (max 16 combined with images).',
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: documentItemProperties,
-            },
-          },
+          thinking_level: thinkingLevelSchema('Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2).'),
+          images: attachmentArraySchema(
+            MAX_MCP_TOOL_IMAGES,
+            `Optional PNG/JPEG/WebP/GIF files or data URLs (max ${String(MAX_MCP_TOOL_IMAGES)} combined with documents).`,
+            imageItemProperties,
+          ),
+          documents: attachmentArraySchema(
+            MAX_MCP_TOOL_IMAGES,
+            `Optional PDF files or data:application/pdf;base64,... URLs (max ${String(MAX_MCP_TOOL_IMAGES)} combined with images).`,
+            documentItemProperties,
+          ),
         },
       },
     },
@@ -154,13 +163,7 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
                   enum: ['gemini-hydrogen', 'gemini-neon'],
                   description: 'gemini-hydrogen (default) or gemini-neon (thinking 2).',
                 },
-                thinking_level: {
-                  oneOf: [
-                    { type: 'integer', minimum: 0, maximum: 2 },
-                    { type: 'string', enum: ['0', '1', '2', 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] },
-                  ],
-                  description: '0..2 on gemini-hydrogen (default: 1), or 2 on gemini-neon.',
-                },
+                thinking_level: thinkingLevelSchema('0..2 on gemini-hydrogen (default: 1), or 2 on gemini-neon.'),
               },
             },
           },
@@ -183,16 +186,11 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
             enum: [...IMAGE_GEN_ASPECT_RATIOS],
             description: 'Optional aspect ratio (e.g. "1:1", "16:9", "9:16").',
           },
-          images: {
-            type: 'array',
-            maxItems: MAX_IMAGE_GEN_REFERENCE_IMAGES,
-            description: `Optional reference images for editing (max ${String(MAX_IMAGE_GEN_REFERENCE_IMAGES)}).`,
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: imageItemProperties,
-            },
-          },
+          images: attachmentArraySchema(
+            MAX_IMAGE_GEN_REFERENCE_IMAGES,
+            `Optional reference images for editing (max ${String(MAX_IMAGE_GEN_REFERENCE_IMAGES)}).`,
+            imageItemProperties,
+          ),
           output_path: {
             type: 'string',
             description: 'Optional local path to save the image (default: temp dir).',
@@ -254,16 +252,11 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
             enum: [...VIDEO_GEN_FORMATS],
             description: '"mp4" (default, video with audio) or "gif" (animated GIF).',
           },
-          images: {
-            type: 'array',
-            maxItems: MAX_VIDEO_GEN_REFERENCE_IMAGES,
-            description: `Optional reference images for image-to-video (max ${String(MAX_VIDEO_GEN_REFERENCE_IMAGES)}).`,
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: imageItemProperties,
-            },
-          },
+          images: attachmentArraySchema(
+            MAX_VIDEO_GEN_REFERENCE_IMAGES,
+            `Optional reference images for image-to-video (max ${String(MAX_VIDEO_GEN_REFERENCE_IMAGES)}).`,
+            imageItemProperties,
+          ),
           include_thumbnail: {
             type: 'boolean',
             description: 'Also download the video thumbnail image.',

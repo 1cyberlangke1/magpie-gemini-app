@@ -15,7 +15,6 @@ export function isSafeWebUrl(urlString: unknown): boolean {
   if (parsed.username || parsed.password) return false;
   const hostname = parsed.hostname.toLowerCase();
   if (!hostname || hostname.startsWith('[') || !hostname.includes('.')) return false;
-  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(hostname) || /^\d+$/.test(hostname)) return false;
   if (NON_PUBLIC_WEB_HOST_SUFFIX.test(hostname)) return false;
   const labels = hostname.split('.');
   if (!/[a-z]/i.test(labels[labels.length - 1] || '')) return false;
@@ -32,12 +31,13 @@ export function isPublicImageAddress(address: string): boolean {
   return family === 4 ? !blocked.check(address, 'ipv4') : family === 6 && globalV6.check(address, 'ipv6') && !blocked.check(address, 'ipv6');
 }
 export function parseRemoteImageUrl(value: unknown): URL {
-  const fail = (): never => { throw protocolError('UNSAFE_IMAGE_URL', 400); };
+  function fail(): never { throw protocolError('UNSAFE_IMAGE_URL', 400); }
   if (typeof value !== 'string' || !value.length || Buffer.byteLength(value) > MAX_REMOTE_IMAGE_URL_BYTES || value.includes('#') || value.includes('\\') || hasControlChars(value) || /\s/.test(value)) fail();
-  let url: URL | undefined; try { url = new URL(value as string); } catch { fail(); }
-  const parsedUrl = url as URL;
-  if (!['http:', 'https:'].includes(parsedUrl.protocol) || !/^https?:\/\//i.test(value as string) || parsedUrl.username || parsedUrl.password || parsedUrl.hash || parsedUrl.port || !parsedUrl.hostname) fail();
+  let parsedUrl: URL;
+  try { parsedUrl = new URL(value); } catch { fail(); }
+  if ((parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') || !/^https?:\/\//i.test(value) || parsedUrl.username || parsedUrl.password || parsedUrl.port || !parsedUrl.hostname) fail();
   const host = parsedUrl.hostname.replace(/^\[|\]$/g, '');
-  if ((isIP(host) && !isPublicImageAddress(host)) || host.endsWith('.') || (!host.includes('.') && !isIP(host)) || NON_PUBLIC_WEB_HOST_SUFFIX.test(host)) fail();
+  const hostIsIp = isIP(host) !== 0;
+  if ((hostIsIp && !isPublicImageAddress(host)) || host.endsWith('.') || (!host.includes('.') && !hostIsIp) || NON_PUBLIC_WEB_HOST_SUFFIX.test(host)) fail();
   return parsedUrl;
 }

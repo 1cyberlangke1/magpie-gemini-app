@@ -133,7 +133,8 @@ export function imageDimensions(bytes: Buffer, mimeType: string): [number, numbe
     while (offset + 8 <= riffEnd) {
       if (++chunks > 2048) fail('INVALID_IMAGE_BYTES');
       const kind = bytes.toString('latin1', offset, offset + 4), size = bytes.readUInt32LE(offset + 4), start = offset + 8;
-      if (size > riffEnd - start || start + size + (size & 1) > riffEnd) fail('INVALID_IMAGE_BYTES');
+      const next = start + size + (size & 1);
+      if (size > riffEnd - start || next > riffEnd) fail('INVALID_IMAGE_BYTES');
       if (kind === 'ANIM' || kind === 'ANMF') fail('UNSUPPORTED_ANIMATED_IMAGE');
       if (kind === 'VP8X') {
         if (offset !== 12 || size !== 10) fail('INVALID_IMAGE_BYTES');
@@ -145,7 +146,7 @@ export function imageDimensions(bytes: Buffer, mimeType: string): [number, numbe
         else if (kind === 'VP8L' && size >= 5 && byte(start) === 47) pixels = [1 + byte(start + 1) + ((byte(start + 2) & 63) << 8), 1 + (byte(start + 2) >> 6) + (byte(start + 3) << 2) + ((byte(start + 4) & 15) << 10)];
         else fail('INVALID_IMAGE_BYTES');
       }
-      offset = start + size + (size & 1);
+      offset = next;
     }
     if (offset !== riffEnd || !pixels || (canvas && (canvas[0] !== pixels[0] || canvas[1] !== pixels[1]))) fail('INVALID_IMAGE_BYTES');
     return [pixels[0], pixels[1], riffEnd];
@@ -213,7 +214,6 @@ export function imageDimensions(bytes: Buffer, mimeType: string): [number, numbe
     return [width, height, bytes.length];
   }
   fail('UNSUPPORTED_IMAGE_FORMAT');
-  return [0, 0, 0];
 }
 const QUICKTIME_ATOMS = new Set(['ftyp', 'moov', 'mdat', 'wide', 'free', 'skip', 'pnot']);
 // Lightweight, bounded binary container/magic-byte verification for audio and video.
@@ -252,18 +252,20 @@ export function validateMediaContainer(bytes: Buffer, mimeType: string): void {
     if (bytes.length < 16 || byte(0) !== 0x1a || byte(1) !== 0x45 || byte(2) !== 0xdf || byte(3) !== 0xa3) fail('INVALID_MEDIA_BYTES');
     return;
   }
+  const validateIsoBoxSize = (minSize: number, minLargeSize: number, allowZero: boolean): number => {
+    const boxSize = bytes.readUInt32BE(0);
+    if (boxSize === 1) {
+      if (bytes.length < minLargeSize) fail('INVALID_MEDIA_BYTES');
+      const largeSize = bytes.readBigUInt64BE(8);
+      if (largeSize < BigInt(minLargeSize) || largeSize > BigInt(bytes.length)) fail('INVALID_MEDIA_BYTES');
+      return 16;
+    }
+    if ((allowZero && boxSize === 0) || (boxSize >= minSize && boxSize <= bytes.length)) return 8;
+    fail('INVALID_MEDIA_BYTES');
+  };
   if (mimeType === 'audio/mp4' || mimeType === 'video/mp4') {
     if (bytes.length < 16 || bytes.toString('latin1', 4, 8) !== 'ftyp') fail('INVALID_MEDIA_BYTES');
-    const boxSize = bytes.readUInt32BE(0);
-    let brandOffset = 8;
-    if (boxSize === 1) {
-      if (bytes.length < 24) fail('INVALID_MEDIA_BYTES');
-      const largeSize = bytes.readBigUInt64BE(8);
-      if (largeSize < 24n || largeSize > BigInt(bytes.length)) fail('INVALID_MEDIA_BYTES');
-      brandOffset = 16;
-    } else if (boxSize < 16 || boxSize > bytes.length) {
-      fail('INVALID_MEDIA_BYTES');
-    }
+    const brandOffset = validateIsoBoxSize(16, 24, false);
     if (mimeType === 'video/mp4') {
       const majorBrand = bytes.toString('latin1', brandOffset, brandOffset + 4);
       if (majorBrand === 'M4A ' || majorBrand === 'M4B ' || majorBrand === 'M4P ') fail('INVALID_MEDIA_BYTES');
@@ -271,17 +273,8 @@ export function validateMediaContainer(bytes: Buffer, mimeType: string): void {
     return;
   }
   if (mimeType === 'video/quicktime') {
-    if (bytes.length < 12) fail('INVALID_MEDIA_BYTES');
-    const atom = bytes.toString('latin1', 4, 8);
-    if (!QUICKTIME_ATOMS.has(atom)) fail('INVALID_MEDIA_BYTES');
-    const boxSize = bytes.readUInt32BE(0);
-    if (boxSize === 1) {
-      if (bytes.length < 16) fail('INVALID_MEDIA_BYTES');
-      const largeSize = bytes.readBigUInt64BE(8);
-      if (largeSize < 16n || largeSize > BigInt(bytes.length)) fail('INVALID_MEDIA_BYTES');
-    } else if (boxSize !== 0 && (boxSize < 8 || boxSize > bytes.length)) {
-      fail('INVALID_MEDIA_BYTES');
-    }
+    if (bytes.length < 12 || !QUICKTIME_ATOMS.has(bytes.toString('latin1', 4, 8))) fail('INVALID_MEDIA_BYTES');
+    validateIsoBoxSize(8, 16, true);
     return;
   }
   if (mimeType === 'audio/mpeg') {
@@ -322,7 +315,7 @@ export function validateMediaContainer(bytes: Buffer, mimeType: string): void {
     const headLen = Math.min(bytes.length, 1024);
     const head = bytes.toString('latin1', 0, headLen);
     const headMatch = /%PDF-[12]\.[0-7]/.exec(head);
-    if (!headMatch) return fail('INVALID_MEDIA_BYTES');
+    if (!headMatch) fail('INVALID_MEDIA_BYTES');
     const tailStart = Math.max(0, bytes.length - 4096);
     const tail = bytes.toString('latin1', tailStart);
     const eofIdx = tail.lastIndexOf('%%EOF');

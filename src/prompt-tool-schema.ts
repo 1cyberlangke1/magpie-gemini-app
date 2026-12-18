@@ -97,7 +97,8 @@ export function resolvePromptToolLimits(options?: PromptToolLimitsInput | Prompt
 
 const declaration = (message: string): ToolSchemaError => error('INVALID_TOOL_DECLARATION', message);
 const badSchema = (message: string): ToolSchemaError => error('UNSUPPORTED_TOOL_SCHEMA', message);
-function errorStringProp(errorValue: unknown, key: 'code' | 'message'): string | undefined {
+export const TOOL_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+export function errorStringProp(errorValue: unknown, key: 'code' | 'message' | 'param'): string | undefined {
   if (errorValue && typeof errorValue === 'object' && key in errorValue) {
     const value = (errorValue as Record<string, unknown>)[key];
     return typeof value === 'string' ? value : undefined;
@@ -432,7 +433,7 @@ export function compilePromptToolsWithMeta(tools: unknown = [], toolLimits?: Pro
     if (!plainObject(fnRaw)) throw declaration('Non-plain JSON object');
     const fn: Record<string, unknown> = fnRaw;
     for (const k of Object.keys(fn)) if (k !== 'name' && k !== 'description' && k !== 'parameters' && k !== 'strict') throw declaration(`Unexpected function key ${k}`);
-    if (typeof fn.name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(fn.name)) throw declaration('Invalid function name');
+    if (typeof fn.name !== 'string' || !TOOL_NAME_RE.test(fn.name)) throw declaration('Invalid function name');
     if (out.has(fn.name)) throw declaration('Duplicate function name');
     addDecl(4, 4 + 8 + 8 + 4 + Buffer.byteLength(fn.name));
     if (own(fn, 'description')) {

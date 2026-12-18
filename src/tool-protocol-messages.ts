@@ -23,9 +23,7 @@ export interface FlattenMessage {
 
 function serializePrevalidatedCall(call: { id?: unknown; function?: { name?: unknown; arguments?: unknown } }): string {
   const fn = call.function as { name?: unknown; arguments?: unknown };
-  if (typeof fn.arguments !== 'string') {
-    return JSON.stringify({ id: call.id, name: fn.name, arguments: parseBoundedJson(fn.arguments) });
-  }
+  if (typeof fn.arguments !== 'string') return JSON.stringify(parseBoundedJson(fn.arguments));
   if (call.id !== undefined && fn.name !== undefined) {
     return '{"id":' + JSON.stringify(call.id) + ',"name":' + JSON.stringify(fn.name) + ',"arguments":' + fn.arguments + '}';
   }
