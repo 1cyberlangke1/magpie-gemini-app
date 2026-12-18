@@ -896,6 +896,7 @@ void test('ContinuationCache contBytesBase64 cache preserves exact binary round-
       assert.ok(lease3 !== null);
       assert.deepEqual(lease3.contBytes, commitBytes);
       lease3.releaseWithoutCommit();
+      await cache3.flushPersistence();
     } finally {
       store1.dispose();
       store2.dispose();

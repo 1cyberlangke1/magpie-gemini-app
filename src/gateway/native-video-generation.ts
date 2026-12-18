@@ -225,7 +225,6 @@ function sleepAbortable(ms: number, signal?: AbortSignal | null): Promise<void> 
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
-    timer.unref();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }

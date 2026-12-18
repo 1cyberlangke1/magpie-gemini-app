@@ -301,7 +301,6 @@ export async function downloadSupplementalImageBestEffort(opts: {
     const supplementalBudget = Math.max(500, Math.min(maxBudget, halfRem));
     const subAbort = new AbortController();
     const timer = setTimeout(() => { subAbort.abort(); }, supplementalBudget);
-    timer.unref();
     const onParentAbort = (): void => { subAbort.abort(); };
     if (opts.signal) {
       if (opts.signal.aborted) subAbort.abort();
