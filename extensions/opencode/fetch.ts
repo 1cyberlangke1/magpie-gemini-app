@@ -72,6 +72,7 @@ export interface ResolvedAccessToken {
   subscriptionTier?: string | undefined;
   accountEpoch?: number | undefined;
   accountKey?: string | undefined;
+  accountLabel?: string | undefined;
 }
 export type ResolveAccessTokenFunction = (options: {
   signal?: AbortSignal | undefined;
@@ -163,8 +164,10 @@ export interface OpenCodeFetchDeps {
   sseMaxBufferedBytes?: number | undefined;
   streamThoughts?: boolean | undefined;
   prefixCacheEnabled?: boolean | (() => boolean) | undefined;
+  prefixCacheMaxEntries?: number | undefined;
   prefixCacheStore?: ContinuationStore | null | undefined;
   prefixCachePersist?: boolean | string | null | undefined;
+  continuationCache?: ContinuationCache | undefined;
 }
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
@@ -196,14 +199,17 @@ export function createOpenCodeFetch({
   sseMaxBufferedBytes = DEFAULT_SSE_MAX_BUFFERED_BYTES,
   streamThoughts = false,
   prefixCacheEnabled: prefixCacheEnabledOption,
+  prefixCacheMaxEntries,
   prefixCacheStore,
   prefixCachePersist,
+  continuationCache: sharedContinuationCache,
 }: OpenCodeFetchDeps = {} as OpenCodeFetchDeps) {
   if (typeof resolveAccessToken !== 'function') {
     throw new TypeError('resolveAccessToken is required');
   }
   const blobCache = createImageBlobCache();
   const resolvedPrefixCacheStore: ContinuationStore | null = (() => {
+    if (sharedContinuationCache) return null;
     if (prefixCacheStore !== undefined) return prefixCacheStore;
     if (prefixCachePersist === false || prefixCachePersist === null) return null;
     if (typeof prefixCachePersist === 'string' && prefixCachePersist.trim()) {
@@ -212,9 +218,12 @@ export function createOpenCodeFetch({
     const storePath = resolvePrefixCacheStorePath();
     return storePath ? createContinuationStore({ filePath: storePath }) : null;
   })();
-  const continuationCache = new ContinuationCache(
-    resolvedPrefixCacheStore ? { store: resolvedPrefixCacheStore } : {},
-  );
+  const continuationCache = sharedContinuationCache ?? new ContinuationCache({
+    ...(resolvedPrefixCacheStore ? { store: resolvedPrefixCacheStore } : {}),
+    ...(prefixCacheMaxEntries !== undefined
+      ? { maxEntries: prefixCacheMaxEntries, maxEntriesPerOwner: prefixCacheMaxEntries }
+      : { maxEntriesPerOwner: 512 }),
+  });
   const resolvePrefixCache = (): boolean => {
     const option = prefixCacheEnabledOption;
     return typeof option === 'function' ? option() : (option ?? resolvePrefixCacheEnabled());
@@ -253,6 +262,7 @@ export function createOpenCodeFetch({
       let currentTier: string | undefined;
       let currentEpoch: number | undefined;
       let currentAccountKey: string | undefined;
+      let currentAccountLabel: string | undefined;
       try {
         const forceRefresh = needForceRefresh;
         needForceRefresh = false;
@@ -265,6 +275,7 @@ export function createOpenCodeFetch({
           currentTier = resolved?.subscriptionTier ?? getSubscriptionTier();
           currentEpoch = resolved?.accountEpoch;
           currentAccountKey = resolved?.accountKey;
+          currentAccountLabel = resolved?.accountLabel;
         }
         if (typeof currentToken !== 'string' || !currentToken) {
           throw Object.assign(new Error('OAuth did not return a valid access token'), {
@@ -406,7 +417,7 @@ export function createOpenCodeFetch({
               captureContinuation: true,
             });
             attempt.markDeltaSuccess(savedBytes);
-            attempt.finish(deltaResult, accountCacheId, prefixCacheEnabled);
+            attempt.finish(deltaResult, accountCacheId, prefixCacheEnabled, currentAccountLabel);
             publishPrefixHeader();
             return deltaResult;
           } catch (deltaError) {
@@ -432,7 +443,7 @@ export function createOpenCodeFetch({
               captureContinuation: shouldCaptureSeed,
             });
             attempt.markFullReplay(attemptSeedGuard, shouldCaptureSeed);
-            attempt.finish(fallbackResult, accountCacheId, prefixCacheEnabled);
+            attempt.finish(fallbackResult, accountCacheId, prefixCacheEnabled, currentAccountLabel);
             publishPrefixHeader();
             return fallbackResult;
           }
@@ -444,7 +455,7 @@ export function createOpenCodeFetch({
           ...baseContext,
           captureContinuation: shouldCaptureSeed,
         });
-        attempt.finish(turnResult, accountCacheId, prefixCacheEnabled);
+        attempt.finish(turnResult, accountCacheId, prefixCacheEnabled, currentAccountLabel);
         publishPrefixHeader();
         return turnResult;
       } catch (err) {

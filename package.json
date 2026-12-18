@@ -1,6 +1,6 @@
 {
   "name": "magpie-gemini-app",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Google Gemini App native HTTP/2 provider plugin for Magpie (Direct OAuth, Gemini 4 Neon/Carbon/Hydrogen, native Search, images and tools)",
   "type": "module",
   "main": "./index.ts",
@@ -31,6 +31,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.ts native-wire/test/*.test.ts",
+    "test:bun": "bun -e \"import fs from 'node:fs'; import path from 'node:path'; const files = ['test', 'native-wire/test'].flatMap((d) => fs.readdirSync(d).filter((f) => f.endsWith('.test.ts')).sort().map((f) => path.join(d, f))); if (files.length === 0) process.exit(1); const res = Bun.spawnSync(['bun', 'test', '--timeout', '30000', ...files], { stdio: ['inherit', 'inherit', 'inherit'] }); process.exit(res.exitCode ?? 1);\"",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --max-warnings 0 --cache --cache-location .eslintcache",
     "deadcode": "knip --production --include files,dependencies,unlisted,binaries,unresolved",
@@ -62,6 +63,7 @@
     "jiti": "^2.7.0",
     "knip": "^6.56.2",
     "openai": "7.42.0",
+    "playwright-core": "^1.66.1",
     "prettier": "3.9.10",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.76.0"
@@ -76,18 +78,24 @@
     "page": {
       "title": "Gemini App",
       "titles": {
-        "zh": "Gemini App 设置",
-        "zh-TW": "Gemini App 設定",
-        "ja": "Gemini App 設定",
-        "de": "Gemini App Einstellungen"
+        "zh": "Gemini App",
+        "zh-TW": "Gemini App",
+        "ja": "Gemini App",
+        "de": "Gemini App"
       },
       "file": "page/index.html",
-      "icon": "page/icon.svg"
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 9178,
+        "option": "pagePort"
+      }
     },
     "options": {
       "defaultModel": "auto",
       "acceptTerms": true,
       "prefixCache": true,
+      "prefixCacheMaxEntries": 512,
+      "pagePort": 9178,
       "tools": {
         "ask_gemini": true,
         "gemini_search": true,

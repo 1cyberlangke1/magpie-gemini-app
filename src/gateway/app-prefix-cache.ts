@@ -142,7 +142,12 @@ export class PrefixCacheAttempt {
     this.winningSeedGuard = guard;
   }
 
-  finish(result: PrefixCacheResultView, accountId: string | null, enabled: boolean): void {
+  finish(
+    result: PrefixCacheResultView,
+    accountId: string | null,
+    enabled: boolean,
+    accountLabel?: string | null,
+  ): void {
     if (!this.#active || !this.#plan) return;
     const nextPrefixHash = this.#plan.computeNextPrefixHash({
       role: "assistant",
@@ -156,6 +161,7 @@ export class PrefixCacheAttempt {
           nextContBytes: result.continuationHandle.bytes,
           nextConvId: result.continuationHandle.conversationId,
           savedWireBytes: this.winningSavedWireBytes,
+          ...(accountLabel ? { accountLabel } : {}),
         });
         this.leaseSettled = true;
         this.lease = null;
@@ -164,6 +170,7 @@ export class PrefixCacheAttempt {
           owner: this.#owner,
           partition: this.#partition,
           accountId: accountId as string,
+          ...(accountLabel ? { accountLabel } : {}),
           nextPrefixHash,
           contBytes: result.continuationHandle.bytes,
           convId: result.continuationHandle.conversationId,

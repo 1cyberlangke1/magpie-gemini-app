@@ -1,5 +1,5 @@
-// 输入：Magpie 插件页面桥接（_magpie/bridge.js）；输出：Gemini App 设置表单与保存行为。
-// 预期：读取/写入插件 package options，保存后由 Magpie 宿主重新加载插件使设置生效。
+// 输入：Magpie 插件页面桥接（_magpie/bridge.js）与本机按需 SSE 流；输出：配置与 LRU 缓存可视化双视图。
+// 预期：仅在「缓存」Tab 且页面可见时建立 SSE，切回「配置」或离开页面立即断开，保持零轮询与零后台开销。
 (async () => {
   const TOOL_NAMES = [
     'ask_gemini',
@@ -17,24 +17,24 @@
     'gemini-hydrogen',
     'gemini-flash-lite',
   ];
+  const ACCOUNT_PALETTE = ['#2563eb', '#d97706', '#059669', '#db2777', '#0891b2', '#7c3aed', '#64748b'];
 
   const WORDS = {
     zh: {
-      title: 'Gemini App 设置',
-      subtitle: '配置默认模型、工具开关与 Provider 行为；保存后插件宿主会重新加载。',
+      title: 'Gemini App',
+      tabConfig: '配置',
+      tabCache: '缓存',
       modelHeading: '默认模型',
-      modelDesc: 'ask_gemini 未显式指定 model 时使用的默认模型。',
-      modelLabel: '默认模型',
+      modelLabel: '向 Gemini 提问',
       modelLabels: {
-        auto: 'Auto（默认，按请求/账号自动选择）',
-        'gemini-auto': 'Gemini Auto（免费/动态）',
-        'gemini-neon': 'Gemini Neon（256k）',
-        'gemini-carbon': 'Gemini Carbon（Pro/Ultra，256k）',
-        'gemini-hydrogen': 'Gemini Hydrogen（快速，256k）',
-        'gemini-flash-lite': 'Gemini Flash Lite（128k）',
+        auto: '自动',
+        'gemini-auto': 'Gemini Auto',
+        'gemini-neon': 'Gemini Neon · 256K',
+        'gemini-carbon': 'Gemini Carbon · 256K',
+        'gemini-hydrogen': 'Gemini Hydrogen · 256K',
+        'gemini-flash-lite': 'Gemini Flash Lite · 128K',
       },
       toolsHeading: '工具',
-      toolsDesc: '关闭后该工具不会暴露给 Magpie；按 agent 的可见性仍在 Library → MCP 中管理。',
       toolLabels: {
         ask_gemini: '向 Gemini 提问',
         gemini_search: 'Google 搜索',
@@ -44,40 +44,75 @@
         gemini_youtube: '分析 YouTube 视频',
       },
       toolDescs: {
-        ask_gemini: '支持 system、model、thinking_level、图片与 PDF 的通用问答工具。',
-        gemini_search: '使用 Gemini 原生 Google 搜索并返回带来源引用的回答。',
-        gemini_generate_image: '生成图片，支持参考图与输出路径。',
-        gemini_generate_music: '生成音乐，支持歌词、风格与封面。',
-        gemini_generate_video: '生成视频，支持参考图、宽高比与缩略图。',
-        gemini_youtube: '分析公开 YouTube 视频（非临时会话，结束后 best-effort 清理）。',
+        ask_gemini: '通用问答，支持图片与 PDF',
+        gemini_search: '联网搜索并返回来源引用',
+        gemini_generate_image: '文生图与参考图编辑',
+        gemini_generate_music: '支持歌词、风格与封面',
+        gemini_generate_video: '支持参考图与宽高比',
+        gemini_youtube: '总结与问答公开视频内容',
       },
-      behaviorHeading: 'Provider 行为',
-      acceptTermsLabel: '登录后自动接受 Gemini 原生服务条款',
-      acceptTermsDesc: '开启后，插件会在 OAuth 登录完成时代表你接受 Gemini 原生服务条款；关闭后仅登录。',
-      prefixCacheLabel: '启用 prefix cache 续接缓存',
-      prefixCacheDesc: '完全匹配的多轮对话前缀复用临时对话 continuation 句柄，只发送新增 delta 以节省额度。',
+      behaviorHeading: '高级',
+      acceptTermsLabel: '自动接受服务条款',
+      acceptTermsDesc: '登录完成时自动确认 Gemini 服务条款',
+      prefixCacheLabel: '多轮前缀缓存',
+      prefixCacheDesc: '复用多轮对话前缀，仅发送新增内容以节省额度',
+      prefixCacheMaxLabel: 'LRU 容量上限',
+      prefixCacheMaxDesc: '超出上限时优先淘汰最久未命中的会话句柄（16–4096）',
+      pagePortLabel: '缓存页端口',
+      pagePortDesc: '本机缓存实时视图服务端口（1024–65535），端口冲突时可修改',
       save: '保存',
       saving: '正在保存…',
-      saved: '已保存，插件宿主正在重新加载。',
+      saved: '已保存',
+      savedRestartPending: '已保存；宿主已按 Magpie 机制暂停，发起新对话或切换页面重开后恢复实时缓存',
+      portChecking: (p) => `已保存，正在连接新端口 ${p}…`,
+      portConflict: (p) => `端口 ${p} 暂未就绪或已被其他程序占用，发起新对话或重开本页后若仍无法连接请更换端口`,
       saveFailed: '保存失败',
-      loadFailed: '无法读取插件设置',
+      loadFailed: '无法读取设置',
+      cacheHeading: 'LRU 队列',
+      statHits: '命中',
+      statSeeds: '新建',
+      statFallbacks: '回退',
+      statSaved: '节省流量',
+      flowMru: '最热',
+      flowLru: '最冷',
+      cacheEmpty: '暂无活跃缓存句柄',
+      badgeLive: '在线',
+      badgeDisabled: '关闭',
+      badgeOffline: '断线',
+      badgeUnavailable: '未就绪',
+      detailClose: '收起',
+      detailAccount: '账号',
+      detailPartition: '模型 / 分区',
+      detailConvId: '会话句柄',
+      detailTurns: '续接轮次',
+      detailCreated: '创建时间',
+      detailLastUsed: '最近命中',
+      detailKey: '前缀哈希',
+      copy: '复制',
+      copied: '已复制',
+      justNow: '刚刚',
+      secondsAgo: (n) => `${n} 秒前`,
+      minutesAgo: (n) => `${n} 分钟前`,
+      hoursAgo: (n) => `${n} 小时前`,
+      daysAgo: (n) => `${n} 天前`,
+      rankLabel: (rank, total) => `#${rank} · 队列位置 ${rank} / ${total}`,
+      turnsUnit: (n) => `${n} 轮`,
     },
     en: {
-      title: 'Gemini App settings',
-      subtitle: 'Configure the default model, tools and provider behavior. Saving reloads the plugin host.',
+      title: 'Gemini App',
+      tabConfig: 'Settings',
+      tabCache: 'Cache',
       modelHeading: 'Default model',
-      modelDesc: 'Used by ask_gemini when no model is specified.',
-      modelLabel: 'Default model',
+      modelLabel: 'Ask Gemini',
       modelLabels: {
-        auto: 'Auto (default, chosen per request/account)',
-        'gemini-auto': 'Gemini Auto (Free/dynamic)',
-        'gemini-neon': 'Gemini Neon (256k)',
-        'gemini-carbon': 'Gemini Carbon (Pro/Ultra, 256k)',
-        'gemini-hydrogen': 'Gemini Hydrogen (fast, 256k)',
-        'gemini-flash-lite': 'Gemini Flash Lite (128k)',
+        auto: 'Auto',
+        'gemini-auto': 'Gemini Auto',
+        'gemini-neon': 'Gemini Neon · 256K',
+        'gemini-carbon': 'Gemini Carbon · 256K',
+        'gemini-hydrogen': 'Gemini Hydrogen · 256K',
+        'gemini-flash-lite': 'Gemini Flash Lite · 128K',
       },
       toolsHeading: 'Tools',
-      toolsDesc: 'Disabled tools are not exposed to Magpie; per-agent visibility is still managed in Library → MCP.',
       toolLabels: {
         ask_gemini: 'Ask Gemini',
         gemini_search: 'Google Search',
@@ -87,23 +122,59 @@
         gemini_youtube: 'Analyze YouTube video',
       },
       toolDescs: {
-        ask_gemini: 'General Q&A with system prompt, model, thinking level, images and PDFs.',
-        gemini_search: 'Gemini native Google Search with verified source citations.',
-        gemini_generate_image: 'Generate images with optional reference images and output path.',
-        gemini_generate_music: 'Generate music with lyrics, style and cover options.',
-        gemini_generate_video: 'Generate videos with reference images, aspect ratio and thumbnail.',
-        gemini_youtube: 'Analyze a public YouTube video (non-temporary chat, best-effort cleanup).',
+        ask_gemini: 'General Q&A with images and PDFs',
+        gemini_search: 'Web search with source citations',
+        gemini_generate_image: 'Text-to-image and reference editing',
+        gemini_generate_music: 'Lyrics, style, and cover art',
+        gemini_generate_video: 'Reference images and aspect ratio',
+        gemini_youtube: 'Summarize and ask about public videos',
       },
-      behaviorHeading: 'Provider behavior',
-      acceptTermsLabel: 'Accept native Gemini Terms of Service after sign-in',
-      acceptTermsDesc: 'When on, the plugin accepts native Gemini Terms of Service after OAuth sign-in; when off, it only signs in.',
-      prefixCacheLabel: 'Enable prefix cache continuation',
-      prefixCacheDesc: 'Exact-matching multi-turn prefixes reuse ephemeral temporaryChat continuation handles and send only the delta.',
+      behaviorHeading: 'Advanced',
+      acceptTermsLabel: 'Accept Terms of Service',
+      acceptTermsDesc: 'Automatically accept Gemini terms after sign-in',
+      prefixCacheLabel: 'Prefix cache',
+      prefixCacheDesc: 'Reuse multi-turn prefixes and send only new content',
+      prefixCacheMaxLabel: 'LRU capacity',
+      prefixCacheMaxDesc: 'Least recently used handles are evicted first when full (16–4096)',
+      pagePortLabel: 'Cache page port',
+      pagePortDesc: 'Local port for the live cache view (1024–65535); change if occupied',
       save: 'Save',
       saving: 'Saving…',
-      saved: 'Saved. The plugin host is reloading.',
+      saved: 'Saved',
+      savedRestartPending: 'Saved; host paused by Magpie until the next chat request or page reopen',
+      portChecking: (p) => `Saved, connecting to port ${p}…`,
+      portConflict: (p) => `Port ${p} is not ready or already in use; if it stays unreachable after reopening, choose another port`,
       saveFailed: 'Save failed',
-      loadFailed: 'Unable to read plugin settings',
+      loadFailed: 'Unable to load settings',
+      cacheHeading: 'LRU queue',
+      statHits: 'Hits',
+      statSeeds: 'Seeds',
+      statFallbacks: 'Fallbacks',
+      statSaved: 'Saved',
+      flowMru: 'Hottest',
+      flowLru: 'Coldest',
+      cacheEmpty: 'No active cached handles',
+      badgeLive: 'Online',
+      badgeDisabled: 'Disabled',
+      badgeOffline: 'Offline',
+      badgeUnavailable: 'Unavailable',
+      detailClose: 'Close',
+      detailAccount: 'Account',
+      detailPartition: 'Model / partition',
+      detailConvId: 'Handle ID',
+      detailTurns: 'Turns',
+      detailCreated: 'Created',
+      detailLastUsed: 'Last hit',
+      detailKey: 'Prefix hash',
+      copy: 'Copy',
+      copied: 'Copied',
+      justNow: 'just now',
+      secondsAgo: (n) => `${n}s ago`,
+      minutesAgo: (n) => `${n}m ago`,
+      hoursAgo: (n) => `${n}h ago`,
+      daysAgo: (n) => `${n}d ago`,
+      rankLabel: (rank, total) => `#${rank} · slot ${rank} / ${total}`,
+      turnsUnit: (n) => String(n),
     },
   };
 
@@ -111,16 +182,20 @@
     const el = document.getElementById(id);
     if (el) el.textContent = value;
   };
-
   const setChecked = (id, value) => {
     const el = document.getElementById(id);
     if (el) el.checked = Boolean(value);
   };
-
   const isChecked = (id) => {
     const el = document.getElementById(id);
     return Boolean(el && el.checked);
   };
+
+  const DEFAULT_PAGE_PORT = 9178;
+  const isLocalPageServer =
+    location.hostname === '127.0.0.1' &&
+    location.protocol === 'http:' &&
+    (location.pathname === '/' || location.pathname === '/index.html');
 
   let lang = 'zh';
   try {
@@ -139,10 +214,16 @@
     for (const name of TOOL_NAMES) {
       tools[name] = typeof toolsRaw[name] === 'boolean' ? toolsRaw[name] : true;
     }
+    const maxRaw = Number(src.prefixCacheMaxEntries);
+    const prefixCacheMaxEntries = Number.isInteger(maxRaw) && maxRaw >= 16 && maxRaw <= 4096 ? maxRaw : 512;
+    const portRaw = Number(src.pagePort);
+    const pagePort = Number.isInteger(portRaw) && portRaw >= 1024 && portRaw <= 65535 ? portRaw : DEFAULT_PAGE_PORT;
     return {
       defaultModel: MODELS.includes(src.defaultModel) ? src.defaultModel : 'auto',
       acceptTerms: typeof src.acceptTerms === 'boolean' ? src.acceptTerms : true,
       prefixCache: typeof src.prefixCache === 'boolean' ? src.prefixCache : true,
+      prefixCacheMaxEntries,
+      pagePort,
       tools,
     };
   };
@@ -151,21 +232,54 @@
   const form = document.getElementById('settings-form');
   const saveButton = document.getElementById('save');
   const modelSelect = document.getElementById('default-model');
+  const cacheMaxCombo = document.getElementById('prefix-cache-max-combo');
+  const cacheMaxInput = document.getElementById('prefix-cache-max');
+  const cacheMaxToggle = document.getElementById('prefix-cache-max-toggle');
+  const cacheMaxMenu = document.getElementById('prefix-cache-max-menu');
+  const pagePortInput = document.getElementById('page-port');
   const toolsList = document.getElementById('tools-list');
+  const tabConfig = document.getElementById('tab-config');
+  const tabCache = document.getElementById('tab-cache');
+  const panelConfig = document.getElementById('panel-config');
+  const panelCache = document.getElementById('panel-cache');
+  const lruViewport = document.getElementById('lru-viewport');
+  const lruSpacer = document.getElementById('lru-spacer');
+  const lruGrid = document.getElementById('lru-grid');
+  const lruEmpty = document.getElementById('lru-empty');
+  const lruLegend = document.getElementById('lru-legend');
+  const lruDetail = document.getElementById('lru-detail');
+  const detailDot = document.getElementById('detail-dot');
+  const detailTitle = document.getElementById('detail-title');
+  const detailList = document.getElementById('detail-list');
+  const detailClose = document.getElementById('detail-close');
+  const cacheBadge = document.getElementById('cache-live-badge');
+  const cacheBarFill = document.getElementById('cache-bar-fill');
 
   document.title = words.title;
   setText('page-title', words.title);
-  setText('page-subtitle', words.subtitle);
+  setText('tab-config', words.tabConfig);
+  setText('tab-cache', words.tabCache);
   setText('model-heading', words.modelHeading);
-  setText('model-desc', words.modelDesc);
   setText('model-label', words.modelLabel);
   setText('tools-heading', words.toolsHeading);
-  setText('tools-desc', words.toolsDesc);
   setText('behavior-heading', words.behaviorHeading);
   setText('accept-terms-label', words.acceptTermsLabel);
   setText('accept-terms-desc', words.acceptTermsDesc);
   setText('prefix-cache-label', words.prefixCacheLabel);
   setText('prefix-cache-desc', words.prefixCacheDesc);
+  setText('prefix-cache-max-label', words.prefixCacheMaxLabel);
+  setText('prefix-cache-max-desc', words.prefixCacheMaxDesc);
+  setText('page-port-label', words.pagePortLabel);
+  setText('page-port-desc', words.pagePortDesc);
+  setText('cache-heading', words.cacheHeading);
+  setText('stat-hits-label', words.statHits);
+  setText('stat-seeds-label', words.statSeeds);
+  setText('stat-fallbacks-label', words.statFallbacks);
+  setText('stat-saved-label', words.statSaved);
+  setText('flow-mru', words.flowMru);
+  setText('flow-lru', words.flowLru);
+  setText('lru-empty', words.cacheEmpty);
+  if (detailClose) detailClose.textContent = words.detailClose;
   if (saveButton) saveButton.textContent = words.save;
 
   if (modelSelect) {
@@ -177,6 +291,49 @@
       modelSelect.append(option);
     }
   }
+
+  const syncComboSelected = () => {
+    if (!cacheMaxMenu || !cacheMaxInput) return;
+    const val = String(cacheMaxInput.value || '').trim();
+    for (const opt of cacheMaxMenu.querySelectorAll('.combo-opt')) {
+      const active = opt.dataset.value === val;
+      opt.classList.toggle('on', active);
+      opt.setAttribute('aria-selected', String(active));
+    }
+  };
+  const setComboOpen = (open) => {
+    if (!cacheMaxMenu || !cacheMaxToggle) return;
+    cacheMaxMenu.hidden = !open;
+    cacheMaxToggle.setAttribute('aria-expanded', String(open));
+    if (open) syncComboSelected();
+  };
+  cacheMaxToggle?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    setComboOpen(Boolean(cacheMaxMenu?.hidden));
+  });
+  cacheMaxMenu?.addEventListener('click', (ev) => {
+    const opt = ev.target instanceof Element ? ev.target.closest('.combo-opt') : null;
+    if (!opt || !cacheMaxInput) return;
+    cacheMaxInput.value = opt.dataset.value || '512';
+    syncComboSelected();
+    setComboOpen(false);
+    cacheMaxInput.focus();
+  });
+  cacheMaxInput?.addEventListener('input', syncComboSelected);
+  cacheMaxInput?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowDown' && cacheMaxMenu?.hidden) {
+      ev.preventDefault();
+      setComboOpen(true);
+    } else if (ev.key === 'Escape' && !cacheMaxMenu?.hidden) {
+      ev.preventDefault();
+      setComboOpen(false);
+    }
+  });
+  document.addEventListener('click', (ev) => {
+    if (!cacheMaxMenu?.hidden && cacheMaxCombo && ev.target instanceof Node && !cacheMaxCombo.contains(ev.target)) {
+      setComboOpen(false);
+    }
+  });
 
   if (toolsList) {
     toolsList.replaceChildren();
@@ -203,10 +360,16 @@
     }
   }
 
+  let currentSettings = normalize({});
+
   const apply = (settings) => {
+    currentSettings = settings;
     if (modelSelect) modelSelect.value = settings.defaultModel;
     setChecked('accept-terms', settings.acceptTerms);
     setChecked('prefix-cache', settings.prefixCache);
+    if (cacheMaxInput) cacheMaxInput.value = String(settings.prefixCacheMaxEntries);
+    if (pagePortInput) pagePortInput.value = String(settings.pagePort);
+    syncComboSelected();
     for (const name of TOOL_NAMES) {
       setChecked(`tool-${name}`, settings.tools[name]);
     }
@@ -217,10 +380,20 @@
     for (const name of TOOL_NAMES) {
       tools[name] = isChecked(`tool-${name}`);
     }
+    const parsedMax = cacheMaxInput ? Math.round(Number(cacheMaxInput.value)) : 512;
+    const prefixCacheMaxEntries = Number.isFinite(parsedMax) && parsedMax > 0
+      ? Math.min(4096, Math.max(16, parsedMax))
+      : 512;
+    const parsedPort = pagePortInput ? Math.round(Number(pagePortInput.value)) : DEFAULT_PAGE_PORT;
+    const pagePort = Number.isFinite(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535
+      ? parsedPort
+      : DEFAULT_PAGE_PORT;
     return {
       defaultModel: modelSelect ? modelSelect.value : 'auto',
       acceptTerms: isChecked('accept-terms'),
       prefixCache: isChecked('prefix-cache'),
+      prefixCacheMaxEntries,
+      pagePort,
       tools,
     };
   };
@@ -239,9 +412,28 @@
     showStatus(`${words.loadFailed}: ${String(err?.message || err)}`, 'bad');
   }
 
+  const probePortHealth = async (port, attempts = 4, delayMs = 200) => {
+    const url = `http://127.0.0.1:${port}/api/cache/health`;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        const res = await fetch(url, { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.ok === true && data.plugin === 'magpie-gemini-app') return true;
+        }
+      } catch {
+        // Host may be stopped (Magpie lazy-start) or restarting on the new port.
+      }
+      if (attempt + 1 < attempts) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+    return false;
+  };
+
   let saving = false;
-  form?.addEventListener('submit', async (event) => {
-    event.preventDefault();
+  const handleSave = async (event) => {
+    event?.preventDefault();
     if (saving) return;
     saving = true;
     if (saveButton) saveButton.disabled = true;
@@ -249,6 +441,23 @@
     try {
       const saved = normalize(await magpie.options.set(collect()));
       apply(saved);
+      const activePort = Number(location.port) || 0;
+      if (isLocalPageServer && !magpie?.service && activePort > 0) {
+        resetCacheView(saved.prefixCacheMaxEntries);
+        if (saved.pagePort !== activePort) {
+          showStatus(words.portChecking(saved.pagePort), '');
+          const reachable = await probePortHealth(saved.pagePort, 4, 200);
+          if (reachable) {
+            location.replace(`http://127.0.0.1:${saved.pagePort}/?tab=config`);
+            return;
+          }
+          showStatus(words.portConflict(saved.pagePort), 'bad');
+          return;
+        }
+        const reachable = await probePortHealth(activePort, 3, 150);
+        showStatus(reachable ? words.saved : words.savedRestartPending, 'ok');
+        return;
+      }
       showStatus(words.saved, 'ok');
     } catch (err) {
       showStatus(`${words.saveFailed}: ${String(err?.message || err)}`, 'bad');
@@ -256,5 +465,374 @@
       saving = false;
       if (saveButton) saveButton.disabled = false;
     }
+  };
+  saveButton?.addEventListener('click', handleSave);
+  form?.addEventListener('submit', handleSave);
+
+  // --- Cache Tab: Read-only LRU block visualizer with on-demand SSE ---
+  let activeTab = 'config';
+  let pageVisible = magpie?.visible !== false;
+  let eventSource = null;
+  let lastPayload = null;
+  let selectedConvId = null;
+
+  const accountColorMap = new Map();
+  const colorForAccount = (accountId) => {
+    if (!accountColorMap.has(accountId)) {
+      accountColorMap.set(accountId, ACCOUNT_PALETTE[accountColorMap.size % ACCOUNT_PALETTE.length]);
+    }
+    return accountColorMap.get(accountId);
+  };
+
+  const shortAccount = (accountId) => {
+    let s = String(accountId || '').trim();
+    const idx = s.indexOf('#');
+    if (idx >= 0) s = s.slice(idx + 1);
+    if (s.startsWith('acct:')) s = s.slice(5);
+    return s;
+  };
+
+  const displayAccount = (entry) => {
+    const label = typeof entry?.accountLabel === 'string' ? entry.accountLabel.trim() : '';
+    if (label) return label;
+    return shortAccount(entry?.accountId);
+  };
+
+  const shortModel = (partition, convId) => {
+    const s = String(partition || '').toLowerCase();
+    if (s.includes('neon')) return 'neon';
+    if (s.includes('carbon')) return 'carbon';
+    if (s.includes('hydrogen')) return 'hydr';
+    if (s.includes('flash-lite') || s.includes('lite')) return 'lite';
+    if (s.includes('auto')) return 'auto';
+    const id = String(convId || '').trim();
+    if (id) return id.length > 8 ? id.slice(-8) : id;
+    const tail = s.split(/[:/\s]/).filter(Boolean).pop() || 'chat';
+    return tail.slice(0, 8);
+  };
+
+  const formatBytes = (bytes) => {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const formatRelative = (ts) => {
+    const diffSec = Math.max(0, Math.floor((Date.now() - Number(ts || 0)) / 1000));
+    if (diffSec < 10) return words.justNow;
+    if (diffSec < 60) return words.secondsAgo(diffSec);
+    if (diffSec < 3600) return words.minutesAgo(Math.floor(diffSec / 60));
+    if (diffSec < 86400) return words.hoursAgo(Math.floor(diffSec / 3600));
+    return words.daysAgo(Math.floor(diffSec / 86400));
+  };
+
+  const formatTimestamp = (ts) => {
+    try {
+      return `${new Date(ts).toLocaleString()} (${formatRelative(ts)})`;
+    } catch {
+      return String(ts);
+    }
+  };
+
+  const setBadge = (text, kind) => {
+    if (!cacheBadge) return;
+    cacheBadge.textContent = text;
+    cacheBadge.className = kind ? `badge ${kind}` : 'badge';
+  };
+
+  const renderDetail = (entries) => {
+    if (!lruDetail || !detailList) return;
+    const idx = selectedConvId ? entries.findIndex((e) => e.convId === selectedConvId) : -1;
+    if (idx < 0) {
+      selectedConvId = null;
+      lruDetail.hidden = true;
+      return;
+    }
+    const entry = entries[idx];
+    const rank = idx + 1;
+    lruDetail.hidden = false;
+    if (detailDot) detailDot.style.background = colorForAccount(entry.accountId);
+    if (detailTitle) detailTitle.textContent = words.rankLabel(rank, entries.length);
+
+    const accountText = displayAccount(entry);
+    const rows = [
+      [words.detailAccount, accountText || '—', false],
+      [words.detailPartition, entry.partition || '—', true],
+      [words.detailConvId, entry.convId, true, true],
+      [words.detailTurns, words.turnsUnit(entry.turns), false],
+      [words.detailCreated, formatTimestamp(entry.createdAt), false],
+      [words.detailLastUsed, formatTimestamp(entry.lastUsedAt), false],
+      [words.detailKey, entry.key.includes('…') ? entry.key : `${entry.key.slice(0, 12)}…${entry.key.slice(-6)}`, true],
+    ];
+    detailList.replaceChildren();
+    for (const [label, val, isMono, copyable] of rows) {
+      const dt = document.createElement('dt');
+      dt.textContent = label;
+      const dd = document.createElement('dd');
+      const span = document.createElement('span');
+      span.textContent = val;
+      if (isMono) span.className = 'mono';
+      dd.append(span);
+      if (copyable) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ghost-btn copy-btn';
+        btn.textContent = words.copy;
+        btn.addEventListener('click', async () => {
+          try {
+            if (typeof magpie?.copy === 'function') await magpie.copy(val);
+            else if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(val);
+            btn.textContent = words.copied;
+            setTimeout(() => { btn.textContent = words.copy; }, 1400);
+          } catch {
+            // Ignore copy errors in restricted contexts.
+          }
+        });
+        dd.append(btn);
+      }
+      detailList.append(dt, dd);
+    }
+  };
+
+  const TILE_MIN_W = 140;
+  const TILE_H = 74;
+  const GRID_GAP = 8;
+  const ROW_PITCH = TILE_H + GRID_GAP;
+  let currentEntries = [];
+  let virtualRaf = 0;
+
+  const renderVisibleTiles = () => {
+    virtualRaf = 0;
+    if (!lruGrid || !lruSpacer || !lruViewport) return;
+    const total = currentEntries.length;
+    if (total === 0) {
+      lruSpacer.style.height = '0px';
+      lruGrid.style.transform = 'translateY(0px)';
+      lruGrid.replaceChildren();
+      return;
+    }
+    const vpWidth = lruViewport.clientWidth || 680;
+    const cols = Math.max(1, Math.floor((vpWidth + GRID_GAP) / (TILE_MIN_W + GRID_GAP)));
+    const totalRows = Math.ceil(total / cols);
+    const totalHeight = totalRows * ROW_PITCH - GRID_GAP;
+    lruSpacer.style.height = `${totalHeight}px`;
+
+    const scrollTop = lruViewport.scrollTop || 0;
+    const viewHeight = lruViewport.clientHeight || 332;
+    const startRow = Math.max(0, Math.floor(scrollTop / ROW_PITCH) - 2);
+    const endRow = Math.min(totalRows, Math.ceil((scrollTop + viewHeight) / ROW_PITCH) + 2);
+    const startIdx = startRow * cols;
+    const endIdx = Math.min(total, endRow * cols);
+
+    lruGrid.style.transform = `translateY(${startRow * ROW_PITCH}px)`;
+    const frag = document.createDocumentFragment();
+    for (let index = startIdx; index < endIdx; index += 1) {
+      const entry = currentEntries[index];
+      const tile = document.createElement('button');
+      tile.type = 'button';
+      tile.className = 'lru-tile';
+      tile.setAttribute('role', 'listitem');
+      if (entry.convId === selectedConvId) tile.classList.add('selected');
+      if (entry.leased) tile.classList.add('leased');
+      const accountText = displayAccount(entry);
+      const modelText = shortModel(entry.partition, entry.convId);
+      tile.title = `${accountText} · ${modelText} · ${entry.convId}`;
+
+      const top = document.createElement('span');
+      top.className = 'lru-tile-top';
+      const dot = document.createElement('span');
+      dot.className = 'acct-dot';
+      dot.style.background = colorForAccount(entry.accountId);
+      const accountEl = document.createElement('span');
+      accountEl.className = 'lru-tile-account';
+      accountEl.textContent = accountText || '—';
+      top.append(dot, accountEl);
+
+      const sub = document.createElement('span');
+      sub.className = 'lru-tile-model';
+      sub.textContent = modelText;
+
+      const foot = document.createElement('span');
+      foot.className = 'lru-tile-foot';
+      const turnsEl = document.createElement('span');
+      turnsEl.className = 'lru-tile-turns';
+      turnsEl.textContent = `×${entry.turns}`;
+      const rankEl = document.createElement('span');
+      rankEl.className = 'lru-tile-rank';
+      rankEl.textContent = `#${index + 1}`;
+      foot.append(turnsEl, rankEl);
+
+      tile.append(top, sub, foot);
+      tile.addEventListener('click', () => {
+        selectedConvId = selectedConvId === entry.convId ? null : entry.convId;
+        renderVisibleTiles();
+        renderDetail(currentEntries);
+      });
+      frag.append(tile);
+    }
+    lruGrid.replaceChildren(frag);
+  };
+
+  const scheduleVirtualRender = () => {
+    if (virtualRaf) return;
+    virtualRaf = requestAnimationFrame(renderVisibleTiles);
+  };
+  lruViewport?.addEventListener('scroll', scheduleVirtualRender, { passive: true });
+  window.addEventListener('resize', scheduleVirtualRender);
+
+  const renderCache = (payload) => {
+    lastPayload = payload;
+    const snap = payload?.snapshot || {
+      enabled: true,
+      entries: 0,
+      maxEntries: 512,
+      hits: 0,
+      seeds: 0,
+      fallbacks: 0,
+      savedWireBytes: 0,
+    };
+    const entries = Array.isArray(payload?.entries) ? payload.entries : [];
+    currentEntries = entries;
+
+    setText('cache-capacity', `${snap.entries} / ${snap.maxEntries}`);
+    setText('stat-hits', String(snap.hits));
+    setText('stat-seeds', String(snap.seeds));
+    setText('stat-fallbacks', String(snap.fallbacks));
+    setText('stat-saved', formatBytes(snap.savedWireBytes));
+    if (cacheBarFill) {
+      const pct = snap.maxEntries > 0 ? Math.min(100, (snap.entries / snap.maxEntries) * 100) : 0;
+      cacheBarFill.style.width = `${pct.toFixed(1)}%`;
+    }
+    if (!snap.enabled) setBadge(words.badgeDisabled, 'warn');
+    else setBadge(words.badgeLive, 'live');
+
+    renderVisibleTiles();
+    if (lruEmpty) lruEmpty.hidden = entries.length > 0;
+
+    if (lruLegend) {
+      const counts = new Map();
+      const labels = new Map();
+      for (const e of entries) {
+        counts.set(e.accountId, (counts.get(e.accountId) || 0) + 1);
+        if (!labels.has(e.accountId) || e.accountLabel) {
+          labels.set(e.accountId, displayAccount(e));
+        }
+      }
+      lruLegend.replaceChildren();
+      lruLegend.hidden = counts.size === 0;
+      for (const [acct, count] of counts.entries()) {
+        const item = document.createElement('span');
+        item.className = 'legend-item';
+        const dot = document.createElement('span');
+        dot.className = 'acct-dot';
+        dot.style.background = colorForAccount(acct);
+        const label = document.createElement('span');
+        label.textContent = `${labels.get(acct) || shortAccount(acct)} (${count})`;
+        item.append(dot, label);
+        lruLegend.append(item);
+      }
+    }
+
+    renderDetail(entries);
+  };
+
+  detailClose?.addEventListener('click', () => {
+    selectedConvId = null;
+    if (lastPayload) renderCache(lastPayload);
   });
+
+  const disconnectStream = () => {
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+  };
+
+  const resetCacheView = (maxEntries) => {
+    disconnectStream();
+    lastPayload = null;
+    currentEntries = [];
+    selectedConvId = null;
+    setText('cache-capacity', `0 / ${maxEntries}`);
+    setText('stat-hits', '0');
+    setText('stat-seeds', '0');
+    setText('stat-fallbacks', '0');
+    setText('stat-saved', '0 B');
+    if (cacheBarFill) cacheBarFill.style.width = '0%';
+    if (lruGrid) lruGrid.replaceChildren();
+    if (lruEmpty) lruEmpty.hidden = false;
+    if (lruLegend) {
+      lruLegend.replaceChildren();
+      lruLegend.hidden = true;
+    }
+    if (lruDetail) lruDetail.hidden = true;
+    setBadge(words.badgeOffline, 'warn');
+  };
+
+  const resolveStreamUrl = () => {
+    const svc = typeof magpie?.service === 'string' ? magpie.service.trim() : '';
+    if (svc) return `${svc.replace(/\/+$/, '')}/api/cache/stream`;
+    if (isLocalPageServer) return '/api/cache/stream';
+    return '';
+  };
+
+  const syncStream = () => {
+    const shouldConnect = activeTab === 'cache' && pageVisible && !document.hidden;
+    if (!shouldConnect) {
+      disconnectStream();
+      return;
+    }
+    const streamUrl = resolveStreamUrl();
+    if (!streamUrl) {
+      setBadge(words.badgeUnavailable, 'warn');
+      return;
+    }
+    if (eventSource) return;
+    setBadge(words.badgeOffline, '');
+    const es = new EventSource(streamUrl);
+    es.addEventListener('snapshot', (ev) => {
+      try {
+        renderCache(JSON.parse(ev.data));
+      } catch {
+        // Ignore malformed frame.
+      }
+    });
+    es.onerror = () => {
+      setBadge(words.badgeOffline, 'warn');
+    };
+    eventSource = es;
+  };
+
+  const setActiveTab = (tab) => {
+    if (tab === 'cache' && !resolveStreamUrl()) {
+      location.replace(`http://127.0.0.1:${currentSettings.pagePort}/?tab=cache`);
+      return;
+    }
+    activeTab = tab;
+    const isConfig = tab === 'config';
+    tabConfig?.classList.toggle('on', isConfig);
+    tabCache?.classList.toggle('on', !isConfig);
+    tabConfig?.setAttribute('aria-selected', String(isConfig));
+    tabCache?.setAttribute('aria-selected', String(!isConfig));
+    if (panelConfig) panelConfig.hidden = !isConfig;
+    if (panelCache) panelCache.hidden = isConfig;
+    syncStream();
+  };
+
+  tabConfig?.addEventListener('click', () => { setActiveTab('config'); });
+  tabCache?.addEventListener('click', () => { setActiveTab('cache'); });
+
+  if (new URLSearchParams(location.search).get('tab') === 'cache') {
+    setActiveTab('cache');
+  }
+
+  if (typeof magpie?.onVisibility === 'function') {
+    magpie.onVisibility((visible) => {
+      pageVisible = Boolean(visible);
+      syncStream();
+    });
+  }
+  document.addEventListener('visibilitychange', syncStream);
+  window.addEventListener('beforeunload', disconnectStream);
 })();

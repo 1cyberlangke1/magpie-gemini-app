@@ -11,54 +11,141 @@
 <body>
   <main class="wrap">
     <header class="head">
-      <img class="logo" src="icon.svg" alt="" width="36" height="36">
-      <div>
-        <h1 id="page-title">Gemini App 设置</h1>
-        <p id="page-subtitle" class="muted">配置默认模型、工具开关与 Provider 行为；保存后插件宿主会重新加载。</p>
+      <div class="head-brand">
+        <img class="logo" src="icon.svg" alt="" width="32" height="32">
+        <h1 id="page-title">Gemini App</h1>
+      </div>
+      <div class="segs" role="tablist" aria-label="View">
+        <button id="tab-config" type="button" class="opt on" role="tab" aria-selected="true" aria-controls="panel-config">配置</button>
+        <button id="tab-cache" type="button" class="opt" role="tab" aria-selected="false" aria-controls="panel-cache">缓存</button>
       </div>
     </header>
 
-    <form id="settings-form" class="card">
-      <section class="section">
-        <h2 id="model-heading">默认模型</h2>
-        <p id="model-desc" class="muted small">ask_gemini 未显式指定 model 时使用的默认模型。</p>
-        <label class="row" for="default-model">
-          <span id="model-label">默认模型</span>
-          <select id="default-model" name="defaultModel"></select>
-        </label>
-      </section>
-
-      <section class="section">
-        <h2 id="tools-heading">工具</h2>
-        <p id="tools-desc" class="muted small">关闭后该工具不会暴露给 Magpie；按 agent 的可见性仍在 Library → MCP 中管理。</p>
-        <div id="tools-list" class="rows"></div>
-      </section>
-
-      <section class="section">
-        <h2 id="behavior-heading">Provider 行为</h2>
-        <div class="rows">
-          <label class="row switch-row" for="accept-terms">
-            <span class="row-text">
-              <span id="accept-terms-label">登录后自动接受 Gemini 原生服务条款</span>
-              <span id="accept-terms-desc" class="muted small">开启后，插件会在 OAuth 登录完成时代表你接受 Gemini 原生服务条款；关闭后仅登录。</span>
-            </span>
-            <input id="accept-terms" type="checkbox" role="switch">
+    <section id="panel-config" role="tabpanel" aria-labelledby="tab-config">
+      <form id="settings-form" class="card">
+        <section class="section">
+          <h2 id="model-heading">默认模型</h2>
+          <label class="row" for="default-model">
+            <span id="model-label">向 Gemini 提问</span>
+            <select id="default-model" name="defaultModel"></select>
           </label>
-          <label class="row switch-row" for="prefix-cache">
-            <span class="row-text">
-              <span id="prefix-cache-label">启用 prefix cache 续接缓存</span>
-              <span id="prefix-cache-desc" class="muted small">完全匹配的多轮对话前缀复用临时对话 continuation 句柄，只发送新增 delta 以节省额度。</span>
-            </span>
-            <input id="prefix-cache" type="checkbox" role="switch">
-          </label>
+        </section>
+
+        <section class="section">
+          <h2 id="tools-heading">工具</h2>
+          <div id="tools-list" class="rows"></div>
+        </section>
+
+        <section class="section">
+          <h2 id="behavior-heading">高级</h2>
+          <div class="rows">
+            <label class="row switch-row" for="accept-terms">
+              <span class="row-text">
+                <span id="accept-terms-label">自动接受服务条款</span>
+                <span id="accept-terms-desc" class="muted small">登录完成时自动确认 Gemini 服务条款</span>
+              </span>
+              <input id="accept-terms" type="checkbox" role="switch">
+            </label>
+            <label class="row switch-row" for="prefix-cache">
+              <span class="row-text">
+                <span id="prefix-cache-label">多轮前缀缓存</span>
+                <span id="prefix-cache-desc" class="muted small">复用多轮对话前缀，仅发送新增内容以节省额度</span>
+              </span>
+              <input id="prefix-cache" type="checkbox" role="switch">
+            </label>
+            <div class="row">
+              <label class="row-text" for="prefix-cache-max">
+                <span id="prefix-cache-max-label">LRU 容量上限</span>
+                <span id="prefix-cache-max-desc" class="muted small">超出上限时优先淘汰最久未命中的会话句柄（16–4096）</span>
+              </label>
+              <div class="combobox" id="prefix-cache-max-combo">
+                <input id="prefix-cache-max" name="prefixCacheMaxEntries" type="number" min="16" max="4096" step="1" inputmode="numeric" value="512" autocomplete="off">
+                <button id="prefix-cache-max-toggle" type="button" class="combo-toggle" aria-label="预设" aria-haspopup="listbox" aria-expanded="false" aria-controls="prefix-cache-max-menu">
+                  <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <div id="prefix-cache-max-menu" class="combo-menu" role="listbox" hidden>
+                  <button type="button" class="combo-opt" role="option" data-value="128">128</button>
+                  <button type="button" class="combo-opt" role="option" data-value="256">256</button>
+                  <button type="button" class="combo-opt" role="option" data-value="512">512</button>
+                  <button type="button" class="combo-opt" role="option" data-value="1024">1024</button>
+                </div>
+              </div>
+            </div>
+            <label class="row" for="page-port">
+              <span class="row-text">
+                <span id="page-port-label">缓存页端口</span>
+                <span id="page-port-desc" class="muted small">本机缓存实时视图服务端口（1024–65535），端口冲突时可修改</span>
+              </span>
+              <input id="page-port" class="num-input" name="pagePort" type="number" min="1024" max="65535" step="1" inputmode="numeric" value="9178" autocomplete="off">
+            </label>
+          </div>
+        </section>
+
+        <footer class="foot">
+          <span id="status" class="status" role="status" aria-live="polite"></span>
+          <button id="save" type="button" class="primary">保存</button>
+        </footer>
+      </form>
+    </section>
+
+    <section id="panel-cache" role="tabpanel" aria-labelledby="tab-cache" hidden>
+      <div class="card cache-summary">
+        <div class="cache-summary-top">
+          <div class="cache-title-row">
+            <h2 id="cache-heading">LRU 队列</h2>
+            <span id="cache-capacity" class="mono muted">0 / 512</span>
+          </div>
+          <span id="cache-live-badge" class="badge"></span>
         </div>
-      </section>
+        <div class="bar-track" aria-hidden="true">
+          <div id="cache-bar-fill" class="bar-fill"></div>
+        </div>
+        <div class="stats-grid">
+          <div class="stat-cell">
+            <span id="stat-hits-label" class="muted small">命中</span>
+            <span id="stat-hits" class="stat-val mono">0</span>
+          </div>
+          <div class="stat-cell">
+            <span id="stat-seeds-label" class="muted small">新建</span>
+            <span id="stat-seeds" class="stat-val mono">0</span>
+          </div>
+          <div class="stat-cell">
+            <span id="stat-fallbacks-label" class="muted small">回退</span>
+            <span id="stat-fallbacks" class="stat-val mono">0</span>
+          </div>
+          <div class="stat-cell">
+            <span id="stat-saved-label" class="muted small">节省流量</span>
+            <span id="stat-saved" class="stat-val mono">0 B</span>
+          </div>
+        </div>
+      </div>
 
-      <footer class="foot">
-        <span id="status" class="status" role="status" aria-live="polite"></span>
-        <button id="save" type="submit" class="primary">保存</button>
-      </footer>
-    </form>
+      <div class="card cache-board">
+        <div class="flow-bar muted small">
+          <span id="flow-mru">最热</span>
+          <span class="flow-line" aria-hidden="true"></span>
+          <span id="flow-lru">最冷</span>
+        </div>
+        <div id="lru-viewport" class="lru-viewport">
+          <div id="lru-spacer" class="lru-spacer">
+            <div id="lru-grid" class="lru-grid" role="list"></div>
+          </div>
+        </div>
+        <div id="lru-empty" class="empty muted small" hidden>暂无活跃缓存句柄</div>
+        <div id="lru-legend" class="legend" hidden></div>
+      </div>
+
+      <div id="lru-detail" class="card detail-card" hidden>
+        <div class="detail-head">
+          <div class="detail-title-wrap">
+            <span id="detail-dot" class="acct-dot"></span>
+            <h2 id="detail-title"></h2>
+          </div>
+          <button id="detail-close" type="button" class="ghost-btn">收起</button>
+        </div>
+        <dl id="detail-list" class="detail-list"></dl>
+      </div>
+    </section>
   </main>
 </body>
 </html>
