@@ -3,7 +3,7 @@
  * normalization, filename sanitization and request validation.
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
-import { normalizeMediaEnum, parseOptionalMediaBoolean, rejectMediaError as reject, resolveMediaModelSpec, validateMediaPromptRequest, type MediaGenModelSpec } from './native-media-errors.ts';
+import { clampPositiveSafeInt, extractSafeMediaBasename, normalizeMediaEnum, parseOptionalMediaBoolean, rejectMediaError as reject, resolveMediaModelSpec, validateMediaPromptRequest, type MediaGenModelSpec } from './native-media-errors.ts';
 import { normalizeReferenceImages } from './native-image-reference.ts';
 import type { NormalizedReferenceImage } from './native-image-reference.ts';
 
@@ -71,16 +71,10 @@ export function normalizeVideoFormat(rawFormat: unknown = 'mp4'): string {
 }
 
 export function sanitizeVideoFilename(rawName: unknown, format: string = 'mp4'): string {
-  const isGif = format === 'gif';
-  const ext = isGif ? '.gif' : '.mp4';
-  const fallback = isGif ? 'gemini-video.gif' : 'gemini-video.mp4';
-  if (typeof rawName !== 'string' || !rawName.trim()) return fallback;
-  const base = rawName.trim().replace(/^.*[\\/]/, '');
-  if (!SAFE_VIDEO_FILENAME_RE.test(base) || base.includes('..')) {
-    return fallback;
-  }
-  const stem = base.replace(/\.(?:mp4|webm|mov|gif)$/i, '') || 'gemini-video';
-  return `${stem}${ext}`;
+  const ext = format === 'gif' ? '.gif' : '.mp4';
+  const base = extractSafeMediaBasename(rawName, SAFE_VIDEO_FILENAME_RE);
+  if (!base) return `gemini-video${ext}`;
+  return `${base.replace(/\.(?:mp4|webm|mov|gif)$/i, '')}${ext}`;
 }
 
 /** 输入：请求体；输出：规范化视频请求；行为：校验提示/模型/画幅/格式/参考图。 */
@@ -121,7 +115,7 @@ export function normalizeVideoGenerationRequest(
     PROMPT_MAX_BYTES,
   );
 
-  const rawModel = validatedBody.model === undefined || validatedBody.model === null ? defaultModel : validatedBody.model;
+  const rawModel = validatedBody.model ?? defaultModel;
   const modelSpec = resolveVideoGenModelSpec(rawModel);
   const aspectRatio = normalizeVideoAspectRatio(validatedBody.aspect_ratio);
   const format = normalizeVideoFormat(validatedBody.format);
@@ -129,27 +123,18 @@ export function normalizeVideoGenerationRequest(
 
   const includeThumbnail = parseOptionalMediaBoolean(validatedBody.include_thumbnail, 'include_thumbnail');
 
-  const effectiveMaxRefs =
-    Number.isSafeInteger(maxReferenceImages) && maxReferenceImages > 0
-      ? Math.min(maxReferenceImages, MAX_VIDEO_GEN_REFERENCE_IMAGES)
-      : MAX_VIDEO_GEN_REFERENCE_IMAGES;
+  const effectiveMaxRefs = clampPositiveSafeInt(maxReferenceImages, MAX_VIDEO_GEN_REFERENCE_IMAGES);
   const referenceImages = normalizeReferenceImages(validatedBody.images, effectiveMaxRefs, {
     mediaLabel: 'video generation',
   });
 
   // Deterministic framing ensures Auto mode invokes the video_generation tool reliably
   // without relying on localized keyword heuristics.
-  const effectivePrompt = format === 'gif'
-    ? (/^generate (?:an animated )?gif\b/i.test(prompt)
-      ? prompt
-      : referenceImages.length > 0
-        ? `Generate an animated GIF based on the attached reference image(s): ${prompt}`
-        : `Generate an animated GIF: ${prompt}`)
-    : (/^generate a video\b/i.test(prompt)
-      ? prompt
-      : referenceImages.length > 0
-        ? `Generate a video based on the attached reference image(s): ${prompt}`
-        : `Generate a video: ${prompt}`);
+  const alreadyFramed = format === 'gif' ? /^generate (?:an animated )?gif\b/i.test(prompt) : /^generate a video\b/i.test(prompt);
+  const targetLabel = format === 'gif' ? 'an animated GIF' : 'a video';
+  const effectivePrompt = alreadyFramed
+    ? prompt
+    : `Generate ${targetLabel}${referenceImages.length > 0 ? ' based on the attached reference image(s)' : ''}: ${prompt}`;
   if (Buffer.byteLength(effectivePrompt, 'utf8') > PROMPT_MAX_BYTES) {
     reject('PROMPT_TOO_LARGE', 'Encoded video generation prompt exceeds native wire input budget.', 413);
   }

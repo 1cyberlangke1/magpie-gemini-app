@@ -4,7 +4,7 @@ import { bestEffortValue } from '../best-effort.ts';
 import { hasNonWhitespaceControlChars, stripControlChars } from '../text-guards.ts';
 import { parse as parseProto } from '../../native-wire/protobuf.ts';
 /** 输入：任意值与数值区间；输出：区间内整数或 null；行为：不做类型强制转换。 */
-const bounded = (value: unknown, min: number, max: number): number | null =>
+export const bounded = (value: unknown, min: number, max: number): number | null =>
   Number.isSafeInteger(value) && typeof value === 'number' && value >= min && value <= max ? value : null;
 // Fixed protocol reason strings only; arbitrary GOAWAY opaque data is never retained.
 export const KNOWN_GOAWAY_REASONS = new Set(['too_many_pings']);
@@ -66,6 +66,9 @@ export interface SafeNativeEvidence {
   nativeResponseIdentityVerified?: boolean;
   nonMonotonicSite?: string;
   sameResponseIdentity?: boolean;
+  nativeThoughtsPresent?: boolean;
+  nativeStructuredOutputPresent?: boolean;
+  nativeRefusalPresent?: boolean;
   snapshotPriorBytes?: number;
   snapshotNextBytes?: number;
   snapshotCommonPrefixBytes?: number;

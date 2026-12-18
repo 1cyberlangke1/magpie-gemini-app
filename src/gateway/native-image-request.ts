@@ -3,7 +3,7 @@
  * aspect-ratio/size mapping, prompt building and request validation.
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
-import { isPlainObject, rejectMediaError as reject, resolveMediaModelSpec, type MediaGenModelSpec } from './native-media-errors.ts';
+import { clampPositiveSafeInt, isPlainObject, rejectMediaError as reject, resolveMediaModelSpec, type MediaGenModelSpec } from './native-media-errors.ts';
 import {
   MAX_IMAGE_GEN_REFERENCE_IMAGES,
   normalizeReferenceImages,
@@ -120,10 +120,7 @@ export function normalizeImageGenerationRequest(
   if (!isPlainObject(body)) {
     reject('INVALID_REQUEST_BODY', 'Request body must be a JSON object.');
   }
-  const effectivePromptLimit =
-    Number.isSafeInteger(maxPromptBytes) && maxPromptBytes > 0
-      ? Math.min(maxPromptBytes, MAX_IMAGE_GEN_PROMPT_BYTES)
-      : MAX_IMAGE_GEN_PROMPT_BYTES;
+  const effectivePromptLimit = clampPositiveSafeInt(maxPromptBytes, MAX_IMAGE_GEN_PROMPT_BYTES);
   const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
   if (!rawPrompt) {
     reject('INVALID_PROMPT', '`prompt` must be a non-empty string.');
@@ -140,9 +137,7 @@ export function normalizeImageGenerationRequest(
     }
   }
 
-  const responseFormat = body.response_format === undefined || body.response_format === null
-    ? 'b64_json'
-    : body.response_format;
+  const responseFormat = body.response_format ?? 'b64_json';
   if (typeof responseFormat !== 'string') {
     reject('INVALID_RESPONSE_FORMAT', '`response_format` must be "b64_json".');
   }
@@ -161,13 +156,13 @@ export function normalizeImageGenerationRequest(
   if (body.size !== undefined && body.size !== null && body.size !== '') {
     const sizeValue = body.size;
     const normalizedSize = typeof sizeValue === 'string' ? sizeValue.trim().toLowerCase() : '';
-    if (!normalizedSize || !Object.hasOwn(OPENAI_IMAGE_SIZE_TO_ASPECT, normalizedSize)) {
+    if (typeof sizeValue !== 'string' || !normalizedSize || !Object.hasOwn(OPENAI_IMAGE_SIZE_TO_ASPECT, normalizedSize)) {
       reject(
         'INVALID_IMAGE_SIZE',
         `Unsupported \`size\`. Supported: ${Object.keys(OPENAI_IMAGE_SIZE_TO_ASPECT).join(', ')} (or use \`aspect_ratio\`).`,
       );
     }
-    sizeLabel = typeof sizeValue === 'string' ? sizeValue : '';
+    sizeLabel = sizeValue;
     sizeAspect = OPENAI_IMAGE_SIZE_TO_ASPECT[normalizedSize as keyof typeof OPENAI_IMAGE_SIZE_TO_ASPECT];
   }
 
@@ -188,10 +183,7 @@ export function normalizeImageGenerationRequest(
   }
 
   const aspectRatio = explicitAspect || sizeAspect || null;
-  const effectiveMaxReferenceImages =
-    Number.isSafeInteger(maxReferenceImages) && maxReferenceImages > 0
-      ? Math.min(maxReferenceImages, MAX_IMAGE_GEN_REFERENCE_IMAGES)
-      : MAX_IMAGE_GEN_REFERENCE_IMAGES;
+  const effectiveMaxReferenceImages = clampPositiveSafeInt(maxReferenceImages, MAX_IMAGE_GEN_REFERENCE_IMAGES);
   const referenceImages = normalizeReferenceImages(body.images, effectiveMaxReferenceImages);
   const effectivePrompt = buildImageGenerationPrompt(rawPrompt, {
     aspectRatio,

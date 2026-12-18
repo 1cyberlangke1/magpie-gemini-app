@@ -77,6 +77,29 @@ export async function fetchWithProxy(url: string | URL, init: RequestInit = {}, 
   return fetchImpl(url, { ...init, headers });
 }
 
+/** Build standard HTTP/2 gRPC request headers for Robin RPC calls. */
+export function buildGrpcRequestHeaders({
+  rpcPath,
+  accessToken,
+  timeoutMs,
+  userAgent = resolveOutboundUserAgent(),
+}: {
+  rpcPath: string;
+  accessToken: string;
+  timeoutMs: number;
+  userAgent?: string | undefined;
+}): http2.OutgoingHttpHeaders {
+  return {
+    ':method': 'POST',
+    ':path': rpcPath,
+    authorization: `Bearer ${accessToken}`,
+    'content-type': 'application/grpc',
+    te: 'trailers',
+    'grpc-timeout': `${String(timeoutMs)}m`,
+    'user-agent': userAgent,
+  };
+}
+
 /** Graceful HTTP/2 session shutdown that flushes RST_STREAM before hard-destroying after 250ms. */
 export function closeHttp2SessionGracefully(
   session: http2.ClientHttp2Session | null | undefined,
@@ -84,16 +107,16 @@ export function closeHttp2SessionGracefully(
 ): void {
   const destroy = (): void => {
     onDestroy?.();
-    try { session?.destroy(); } catch { /* best effort */ }
+    bestEffort(() => { session?.destroy(); });
   };
-  if (typeof session?.close !== 'function') {
+  if (typeof session?.close !== 'function' || session.closed || session.destroyed) {
     destroy();
     return;
   }
-  try { session.socket.unref(); } catch { /* best effort */ }
+  bestEffort(() => { session.socket.unref(); });
   const cleanup = setTimeout(destroy, 250);
   cleanup.unref();
-  try { session.once('close', () => { clearTimeout(cleanup); }); } catch { /* best effort */ }
+  bestEffort(() => { session.once('close', () => { clearTimeout(cleanup); }); });
   try {
     session.close();
   } catch {

@@ -62,10 +62,8 @@ export function frameInfo(
       if (model !== undefined) fail('INVALID_NATIVE_RESPONSE');
       model = entry;
     } else if (entry.number === 9) {
-      if (flag9 !== undefined) fail('INVALID_NATIVE_RESPONSE');
       flag9 = entry;
     } else if (entry.number === 11) {
-      if (flag11 !== undefined) fail('INVALID_NATIVE_RESPONSE');
       flag11 = entry;
     } else if (entry.number === 30) {
       if (entry.wire !== 2 || entry.payload.length > 4096) fail('INVALID_NATIVE_RESPONSE');
@@ -78,8 +76,8 @@ export function frameInfo(
     fail('INVALID_NATIVE_RESPONSE');
   }
   if (info.hasToolOperations) fail('UNSUPPORTED_NATIVE_TOOL_EVENT');
-  if (flag9 && (flag9.wire !== 0 || flag9.payload.length !== 1 || (flag9.payload[0] ?? 0) > 1)) fail('INVALID_NATIVE_RESPONSE');
-  if (flag11 && (flag11.wire !== 0 || flag11.payload.length !== 1 || (flag11.payload[0] ?? 0) > 1)) fail('INVALID_NATIVE_RESPONSE');
+  if (flag9 && (flag9.payload.length !== 1 || (flag9.payload[0] ?? 0) > 1)) fail('INVALID_NATIVE_RESPONSE');
+  if (flag11 && (flag11.payload.length !== 1 || (flag11.payload[0] ?? 0) > 1)) fail('INVALID_NATIVE_RESPONSE');
   info.text = null;
   info.responseId = null;
   let modelFields: ProtoField[] | null = null;

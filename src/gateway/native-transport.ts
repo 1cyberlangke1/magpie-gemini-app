@@ -15,13 +15,13 @@ import { fault } from "./oauth-client-defaults.ts";
 import type { ConsumerToolInitialOptions } from "../../native-wire/consumer-tool-codec.ts";
 import type tls from "node:tls";
 import { PROMPT_MAX_BYTES } from "../openai-contract.ts";
-import { bestEffort } from '../best-effort.ts';
+import { bestEffort, observeNative } from '../best-effort.ts';
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './native-response-limits.ts';
-import { observeNative } from '../best-effort.ts';
 import { NativeTurnEventQueue } from './native-transport-queue.ts';
 import { NativePingWatchdog } from './native-transport-ping.ts';
 import type { NativeTransportEvent, NativeTransportEventIterator } from './native-transport-queue.ts';
-import { closeHttp2SessionGracefully, connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
+import { buildGrpcRequestHeaders, closeHttp2SessionGracefully, connectHttp2 } from './outbound-proxy.ts';
+import { isValidUnaryAccessToken } from './unary-grpc-transport.ts';
 /** 输入：单条用户消息与生成选项；输出：事件迭代器与安全状态；行为：单次请求不重试。 */
 export interface NativeTurnMessage {
   role: string;
@@ -99,13 +99,7 @@ export function openDirectTurn(
   }: OpenDirectTurnOptions = {},
   { connect = connectHttp2 }: OpenDirectTurnDeps = {},
 ): NativeTransportTurn {
-  if (
-    typeof token !== "string" ||
-    !token ||
-    token.length > 65536 ||
-    /\s/.test(token)
-  )
-    throw fault("NATIVE_CREDENTIAL_REQUIRED", 503);
+  if (!isValidUnaryAccessToken(token)) throw fault("NATIVE_CREDENTIAL_REQUIRED", 503);
   const firstMessage = Array.isArray(messages) ? messages[0] : undefined;
   if (
     !Array.isArray(messages) ||
@@ -188,20 +182,20 @@ export function openDirectTurn(
   };
   const socketEnd = (): void => { connectionEnded('end'); };
   const socketClose = (): void => { connectionEnded('close'); };
-  const stopPing = (): void => {
-    pingWatchdog?.stop();
-  };
   let sessionClosed = false;
   const closeSession = (): void => {
     if (sessionClosed) return;
     sessionClosed = true;
     closeHttp2SessionGracefully(client, () => { note('local_session_destroy'); });
   };
-  const stop = (): void => {
+  const releaseTimersAndListeners = (): void => {
     clearTimeout(timer);
-    stopPing();
+    pingWatchdog?.stop();
     signal?.removeEventListener("abort", abort);
     detachSocketListeners();
+  };
+  const stop = (): void => {
+    releaseTimersAndListeners();
     note('local_stream_close', { requestedCode: ended ? 0 : 8, rstCode: request?.rstCode });
     bestEffort(() => {
       request?.close(ended ? http2.constants.NGHTTP2_NO_ERROR : http2.constants.NGHTTP2_CANCEL);
@@ -307,15 +301,7 @@ export function openDirectTurn(
       onFailure: () => { note('transport_ping_timeout'); fail('NATIVE_CONNECTION_FAILED'); },
     });
     pingWatchdog.start();
-    request = client.request({
-      ":method": "POST",
-      ":path": NATIVE_RPC,
-      authorization: "Bearer " + token,
-      "content-type": "application/grpc",
-      "grpc-timeout": `${String(timeoutMs)}m`,
-      te: "trailers",
-      "user-agent": resolveOutboundUserAgent(),
-    });
+    request = client.request(buildGrpcRequestHeaders({ rpcPath: NATIVE_RPC, accessToken: token, timeoutMs }));
     request.on("response", headers => {
       if (!queue.closed) pingWatchdog?.noteApplicationInbound();
       else pingWatchdog?.noteInbound();
@@ -360,10 +346,7 @@ export function openDirectTurn(
         push({ type: "end", httpStatus, grpcStatus });
         ended = true;
         queue.markEnded();
-        clearTimeout(timer);
-        stopPing();
-        signal?.removeEventListener("abort", abort);
-        detachSocketListeners();
+        releaseTimersAndListeners();
         closeSession();
       } catch {
         fail("NATIVE_FRAME_REJECTED");

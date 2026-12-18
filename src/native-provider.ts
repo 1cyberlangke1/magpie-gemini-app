@@ -19,6 +19,7 @@ export { NATIVE_MODELS, normalizeChatRequest, writeChatResponse };
 export type { NativeTurnEvent, NativeTurnHandle, OpenTurnFunction, AuthManagerLike, NativeTurnContext, NativeTurnResult } from './native-turn-types.ts';
 
 export const EXECUTE_NATIVE_TURN = Symbol('executeNativeTurn');
+const NOOP_DELTA: NativeDeltaHandler = (): void => {};
 
 export interface NativeDirectProviderOptions {
   openTurn: OpenTurnFunction;
@@ -65,31 +66,22 @@ export class NativeDirectProvider {
     if (deleteConversation !== undefined && typeof deleteConversation !== 'function') throw new TypeError('deleteConversation must be a function');
     if (nativeToolRunner !== undefined && typeof nativeToolRunner !== 'function') throw new TypeError('nativeToolRunner must be a function');
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) throw new TypeError('invalid timeout');
-    const resolvedPostCompleteGraceMs = validateIdleMs(postCompleteGraceMs, 'postCompleteGraceMs');
-    const resolvedPostToolIdleMs = validateIdleMs(postToolIdleMs, 'postToolIdleMs');
-    const resolvedPostOutputIdleMs = validateIdleMs(postOutputIdleMs, 'postOutputIdleMs');
-    const resolvedPostOutputToolIdleMs = postOutputToolIdleMs === undefined
-      ? undefined
-      : validateIdleMs(postOutputToolIdleMs, 'postOutputToolIdleMs');
-    const resolvedMaxPostOutputThoughtHoldMs = maxPostOutputThoughtHoldMs === undefined
-      ? undefined
-      : validateIdleMs(maxPostOutputThoughtHoldMs, 'maxPostOutputThoughtHoldMs');
     if (continuation) throw protocolError('UNSUPPORTED_CONTINUATION', 400);
     if (typeof allowAutoModel !== 'boolean') throw new TypeError('invalid auto model policy');
+    if (typeof allowTextSnapshotReplacement !== 'boolean') throw new TypeError('invalid snapshot policy');
     const resolvedAlias = canonicalModel(modelAlias);
     const allowedModels = allowAutoModel ? [...NATIVE_MODELS, 'gemini-auto'] : NATIVE_MODELS;
     if (!allowedModels.includes(resolvedAlias)) throw protocolError('UNSUPPORTED_MODEL', 400);
     this.authManager = authManager; this.openTurn = openTurn; this.uploadImages = uploadImages; this.timeoutMs = timeoutMs;
-    this.postCompleteGraceMs = resolvedPostCompleteGraceMs;
-    this.postToolIdleMs = resolvedPostToolIdleMs;
-    this.postOutputIdleMs = resolvedPostOutputIdleMs;
-    this.postOutputToolIdleMs = resolvedPostOutputToolIdleMs;
-    this.maxPostOutputThoughtHoldMs = resolvedMaxPostOutputThoughtHoldMs;
+    this.postCompleteGraceMs = validateIdleMs(postCompleteGraceMs, 'postCompleteGraceMs');
+    this.postToolIdleMs = validateIdleMs(postToolIdleMs, 'postToolIdleMs');
+    this.postOutputIdleMs = validateIdleMs(postOutputIdleMs, 'postOutputIdleMs');
+    this.postOutputToolIdleMs = postOutputToolIdleMs === undefined ? undefined : validateIdleMs(postOutputToolIdleMs, 'postOutputToolIdleMs');
+    this.maxPostOutputThoughtHoldMs = maxPostOutputThoughtHoldMs === undefined ? undefined : validateIdleMs(maxPostOutputThoughtHoldMs, 'maxPostOutputThoughtHoldMs');
     this.downloadImages = downloadImages;
     this.deleteConversation = deleteConversation ?? null;
     this.nativeToolRunner = nativeToolRunner ?? null;
     this.blobCache = blobCache ?? null;
-    if (typeof allowTextSnapshotReplacement !== 'boolean') throw new TypeError('invalid snapshot policy');
     this.allowTextSnapshotReplacement = allowTextSnapshotReplacement;
     this.allowAutoModel = allowAutoModel;
     this.modelAlias = resolvedAlias;
@@ -101,7 +93,7 @@ export class NativeDirectProvider {
   }
 
   /** Product callers opt into incremental output; terminal validation still determines completion. */
-  async runTurn(accountId: string, canonicalChatBody: unknown, onDelta: NativeDeltaHandler = (): void => {}, context: NativeTurnContext = {}): Promise<NativeTurnResult> {
+  async runTurn(accountId: string, canonicalChatBody: unknown, onDelta: NativeDeltaHandler = NOOP_DELTA, context: NativeTurnContext = {}): Promise<NativeTurnResult> {
     const timeoutMs = context.timeoutMs ?? this.timeoutMs;
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) throw protocolError('INVALID_TIMEOUT', 400);
     const preNormalizedBody = canonicalChatBody as CanonicalBody | null | undefined;
@@ -132,7 +124,7 @@ export class NativeDirectProvider {
   }
 
   /** Internal turn executor shared by ordinary turns and injected native tool runners without re-dispatching. */
-  async [EXECUTE_NATIVE_TURN](accountId: string, body: CanonicalBody, onDelta: NativeDeltaHandler = (): void => {}, context: NativeTurnContext = {}): Promise<NativeTurnResult> {
+  async [EXECUTE_NATIVE_TURN](accountId: string, body: CanonicalBody, onDelta: NativeDeltaHandler = NOOP_DELTA, context: NativeTurnContext = {}): Promise<NativeTurnResult> {
     return executeNativeTurn(this, accountId, body, onDelta, context);
   }
 

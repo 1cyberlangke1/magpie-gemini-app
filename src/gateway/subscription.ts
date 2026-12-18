@@ -1,10 +1,9 @@
-import type { connectHttp2 } from './outbound-proxy.ts';
-import { callUnaryGrpc } from './unary-grpc-transport.ts';
-import type { UnaryGrpcError, UnaryGrpcResult } from './unary-grpc-transport.ts';
+import { callUnaryGrpc, ROBIN_ORIGIN } from './unary-grpc-transport.ts';
+import type { UnaryGrpcCallOptions, UnaryGrpcError, UnaryGrpcResult } from './unary-grpc-transport.ts';
 // GetUserStatusResponse.user_subscription_tier (wire field 21) uses the native UserSubscriptionTier enum.
 // Requires RequestMetadata.clientCapabilities (field 6.2) with CapabilityType.ENABLE_USER_SUBSCRIPTION_TIER (529).
 // GetUsageInfo.user_tier (field 2) is unreliable on upstream (reports TIER1 even for Free accounts).
-import { parse, lengthDelimited } from '../../native-wire/protobuf.ts';
+import { decodeBoundedVarint, findUniqueField, parse, lengthDelimited } from '../../native-wire/protobuf.ts';
 import { buildRequestMetadata } from '../../native-wire/robin-current.ts';
 import { fault } from './oauth-client-defaults.ts';
 export const SUBSCRIPTION_FIELDS = Object.freeze({ nativeTier: 21, isForced: 29 });
@@ -45,25 +44,14 @@ export interface SafeSubscription {
   lastAttemptAt: string | null;
   errorCode: string | null;
 }
-function decodeBoundedVarint(payload: Buffer, max: bigint = 0x7fffffffn): number {
-  const lastByte = payload.at(-1);
-  if (!payload.length || payload.length > 10 || (lastByte !== undefined && (lastByte & 128))) throw Error();
-  let value = 0n, shift = 0n;
-  for (const byte of payload) { value |= BigInt(byte & 127) << shift; shift += 7n; }
-  if (value > max) throw Error();
-  return Number(value);
-}
 /** 输入：任意载荷；输出：安全订阅摘要；行为：解码失败统一抛元数据错误。 */
 export function decodeSubscription(payload: unknown): SafeSubscription {
   try {
     if (!Buffer.isBuffer(payload) || payload.length > 512 * 1024) throw Error();
     const fields = parse(payload); if (fields.length > 10000) throw Error();
-    const found = fields.filter(field => field.number === SUBSCRIPTION_FIELDS.nativeTier);
-    const foundField = found[0];
-    if (found.length > 1 || (foundField && foundField.wire !== 0)) throw Error();
-    const forced = fields.filter(field => field.number === SUBSCRIPTION_FIELDS.isForced);
-    const forcedField = forced[0];
-    if (forced.length > 1 || (forcedField && forcedField.wire !== 0)) throw Error();
+    const reject = (): never => { throw Error(); };
+    const foundField = findUniqueField(fields, SUBSCRIPTION_FIELDS.nativeTier, reject, 0);
+    const forcedField = findUniqueField(fields, SUBSCRIPTION_FIELDS.isForced, reject, 0);
     const nativeTier = foundField ? decodeBoundedVarint(foundField.payload) : null;
     const isForced = forcedField ? decodeBoundedVarint(forcedField.payload, 1n) === 1 : null;
     const tier = (nativeTier !== null ? TIERS[nativeTier] : undefined) ?? 'unknown';
@@ -77,17 +65,13 @@ export function decodeSubscription(payload: unknown): SafeSubscription {
   } catch { throw fault('INVALID_SUBSCRIPTION_METADATA', 502); }
 }
 
-export const SUBSCRIPTION_ORIGIN = 'https://robinfrontend-pa.googleapis.com';
+export const SUBSCRIPTION_ORIGIN = ROBIN_ORIGIN;
 export const SUBSCRIPTION_RPC = '/assistant.mobile.robin.RobinService/GetUserStatus';
 
 /** 输入：错误码与状态；输出：订阅传输错误；行为：仅作结算拒绝原因。 */
 export type SubscriptionFailure = UnaryGrpcError;
 export type SubscriptionTransportResult = UnaryGrpcResult;
-export interface FetchGoogleSubscriptionOptions {
-  signal?: AbortSignal | null | undefined;
-  timeoutMs?: number | undefined;
-  connect?: typeof connectHttp2 | undefined;
-}
+export type FetchGoogleSubscriptionOptions = UnaryGrpcCallOptions;
 
 export function fetchGoogleSubscription(
   accessToken: string,

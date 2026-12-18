@@ -1,8 +1,6 @@
 import { plainObject, protocolError, parseBoundedJson } from '../tool-protocol.ts';
 import { errorField } from './native-media-errors.ts';
-import { compileOutputSchema, stripSchemaAnnotations, validateOutputValue } from '../prompt-tool-schema.ts';
-
-const NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+import { compileOutputSchema, errorCode, stripSchemaAnnotations, TOOL_NAME_RE, validateOutputValue } from '../prompt-tool-schema.ts';
 const DESCRIPTION_MAX_BYTES = 4096;
 
 export interface JsonSchemaSpec {
@@ -20,22 +18,16 @@ function failFormat(code = 'INVALID_RESPONSE_FORMAT', status = 400): never {
   throw protocolError(code, status);
 }
 
-function assertOnlyKeys(obj: Record<string, unknown>, allowed: readonly string[], code = 'INVALID_RESPONSE_FORMAT'): void {
+function assertOnlyKeys(obj: Record<string, unknown>, allowed: readonly string[]): void {
   for (const key of Object.keys(obj)) {
-    if (!allowed.includes(key)) failFormat(code, 400);
+    if (!allowed.includes(key)) failFormat();
   }
 }
 
-function validUtf8String(value: unknown): value is string {
-  if (typeof value !== 'string') return false;
-  return value.isWellFormed();
-}
-
-
 function parseJsonSchemaSpec(spec: Record<string, unknown>): Extract<NormalizedResponseFormat, { type: 'json_schema' }> {
-  if (typeof spec.name !== 'string' || !NAME_RE.test(spec.name)) failFormat();
+  if (typeof spec.name !== 'string' || !TOOL_NAME_RE.test(spec.name)) failFormat();
   if (spec.description !== undefined) {
-    if (!validUtf8String(spec.description) || Buffer.byteLength(spec.description, 'utf8') > DESCRIPTION_MAX_BYTES) {
+    if (typeof spec.description !== 'string' || !spec.description.isWellFormed() || Buffer.byteLength(spec.description, 'utf8') > DESCRIPTION_MAX_BYTES) {
       failFormat();
     }
   }
@@ -45,7 +37,9 @@ function parseJsonSchemaSpec(spec: Record<string, unknown>): Extract<NormalizedR
   try {
     compiled = compileOutputSchema(stripSchemaAnnotations(spec.schema));
   } catch (error) {
-    throw protocolError((errorField(error, 'code') as string | undefined) || 'INVALID_RESPONSE_FORMAT', (errorField(error, 'status') as number | undefined) ?? 400);
+    const rawCode = errorCode(error);
+    const mappedCode = rawCode === 'TOOL_SIZE_LIMIT' ? 'OUTPUT_SCHEMA_SIZE_LIMIT' : (rawCode || 'INVALID_RESPONSE_FORMAT');
+    throw protocolError(mappedCode, (errorField(error, 'status') as number | undefined) ?? 400);
   }
   return {
     type: 'json_schema',
@@ -62,20 +56,19 @@ function parseJsonSchemaSpec(spec: Record<string, unknown>): Extract<NormalizedR
 export function normalizeChatResponseFormat(responseFormat: unknown): NormalizedResponseFormat | undefined {
   if (responseFormat === undefined) return undefined;
   if (!plainObject(responseFormat)) failFormat();
-  const format = responseFormat;
-  if (format.type === 'text') {
-    assertOnlyKeys(format, ['type']);
+  if (responseFormat.type === 'text') {
+    assertOnlyKeys(responseFormat, ['type']);
     return undefined;
   }
-  if (format.type === 'json_object') {
-    assertOnlyKeys(format, ['type']);
+  if (responseFormat.type === 'json_object') {
+    assertOnlyKeys(responseFormat, ['type']);
     return { type: 'json_object' };
   }
-  if (format.type === 'json_schema') {
-    assertOnlyKeys(format, ['type', 'json_schema']);
-    if (!plainObject(format.json_schema)) failFormat();
-    assertOnlyKeys(format.json_schema, ['name', 'description', 'schema', 'strict']);
-    return parseJsonSchemaSpec(format.json_schema);
+  if (responseFormat.type === 'json_schema') {
+    assertOnlyKeys(responseFormat, ['type', 'json_schema']);
+    if (!plainObject(responseFormat.json_schema)) failFormat();
+    assertOnlyKeys(responseFormat.json_schema, ['name', 'description', 'schema', 'strict']);
+    return parseJsonSchemaSpec(responseFormat.json_schema);
   }
   failFormat();
 }
@@ -133,7 +126,7 @@ export function validateStructuredOutputText(content: unknown, responseFormat: N
   try {
     validateOutputValue(parsed, responseFormat.json_schema.schema);
   } catch (error) {
-    throw protocolError((errorField(error, 'code') as string | undefined) || 'STRUCTURED_OUTPUT_SCHEMA_MISMATCH', 502);
+    throw protocolError(errorCode(error) || 'STRUCTURED_OUTPUT_SCHEMA_MISMATCH', 502);
   }
   return candidate;
 }

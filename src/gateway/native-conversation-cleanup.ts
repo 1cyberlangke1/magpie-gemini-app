@@ -3,11 +3,10 @@
 import { lengthDelimited as m } from "../../native-wire/protobuf.ts";
 import { connectHttp2 } from "./outbound-proxy.ts";
 import { hasControlChars } from '../text-guards.ts';
-import { sendUnaryGrpcRaw } from './unary-grpc-transport.ts';
+import { isValidUnaryAccessToken, isValidUnaryTimeoutMs, ROBIN_ORIGIN, sendUnaryGrpcRaw } from './unary-grpc-transport.ts';
 
 export const DELETE_CONVERSATION_RPC =
   "/assistant.mobile.robin.RobinService/DeleteConversation";
-const ORIGIN = "https://robinfrontend-pa.googleapis.com";
 const MAX_CLEANUP_RESPONSE_BYTES = 64 * 1024;
 
 /** 输入：任意值；输出：是否为合法会话 ID；行为：仅认无空白/控制符的短字符串。 */
@@ -32,23 +31,18 @@ export async function deleteNativeConversation(
   conversationId: unknown,
   { timeoutMs = 5000, connect = connectHttp2 }: DeleteNativeConversationOptions = {},
 ): Promise<DeleteNativeConversationResult> {
-  if (
-    typeof accessToken !== "string" ||
-    !accessToken ||
-    accessToken.length > 65536 ||
-    /\s/.test(accessToken)
-  ) {
+  if (!isValidUnaryAccessToken(accessToken)) {
     return { ok: false, code: "CLEANUP_INVALID_CREDENTIAL" };
   }
   if (!isValidConversationId(conversationId)) {
     return { ok: false, code: "CLEANUP_INVALID_CONVERSATION_ID" };
   }
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 15000) {
+  if (!isValidUnaryTimeoutMs(timeoutMs)) {
     return { ok: false, code: "CLEANUP_INVALID_TIMEOUT" };
   }
 
   const outcome = await sendUnaryGrpcRaw({
-    origin: ORIGIN,
+    origin: ROBIN_ORIGIN,
     rpcPath: DELETE_CONVERSATION_RPC,
     accessToken,
     payload: m(1, Buffer.from(conversationId, "utf8")),

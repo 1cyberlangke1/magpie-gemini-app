@@ -1,9 +1,26 @@
 // Shared unary gRPC-over-HTTP/2 transport helpers (no retries or redirects).
 import http2 from 'node:http2';
 import { GrpcMessageReader, frameGrpcMessage } from '../../native-wire/robin-current.ts';
-import { closeHttp2SessionGracefully, connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
+import { buildGrpcRequestHeaders, closeHttp2SessionGracefully, connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
 import { decodeGrpcMessage } from './native-evidence.ts';
+import { fault } from './oauth-client-defaults.ts';
 import { bestEffort } from '../best-effort.ts';
+
+export const ROBIN_ORIGIN = 'https://robinfrontend-pa.googleapis.com';
+
+export interface UnaryGrpcCallOptions {
+  signal?: AbortSignal | null | undefined;
+  timeoutMs?: number | undefined;
+  connect?: typeof connectHttp2 | undefined;
+}
+
+export function isValidUnaryAccessToken(token: unknown): token is string {
+  return typeof token === 'string' && token.length > 0 && token.length <= 65536 && !/\s/.test(token);
+}
+
+export function isValidUnaryTimeoutMs(timeoutMs: unknown): timeoutMs is number {
+  return typeof timeoutMs === 'number' && Number.isInteger(timeoutMs) && timeoutMs >= 1 && timeoutMs <= 15000;
+}
 
 export interface UnaryGrpcError extends Error {
   code: string;
@@ -99,12 +116,26 @@ export function sendUnaryGrpcRaw({
     let ended = false;
     const reader = new GrpcMessageReader({ maxBytes: maxMessageBytes });
     let timer: ReturnType<typeof setTimeout> | null = null;
+    type CloseWatchableSocket = { prependOnceListener?: unknown; removeListener?: unknown };
+    let watchedSocket: CloseWatchableSocket | null = null;
+    const onSocketClose = (): void => { if (!settled) transportClosedEarly = true; };
+    const onClientConnect = (_session: unknown, socket: CloseWatchableSocket): void => { watchSocket(socket); };
 
     const finish = (failure: UnaryGrpcRawFailureKind | null, cause?: unknown): void => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      if (watchedSocket && typeof watchedSocket.removeListener === 'function') {
+        const currentSocket = watchedSocket;
+        watchedSocket = null;
+        bestEffort(() => {
+          (currentSocket.removeListener as (event: string, listener: () => void) => void)('close', onSocketClose);
+        });
+      }
+      if (watchSocketEarlyClose && client) {
+        bestEffort(() => { client?.removeListener('connect', onClientConnect); });
+      }
       bestEffort(() => {
         if (gracefulClose) {
           request?.close(failure ? http2.constants.NGHTTP2_CANCEL : http2.constants.NGHTTP2_NO_ERROR);
@@ -134,11 +165,10 @@ export function sendUnaryGrpcRaw({
 
     const onAbort = (): void => { finish('CANCELLED'); };
 
-    const watchSocket = (socket: { prependOnceListener?: unknown } | null | undefined): void => {
-      if (!watchSocketEarlyClose || !socket || typeof socket.prependOnceListener !== 'function') return;
-      (socket.prependOnceListener as (event: string, listener: () => void) => void)('close', () => {
-        if (!settled) transportClosedEarly = true;
-      });
+    const watchSocket = (socket: CloseWatchableSocket | null | undefined): void => {
+      if (!watchSocketEarlyClose || !socket || socket === watchedSocket || typeof socket.prependOnceListener !== 'function') return;
+      watchedSocket = socket;
+      (socket.prependOnceListener as (event: string, listener: () => void) => void)('close', onSocketClose);
     };
 
     const checkReset = (): boolean => {
@@ -199,9 +229,7 @@ export function sendUnaryGrpcRaw({
       client = connect(origin);
       watchSocket(client.socket);
       if (watchSocketEarlyClose) {
-        client.once('connect', (_session: unknown, socket: { prependOnceListener?: unknown }) => {
-          watchSocket(socket);
-        });
+        client.once('connect', onClientConnect);
       }
       client.on('error', (err) => { finish('CONNECTION_FAILED', err); });
       if (settleOnClose) {
@@ -209,15 +237,7 @@ export function sendUnaryGrpcRaw({
           if (!settled && !ended && !checkReset()) finish('STREAM_CLOSED_EARLY');
         });
       }
-      request = client.request({
-        ':method': 'POST',
-        ':path': rpcPath,
-        authorization: `Bearer ${accessToken}`,
-        'content-type': 'application/grpc',
-        te: 'trailers',
-        'grpc-timeout': `${String(timeoutMs)}m`,
-        'user-agent': userAgent,
-      });
+      request = client.request(buildGrpcRequestHeaders({ rpcPath, accessToken, timeoutMs, userAgent }));
       request.on('response', onHeaders);
       request.on('trailers', onHeaders);
       request.on('data', (chunk) => {
@@ -248,17 +268,9 @@ export function sendUnaryGrpcRaw({
         if (!settleOnClose) finalizeStream();
       });
       request.on('close', () => {
-        if (settled) return;
-        if (settleOnClose) {
-          if (checkReset()) return;
-          if (!ended) {
-            finish('STREAM_CLOSED_EARLY');
-            return;
-          }
-          finalizeStream();
-        } else if (!checkReset()) {
-          finish('STREAM_CLOSED_EARLY');
-        }
+        if (settled || checkReset()) return;
+        if (settleOnClose && ended) finalizeStream();
+        else finish('STREAM_CLOSED_EARLY');
       });
       request.end(frameGrpcMessage(payload));
     } catch (err) {
@@ -325,14 +337,13 @@ export async function callUnaryGrpc<TError extends UnaryGrpcError = UnaryGrpcErr
   connect = connectHttp2,
   attachEvidence,
 }: UnaryGrpcOptions<TError>): Promise<UnaryGrpcResult> {
-  const failure = (code: string, status: number = 502): TError =>
-    Object.assign(new Error(code), { code, status }) as TError;
+  const failure = (code: string, status: number = 502): TError => fault(code, status) as TError;
   const code = (suffix: string): string => `${errorPrefix}_${suffix}`;
 
-  if (typeof accessToken !== 'string' || !accessToken || accessToken.length > 65536 || /\s/.test(accessToken)) {
+  if (!isValidUnaryAccessToken(accessToken)) {
     throw failure(code('CREDENTIAL_REQUIRED'), 401);
   }
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 15000) {
+  if (!isValidUnaryTimeoutMs(timeoutMs)) {
     throw failure(`INVALID_${errorPrefix}_TIMEOUT`, 400);
   }
   if (signal?.aborted) {

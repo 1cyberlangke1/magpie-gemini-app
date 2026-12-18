@@ -75,10 +75,7 @@ export class NativePingWatchdog {
             this.lastInboundAt = Date.now();
           });
         } catch {
-          pingQueued = false;
-          if (this.activePingSeq === seq) this.activePingSeq = 0;
-          this.inFlight = false;
-          return;
+          sent = false;
         }
         if (!sent) {
           pingQueued = false;

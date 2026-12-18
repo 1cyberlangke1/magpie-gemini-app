@@ -1,26 +1,21 @@
-import type { connectHttp2 } from './outbound-proxy.ts';
-import { callUnaryGrpc } from './unary-grpc-transport.ts';
-import type { UnaryGrpcError, UnaryGrpcEvidence, UnaryGrpcResult } from './unary-grpc-transport.ts';
-import { findUniqueField, parse } from "../../native-wire/protobuf.ts";
+import { callUnaryGrpc, ROBIN_ORIGIN } from './unary-grpc-transport.ts';
+import type { UnaryGrpcCallOptions, UnaryGrpcError, UnaryGrpcEvidence, UnaryGrpcResult } from './unary-grpc-transport.ts';
+import { decodeBoundedVarint, findUniqueField, parse } from "../../native-wire/protobuf.ts";
 
 const MAX = 1024 * 1024;
 const text = new TextDecoder("utf-8", { fatal: true });
 /** 输入：无；输出：永不返回（抛错）；行为：配额元数据错误统一码。 */
-const fail = (): never => { throw Object.assign(new Error("INVALID_QUOTA_METADATA"), { code: "INVALID_QUOTA_METADATA" }); };
+function fail(): never { throw Object.assign(new Error("INVALID_QUOTA_METADATA"), { code: "INVALID_QUOTA_METADATA" }); }
 type ProtoFieldList = ReturnType<typeof parse>;
 function fields(bytes: unknown, limit: number = MAX): ProtoFieldList {
   if (!Buffer.isBuffer(bytes) || bytes.length > limit) fail();
-  try { return parse(bytes as Buffer); } catch { return fail(); }
+  try { return parse(bytes); } catch { fail(); }
 }
 const one = (list: ProtoFieldList, n: number, wire: number): ProtoFieldList[number] | null =>
   findUniqueField(list, n, () => fail(), wire) ?? null;
 function integer(f: ProtoFieldList[number] | null, max: number = Number.MAX_SAFE_INTEGER): number | null {
   if (!f) return null;
-  let n = 0n;
-  for (let i = 0; i < f.payload.length; i++) { const byte = f.payload[i] as number; n |= BigInt(byte & 127) << BigInt(i * 7); }
-  const lastByte = f.payload.at(-1);
-  if (!f.payload.length || f.payload.length > 10 || (lastByte !== undefined && (lastByte & 128)) || n > BigInt(max)) fail();
-  return Number(n);
+  try { return decodeBoundedVarint(f.payload, max); } catch { fail(); }
 }
 export interface QuotaBudget {
   sourcePath: string;
@@ -84,8 +79,7 @@ export interface PassiveQuotaObservation {
   observedModel?: string;
 }
 function timestamp(bytes: Buffer): string | null {
-  const fs = fields(bytes, 128), s = integer(one(fs, 1, 0)), nanos = integer(one(fs, 2, 0), 999999999);
-  if ((s !== null && s > 253402300799) || (nanos !== null && nanos > 999999999)) fail();
+  const fs = fields(bytes, 128), s = integer(one(fs, 1, 0), 253402300799), nanos = integer(one(fs, 2, 0), 999999999);
   if (s === null) return null;
   const ms = s * 1000 + Math.floor((nanos ?? 0) / 1e6);
   const date = new Date(ms);
@@ -110,11 +104,6 @@ function budget(bytes: Buffer, sourcePath: string): QuotaBudget {
   };
   const available = float(availableField), max = float(maxField);
   return { sourcePath, available, max, remainingPercent: ratio(available, max), providerPercent, unit, refillAt: refillField ? timestamp(refillField.payload) : null, scope: "unknown" };
-}
-function refill(bytes: Buffer, sourcePath: string, extra: { action?: number } = {}): QuotaRefill | null {
-  const fs = fields(bytes, 2048), tf = one(fs, 1, 2);
-  const out = { sourcePath, refillAt: tf ? timestamp(tf.payload) : null, ...extra };
-  return out.refillAt ? out : null;
 }
 function boundedArray<T>(list: T[], max: number): T[] { if (list.length > max) fail(); return list; }
 
@@ -182,7 +171,7 @@ export function decodePassiveQuota(clientBytes: unknown, observedModel: unknown,
       rows.forEach((r, i) => {
         if (r.wire !== 2) fail();
         const rf = fields(r.payload, 2048), time = one(rf, 1, 2), action = integer(one(rf, 2, 0), 0x7fffffff);
-        if (time) { const entry = refill(r.payload, `clientGenerateResponse.29.2[${String(i)}]`, action === null ? {} : { action }); if (entry) refills.push(entry); }
+        if (time) { const at = timestamp(time.payload); if (at) refills.push({ sourcePath: `clientGenerateResponse.29.2[${String(i)}]`, refillAt: at, ...(action === null ? {} : { action }) }); }
       });
     }
     if (f33) {
@@ -225,7 +214,7 @@ export function mergeQuotaObservation(previous: SafeQuota | null | undefined, ob
   };
 }
 
-export const QUOTA_ORIGIN = 'https://robinfrontend-pa.googleapis.com';
+export const QUOTA_ORIGIN = ROBIN_ORIGIN;
 export const QUOTA_RPC = '/assistant.mobile.robin.RobinService/GetUsageInfo';
 
 /** 输入：错误码与状态；输出：带 quotaEvidence 槽位的错误；行为：证据在结算时回填。 */
@@ -233,11 +222,7 @@ export interface QuotaFailure extends UnaryGrpcError {
   quotaEvidence?: UnaryGrpcEvidence;
 }
 export type QuotaUsageResult = UnaryGrpcResult;
-export interface FetchGoogleUsageInfoOptions {
-  signal?: AbortSignal | null | undefined;
-  timeoutMs?: number | undefined;
-  connect?: typeof connectHttp2 | undefined;
-}
+export type FetchGoogleUsageInfoOptions = UnaryGrpcCallOptions;
 
 export function fetchGoogleUsageInfo(
   accessToken: string,

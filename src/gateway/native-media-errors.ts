@@ -35,6 +35,18 @@ export function clampPositiveInt(
     : fallback;
 }
 
+export function clampPositiveSafeInt(value: unknown, cap: number, fallback: number = cap): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+    ? Math.min(value, cap)
+    : fallback;
+}
+
+export function extractSafeMediaBasename(rawName: unknown, safeRe: RegExp): string | null {
+  if (typeof rawName !== 'string' || !rawName.trim()) return null;
+  const base = rawName.trim().replace(/^.*[\\/]/, '');
+  return safeRe.test(base) && !base.includes('..') ? base : null;
+}
+
 export function normalizeMediaEnum(
   raw: unknown,
   {
@@ -163,9 +175,7 @@ export function validateMediaPromptRequest(
   }
   const prompt = body.prompt.trim();
   if (!prompt.isWellFormed()) rejectMediaError('INVALID_PROMPT', '`prompt` contains invalid unpaired UTF-16 surrogates.');
-  const limit = Number.isSafeInteger(maxPromptBytes) && maxPromptBytes > 0
-    ? Math.min(maxPromptBytes, promptMaxCap)
-    : defaultMaxPromptBytes;
+  const limit = clampPositiveSafeInt(maxPromptBytes, promptMaxCap, defaultMaxPromptBytes);
   const promptBytes = Buffer.byteLength(prompt, 'utf8');
   if (promptBytes > limit) {
     rejectMediaError('PROMPT_TOO_LARGE', `${mediaTitle} generation prompt (${String(promptBytes)} bytes) exceeds maximum (${String(limit)} bytes).`, 413);

@@ -1,13 +1,12 @@
 // Native Gemini main-service terms only. Triggered by a user-initiated OAuth login.
 import crypto from "node:crypto";
-import { findUniqueField, parse, lengthDelimited as message, varintField as integer } from "../../native-wire/protobuf.ts";
+import { decodeBoundedVarint, findUniqueField, parse, lengthDelimited as message, varintField as integer } from "../../native-wire/protobuf.ts";
 import { buildRequestMetadata } from "../../native-wire/robin-current.ts";
-import { isRecord, sanitizeUpstreamMessage } from "./native-evidence.ts";
+import { bounded, isRecord, sanitizeUpstreamMessage } from "./native-evidence.ts";
 import { connectHttp2, resolveOutboundUserAgent } from "./outbound-proxy.ts";
-import { classifyUnaryGrpcOutcome, sendUnaryGrpcRaw } from "./unary-grpc-transport.ts";
+import { classifyUnaryGrpcOutcome, isValidUnaryAccessToken, isValidUnaryTimeoutMs, ROBIN_ORIGIN, sendUnaryGrpcRaw } from "./unary-grpc-transport.ts";
 export const TERMS_VERSION_RPC = "/assistant.mobile.robin.RobinService/GetTermsOfServiceVersion";
 export const TERMS_ACCEPT_RPC = "/assistant.mobile.robin.RobinService/AcceptTermsOfService";
-const origin = "https://robinfrontend-pa.googleapis.com";
 /** 输入：错误码与状态；输出：带 termsEvidence 槽位的错误；行为：证据在结算时回填。 */
 export interface SafeTermsEvidence {
   operation: string;
@@ -30,12 +29,12 @@ export interface TermsRpcOptions {
 export type TermsRpcFunction = (accessToken: string, rpc: string, payload: Buffer, options?: TermsRpcOptions) => Promise<Buffer>;
 const fail = (code: string, status: number = 502): TermsFailure => Object.assign(new Error(code), { code, status });
 export async function termsRpc(accessToken: string, rpc: string, payload: Buffer, { signal, timeoutMs = 10000, connect = connectHttp2, userAgent = resolveOutboundUserAgent() }: TermsRpcOptions = {}): Promise<Buffer> {
-  if (![TERMS_VERSION_RPC, TERMS_ACCEPT_RPC].includes(rpc) || !Buffer.isBuffer(payload) || payload.length > 4096) throw fail("TOS_INVALID_RESPONSE");
-  if (typeof accessToken !== "string" || !accessToken || accessToken.length > 65536 || /\s/.test(accessToken)) throw fail("TOS_CREDENTIAL_REQUIRED", 401);
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 15000) throw fail("TOS_INVALID_RESPONSE", 400);
+  if ((rpc !== TERMS_VERSION_RPC && rpc !== TERMS_ACCEPT_RPC) || !Buffer.isBuffer(payload) || payload.length > 4096) throw fail("TOS_INVALID_RESPONSE");
+  if (!isValidUnaryAccessToken(accessToken)) throw fail("TOS_CREDENTIAL_REQUIRED", 401);
+  if (!isValidUnaryTimeoutMs(timeoutMs)) throw fail("TOS_INVALID_RESPONSE", 400);
   if (signal?.aborted) throw fail("TOS_CANCELLED", 499);
   const outcome = await sendUnaryGrpcRaw({
-    origin,
+    origin: ROBIN_ORIGIN,
     rpcPath: rpc,
     accessToken,
     payload,
@@ -69,12 +68,12 @@ const one = (list: ReturnType<typeof parse>, number: number, wire: number): Retu
   findUniqueField(list, number, () => { throw fail("TOS_INVALID_RESPONSE"); }, wire);
 function versionValue(field: ReturnType<typeof parse>[number] | undefined): number | null {
   if (!field) return null;
-  let value = 0n;
-  const lastByte = field.payload.at(-1);
-  if (!field.payload.length || field.payload.length > 5 || (lastByte !== undefined && (lastByte & 128))) throw fail("TOS_INVALID_RESPONSE");
-  for (let i = 0; i < field.payload.length; i++) { const byte = field.payload[i] as number; value |= BigInt(byte & 127) << BigInt(i * 7); }
-  if (value > 0x7fffffffn) throw fail("TOS_INVALID_RESPONSE");
-  return value > 0n ? Number(value) : null;
+  try {
+    const value = decodeBoundedVarint(field.payload, 0x7fffffffn, 5);
+    return value > 0 ? value : null;
+  } catch {
+    throw fail("TOS_INVALID_RESPONSE");
+  }
 }
 function termsMetadata(language: string): Buffer {
   // Same implemented client/surface as the gateway's native generation codec.
@@ -141,9 +140,8 @@ export async function acceptGoogleMainTerms(accessToken: string, { signal, timeo
 /** 输入：任意证据；输出：白名单证据或 null；行为：operation 不在白名单直接丢弃。 */
 function safeTermsEvidence(value: unknown): SafeTermsEvidence | null {
   if (!isRecord(value)) return null;
-  if (typeof value.operation !== "string" || !["version", "accept"].includes(value.operation)) return null;
+  if (value.operation !== "version" && value.operation !== "accept") return null;
   const operation: string = value.operation;
-  const bounded = (v: unknown, min: number, max: number): number | null => Number.isSafeInteger(v) && typeof v === "number" && v >= min && v <= max ? v : null;
   const rstCode = bounded(value.rstCode, 1, 0xffffffff);
   return {
     operation,

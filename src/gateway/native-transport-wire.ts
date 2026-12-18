@@ -28,10 +28,12 @@ export const HTTP2_PING_INTERVAL_ENV = "GATEWAY_HTTP2_PING_INTERVAL_MS";
 // blast ~67 PINGs/s and trip upstream `too_many_pings` on the first silent turn.
 export function parseHttp2PingIntervalEnv(raw: unknown): number | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
-  if (typeof raw !== "string" || !/^\d{1,6}$/.test(raw.trim())) throw fault("INVALID_HTTP2_PING_INTERVAL");
-  const value = Number(raw.trim());
-  if (!Number.isSafeInteger(value) || value > MAX_HTTP2_PING_INTERVAL_MS) throw fault("INVALID_HTTP2_PING_INTERVAL");
-  if (value > 0 && value < MIN_HTTP2_PING_INTERVAL_MS) throw fault("INVALID_HTTP2_PING_INTERVAL");
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!/^\d{1,6}$/.test(trimmed)) throw fault("INVALID_HTTP2_PING_INTERVAL");
+  const value = Number(trimmed);
+  if (value > MAX_HTTP2_PING_INTERVAL_MS || (value > 0 && value < MIN_HTTP2_PING_INTERVAL_MS)) {
+    throw fault("INVALID_HTTP2_PING_INTERVAL");
+  }
   return value;
 }
 export function resolveHttp2PingIntervalMs(env: NodeJS.ProcessEnv = process.env): number {

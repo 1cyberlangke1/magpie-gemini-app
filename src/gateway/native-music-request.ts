@@ -3,7 +3,7 @@
  * normalization and request validation.
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
-import { normalizeMediaEnum, parseOptionalMediaBoolean, resolveMediaModelSpec, validateMediaPromptRequest, type MediaGenModelSpec } from './native-media-errors.ts';
+import { extractSafeMediaBasename, normalizeMediaEnum, parseOptionalMediaBoolean, resolveMediaModelSpec, validateMediaPromptRequest, type MediaGenModelSpec } from './native-media-errors.ts';
 
 export const MAX_MUSIC_GEN_PROMPT_BYTES = 32 * 1024;
 // Sized so Base64 expansion (~4/3) + JSON-RPC envelope + optional cover stay under the
@@ -62,11 +62,8 @@ export function normalizeMusicGenFormat(rawFormat: unknown = 'mp3'): string {
 
 export function sanitizeMusicFilename(rawName: unknown, format: string = 'mp3'): string {
   const ext = format === 'mp4' ? 'mp4' : 'mp3';
-  if (typeof rawName !== 'string' || !rawName.trim()) return `gemini-music.${ext}`;
-  const base = rawName.trim().replace(/^.*[\\/]/, '');
-  if (!SAFE_MUSIC_FILENAME_RE.test(base) || base.includes('..')) {
-    return `gemini-music.${ext}`;
-  }
+  const base = extractSafeMediaBasename(rawName, SAFE_MUSIC_FILENAME_RE);
+  if (!base) return `gemini-music.${ext}`;
   return base.toLowerCase().endsWith(`.${ext}`) ? base : `${base}.${ext}`;
 }
 
@@ -105,7 +102,7 @@ export function normalizeMusicGenerationRequest(
     PROMPT_MAX_BYTES,
   );
 
-  const rawModel = validatedBody.model === undefined || validatedBody.model === null ? defaultModel : validatedBody.model;
+  const rawModel = validatedBody.model ?? defaultModel;
   const modelSpec = resolveMusicGenModelSpec(rawModel, { allowAutoModel });
   const format = normalizeMusicGenFormat(validatedBody.format);
   const includeCover = parseOptionalMediaBoolean(validatedBody.include_cover, 'include_cover');

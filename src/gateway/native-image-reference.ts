@@ -8,8 +8,7 @@ import {
   MAX_TOTAL_IMAGE_BYTES,
 } from '../image-input.ts';
 import type { DecodedImageBytes } from '../image-input.ts';
-import { rejectMediaError as reject } from './native-media-errors.ts';
-import { isPlainObject } from './native-media-errors.ts';
+import { isPlainObject, rejectMediaError as reject } from './native-media-errors.ts';
 
 export const MAX_IMAGE_GEN_REFERENCE_IMAGES = 4;
 export interface NormalizedReferenceImage {
