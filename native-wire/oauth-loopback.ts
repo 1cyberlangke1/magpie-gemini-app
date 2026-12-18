@@ -3,7 +3,7 @@
  */
 import http from 'node:http';
 import crypto from 'node:crypto';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import { fetchWithProxy } from '../src/gateway/outbound-proxy.ts';
 import { bestEffort } from '../src/best-effort.ts';
 import { replaceControlCharsWithSpace } from '../src/text-guards.ts';
@@ -132,6 +132,17 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
   const done = new Promise<OAuthTokens>((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
   // Avoid unhandled-rejection warnings if the user closes before awaiting done.
   done.catch(() => {});
+  const activeSockets = new Set<Socket>();
+  const closePeers = (except?: Socket | null): void => {
+    if (!except) {
+      bestEffort(() => { server.closeAllConnections(); });
+    }
+    for (const socket of [...activeSockets]) {
+      if (except && socket === except) continue;
+      activeSockets.delete(socket);
+      bestEffort(() => { socket.destroy(); });
+    }
+  };
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     let consumed = false;
     try {
@@ -140,12 +151,21 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
       if (req.method !== 'GET' || url.pathname !== callbackPath) { res.writeHead(404); res.end(); return; }
       if (used || !safeEqual(url.searchParams.get('state'), state)) { res.writeHead(400); res.end('Invalid or expired login state.'); return; }
       // close() alone does not drain browser preconnects without an HTTP request.
-      // Wait until the callback response is flushed before closing all owned peers.
-      res.once('finish', () => { server.closeAllConnections(); });
+      // Wait until the callback response is flushed (or its socket closes) before closing all owned peers.
+      const finalizeConnections = (): void => { closePeers(); };
+      res.once('finish', finalizeConnections);
+      res.once('close', finalizeConnections);
       const code = url.searchParams.get('code');
       if (url.searchParams.has('error') || !code) {
-        used = consumed = true; res.writeHead(400); res.end('Login was not completed.');
-        clearTimeout(timer); server.close(); rejectDone(codedError('User login not completed', 'LOGIN_DECLINED')); return;
+        used = consumed = true;
+        res.writeHead(400, { Connection: 'close' });
+        res.end('Login was not completed.');
+        clearTimeout(timer);
+        closePeers(req.socket);
+        if (res.destroyed || req.socket.destroyed || res.writableFinished) closePeers();
+        server.close();
+        rejectDone(codedError('User login not completed', 'LOGIN_DECLINED'));
+        return;
       }
       used = consumed = true;
       try {
@@ -155,15 +175,17 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
         if (tokenController.signal.aborted) return;
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+        res.setHeader('Connection', 'close');
         res.end('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Google sign-in complete</title><h1>Google sign-in completed</h1><p>Return to the application to finish the remaining setup. You can keep this tab open or close it manually.</p><p lang="zh-HK">Google 登入已完成。請返回管理台查看其餘設定結果；你可以保留或手動關閉此分頁。</p></html>');
         resolveDone(tokens);
       } catch (error) {
         const detail = oauthFailureDetail(error);
         console.error(`[gemini-app] OAuth token exchange failed: ${detail}`);
-        if (!res.destroyed) { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(`Token exchange was rejected (${detail}); no credentials were saved.`); } rejectDone(error);
+        if (!res.destroyed) { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' }); res.end(`Token exchange was rejected (${detail}); no credentials were saved.`); } rejectDone(error);
       } finally {
         clearTimeout(timer);
-        if (res.destroyed || res.writableFinished || !res.writableEnded) server.closeAllConnections();
+        closePeers(req.socket);
+        if (res.destroyed || req.socket.destroyed || res.writableFinished || !res.writableEnded) closePeers();
         server.close();
       }
     } catch {
@@ -182,6 +204,10 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
   const server = http.createServer((req, res) => {
     void handleRequest(req, res);
   });
+  server.on('connection', (socket) => {
+    activeSockets.add(socket);
+    socket.once('close', () => { activeSockets.delete(socket); });
+  });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject); server.listen(config.port ?? 0, config.listenHost ?? '127.0.0.1', () => { resolve(); });
   });
@@ -190,7 +216,7 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
   url.search = new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, response_type: 'code', scope: config.scopes.join(' '), access_type: 'offline', state, code_challenge: challenge, code_challenge_method: 'S256' }).toString();
   if (config.forceConsent) url.searchParams.set('prompt', 'consent');
   function close(code = 'LOGIN_CLOSED'): void {
-    used = true; tokenController.abort(); clearTimeout(timer); server.closeAllConnections(); server.close();
+    used = true; tokenController.abort(); clearTimeout(timer); closePeers(); server.close();
     rejectDone(codedError('Login closed or timed out', code));
   }
   async function completeCallbackUrl(rawInput: unknown): Promise<OAuthTokens> {
@@ -220,7 +246,7 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
     const code = parsed.searchParams.get('code');
     if (parsed.searchParams.has('error')) {
       used = true; clearTimeout(timer);
-      bestEffort(() => { server.closeAllConnections(); });
+      closePeers();
       server.close();
       const declError = codedError('User login not completed', 'LOGIN_DECLINED');
       rejectDone(declError);
@@ -236,13 +262,13 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
       const tokens = await tokenRequest(body, config, tokenDependencies);
       if (tokenController.signal.aborted) throw codedError('Login aborted', 'LOGIN_ABORTED');
       clearTimeout(timer);
-      bestEffort(() => { server.closeAllConnections(); });
+      closePeers();
       server.close();
       resolveDone(tokens);
       return tokens;
     } catch (error) {
       clearTimeout(timer);
-      bestEffort(() => { server.closeAllConnections(); });
+      closePeers();
       server.close();
       rejectDone(error);
       throw error;
