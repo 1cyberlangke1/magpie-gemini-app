@@ -404,8 +404,10 @@ export function parseMessageStrict(bytes: Buffer | null | undefined): StrictMess
 }
 
 export function firstMessageFieldsStrict(fields: readonly ProtoField[], number: number): StrictMessageResult {
-  const found = fields.find(f => f.number === number && f.wire === 2);
-  return found ? parseMessageStrict(found.payload) : { fields: [], malformed: false };
+  const found = fields.find(f => f.number === number);
+  if (!found) return { fields: [], malformed: false };
+  if (found.wire !== 2) return { fields: [], malformed: true };
+  return parseMessageStrict(found.payload);
 }
 
 /** Extract generated images from ClientGenerateResponse -> ModelResponse.message_tree (field 5)

@@ -94,7 +94,7 @@ export async function downloadGeneratedGif(
       UNSUPPORTED_IMAGE_FORMAT: ['UNSUPPORTED_VIDEO_FORMAT', errorPublicMessage(err, 'Downloaded generated GIF failed GIF87a/GIF89a validation.'), 502],
       UNSAFE_GENERATED_IMAGE_URL: ['UNSAFE_GENERATED_VIDEO_URL', errorPublicMessage(err, 'Generated GIF URL failed origin validation.'), 502],
     };
-    const [outCode, outMsg, outStatus] = (typeof code === 'string' && mapped[code])
+    const [outCode, outMsg, outStatus] = (typeof code === 'string' && Object.hasOwn(mapped, code) ? mapped[code] : undefined)
       || ['GENERATED_VIDEO_DOWNLOAD_FAILED', errorPublicMessage(err, 'Failed to download generated GIF from Google.'), 502];
     return reject(outCode, outMsg, outStatus, { generationCommitted: true });
   }

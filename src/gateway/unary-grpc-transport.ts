@@ -216,9 +216,11 @@ export function sendUnaryGrpcRaw({
         });
       }
       client.on('error', (err) => { finish('CONNECTION_FAILED', err); });
-      client.on('close', () => {
-        if (!settled && (!settleOnClose || !ended)) finish('STREAM_CLOSED_EARLY');
-      });
+      if (settleOnClose) {
+        client.on('close', () => {
+          if (!settled && !ended && !checkReset()) finish('STREAM_CLOSED_EARLY');
+        });
+      }
       request = client.request({
         ':method': 'POST',
         ':path': rpcPath,
@@ -251,7 +253,7 @@ export function sendUnaryGrpcRaw({
           finish('INVALID_FRAME', err);
         }
       });
-      request.on('aborted', () => { finish('STREAM_ABORTED'); });
+      request.on('aborted', () => { if (!settled && !checkReset()) finish('STREAM_ABORTED'); });
       request.on('error', (err) => { if (!settled && !checkReset()) finish('STREAM_FAILED', err); });
       request.on('end', () => {
         ended = true;
