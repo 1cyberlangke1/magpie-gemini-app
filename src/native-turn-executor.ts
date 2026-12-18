@@ -19,6 +19,7 @@ import { frameInfo, extractContinuationHandle } from './native-response-frame.ts
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './gateway/native-response-limits.ts';
 import { selectIdleDeadline, validateIdleMs } from './native-idle-deadline.ts';
 import { safeFailure, failWithEvidence, commonPrefixBytes } from './native-error-recovery.ts';
+import { errorField } from './gateway/native-media-errors.ts';
 import { resolveNativeImageAttachments } from './gateway/image-upload.ts';
 import type { NativeTurnContext, NativeDeltaHandler, NativeTurnResult, NativeTurnEvent, NativeTurnHandle } from './native-turn-types.ts';
 import type { NativeDirectProvider } from './native-provider.ts';
@@ -26,12 +27,6 @@ import { bestEffort, bestEffortValue } from './best-effort.ts';
 
 const fail = (code: string, status: number = 502): never => { throw protocolError(code, status); };
 const MAX_THOUGHT_STREAM_BYTES = 1024 * 1024;
-// Input: unknown thrown value and property key. Output: property value or undefined. Expected: never throws.
-function errorField(error: unknown, key: string): unknown {
-  if (error === null || typeof error !== 'object' || !(key in error)) return undefined;
-  const record: Record<string, unknown> = error as Record<string, unknown>;
-  return record[key];
-}
 // Input: unknown thrown value and property key. Output: none. Expected: deletes flag only when present on object.
 function clearErrorField(error: unknown, key: string): void {
   if (error === null || typeof error !== 'object') return;

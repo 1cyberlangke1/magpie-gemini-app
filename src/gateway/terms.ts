@@ -29,7 +29,6 @@ export interface TermsRpcOptions {
 }
 export type TermsRpcFunction = (accessToken: string, rpc: string, payload: Buffer, options?: TermsRpcOptions) => Promise<Buffer>;
 const fail = (code: string, status: number = 502): TermsFailure => Object.assign(new Error(code), { code, status });
-const SAFE = new Set(["TOS_CREDENTIAL_REQUIRED", "TOS_CANCELLED", "TOS_TIMEOUT", "TOS_RATE_LIMITED", "TOS_AUTH_REJECTED", "TOS_HTTP_REJECTED", "TOS_INVALID_STATUS", "TOS_PRECONDITION_REQUIRED", "TOS_UPSTREAM_REJECTED", "TOS_CONNECTION_FAILED", "TOS_STREAM_RESET", "TOS_STREAM_FAILED", "TOS_STREAM_CLOSED_EARLY", "TOS_RESPONSE_TOO_LARGE", "TOS_INVALID_RESPONSE", "TOS_INCOMPLETE_RESPONSE", "TOS_VERSION_MISSING", "TOS_COMPLETION_FAILED"]);
 export async function termsRpc(accessToken: string, rpc: string, payload: Buffer, { signal, timeoutMs = 10000, connect = connectHttp2, userAgent = resolveOutboundUserAgent() }: TermsRpcOptions = {}): Promise<Buffer> {
   if (![TERMS_VERSION_RPC, TERMS_ACCEPT_RPC].includes(rpc) || !Buffer.isBuffer(payload) || payload.length > 4096) throw fail("TOS_INVALID_RESPONSE");
   if (typeof accessToken !== "string" || !accessToken || accessToken.length > 65536 || /\s/.test(accessToken)) throw fail("TOS_CREDENTIAL_REQUIRED", 401);
@@ -142,29 +141,12 @@ export async function acceptGoogleMainTerms(accessToken: string, { signal, timeo
   return { status: "accepted", version: versionNo, legacyVersion: versionNo, versionResponseSha256: current.versionResponseSha256, acceptedAt: new Date(at).toISOString() };
 }
 
-/** 输入：任意条款状态；输出：安全摘要；行为：未知状态归一为 unknown。 */
-export interface SafeTerms {
-  status: string;
-  version: number | null;
-  legacyVersion: number | null;
-  acceptedAt: string | null;
-  errorCode: string | null;
-  evidence: SafeTermsEvidence | null;
-}
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
-export function safeTerms(value: unknown): SafeTerms {
-  const record: Record<string, unknown> = isRecord(value) ? value : {};
-  const version = (v: unknown): number | null => Number.isSafeInteger(v) && typeof v === "number" && v > 0 && v <= 0x7fffffff ? v : null;
-  const time = (v: unknown): string | null => typeof v === "string" && Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v ? v : null;
-  const statusValue = record.status;
-  const errorCode = record.errorCode;
-  return { status: typeof statusValue === "string" && ["accepted", "error"].includes(statusValue) ? statusValue : "unknown", version: version(record.version), legacyVersion: version(record.legacyVersion), acceptedAt: time(record.acceptedAt), errorCode: typeof errorCode === "string" && SAFE.has(errorCode) ? errorCode : null, evidence: safeTermsEvidence(record.evidence) };
-}
 
 /** 输入：任意证据；输出：白名单证据或 null；行为：operation 不在白名单直接丢弃。 */
-export function safeTermsEvidence(value: unknown): SafeTermsEvidence | null {
+function safeTermsEvidence(value: unknown): SafeTermsEvidence | null {
   if (!isRecord(value)) return null;
   if (typeof value.operation !== "string" || !["version", "accept"].includes(value.operation)) return null;
   const operation: string = value.operation;

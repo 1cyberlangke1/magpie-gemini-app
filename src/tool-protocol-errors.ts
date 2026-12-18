@@ -44,18 +44,4 @@ export function errorParam(errorValue: unknown): string | null {
 }
 export { errorCode };
 
-export const TOOL_JSON_REASONS = Object.freeze([
-  'multiple_root_values',
-  'raw_newline_in_string',
-  'control_char_in_string',
-  'invalid_escape',
-  'unexpected_token_after_string',
-  'trailing_comma',
-  'unterminated_json',
-  'duplicate_key',
-  'nonfinite_number',
-  'invalid_surrogate',
-  'limit_exceeded',
-  'invalid_syntax',
-]);
 

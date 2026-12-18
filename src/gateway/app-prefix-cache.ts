@@ -73,11 +73,8 @@ export class PrefixCacheAttempt {
     }
   }
 
-  seedGuardFor(accountId: string): ContinuationGuard {
-    return {
-      ...this.#requestGuard,
-      accountEpoch: this.#cache.captureGuard(this.#owner, accountId).accountEpoch,
-    };
+  seedGuardFor(): ContinuationGuard {
+    return this.#requestGuard;
   }
 
   shouldCaptureSeed(recoveryCode?: string | null): boolean {

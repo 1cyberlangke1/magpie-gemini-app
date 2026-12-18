@@ -719,12 +719,6 @@ void test('ContinuationCache O(1) leased counter stays accurate across acquire, 
   l3.invalidate();
   assert.equal(cache.snapshot({ enabled: true }).leased, 0);
 
-  const l4 = cache.acquireLease({ owner: 'owner-4', partition: 'p', prefixHash: 'h-4' });
-  assert.ok(l4);
-  assert.equal(cache.snapshot({ enabled: true }).leased, 1);
-  cache.evictByAccount('acc-b');
-  assert.equal(cache.snapshot({ enabled: true }).leased, 0);
-
   const l1Again = cache.acquireLease({ owner: 'owner-1', partition: 'p', prefixHash: 'h-1' });
   assert.ok(l1Again);
   assert.equal(cache.snapshot({ enabled: true }).leased, 1);
@@ -910,7 +904,7 @@ void test('ContinuationCache contBytesBase64 cache preserves exact binary round-
   });
 });
 
-void test('ContinuationCache purgeExpired, evictByAccount, and evictByOwner delete safely during Map iteration', () => {
+void test('ContinuationCache purgeExpired deletes safely during Map iteration', () => {
   let now = 1_000;
   const cache = new ContinuationCache({
     maxEntries: 20,
@@ -956,20 +950,5 @@ void test('ContinuationCache purgeExpired, evictByAccount, and evictByOwner dele
   assert.equal(cache.snapshot({ enabled: true }).entries, 6);
 
   heldLease.releaseWithoutCommit();
-
-  // evictByAccount('acc-a') removes fresh-1, fresh-3, fresh-4 (3 entries) and keeps acc-b entries intact.
-  const removedAccA = cache.evictByAccount('acc-a');
-  assert.equal(removedAccA, 3);
-  assert.equal(cache.peekAccountId('owner-1', 'p', 'h-fresh-1'), null);
-  assert.equal(cache.peekAccountId('owner-1', 'p', 'h-fresh-3'), null);
-  assert.equal(cache.peekAccountId('owner-2', 'p', 'h-fresh-4'), null);
-  assert.equal(cache.peekAccountId('owner-2', 'p', 'h-fresh-2'), 'acc-b');
-  assert.equal(cache.peekAccountId('owner-1', 'p', 'h-fresh-5'), 'acc-b');
-
-  // evictByOwner('owner-1') removes remaining owner-1 entries (exp-leased + fresh-5) and keeps owner-2.
-  const removedOwner1 = cache.evictByOwner('owner-1');
-  assert.equal(removedOwner1, 2);
-  assert.equal(cache.peekAccountId('owner-1', 'p', 'h-fresh-5'), null);
-  assert.equal(cache.peekAccountId('owner-2', 'p', 'h-fresh-2'), 'acc-b');
-  assert.equal(cache.snapshot({ enabled: true }).entries, 1);
+  assert.equal(cache.snapshot({ enabled: true }).leased, 0);
 });

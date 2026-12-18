@@ -428,8 +428,6 @@ function validHandle(convId: unknown, contBytes: unknown): boolean {
  */
 export interface ContinuationGuard {
   epoch: number;
-  ownerEpoch: number;
-  accountEpoch: number | null;
 }
 
 export interface ContinuationLeaseCommitInput {
@@ -520,8 +518,6 @@ export class ContinuationCache {
   #byConvId = new Map<string, ContinuationEntry>();
   #ownerCounts = new Map<string, number>();
   #epoch = 0;
-  #ownerEpochs = new Map<string, number>();
-  #accountEpochs = new Map<string, number>();
   #hits = 0;
   #misses = 0;
   #seeds = 0;
@@ -557,19 +553,12 @@ export class ContinuationCache {
     return this.#epoch;
   }
 
-  captureGuard(owner: string, accountId: string | null = null): ContinuationGuard {
-    return {
-      epoch: this.#epoch,
-      ownerEpoch: owner ? (this.#ownerEpochs.get(owner) ?? 0) : 0,
-      accountEpoch: accountId ? (this.#accountEpochs.get(accountId) ?? 0) : null,
-    };
+  captureGuard(): ContinuationGuard {
+    return { epoch: this.#epoch };
   }
 
-  #guardValid(guard: ContinuationGuard | null | undefined, owner: string, accountId: string | null): boolean {
-    if (!guard || guard.epoch !== this.#epoch) return false;
-    if (owner && guard.ownerEpoch !== (this.#ownerEpochs.get(owner) ?? 0)) return false;
-    if (accountId && guard.accountEpoch !== null && guard.accountEpoch !== (this.#accountEpochs.get(accountId) ?? 0)) return false;
-    return true;
+  #guardValid(guard: ContinuationGuard | null | undefined): boolean {
+    return Boolean(guard && guard.epoch === this.#epoch);
   }
 
   #hmac(owner: string, partition: string | null | undefined, prefixHash: string): string {
@@ -814,7 +803,7 @@ export class ContinuationCache {
     this.#leasedCount++;
     entry.generation++;
     const generation = entry.generation;
-    const leaseGuard = this.captureGuard(owner, entry.accountId);
+    const leaseGuard = this.captureGuard();
     this.#hits++;
     this.#notify();
 
@@ -831,7 +820,7 @@ export class ContinuationCache {
         if (
           !entry.alive ||
           entry.generation !== generation ||
-          !this.#guardValid(leaseGuard, owner, entry.accountId) ||
+          !this.#guardValid(leaseGuard) ||
           !nextPrefixHash ||
           !validHandle(nextConvId, nextContBytes) ||
           nextConvId !== entry.convId
@@ -904,7 +893,7 @@ export class ContinuationCache {
 
   commitSeed({ owner, partition, accountId, accountLabel, nextPrefixHash, contBytes, convId, enabledEpoch = null, guard = null }: { owner: string; partition?: string | null | undefined; accountId: string; accountLabel?: string | null | undefined; nextPrefixHash: string; contBytes: Buffer; convId: string; enabledEpoch?: number | null | undefined; guard?: ContinuationGuard | null | undefined }): boolean {
     if (guard) {
-      if (!this.#guardValid(guard, owner, accountId)) return false;
+      if (!this.#guardValid(guard)) return false;
     } else if (enabledEpoch !== this.#epoch) {
       return false;
     }
@@ -992,34 +981,6 @@ export class ContinuationCache {
   recordBypass(): void {
     this.#bypasses++;
     this.#schedulePersist();
-  }
-
-  evictByAccount(accountId: string): number {
-    if (!accountId) return 0;
-    this.#accountEpochs.set(accountId, (this.#accountEpochs.get(accountId) ?? 0) + 1);
-    let removed = 0;
-    for (const entry of this.#byKey.values()) {
-      if (entry.accountId === accountId) {
-        this.#deleteEntry(entry, true);
-        removed++;
-      }
-    }
-    if (removed > 0) this.#schedulePersist();
-    return removed;
-  }
-
-  evictByOwner(owner: string): number {
-    if (!owner) return 0;
-    this.#ownerEpochs.set(owner, (this.#ownerEpochs.get(owner) ?? 0) + 1);
-    let removed = 0;
-    for (const entry of this.#byKey.values()) {
-      if (entry.owner === owner) {
-        this.#deleteEntry(entry, true);
-        removed++;
-      }
-    }
-    if (removed > 0) this.#schedulePersist();
-    return removed;
   }
 
   clear({ persist = true }: { persist?: boolean } = {}): void {

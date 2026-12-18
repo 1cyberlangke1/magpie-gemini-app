@@ -36,8 +36,6 @@ export const DEFAULT_MAX_TOOL_DECLARATION_BYTES = 512 * 1024;
 export const MIN_TOOL_DECLARATION_BYTES = 16 * 1024;
 export const MAX_TOOL_DECLARATION_BYTES = 1024 * 1024;
 export const MAX_TOOL_DECLARATION_NODES = 32768;
-export const GATEWAY_MAX_TOOLS_ENV = 'GATEWAY_MAX_TOOLS';
-export const GATEWAY_MAX_TOOL_DECLARATION_BYTES_ENV = 'GATEWAY_MAX_TOOL_DECLARATION_BYTES';
 
 export interface PromptToolLimits {
   readonly bytes: number;
@@ -73,25 +71,6 @@ function error(code: string, message: string = code, status: number = 400, param
   return e;
 }
 
-function parseBoundedIntEnv(raw: unknown, min: number, max: number, errorCode: string): number | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (typeof raw !== 'string') throw error(errorCode);
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (!/^\d+$/.test(trimmed)) throw error(errorCode);
-  const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw error(errorCode);
-  return parsed;
-}
-
-export function parseMaxToolsEnv(raw: unknown): number | undefined {
-  return parseBoundedIntEnv(raw, MIN_PROMPT_TOOLS, MAX_PROMPT_TOOLS, 'INVALID_MAX_TOOLS');
-}
-
-export function parseMaxToolDeclarationBytesEnv(raw: unknown): number | undefined {
-  return parseBoundedIntEnv(raw, MIN_TOOL_DECLARATION_BYTES, MAX_TOOL_DECLARATION_BYTES, 'INVALID_MAX_TOOL_DECLARATION_BYTES');
-}
-
 export function resolvePromptToolLimits(options?: PromptToolLimitsInput | PromptToolLimits | null): PromptToolLimits {
   if (options === undefined || options === null) return LIMITS;
   if (options === LIMITS) return LIMITS;
@@ -117,12 +96,6 @@ export function resolvePromptToolLimits(options?: PromptToolLimitsInput | Prompt
   });
 }
 
-export function resolvePromptToolLimitsEnv(env: Record<string, unknown> | null | undefined = {}): PromptToolLimits {
-  const src = env && typeof env === 'object' ? env : {};
-  const maxTools = parseMaxToolsEnv(src[GATEWAY_MAX_TOOLS_ENV]);
-  const maxDeclarationBytes = parseMaxToolDeclarationBytesEnv(src[GATEWAY_MAX_TOOL_DECLARATION_BYTES_ENV]);
-  return resolvePromptToolLimits({ maxTools, maxDeclarationBytes });
-}
 const declaration = (message: string): ToolSchemaError => error('INVALID_TOOL_DECLARATION', message);
 const badSchema = (message: string): ToolSchemaError => error('UNSUPPORTED_TOOL_SCHEMA', message);
 // Input: unknown thrown value. Output: string code/message or undefined. Expected: never throws on primitives.
@@ -460,10 +433,6 @@ export function compilePromptToolsWithMeta(tools: unknown = [], toolLimits?: Pro
     throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.bytes');
   }
   return { registry: out, serializedTools: text };
-}
-
-export function compilePromptTools(tools: unknown = [], toolLimits?: PromptToolLimitsInput | PromptToolLimits | null): Map<string, CompiledTool> {
-  return compilePromptToolsWithMeta(tools, toolLimits).registry;
 }
 
 function mapOutputSchemaError(e: unknown): ToolSchemaError {

@@ -6,7 +6,6 @@ import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.
 import { frameGrpcMessage } from '../native-wire/robin-current.ts';
 import {
   acceptGoogleMainTerms,
-  safeTerms,
   TERMS_ACCEPT_RPC,
   TERMS_VERSION_RPC,
   termsRpc,
@@ -130,9 +129,6 @@ void test('terms.ts: acceptGoogleMainTerms completes version + accept flow over 
   assert.equal(result.acceptedAt, new Date(fixedNow).toISOString());
   assert.match(result.versionResponseSha256, /^[0-9a-f]{64}$/);
 
-  const sanitized = safeTerms(result);
-  assert.equal(sanitized.status, 'accepted');
-  assert.equal(sanitized.version, 42);
 });
 
 void test('terms.ts: handles HTTP 401, 429, 500, gRPC errors, timeout, and abort', async (t) => {

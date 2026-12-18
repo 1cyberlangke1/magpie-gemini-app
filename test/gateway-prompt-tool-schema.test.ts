@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compilePromptTools, compileOutputSchema, validatePromptToolArguments, validateOutputValue } from '../src/prompt-tool-schema.ts';
+import { compilePromptToolsWithMeta, compileOutputSchema, validatePromptToolArguments, validateOutputValue } from '../src/prompt-tool-schema.ts';
+const compilePromptTools = (...args: Parameters<typeof compilePromptToolsWithMeta>) => compilePromptToolsWithMeta(...args).registry;
 import type { UntypedRecord } from "./gateway-fixture-types.ts";
 import { must, textValue } from './strict-helpers.ts';
 

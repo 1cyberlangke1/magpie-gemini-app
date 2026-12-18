@@ -328,7 +328,7 @@ export function createOpenCodeFetch({
       }
 
       if (!prefixAttempt) {
-        const requestGuard: ContinuationGuard = continuationCache.captureGuard(PREFIX_CACHE_OWNER, null);
+        const requestGuard: ContinuationGuard = continuationCache.captureGuard();
         prefixPlan = prefixCacheEnabled ? buildContinuationPlan(canonicalBody as ContinuationBodyView) : null;
         prefixAttempt = new PrefixCacheAttempt({
           cache: continuationCache,
@@ -351,7 +351,7 @@ export function createOpenCodeFetch({
       );
       publishPrefixHeader();
       const shouldCaptureSeed = attempt.shouldCaptureSeed(recoveryCode);
-      const attemptSeedGuard = attempt.seedGuardFor(accountCacheId);
+      const attemptSeedGuard = attempt.seedGuardFor();
       const baseContext = {
         incrementalOutput: Boolean(payload.stream),
         includeThoughts: streamThoughts,

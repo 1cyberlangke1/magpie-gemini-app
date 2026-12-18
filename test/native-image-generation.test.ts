@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 
 
 import { parse } from '../native-wire/protobuf.ts';
-import { buildRequestMetadata, buildClientGenerate, decodeGeneratedImagesFromClientGenerateResponse } from '../native-wire/robin-current.ts';
+import { buildRequestMetadata, buildClientGenerate, decodeGeneratedImagesDetailed } from '../native-wire/robin-current.ts';
 import { buildConsumerToolInitial } from '../native-wire/consumer-tool-codec.ts';
 import { normalizeImageGenerationRequest, validateGeneratedImageUrl, downloadGeneratedImage, classifyNativeTurnEnd } from '../src/gateway/native-image-generation.ts';
 
@@ -82,7 +82,7 @@ void test('wire codec encodes pinned [1, 374, 579] capabilities, generate_messag
   // Decode generated image from synthetic response
   const frame = buildImageGenResponseFrame();
   const inner = must(parse(must(parse(frame)[0]).payload)[0]).payload;
-  const decoded = decodeGeneratedImagesFromClientGenerateResponse(inner);
+  const decoded = decodeGeneratedImagesDetailed(parse(inner)).images;
   assert.equal(decoded.length, 1);
   assert.equal(must(decoded[0]).url, SAMPLE_GG_DL_URL);
   assert.equal(must(decoded[0]).mimeType, 'image/png');

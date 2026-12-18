@@ -166,7 +166,7 @@ void describe('Bug 2: opencode/fetch authRefreshed does not force forceRefresh o
 void describe('Bug 3: ContinuationCache.commitSeed preserves existing entries on leased conflict or capacity failure', () => {
   void it('does not delete existingConv when existingKey is leased', () => {
     const cache = new ContinuationCache({ maxEntries: 4, maxEntriesPerOwner: 4 });
-    const guard = cache.captureGuard('owner-1', 'acct-1');
+    const guard = cache.captureGuard();
 
     assert.equal(
       cache.commitSeed({
@@ -221,8 +221,8 @@ void describe('Bug 3: ContinuationCache.commitSeed preserves existing entries on
 
   void it('does not delete existingConv when owner capacity cannot be satisfied due to leased entries', () => {
     const cache = new ContinuationCache({ maxEntries: 4, maxEntriesPerOwner: 1 });
-    const guardA = cache.captureGuard('owner-a', 'acct-1');
-    const guardB = cache.captureGuard('owner-b', 'acct-1');
+    const guardA = cache.captureGuard();
+    const guardB = cache.captureGuard();
 
     // owner-a fills its single slot and leases it.
     assert.equal(

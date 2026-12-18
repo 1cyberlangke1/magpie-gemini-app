@@ -3,7 +3,7 @@
  * Tool-call blocks outside quoted/ordinary code request execution, including examples.
  * Inline code references are text; legacy prose-prefixed opening blocks are supported.
  */
-export { plainObject, ProtocolError, protocolError, errorParam, errorCode, TOOL_JSON_REASONS } from './tool-protocol-errors.ts';
+export { plainObject, ProtocolError, protocolError, errorParam, errorCode } from './tool-protocol-errors.ts';
 export type { JsonValue } from './prompt-tool-schema.ts';
 export { parseBoundedJson } from './tool-protocol-json.ts';
 export { compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, validateToolCall, validateToolCompletion, buildToolInstruction } from './tool-protocol-policy.ts';

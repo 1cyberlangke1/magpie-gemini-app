@@ -525,9 +525,6 @@ export function decodeGeneratedImagesDetailed(fields: readonly ProtoField[]): De
   return { images, malformed, hasGeneratedImageEvidence };
 }
 
-export function decodeGeneratedImagesFromClientGenerateResponse(bytes: Buffer): GeneratedImage[] {
-  return decodeGeneratedImagesDetailed(parse(bytes)).images;
-}
 
 /** Extract generated music tracks (Lyria / KALLO) from ClientGenerateResponse ->
  * ModelResponse.message_tree (field 5) -> MessageNode (field 1) -> MusicGenerationBlock (field 38)

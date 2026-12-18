@@ -45,7 +45,7 @@ function createMockPrefixCacheHarness(accountId = 'acct-1') {
       return lease;
     },
     captureGuard(): ContinuationGuard {
-      return { epoch: 1, ownerEpoch: 1, accountEpoch: 1 };
+      return { epoch: 1 };
     },
     commitSeed() {
       commitSeedCalls++;
@@ -70,7 +70,7 @@ function createMockPrefixCacheHarness(accountId = 'acct-1') {
     computeNextPrefixHash: () => 'hash-next',
   };
 
-  const guard: ContinuationGuard = { epoch: 1, ownerEpoch: 1, accountEpoch: 1 };
+  const guard: ContinuationGuard = { epoch: 1 };
 
   const attempt = new PrefixCacheAttempt({
     cache,

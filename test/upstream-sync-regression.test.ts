@@ -7,10 +7,11 @@ import {
   resolveNativeSearchMaxPromptBytes,
 } from '../src/openai-contract.ts';
 import {
-  compilePromptTools,
-  resolvePromptToolLimitsEnv,
+  compilePromptToolsWithMeta,
+  resolvePromptToolLimits,
 } from '../src/prompt-tool-schema.ts';
-import { decodeThoughtPayload } from '../src/gateway/output-recovery.ts';
+import { decodeThoughtPayloadWithMeta } from '../src/gateway/output-recovery.ts';
+const decodeThoughtPayload = (p: unknown, o?: { preferWrapped?: boolean }) => decodeThoughtPayloadWithMeta(p, o)?.text ?? null;
 import { decodeImageDataUrl } from '../src/image-input.ts';
 import { createOpenCodeFetch, type OpenTurnFunction } from '../extensions/opencode/fetch.ts';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
@@ -73,10 +74,10 @@ void test('native_search auto mode and GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES va
   );
 });
 
-void test('resolvePromptToolLimitsEnv parses bounded tool limits and compilePromptTools enforces them', () => {
-  const limits = resolvePromptToolLimitsEnv({
-    GATEWAY_MAX_TOOLS: '280',
-    GATEWAY_MAX_TOOL_DECLARATION_BYTES: '655360',
+void test('resolvePromptToolLimits enforces bounded tool limits in compilePromptToolsWithMeta', () => {
+  const limits = resolvePromptToolLimits({
+    maxTools: 280,
+    maxDeclarationBytes: 655360,
   });
   assert.equal(limits.tools, 280);
   assert.equal(limits.declarationBytes, 655360);
@@ -86,10 +87,10 @@ void test('resolvePromptToolLimitsEnv parses bounded tool limits and compileProm
     function: { name: `tool_${String(i)}`, parameters: { type: 'object', properties: {} } },
   }));
   assert.throws(
-    () => compilePromptTools(tools),
+    () => compilePromptToolsWithMeta(tools),
     (err: unknown) => (err as { code?: string }).code === 'TOOL_SIZE_LIMIT',
   );
-  const compiled = compilePromptTools(tools, limits);
+  const compiled = compilePromptToolsWithMeta(tools, limits).registry;
   assert.equal(compiled.size, 260);
 });
 

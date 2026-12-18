@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   compileOutputSchema,
-  compilePromptTools,
+  compilePromptToolsWithMeta,
   HISTORICAL_OBJECT_SCHEMA,
   stripSchemaAnnotations,
   validatePromptToolArguments,
@@ -129,7 +129,7 @@ void test('compilePromptTools, compileToolPolicy, and HISTORICAL_OBJECT_SCHEMA s
       function: { name: 'ping' },
     },
   ];
-  const registry = compilePromptTools(tools);
+  const registry = compilePromptToolsWithMeta(tools).registry;
   assert.equal(registry.get('ping')?.parameters, HISTORICAL_OBJECT_SCHEMA);
 
   const policy = compileToolPolicy(tools, 'none');
@@ -145,7 +145,7 @@ void test('compilePromptTools, compileToolPolicy, and HISTORICAL_OBJECT_SCHEMA s
 
   // Lone surrogate in tool description is still rejected.
   expectErrorCode(
-    () => compilePromptTools([{ type: 'function', function: { name: 'bad_desc', description: '\ud800' } }]),
+    () => compilePromptToolsWithMeta([{ type: 'function', function: { name: 'bad_desc', description: '\ud800' } }]),
     'INVALID_TOOL_STRING',
     400,
   );

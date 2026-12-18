@@ -8,7 +8,7 @@ import { decodeNativeSearchMetadata, decodeNativeSearchMetadataFromFields } from
 import { isThoughtSummaryStatus } from '../src/gateway/native-evidence.ts';
 import {
   INTERNAL_RAW_ANSWER,
-  mapNativeSearchAnnotations,
+  extractNativeSearchAnnotationsAndSources,
 } from '../src/gateway/native-search-citations.ts';
 import { startNativeVideoGeneration } from '../src/gateway/native-video-generation.ts';
 import type { NormalizedVideoGenerationRequest } from '../src/gateway/native-video-request.ts';
@@ -107,7 +107,7 @@ void test('mapNativeSearchAnnotations maintains exact UTF-8 to UTF-16 parity acr
     endIndex: emojiByteStart + 3,
   });
 
-  const annotations = mapNativeSearchAnnotations(answer, { citations, webSources: [] });
+  const annotations = extractNativeSearchAnnotationsAndSources(answer, { citations, webSources: [] }).annotations;
   assert.equal(annotations.length, segments.length + 1);
 
   for (let i = 0; i < segments.length; i++) {
@@ -138,7 +138,7 @@ void test('mapNativeSearchAnnotations maintains exact UTF-8 to UTF-16 parity acr
     webSources: [],
     [INTERNAL_RAW_ANSWER]: rawAnswer,
   };
-  const mappedAnns = mapNativeSearchAnnotations(cleanAnswer, mappedReport);
+  const mappedAnns = extractNativeSearchAnnotationsAndSources(cleanAnswer, mappedReport).annotations;
   assert.equal(mappedAnns.length, 1);
   const mappedFirst = mappedAnns[0];
   assert.ok(mappedFirst);

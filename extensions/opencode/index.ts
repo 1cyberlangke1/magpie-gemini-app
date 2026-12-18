@@ -126,5 +126,3 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
   };
 }
 
-export const GeminiAppOpenCodePlugin = createGeminiAppOpenCodePlugin();
-export default GeminiAppOpenCodePlugin;

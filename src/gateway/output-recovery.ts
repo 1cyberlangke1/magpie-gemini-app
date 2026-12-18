@@ -75,7 +75,7 @@ function decodeWrappedThought12_1_1(payload: Buffer): string | null {
   }
   return null;
 }
-function decodeThoughtPayloadWithMeta(
+export function decodeThoughtPayloadWithMeta(
   payload: unknown,
   { preferWrapped = false }: { preferWrapped?: boolean | undefined } = {},
 ): { text: string; wrapped: boolean } | null {
@@ -90,17 +90,6 @@ function decodeThoughtPayloadWithMeta(
   if (direct !== null) return { text: direct, wrapped: false };
   const wrapped = decodeWrappedThought12_1_1(payload);
   return wrapped !== null ? { text: wrapped, wrapped: true } : null;
-}
-// Decode cumulative thought snapshot (ModelResponse field 12.1).
-// Always test direct UTF-8 plaintext first (never unwrap leading 0x0a/\n heuristically);
-// only fall back to a single-field 12.1.1 protobuf wrapper when direct UTF-8 fails or
-// contains disallowed C0/DEL control bytes (unless preferWrapped is set after a prior
-// frame in the same turn already proved 12.1.1 wrapping).
-export function decodeThoughtPayload(
-  payload: unknown,
-  options?: { preferWrapped?: boolean | undefined },
-): string | null {
-  return decodeThoughtPayloadWithMeta(payload, options)?.text ?? null;
 }
 export interface InspectNativeOutputOptions {
   includeThoughts?: boolean | undefined;

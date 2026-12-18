@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildToolInstruction, flattenMessages, createToolCallSplitter, compileToolPolicy, parseBoundedJson, validateToolCompletion, TOOL_JSON_REASONS, matchGroundingSpanMarker, stripGroundingSpanMarkers, type CreateToolCallSplitterOptions, type SplitterEvent } from '../../src/tool-protocol.ts';
+import { buildToolInstruction, flattenMessages, createToolCallSplitter, compileToolPolicy, parseBoundedJson, validateToolCompletion, matchGroundingSpanMarker, stripGroundingSpanMarkers, type CreateToolCallSplitterOptions, type SplitterEvent } from '../../src/tool-protocol.ts';
 
 const tools = [{ type: 'function', function: { name: 'exec_command', parameters: { type: 'object', properties: { cmd: { type: 'string' } }, required: ['cmd'], additionalProperties: false } } }];
 const fence = (args: unknown): string => '```tool_call\n' + JSON.stringify({ name: 'exec_command', arguments: args }) + '\n```';
@@ -195,7 +195,6 @@ void test('parseBoundedJson attaches privacy-safe toolProtocolReason subcodes wh
     ['{"a":bad}', 'invalid_syntax'],
   ];
   for (const [source, expectedReason] of cases) {
-    assert.ok(TOOL_JSON_REASONS.includes(expectedReason), `${expectedReason} must be in TOOL_JSON_REASONS`);
     assert.throws(
       () => parseBoundedJson(source),
       (error: unknown): boolean => { const toolError: Error & { code?: unknown; toolProtocolReason?: unknown } = error as Error & { code?: unknown; toolProtocolReason?: unknown }; return toolError.code === 'INVALID_TOOL_JSON' && toolError.toolProtocolReason === expectedReason && !toolError.message.includes('line1'); },

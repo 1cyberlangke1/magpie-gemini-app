@@ -1,4 +1,5 @@
 import { plainObject, protocolError, parseBoundedJson } from '../tool-protocol.ts';
+import { errorField } from './native-media-errors.ts';
 import { compileOutputSchema, stripSchemaAnnotations, validateOutputValue } from '../prompt-tool-schema.ts';
 
 const NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -30,9 +31,6 @@ function validUtf8String(value: unknown): value is string {
   return value.isWellFormed();
 }
 
-function errorField(error: unknown, key: string): unknown {
-  return typeof error === 'object' && error !== null ? (error as Record<string, unknown>)[key] : undefined;
-}
 
 function parseJsonSchemaSpec(spec: Record<string, unknown>): Extract<NormalizedResponseFormat, { type: 'json_schema' }> {
   if (typeof spec.name !== 'string' || !NAME_RE.test(spec.name)) failFormat();

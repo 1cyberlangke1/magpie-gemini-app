@@ -398,6 +398,3 @@ export function extractNativeSearchAnnotationsAndSources(
   return { annotations, sources };
 }
 
-export function mapNativeSearchAnnotations(answerText: unknown, report: unknown): NativeSearchAnnotation[] {
-  return extractNativeSearchAnnotationsAndSources(answerText, report).annotations;
-}
