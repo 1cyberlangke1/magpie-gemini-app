@@ -1,45 +1,53 @@
 import os from 'node:os';
 import path from 'node:path';
-import { NativeDirectProvider as NativeDirectProviderImpl } from '../../src/native-provider.ts';
+import { NativeDirectProvider } from '../../src/native-provider.ts';
 import { openDirectTurn as defaultOpenDirectTurn } from '../../src/gateway/native-transport.ts';
 import { runNativeToolTurn } from '../../src/gateway/native-search-diagnostic.ts';
 import {
-  runNativeImageGeneration as runNativeImageGenerationImpl,
+  runNativeImageGeneration,
   downloadGeneratedImage as defaultDownloadGeneratedImage,
   MAX_IMAGE_GEN_REFERENCE_IMAGES,
 } from '../../src/gateway/native-image-generation.ts';
 import {
-  runNativeMusicGeneration as runNativeMusicGenerationImpl,
+  runNativeMusicGeneration,
   downloadGeneratedMusic as defaultDownloadGeneratedMusic,
 } from '../../src/gateway/native-music-generation.ts';
 import {
-  runNativeVideoGeneration as runNativeVideoGenerationImpl,
+  runNativeVideoGeneration,
   pollNativeVideoTurn as defaultPollVideoTurn,
   downloadGeneratedVideo as defaultDownloadGeneratedVideo,
   DEFAULT_VIDEO_GEN_TIMEOUT_MS,
   MAX_VIDEO_GEN_REFERENCE_IMAGES,
 } from '../../src/gateway/native-video-generation.ts';
-import { automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.ts';
-import {
-  createValidatedImageCache as createValidatedImageCacheImpl,
-} from '../../src/image-input.ts';
+import { createValidatedImageCache } from '../../src/image-input.ts';
 import { createImageBlobCache } from '../../src/gateway/image-upload.ts';
 import { isModelExcludedForTier } from '../../src/gateway/subscription.ts';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts';
 import {
-  normalizeAskGeminiArgs as normalizeAskGeminiArgsImpl,
-  normalizeGeminiSearchArgs as normalizeGeminiSearchArgsImpl,
-  normalizeGeminiYoutubeArgs as normalizeGeminiYoutubeArgsImpl,
-  normalizeGeminiGenerateImageArgs as normalizeGeminiGenerateImageArgsImpl,
-  normalizeGeminiGenerateMusicArgs as normalizeGeminiGenerateMusicArgsImpl,
-  normalizeGeminiGenerateVideoArgs as normalizeGeminiGenerateVideoArgsImpl,
-  formatMcpCitationsMarkdown as formatMcpCitationsMarkdownImpl,
+  normalizeAskGeminiArgs,
+  normalizeGeminiSearchArgs,
+  normalizeGeminiYoutubeArgs,
+  normalizeGeminiGenerateImageArgs,
+  normalizeGeminiGenerateMusicArgs,
+  normalizeGeminiGenerateVideoArgs,
+  formatMcpCitationsMarkdown,
   MAX_MCP_TOOL_IMAGES,
 } from '../../src/gateway/mcp-core.ts';
 import { ALLOWED_DIRECT_MODELS, buildMagpieToolDefinitions } from './tool-definitions.ts';
 export { MCP_TOOL_DEFINITIONS } from './tool-definitions.ts';
 import type { McpCredential } from './tool-types.ts';
-import { MAX_INLINE_MCP_IMAGE_BYTES, createAttachmentByteBudget, loadLocalOrInlineDocumentPartsAsync, loadLocalOrInlineImagePartsAsync, loadReferenceImagesAsync, preflightGeneratedImageOutputPath, saveGeneratedImageFile, saveGeneratedMediaFile, validateDocumentEntryList, validateImageEntryList } from './media-attachments.ts';
+import {
+  MAX_INLINE_MCP_IMAGE_BYTES,
+  createAttachmentByteBudget,
+  loadLocalOrInlineDocumentPartsAsync,
+  loadLocalOrInlineImagePartsAsync,
+  loadReferenceImagesAsync,
+  preflightGeneratedImageOutputPath,
+  saveGeneratedImageFile,
+  saveGeneratedMediaFile,
+  validateDocumentEntryList,
+  validateImageEntryList,
+} from './media-attachments.ts';
 export { preflightGeneratedImageOutputPath, saveGeneratedImageFile, saveGeneratedMediaFile } from './media-attachments.ts';
 import type { ValidatedImageCache } from './media-attachments.ts';
 
@@ -59,10 +67,7 @@ export interface McpToolAuthManager {
 // 输入：透传依赖函数；输出：可注入任意签名实现；预期：仅转发给上游生成/轮次函数。
 export type PassThroughFunction = (...args: never[]) => Promise<unknown>;
 
-// 输入：Chat 载荷；输出：provider 消费视图；预期：未知扩展字段原样保留。
-export type ChatPayloadRecord = Record<string, unknown>;
-
-// 输入：工具调用结果；输出：dispatcher 与 CLI 消费视图；预期：错误时 isError=true。
+// 输入：工具调用结果；输出：插件与测试消费视图；预期：错误时 isError=true。
 export interface McpToolResult {
   content: McpContentItem[];
   isError?: boolean | undefined;
@@ -75,182 +80,18 @@ export type McpContentItem =
   | { type: 'image'; data: string; mimeType: string }
   | { type: string; text?: string | undefined; data?: string | undefined; mimeType?: string | undefined; [key: string]: unknown };
 
-// 输入：直接轮次增量；输出：转发视图；预期：content/call 可缺失。
-export interface ToolsDirectDelta {
-  content?: string | undefined;
-  call?: unknown;
-  reset?: boolean | undefined;
-  [key: string]: unknown;
-}
-export interface ToolsNativeYoutube {
-  conversationCleanedUp?: boolean | null | undefined;
-  [key: string]: unknown;
-}
-export interface ToolsTurnResult {
-  content?: unknown;
-  calls?: unknown[] | undefined;
-  annotations?: unknown[] | undefined;
-  model?: string | undefined;
-  incomplete?: unknown;
-  nativeYoutube?: ToolsNativeYoutube | undefined;
-  usage?: unknown;
-  outputError?: { code?: unknown } | undefined;
-  incompleteDetails?: { reason?: string | undefined } | undefined;
-}
-export interface DirectNativeResult {
+interface DirectNativeResult {
   content: string;
   toolCalls: unknown[];
   model: string;
   annotations: unknown[];
-  nativeYoutube?: ToolsNativeYoutube | undefined;
+  nativeYoutube?: { conversationCleanedUp?: boolean | null | undefined; [key: string]: unknown } | undefined;
   usage: unknown;
   incomplete: boolean;
   incompleteReason: unknown;
-  streamed: boolean;
 }
-
-// 输入：生成结果的媒体条目；输出：handler 落盘视图；预期：data 为原始字节。
-export interface GeneratedImageItem {
-  data: Buffer;
-  mimeType: string;
-  width: number;
-  height: number;
-  imageId?: string | undefined;
-  generator?: string | undefined;
-  conversationCleanedUp?: boolean | null | undefined;
-  [key: string]: unknown;
-}
-export interface GeneratedImageResult {
-  images: GeneratedImageItem[];
-  model: string;
-  attribution: string | null;
-  [key: string]: unknown;
-}
-export interface GeneratedMusicCover {
-  data: Buffer;
-  mimeType: string;
-  width: number;
-  height: number;
-  [key: string]: unknown;
-}
-export interface GeneratedMusicTrack {
-  data: Buffer;
-  format: string;
-  mimeType: string;
-  filename: string;
-  durationMs?: number | undefined;
-  cover?: GeneratedMusicCover | undefined;
-  [key: string]: unknown;
-}
-export interface GeneratedMusicResult {
-  tracks: GeneratedMusicTrack[];
-  model: string;
-  attribution: string | null;
-  conversationCleanedUp?: boolean | null | undefined;
-  [key: string]: unknown;
-}
-export interface GeneratedVideoThumbnail {
-  data: Buffer;
-  mimeType: string;
-  width: number;
-  height: number;
-  [key: string]: unknown;
-}
-export interface GeneratedVideoItem {
-  data: Buffer;
-  format: string;
-  aspectRatio?: string | undefined;
-  mimeType: string;
-  filename: string;
-  width?: number | undefined;
-  height?: number | undefined;
-  durationMs?: number | undefined;
-  thumbnail?: GeneratedVideoThumbnail | undefined;
-  [key: string]: unknown;
-}
-export interface GeneratedVideoResult {
-  videos: GeneratedVideoItem[];
-  model: string;
-  attribution: string | null;
-  conversationCleanedUp?: boolean | null | undefined;
-  [key: string]: unknown;
-}
-
-// 输入：上游实现；输出：本地类型视图；预期：运行时函数不变，仅收紧签名并隔离 src 类型演进。
-const NativeDirectProvider = NativeDirectProviderImpl as unknown as new (
-  authManager: { getValidAccessToken: () => Promise<string> },
-  options: {
-    openTurn?: PassThroughFunction | undefined;
-    uploadImages?: PassThroughFunction | undefined;
-    deleteConversation?: PassThroughFunction | undefined;
-    nativeToolRunner?: unknown;
-    blobCache?: unknown;
-    modelAlias: string;
-    allowAutoModel: boolean;
-    timeoutMs: number;
-  },
-) => {
-  runTurn: (
-    accountId: string,
-    payload: ChatPayloadRecord,
-    onDelta: (ev: ToolsDirectDelta) => void,
-    context: {
-      incrementalOutput: boolean;
-      getOutputCommitState?: (() => { publishedBytes: number; toolCallCount: number }) | undefined;
-      recoveryCode?: string | undefined;
-      recoveryReason?: unknown;
-      imageCache?: ValidatedImageCache | undefined;
-      signal?: AbortSignal | undefined;
-      timeoutMs: number;
-    },
-) => Promise<ToolsTurnResult>;
-};
-const automaticRecoveryKind = defaultAutomaticRecoveryKind as (
-  error: unknown,
-  model: string,
-  options: { allowAutoModel: boolean },
-) => string | null;
-const createValidatedImageCache: () => ValidatedImageCache = createValidatedImageCacheImpl;
-const formatMcpCitationsMarkdown = formatMcpCitationsMarkdownImpl as (annotations: unknown[]) => string;
-const normalizeAskGeminiArgs = normalizeAskGeminiArgsImpl as (
-  args: unknown,
-  options: { allowedModels: readonly string[]; loadImages: () => unknown[]; loadDocuments: () => unknown[] },
-) => ChatPayloadRecord;
-const normalizeGeminiSearchArgs = normalizeGeminiSearchArgsImpl as (args: unknown) => ChatPayloadRecord;
-const normalizeGeminiYoutubeArgs = normalizeGeminiYoutubeArgsImpl as (args: unknown) => ChatPayloadRecord;
-interface NormalizedImageGenArgs { outputPath?: string | null | undefined; [key: string]: unknown }
-interface NormalizedMusicGenArgs { outputPath?: string | null | undefined; coverOutputPath?: string | null | undefined; [key: string]: unknown }
-interface NormalizedVideoGenArgs { outputPath?: string | null | undefined; thumbnailOutputPath?: string | null | undefined; aspectRatio?: string | undefined; [key: string]: unknown }
-const normalizeGeminiGenerateImageArgs = normalizeGeminiGenerateImageArgsImpl as (
-  args: unknown,
-  options: { allowAutoModel?: boolean | undefined; defaultModel?: string | undefined; loadReferenceImages?: ((items: unknown) => unknown) | undefined },
-) => NormalizedImageGenArgs;
-const normalizeGeminiGenerateMusicArgs = normalizeGeminiGenerateMusicArgsImpl as (
-  args: unknown,
-  options: { allowModel?: boolean | undefined; allowAutoModel?: boolean | undefined; defaultModel?: string | undefined },
-) => NormalizedMusicGenArgs;
-const normalizeGeminiGenerateVideoArgs = normalizeGeminiGenerateVideoArgsImpl as (
-  args: unknown,
-  options: { allowModel?: boolean | undefined; defaultModel?: string | undefined; loadReferenceImages?: ((items: unknown) => unknown) | undefined },
-) => NormalizedVideoGenArgs;
-const runNativeImageGeneration = runNativeImageGenerationImpl as unknown as (
-  accessToken: string,
-  normalized: NormalizedImageGenArgs,
-  options: Record<string, unknown>,
-) => Promise<GeneratedImageResult>;
-const runNativeMusicGeneration = runNativeMusicGenerationImpl as unknown as (
-  accessToken: string,
-  normalized: NormalizedMusicGenArgs,
-  options: Record<string, unknown>,
-) => Promise<GeneratedMusicResult>;
-const runNativeVideoGeneration = runNativeVideoGenerationImpl as unknown as (
-  accessToken: string,
-  normalized: NormalizedVideoGenArgs,
-  options: Record<string, unknown>,
-) => Promise<GeneratedVideoResult>;
 
 const DEFAULT_TIMEOUT_MS = 180_000;
-const STREAM_PREFIX_BYTES = 2048;
 
 const RETRYABLE_DIRECT_AUTH_CODES = new Set([
   'NATIVE_PERMISSION_OR_AUTH',
@@ -263,7 +104,6 @@ const FRIENDLY_AUTH_ERROR_CODES = new Set([
   'QUOTA_AUTH_REJECTED',
 ]);
 
-// 输入：任意文本或标量值；输出：安全字符串；预期：避免把对象直接模板化为 [object Object]。
 function formatUnknownText(value: unknown): string {
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
@@ -271,29 +111,9 @@ function formatUnknownText(value: unknown): string {
   return '';
 }
 
-// 输入：任意错误；输出：可读错误消息；预期：优先使用 message 字段，否则退回安全标量文本。
 function formatErrorMessage(err: unknown): string {
   const view = err as { message?: unknown } | null;
   return formatUnknownText(view?.message) || formatUnknownText(err) || 'Unknown error';
-}
-
-// 输入：字符串；输出：完整码点前缀与尾随半代理对；预期：不把代理对拆开。
-function splitCompleteCodePoints(str: string): { ready: string; trailing: string } {
-  // isWellFormed/toWellFormed are ES2024 runtime APIs (Node 24) not in the ES2023 lib types.
-  const fix = (s: string): string => s.isWellFormed() ? s : s.toWellFormed();
-  if (!str) return { ready: '', trailing: '' };
-  const last = str.charCodeAt(str.length - 1);
-  if (last >= 0xd800 && last <= 0xdbff) {
-    const head = str.slice(0, -1);
-    return {
-      ready: fix(head),
-      trailing: str.slice(-1),
-    };
-  }
-  return {
-    ready: fix(str),
-    trailing: '',
-  };
 }
 
 // 输入：任意错误与登录命令；输出：用户可读的错误文本；预期：认证/配额类错误给出可执行下一步。
@@ -414,7 +234,7 @@ async function saveOptionalSupplementalImage(
       explicitPath,
       defaultDir,
       { filenamePrefix: options.filenamePrefix, mediaLabel: options.mediaLabel, saveErrorCode: 'IMAGE_SAVE_FAILED' },
-  );
+    );
     return { path: savedPath, warning: null };
   } catch (err) {
     // Supplemental asset save failure must never discard or obscure the saved primary media.
@@ -484,12 +304,8 @@ export function createMcpToolHandlers({
 }: McpToolHandlersDeps = {} as McpToolHandlersDeps) {
   const youtubeEnabled = enableYoutube;
   const imageBlobCache = createImageBlobCache();
-  const allTools = buildMagpieToolDefinitions({
-    includeYoutube: youtubeEnabled,
-  });
-  function getTools() {
-    return allTools;
-  }
+  const allTools = buildMagpieToolDefinitions({ includeYoutube: youtubeEnabled });
+  const getTools = () => allTools;
 
   // Pin retry strictly to the original request's account epoch so switching accounts
   // between attempt 1 and retry can never send Account A's prompt/images to Account B.
@@ -509,7 +325,7 @@ export function createMcpToolHandlers({
       refreshAccessToken?: (() => Promise<string>) | undefined;
       remainingTimeoutMs: () => number;
     }) => Promise<TResult>,
-): Promise<TResult> {
+  ): Promise<TResult> {
     const refreshAccessToken = () => refreshSameAccountAccess(cred, signal);
     const remainingTimeoutMs = () => Math.max(1, deadlineAt - Date.now());
     try {
@@ -521,7 +337,7 @@ export function createMcpToolHandlers({
         (err as { code?: unknown } | null)?.code === 'NATIVE_PERMISSION_OR_AUTH' &&
         !signal?.aborted &&
         Date.now() < deadlineAt
-    ) {
+      ) {
         const freshAccess = await refreshAccessToken();
         return await runOnce(freshAccess, { remainingTimeoutMs });
       }
@@ -529,17 +345,16 @@ export function createMcpToolHandlers({
     }
   }
 
-  // 输入：Chat 载荷与流式/超时选项；输出：direct 结果视图；预期：账号 epoch 固定后才允许权限重试。
+  // 输入：Chat 载荷与超时选项；输出：direct 结果视图；预期：账号 epoch 固定后才允许权限重试。
   async function callDirectNative(
-    payload: ChatPayloadRecord,
-    { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true }: {
+    payload: Record<string, unknown>,
+    { signal, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true }: {
       signal?: AbortSignal | undefined;
-      onTextDelta?: ((text: string) => void) | undefined;
       timeoutMs?: number | undefined;
       imageCache?: ValidatedImageCache | null | undefined;
       modelExplicit?: boolean | undefined;
     } = {},
-): Promise<DirectNativeResult> {
+  ): Promise<DirectNativeResult> {
     const cred = await authManager.getValidCredential({ signal });
     const confirmedTier = resolveConfirmedTier(cred);
     const baseModel =
@@ -551,10 +366,7 @@ export function createMcpToolHandlers({
           ? 'gemini-hydrogen'
           : baseModel
       : payload.model;
-    const effectivePayload: ChatPayloadRecord = {
-      ...payload,
-      model: effectiveModel,
-    };
+    const effectivePayload: Record<string, unknown> = { ...payload, model: effectiveModel };
     if (effectiveModel === 'gemini-auto') delete effectivePayload.thinking_level;
     const effectiveTimeout = reqTimeoutMs ?? timeoutMs;
     const deadlineAt = effectiveTimeout > 0 ? Date.now() + effectiveTimeout : null;
@@ -566,154 +378,58 @@ export function createMcpToolHandlers({
       }
       return Math.max(1, left);
     };
-    const hasTools = Array.isArray(effectivePayload.tools) && effectivePayload.tools.length > 0;
-    const wantStream =
-      typeof onTextDelta === 'function' &&
-      !effectivePayload.native_search &&
-      !effectivePayload.native_youtube &&
-      !effectivePayload.response_format &&
-      !hasTools;
-    let publishedToCallback = false;
-    const hasPublishedToCallback = (): boolean => publishedToCallback;
 
-    const invoke = async (accessToken: string, { recoveryCode, recoveryReason }: { recoveryCode?: string | undefined; recoveryReason?: unknown } = {}): Promise<DirectNativeResult> => {
+    const invoke = async (accessToken: string): Promise<DirectNativeResult> => {
       const attemptTimeout = remainingTimeoutMs();
-      let textBuffer = '';
-      let pendingSurrogate = '';
-      let committed = false;
-      const isCommitted = (): boolean => committed;
-      let publishedBytes = 0;
-
-      const emitReady = (delta: string) => {
-        if (!delta) return;
-        const { ready, trailing } = splitCompleteCodePoints(pendingSurrogate + delta);
-        pendingSurrogate = trailing;
-        if (ready) {
-          onTextDelta?.(ready);
-          publishedBytes += Buffer.byteLength(ready, 'utf8');
-          publishedToCallback = true;
-        }
-      };
-
-      const onDelta = wantStream
-        ? (event: unknown) => {
-            if (!event || typeof event !== 'object') return;
-            const delta = event as ToolsDirectDelta;
-            if (delta.reset) {
-              if (!isCommitted()) {
-                textBuffer = '';
-                pendingSurrogate = '';
-                return;
-              }
-              throw Object.assign(
-                new Error('Upstream stream reset after output already started'),
-                { code: 'NON_MONOTONIC_NATIVE_RESPONSE' },
-            );
-            }
-            if (typeof delta.content === 'string' && delta.content.length > 0) {
-              if (isCommitted()) {
-                emitReady(delta.content);
-              } else {
-                textBuffer += delta.content;
-                const { ready } = splitCompleteCodePoints(textBuffer);
-                if (Buffer.byteLength(ready, 'utf8') >= STREAM_PREFIX_BYTES) {
-                  committed = true;
-                  const toFlush = textBuffer;
-                  textBuffer = '';
-                  emitReady(toFlush);
-                }
-              }
-            }
-          }
-        : () => {};
-
       const provider = new NativeDirectProvider(
         { getValidAccessToken: () => Promise.resolve(accessToken) },
         {
-          openTurn,
-          ...(uploadImages ? { uploadImages } : {}),
+          openTurn: openTurn as never,
+          ...(uploadImages ? { uploadImages: uploadImages as never } : {}),
           ...(deleteConversation ? { deleteConversation } : {}),
-          nativeToolRunner: runNativeToolTurn,
+          nativeToolRunner: runNativeToolTurn as never,
           blobCache: imageBlobCache,
           modelAlias: effectiveModel as string,
           allowAutoModel: effectiveModel === 'gemini-auto',
           timeoutMs: attemptTimeout,
         },
-    );
-      const turnResult = await provider.runTurn(clientLabel, effectivePayload, onDelta, {
-        incrementalOutput: wantStream,
-        ...(wantStream
-          ? {
-              getOutputCommitState: () => ({
-                publishedBytes: committed ? publishedBytes : 0,
-                toolCallCount: 0,
-              }),
-            }
-          : {}),
-        ...(recoveryCode ? { recoveryCode, recoveryReason } : {}),
-        ...(imageCache?.size ? { imageCache } : {}),
+      );
+      const turnResult = await provider.runTurn(clientLabel, effectivePayload, () => {}, {
+        incrementalOutput: false,
+        ...(imageCache?.size ? { imageCache: imageCache as never } : {}),
         signal,
         timeoutMs: attemptTimeout,
       });
-      const content = typeof turnResult.content === 'string' ? turnResult.content : '';
-      const toolCalls = Array.isArray(turnResult.calls) ? turnResult.calls : [];
-      const incomplete = Boolean(turnResult.incomplete);
-      if (wantStream && !incomplete) {
-        if (textBuffer.length > 0) {
-          committed = true;
-          const toFlush = textBuffer;
-          textBuffer = '';
-          emitReady(toFlush);
-        } else if (!isCommitted() && !hasPublishedToCallback() && content.length > 0) {
-          committed = true;
-          emitReady(content);
-        }
-        if (pendingSurrogate) {
-          onTextDelta('\uFFFD');
-          publishedBytes += Buffer.byteLength('\uFFFD', 'utf8');
-          publishedToCallback = true;
-          pendingSurrogate = '';
-        }
-      }
+      const tr = turnResult as {
+        content?: unknown;
+        calls?: unknown[];
+        model?: string;
+        annotations?: unknown[];
+        nativeYoutube?: { conversationCleanedUp?: boolean | null | undefined; [key: string]: unknown };
+        usage?: unknown;
+        incomplete?: unknown;
+        outputError?: { code?: unknown };
+        incompleteDetails?: { reason?: string };
+      };
       return {
-        content,
-        toolCalls,
-        model: turnResult.model || (effectiveModel as string),
-        annotations: Array.isArray(turnResult.annotations) ? turnResult.annotations : [],
-        ...(turnResult.nativeYoutube ? { nativeYoutube: turnResult.nativeYoutube } : {}),
-        usage: turnResult.usage ?? null,
-        incomplete,
-        incompleteReason: turnResult.outputError?.code || turnResult.incompleteDetails?.reason || null,
-        streamed: hasPublishedToCallback(),
+        content: typeof tr.content === 'string' ? tr.content : '',
+        toolCalls: Array.isArray(tr.calls) ? tr.calls : [],
+        model: tr.model || (effectiveModel as string),
+        annotations: Array.isArray(tr.annotations) ? tr.annotations : [],
+        ...(tr.nativeYoutube ? { nativeYoutube: tr.nativeYoutube } : {}),
+        usage: tr.usage ?? null,
+        incomplete: Boolean(tr.incomplete),
+        incompleteReason: tr.outputError?.code || tr.incompleteDetails?.reason || null,
       };
     };
 
-    const canRecoverProtocol = hasTools || Boolean(effectivePayload.response_format);
-    const invokeWithRecovery = async (accessToken: string): Promise<DirectNativeResult> => {
-      try {
-        return await invoke(accessToken);
-      } catch (err) {
-        const errView = err as { code?: unknown; toolProtocolReason?: unknown; nativeEvidence?: { toolProtocolReason?: unknown } | null } | null;
-        const kind = canRecoverProtocol && !hasPublishedToCallback() && !signal?.aborted
-          ? automaticRecoveryKind(err, effectiveModel as string, { allowAutoModel: effectiveModel === 'gemini-auto' })
-          : null;
-        if (kind === 'structured_output' || kind === 'tool_protocol') {
-          return await invoke(accessToken, {
-            recoveryCode: errView?.code as string,
-            recoveryReason: errView?.toolProtocolReason ?? errView?.nativeEvidence?.toolProtocolReason ?? null,
-          });
-        }
-        throw err;
-      }
-    };
-
     try {
-      return await invokeWithRecovery(cred.access);
+      return await invoke(cred.access);
     } catch (err) {
       const errCode = (err as { code?: unknown } | null)?.code;
-      if (!hasPublishedToCallback() && typeof errCode === 'string' && RETRYABLE_DIRECT_AUTH_CODES.has(errCode) && !signal?.aborted) {
+      if (typeof errCode === 'string' && RETRYABLE_DIRECT_AUTH_CODES.has(errCode) && !signal?.aborted) {
         const freshAccess = await refreshSameAccountAccess(cred, signal);
-        return await invokeWithRecovery(freshAccess);
+        return await invoke(freshAccess);
       }
       throw err;
     }
@@ -721,13 +437,8 @@ export function createMcpToolHandlers({
 
   async function runAskGemini(
     args: McpToolArgs,
-    { signal, onTextDelta, timeoutMs: reqTimeoutMs, responseFormat }: {
-      signal?: AbortSignal | undefined;
-      onTextDelta?: ((text: string) => void) | undefined;
-      timeoutMs?: number | undefined;
-      responseFormat?: unknown;
-    } = {},
-): Promise<DirectNativeResult> {
+    { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {},
+  ): Promise<DirectNativeResult> {
     // Validate non-attachment args synchronously first so argument/model errors precede filesystem reads.
     let payload = normalizeAskGeminiArgs(args, {
       allowedModels: ALLOWED_DIRECT_MODELS,
@@ -742,7 +453,7 @@ export function createMcpToolHandlers({
         throw Object.assign(
           new Error(`Too many attachments (max ${String(MAX_MCP_TOOL_IMAGES)} combined images and PDF documents)`),
           { code: 'IMAGE_COUNT_EXCEEDED' },
-      );
+        );
       }
       imageCache = createValidatedImageCache();
       const byteBudget = createAttachmentByteBudget();
@@ -760,32 +471,7 @@ export function createMcpToolHandlers({
         });
       }
     }
-    if (responseFormat) payload.response_format = responseFormat;
-    const modelExplicit = args.model !== undefined;
-    return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit });
-  }
-
-  async function runChatTurn(
-    payload: ChatPayloadRecord,
-    { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true }: {
-      signal?: AbortSignal | undefined;
-      onTextDelta?: ((text: string) => void) | undefined;
-      timeoutMs?: number | undefined;
-      imageCache?: ValidatedImageCache | null | undefined;
-      modelExplicit?: boolean | undefined;
-    } = {},
-): Promise<DirectNativeResult> {
-    return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit });
-  }
-
-  async function runGeminiSearch(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<DirectNativeResult> {
-    const payload = normalizeGeminiSearchArgs(args);
-    return callDirectNative(payload, { signal, timeoutMs: reqTimeoutMs });
-  }
-
-  async function runGeminiYoutube(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<DirectNativeResult> {
-    const payload = normalizeGeminiYoutubeArgs(args);
-    return callDirectNative(payload, { signal, timeoutMs: reqTimeoutMs });
+    return callDirectNative(payload, { signal, timeoutMs: reqTimeoutMs, imageCache, modelExplicit: args.model !== undefined });
   }
 
   async function handleAskGemini(args: McpToolArgs, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<McpToolResult> {
@@ -796,7 +482,7 @@ export function createMcpToolHandlers({
   }
 
   async function handleGeminiSearch(args: McpToolArgs, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<McpToolResult> {
-    const result = await runGeminiSearch(args, { signal });
+    const result = await callDirectNative(normalizeGeminiSearchArgs(args), { signal });
     const sourcesMd = formatMcpCitationsMarkdown(result.annotations);
     return formatDirectTurnResult(result, {
       text: (result.content || '(empty response)') + sourcesMd,
@@ -806,7 +492,7 @@ export function createMcpToolHandlers({
   }
 
   async function handleGeminiYoutube(args: McpToolArgs, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<McpToolResult> {
-    const result = await runGeminiYoutube(args, { signal });
+    const result = await callDirectNative(normalizeGeminiYoutubeArgs(args), { signal });
     return formatDirectTurnResult(result, {
       completeMeta: result.nativeYoutube
         ? { conversationCleanedUp: result.nativeYoutube.conversationCleanedUp }
@@ -814,195 +500,141 @@ export function createMcpToolHandlers({
     });
   }
 
-  // 输入：生成管线中间结果；输出：落盘 handler 视图；预期：conversationCleanedUp 可缺失。
-  interface GeneratedImageFileData {
-    data: Buffer; mimeType: string; width: number; height: number;
-    model: string; attribution: string | null; outputPath?: string | null | undefined;
-    imageId?: string | undefined; generator?: string | undefined; conversationCleanedUp?: boolean | null | undefined;
-  }
-  interface GeneratedMusicFileData {
-    data: Buffer; format: string; mimeType: string; filename: string; durationMs?: number | undefined;
-    cover?: GeneratedMusicCover | undefined; model: string; attribution: string | null;
-    outputPath?: string | null | undefined; coverOutputPath?: string | null | undefined;
-    conversationCleanedUp?: boolean | null | undefined;
-  }
-  interface GeneratedVideoFileData {
-    data: Buffer; format: string; aspectRatio: string | undefined; mimeType: string; filename: string;
-    width?: number | undefined; height?: number | undefined; durationMs?: number | undefined;
-    thumbnail?: GeneratedVideoThumbnail | undefined; model: string; attribution: string | null;
-    conversationCleanedUp: boolean | null; outputPath?: string | null | undefined; thumbnailOutputPath?: string | null | undefined;
-  }
-
-  async function runGeminiGenerateImage(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<GeneratedImageFileData> {
+  async function handleGeminiGenerateImage(
+    args: McpToolArgs,
+    { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {},
+  ): Promise<McpToolResult> {
     assertMcpArgsObject(args);
+    preflightOptionalOutputPath(args.output_path);
     if (signal?.aborted) {
       throw Object.assign(new Error('Image generation was cancelled.'), { code: 'REQUEST_CANCELLED', status: 499 });
     }
     const deadlineAt = Date.now() + (reqTimeoutMs ?? timeoutMs);
     const loadedImages = await loadReferenceImagesAsync(args.images, MAX_IMAGE_GEN_REFERENCE_IMAGES);
     const cred = await authManager.getValidCredential({ signal });
-    const defaultModel = resolveConfirmedTier(cred) === 'free' ? 'gemini-auto' : 'nano-banana';
-    const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : defaultModel;
+    const defaultGenModel = resolveConfirmedTier(cred) === 'free' ? 'gemini-auto' : 'nano-banana';
+    const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : defaultGenModel;
     const normalized = normalizeGeminiGenerateImageArgs(
       { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
-      {
-        allowAutoModel: true,
-        defaultModel: requestedModel,
-        loadReferenceImages: (items) => items,
-      },
-  );
+      { allowAutoModel: true, defaultModel: requestedModel, loadReferenceImages: (items) => items as never },
+    );
 
     const result = await runMediaGenerationWithAuthRetry(cred, { signal, deadlineAt }, (accessToken, { refreshAccessToken, remainingTimeoutMs }) =>
-      runNativeImageGeneration(accessToken, normalized, {
+      runNativeImageGeneration(accessToken, normalized as never, {
         signal,
         deadlineAt,
         timeoutMs: remainingTimeoutMs(),
         accountId: cred.accountKey || 'mcp',
         blobCache: imageBlobCache,
         ...(refreshAccessToken ? { refreshAccessToken } : {}),
-        ...(uploadImages ? { uploadImages } : {}),
-        openTurn,
-        downloadImage: downloadGeneratedImage,
+        ...(uploadImages ? { uploadImages: uploadImages as never } : {}),
+        openTurn: openTurn as never,
+        downloadImage: downloadGeneratedImage as never,
       }),
-  );
+    );
 
-    const first = result.images[0] as GeneratedImageItem;
-    return {
-      data: first.data,
-      mimeType: first.mimeType,
-      width: first.width,
-      height: first.height,
-      model: result.model,
-      attribution: result.attribution,
-      outputPath: normalized.outputPath,
-      ...(first.imageId ? { imageId: first.imageId } : {}),
-      ...(first.generator ? { generator: first.generator } : {}),
-    };
-  }
-
-  async function handleGeminiGenerateImage(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<McpToolResult> {
-    assertMcpArgsObject(args);
-    preflightOptionalOutputPath(args.output_path);
-    const generated = await runGeminiGenerateImage(args, { signal, timeoutMs: reqTimeoutMs });
+    const first = result.images[0];
+    if (!first) throw Object.assign(new Error('No generated image returned'), { code: 'NATIVE_TURN_FAILED' });
     assertNotAbortedBeforeSave(signal, 'Image');
-
     const savedPath = await saveCommittedMediaFile(() =>
-      saveGeneratedImageFile(generated.data, generated.mimeType, generated.outputPath, defaultOutputDir),
-  );
+      saveGeneratedImageFile(first.data, first.mimeType, normalized.outputPath, defaultOutputDir),
+    );
     const lines = [
       `Generated image saved to: ${savedPath}`,
-      `Dimensions: ${String(generated.width)}x${String(generated.height)} (${generated.mimeType}, ${String(generated.data.length)} bytes)`,
-      ...(generated.attribution ? [`Model: ${generated.attribution}`] : []),
+      `Dimensions: ${String(first.width)}x${String(first.height)} (${first.mimeType}, ${String(first.data.length)} bytes)`,
+      ...(result.attribution ? [`Model: ${result.attribution}`] : []),
     ];
     return {
-      content: buildMediaToolContent(lines, generated),
+      content: buildMediaToolContent(lines, first),
       _meta: {
         path: savedPath,
-        mimeType: generated.mimeType,
-        width: generated.width,
-        height: generated.height,
-        bytes: generated.data.length,
-        model: generated.model,
-        ...(generated.attribution ? { attribution: generated.attribution } : {}),
-        ...(generated.conversationCleanedUp !== null && generated.conversationCleanedUp !== undefined
-          ? { conversationCleanedUp: generated.conversationCleanedUp }
-          : {}),
+        mimeType: first.mimeType,
+        width: first.width,
+        height: first.height,
+        bytes: first.data.length,
+        model: result.model,
+        ...(result.attribution ? { attribution: result.attribution } : {}),
       },
     };
   }
 
-  async function runGeminiGenerateMusic(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs, allowModel = false }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined; allowModel?: boolean | undefined } = {}): Promise<GeneratedMusicFileData> {
+  async function handleGeminiGenerateMusic(
+    args: McpToolArgs,
+    { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {},
+  ): Promise<McpToolResult> {
+    assertMcpArgsObject(args);
+    preflightDistinctOutputPaths(args.output_path, args.cover_output_path, 'cover_output_path');
     const deadlineAt = Date.now() + (reqTimeoutMs ?? timeoutMs);
     const cred = await authManager.getValidCredential({ signal });
-    const defaultModel = resolveConfirmedTier(cred) === 'free' ? 'gemini-auto' : 'lyria';
-    const normalized = normalizeGeminiGenerateMusicArgs(
-      args,
-      {
-        allowModel,
-        allowAutoModel: true,
-        defaultModel,
-      },
-  );
+    const defaultGenModel = resolveConfirmedTier(cred) === 'free' ? 'gemini-auto' : 'lyria';
+    const normalized = normalizeGeminiGenerateMusicArgs(args, {
+      allowModel: false,
+      allowAutoModel: true,
+      defaultModel: defaultGenModel,
+    });
 
     const result = await runMediaGenerationWithAuthRetry(cred, { signal, deadlineAt }, (accessToken, { refreshAccessToken, remainingTimeoutMs }) =>
-      runNativeMusicGeneration(accessToken, normalized, {
+      runNativeMusicGeneration(accessToken, normalized as never, {
         signal,
         deadlineAt,
         timeoutMs: remainingTimeoutMs(),
         ...(refreshAccessToken ? { refreshAccessToken } : {}),
-        openTurn,
-        downloadMusic: downloadGeneratedMusic,
-        downloadCover: downloadGeneratedImage,
+        openTurn: openTurn as never,
+        downloadMusic: downloadGeneratedMusic as never,
+        downloadCover: downloadGeneratedImage as never,
       }),
-  );
+    );
 
-    const first = result.tracks[0] as GeneratedMusicTrack;
-    return {
-      data: first.data,
-      format: first.format,
-      mimeType: first.mimeType,
-      filename: first.filename,
-      ...(first.durationMs ? { durationMs: first.durationMs } : {}),
-      ...(first.cover ? { cover: first.cover } : {}),
-      model: result.model,
-      attribution: result.attribution,
-      outputPath: normalized.outputPath,
-      coverOutputPath: normalized.coverOutputPath,
-    };
-  }
-
-  async function handleGeminiGenerateMusic(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<McpToolResult> {
-    assertMcpArgsObject(args);
-    preflightDistinctOutputPaths(args.output_path, args.cover_output_path, 'cover_output_path');
-    const generated = await runGeminiGenerateMusic(args, { signal, timeoutMs: reqTimeoutMs });
+    const first = result.tracks[0];
+    if (!first) throw Object.assign(new Error('No generated music track returned'), { code: 'NATIVE_TURN_FAILED' });
     assertNotAbortedBeforeSave(signal, 'Music');
-
     const savedPath = await saveCommittedMediaFile(() =>
       saveGeneratedMediaFile(
-        generated.data,
-        generated.mimeType,
-        generated.outputPath,
+        first.data,
+        first.mimeType,
+        normalized.outputPath,
         defaultMusicOutputDir,
         { filenamePrefix: 'gemini-music', mediaLabel: 'music', saveErrorCode: 'MUSIC_SAVE_FAILED' },
-    ),
-  );
+      ),
+    );
     const { path: savedCoverPath, warning: coverWarning } = await saveOptionalSupplementalImage(
-      generated.cover,
-      Boolean(generated.coverOutputPath || args.include_cover === true),
-      generated.coverOutputPath,
+      first.cover,
+      Boolean(normalized.coverOutputPath || args.include_cover === true),
+      normalized.coverOutputPath,
       defaultMusicOutputDir,
       { filenamePrefix: 'gemini-music-cover', mediaLabel: 'cover art', warningLabel: 'cover art' },
-  );
-    const durSec = formatDurationSec(generated.durationMs);
+    );
+    const durSec = formatDurationSec(first.durationMs);
     const lines = [
       `Generated music track saved to: ${savedPath}`,
-      `Track: ${generated.filename} (${generated.mimeType}, ${String(generated.data.length)} bytes${durSec ? `, ${durSec}` : ''})`,
-      ...(savedCoverPath ? [`Cover art saved to: ${savedCoverPath} (${String(generated.cover?.width)}x${String(generated.cover?.height)})`] : []),
+      `Track: ${first.filename} (${first.mimeType}, ${String(first.data.length)} bytes${durSec ? `, ${durSec}` : ''})`,
+      ...(savedCoverPath ? [`Cover art saved to: ${savedCoverPath} (${String(first.cover?.width)}x${String(first.cover?.height)})`] : []),
       ...(coverWarning ? [`Warning: ${coverWarning}`] : []),
-      ...(generated.attribution ? [`Model: ${generated.attribution}`] : []),
+      ...(result.attribution ? [`Model: ${result.attribution}`] : []),
     ];
     return {
-      content: buildMediaToolContent(lines, generated.cover),
+      content: buildMediaToolContent(lines, first.cover),
       _meta: {
         path: savedPath,
         ...(savedCoverPath ? { coverPath: savedCoverPath } : {}),
         ...(coverWarning ? { coverWarning } : {}),
-        format: generated.format,
-        mimeType: generated.mimeType,
-        filename: generated.filename,
-        bytes: generated.data.length,
-        ...(generated.durationMs ? { durationMs: generated.durationMs } : {}),
-        model: generated.model,
-        ...(generated.attribution ? { attribution: generated.attribution } : {}),
-        ...(generated.conversationCleanedUp !== null && generated.conversationCleanedUp !== undefined
-          ? { conversationCleanedUp: generated.conversationCleanedUp }
-          : {}),
+        format: first.format,
+        mimeType: first.mimeType,
+        filename: first.filename,
+        bytes: first.data.length,
+        ...(first.durationMs ? { durationMs: first.durationMs } : {}),
+        model: result.model,
+        ...(result.attribution ? { attribution: result.attribution } : {}),
       },
     };
   }
 
-  async function runGeminiGenerateVideo(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs, allowModel = false }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined; allowModel?: boolean | undefined } = {}): Promise<GeneratedVideoFileData> {
+  async function handleGeminiGenerateVideo(
+    args: McpToolArgs,
+    { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {},
+  ): Promise<McpToolResult> {
     assertMcpArgsObject(args);
+    preflightDistinctOutputPaths(args.output_path, args.thumbnail_output_path, 'thumbnail_output_path');
     if (signal?.aborted) {
       throw Object.assign(new Error('Video generation was cancelled.'), { code: 'REQUEST_CANCELLED', status: 499 });
     }
@@ -1011,15 +643,11 @@ export function createMcpToolHandlers({
     const cred = await authManager.getValidCredential({ signal });
     const normalized = normalizeGeminiGenerateVideoArgs(
       { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
-      {
-        allowModel,
-        defaultModel: 'veo',
-        loadReferenceImages: (items) => items,
-      },
-  );
+      { allowModel: false, defaultModel: 'veo', loadReferenceImages: (items) => items as never },
+    );
 
     const result = await runMediaGenerationWithAuthRetry(cred, { signal, deadlineAt }, (accessToken, { refreshAccessToken, remainingTimeoutMs }) =>
-      runNativeVideoGeneration(accessToken, normalized, {
+      runNativeVideoGeneration(accessToken, normalized as never, {
         signal,
         deadlineAt,
         timeoutMs: remainingTimeoutMs(),
@@ -1027,104 +655,65 @@ export function createMcpToolHandlers({
         blobCache: imageBlobCache,
         ...(videoPollIntervalMs !== undefined ? { pollIntervalMs: videoPollIntervalMs } : {}),
         ...(refreshAccessToken ? { refreshAccessToken } : {}),
-        ...(uploadImages ? { uploadImages } : {}),
-        openTurn,
-        pollTurn: pollVideoTurn,
-        downloadVideo: downloadGeneratedVideo,
-        downloadThumbnail: downloadGeneratedImage,
-        ...(deleteConversation ? { deleteConversation } : {}),
+        ...(uploadImages ? { uploadImages: uploadImages as never } : {}),
+        openTurn: openTurn as never,
+        pollTurn: pollVideoTurn as never,
+        downloadVideo: downloadGeneratedVideo as never,
+        downloadThumbnail: downloadGeneratedImage as never,
+        ...(deleteConversation ? { deleteConversation: deleteConversation as never } : {}),
       }),
-  );
+    );
 
-    const first = result.videos[0] as GeneratedVideoItem;
-    return {
-      data: first.data,
-      format: first.format,
-      aspectRatio: first.aspectRatio || normalized.aspectRatio,
-      mimeType: first.mimeType,
-      filename: first.filename,
-      ...(first.width ? { width: first.width } : {}),
-      ...(first.height ? { height: first.height } : {}),
-      ...(first.durationMs ? { durationMs: first.durationMs } : {}),
-      ...(first.thumbnail ? { thumbnail: first.thumbnail } : {}),
-      model: result.model,
-      attribution: result.attribution,
-      conversationCleanedUp: result.conversationCleanedUp ?? null,
-      outputPath: normalized.outputPath,
-      thumbnailOutputPath: normalized.thumbnailOutputPath,
-    };
-  }
-
-  async function handleGeminiGenerateVideo(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<McpToolResult> {
-    assertMcpArgsObject(args);
-    preflightDistinctOutputPaths(args.output_path, args.thumbnail_output_path, 'thumbnail_output_path');
-    const generated = await runGeminiGenerateVideo(args, { signal, timeoutMs: reqTimeoutMs });
+    const first = result.videos[0];
+    if (!first) throw Object.assign(new Error('No generated video returned'), { code: 'NATIVE_TURN_FAILED' });
     assertNotAbortedBeforeSave(signal, 'Video');
-
-    const isGif = generated.format === 'gif';
+    const isGif = first.format === 'gif';
     const savedPath = await saveCommittedMediaFile(() =>
       saveGeneratedMediaFile(
-        generated.data,
-        generated.mimeType,
-        generated.outputPath,
+        first.data,
+        first.mimeType,
+        normalized.outputPath,
         defaultVideoOutputDir,
         { filenamePrefix: isGif ? 'gemini-gif' : 'gemini-video', mediaLabel: isGif ? 'GIF' : 'video', saveErrorCode: 'VIDEO_SAVE_FAILED' },
-    ),
-  );
+      ),
+    );
     const { path: savedThumbnailPath, warning: thumbnailWarning } = await saveOptionalSupplementalImage(
-      generated.thumbnail,
-      Boolean(generated.thumbnailOutputPath || args.include_thumbnail === true),
-      generated.thumbnailOutputPath,
+      first.thumbnail,
+      Boolean(normalized.thumbnailOutputPath || args.include_thumbnail === true),
+      normalized.thumbnailOutputPath,
       defaultVideoOutputDir,
       { filenamePrefix: 'gemini-video-thumb', mediaLabel: 'thumbnail', warningLabel: 'thumbnail' },
-  );
-    const durSec = formatDurationSec(generated.durationMs);
-    const dims = generated.width && generated.height ? `${String(generated.width)}x${String(generated.height)}` : null;
+    );
+    const durSec = formatDurationSec(first.durationMs);
+    const dims = first.width && first.height ? `${String(first.width)}x${String(first.height)}` : null;
     const lines = [
       `Generated video saved to: ${savedPath}`,
-      `Video: ${generated.filename} (${generated.mimeType}, ${String(generated.data.length)} bytes${dims ? `, ${dims}` : ''}${durSec ? `, ${durSec}` : ''})`,
-      ...(savedThumbnailPath ? [`Thumbnail saved to: ${savedThumbnailPath} (${String(generated.thumbnail?.width)}x${String(generated.thumbnail?.height)})`] : []),
+      `Video: ${first.filename} (${first.mimeType}, ${String(first.data.length)} bytes${dims ? `, ${dims}` : ''}${durSec ? `, ${durSec}` : ''})`,
+      ...(savedThumbnailPath ? [`Thumbnail saved to: ${savedThumbnailPath} (${String(first.thumbnail?.width)}x${String(first.thumbnail?.height)})`] : []),
       ...(thumbnailWarning ? [`Warning: ${thumbnailWarning}`] : []),
-      ...(generated.attribution ? [`Model: ${generated.attribution}`] : []),
+      ...(result.attribution ? [`Model: ${result.attribution}`] : []),
     ];
-    const inlinePreview = isGif && generated.data.length <= MAX_INLINE_MCP_IMAGE_BYTES
-      ? generated
-      : generated.thumbnail;
+    const inlinePreview = isGif && first.data.length <= MAX_INLINE_MCP_IMAGE_BYTES ? first : first.thumbnail;
     return {
       content: buildMediaToolContent(lines, inlinePreview),
       _meta: {
         path: savedPath,
         ...(savedThumbnailPath ? { thumbnailPath: savedThumbnailPath } : {}),
         ...(thumbnailWarning ? { thumbnailWarning } : {}),
-        format: generated.format,
-        mimeType: generated.mimeType,
-        filename: generated.filename,
-        bytes: generated.data.length,
-        ...(generated.width ? { width: generated.width } : {}),
-        ...(generated.height ? { height: generated.height } : {}),
-        ...(generated.durationMs ? { durationMs: generated.durationMs } : {}),
-        model: generated.model,
-        ...(generated.attribution ? { attribution: generated.attribution } : {}),
-        ...(generated.conversationCleanedUp !== null
-          ? { conversationCleanedUp: generated.conversationCleanedUp }
+        format: first.format,
+        mimeType: first.mimeType,
+        filename: first.filename,
+        bytes: first.data.length,
+        ...(first.width ? { width: first.width } : {}),
+        ...(first.height ? { height: first.height } : {}),
+        ...(first.durationMs ? { durationMs: first.durationMs } : {}),
+        model: result.model,
+        ...(result.attribution ? { attribution: result.attribution } : {}),
+        ...(result.conversationCleanedUp !== null
+          ? { conversationCleanedUp: result.conversationCleanedUp }
           : {}),
       },
     };
-  }
-
-  function featureDisabledResult(toolName: string): McpToolResult | null {
-    if (toolName === 'gemini_youtube' && !youtubeEnabled) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: 'text',
-            text: '[FEATURE_DISABLED] (NATIVE_YOUTUBE_DISABLED) YouTube Summary is not enabled for this tool handler.',
-          },
-        ],
-      };
-    }
-    return null;
   }
 
   const toolHandlers: Record<
@@ -1143,10 +732,14 @@ export function createMcpToolHandlers({
     name: string,
     args: McpToolArgs,
     { signal }: { signal?: AbortSignal | undefined } = {},
-): Promise<McpToolResult> {
+  ): Promise<McpToolResult> {
     try {
-      const disabled = featureDisabledResult(name);
-      if (disabled) return disabled;
+      if (name === 'gemini_youtube' && !youtubeEnabled) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '[FEATURE_DISABLED] (NATIVE_YOUTUBE_DISABLED) YouTube Summary is not enabled for this tool handler.' }],
+        };
+      }
       const handler = Object.hasOwn(toolHandlers, name) ? toolHandlers[name] : undefined;
       if (handler) return await handler(args, { signal });
       return {
@@ -1179,22 +772,7 @@ export function createMcpToolHandlers({
     callTool,
     dispose,
     runAskGemini,
-    runChatTurn,
-    runGeminiSearch,
-    runGeminiYoutube,
-    runGeminiGenerateImage,
-    runGeminiGenerateMusic,
-    runGeminiGenerateVideo,
-    handleAskGemini,
-    handleGeminiSearch,
-    handleGeminiYoutube,
-    handleGeminiGenerateImage,
-    handleGeminiGenerateMusic,
-    handleGeminiGenerateVideo,
     loadLocalOrInlineImagePartsAsync,
-    loadLocalOrInlineDocumentPartsAsync,
-    createAttachmentByteBudget,
     createImageCache: createValidatedImageCache,
-    formatError: (err: unknown) => formatFriendlyMcpError(err, loginCommand),
   };
 }

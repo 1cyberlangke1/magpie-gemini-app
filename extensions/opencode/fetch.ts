@@ -3,9 +3,9 @@ import { NativeDirectProvider as NativeDirectProviderImpl } from '../../src/nati
 import { openDirectTurn as defaultOpenDirectTurn } from '../../src/gateway/native-transport.ts';
 import { createImageBlobCache } from '../../src/gateway/image-upload.ts';
 import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.ts';
-import { canCompleteInterruptedOutput as canCompleteInterruptedOutputImpl } from '../../src/gateway/output-recovery.ts';
-import { measurePromptImagePayload as measurePromptImagePayloadImpl, estimateUsage as estimateUsageImpl } from '../../src/openai-usage.ts';
-import { CANONICAL_BUILT, normalizeChatRequest, toChatAnnotations as toChatAnnotationsImpl } from '../../src/openai-contract.ts';
+import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.ts';
+import { measurePromptImagePayload, estimateUsage } from '../../src/openai-usage.ts';
+import { CANONICAL_BUILT, normalizeChatRequest, toChatAnnotations } from '../../src/openai-contract.ts';
 import { ContinuationCache, buildContinuationPlan } from '../../src/gateway/continuation-cache.ts';
 import type { ContinuationBodyView, ContinuationGuard, ContinuationPlan } from '../../src/gateway/continuation-cache.ts';
 import { resolveContinuationStore, type ContinuationStore } from '../../src/gateway/continuation-store.ts';
@@ -20,17 +20,13 @@ import { codedErrorView, getRequestHeader, getRequestSignal, getRequestUrl, json
 import type { ChatBodyRecord } from './fetch-request.ts';
 export type { ChatBodyRecord } from './fetch-request.ts';
 
-
-// 输入：直接调用产出的工具调用条目；输出：可写入 Chat 消息的条目视图；预期：未知字段原样保留。
-export interface DirectToolCall {
+interface DirectToolCall {
   id?: string;
   type?: string;
   function?: { name?: string; arguments?: string };
   [key: string]: unknown;
 }
-
-// 输入：直接调用结果；输出：桥接层消费的字段视图；预期：缺失字段按 undefined 处理。
-export interface DirectTurnResult {
+interface DirectTurnResult {
   content?: string;
   reasoning_content?: string | undefined;
   calls?: DirectToolCall[];
@@ -40,16 +36,13 @@ export interface DirectTurnResult {
   incomplete?: unknown;
   incompleteDetails?: unknown;
 }
-
-// 输入：直接调用增量事件；输出：桥接层转发的文本/工具增量；预期：未知事件字段忽略。
-export interface DirectDelta {
+interface DirectDelta {
   content?: string;
   reasoning_content?: string | undefined;
   call?: DirectToolCall;
   reset?: boolean;
   [key: string]: unknown;
 }
-
 
 // 输入：直接轮次函数；输出：桥接层使用的可调用视图；预期：仅转发给 provider 构造选项。
 export type OpenTurnFunction = (
@@ -74,31 +67,16 @@ export interface ResolvedAccessToken {
   accountKey?: string | undefined;
   accountLabel?: string | undefined;
 }
-export type ResolveAccessTokenFunction = (options: {
+type ResolveAccessTokenFunction = (options: {
   signal?: AbortSignal | undefined;
   forceRefresh?: boolean | undefined;
 }) => Promise<string | ResolvedAccessToken | null | undefined>;
 
-// 输入：runTurn 上下文；输出：provider 消费的选项视图；预期：恢复与提交状态回调原样传递。
-interface RunTurnContext {
-  incrementalOutput: boolean;
-  includeThoughts?: boolean | undefined;
-  deferToolCalls: boolean;
-  signal?: AbortSignal | undefined;
-  recoveryCode?: string | null | undefined;
-  recoveryReason?: unknown;
-  getOutputCommitState: () => { publishedBytes: number; toolCallCount: number; streamCommitted?: boolean | undefined };
-  timeoutMs: number;
-  preNormalized?: boolean | undefined;
-  wireMessages?: unknown[] | undefined;
-  wireImageOffset?: number | undefined;
-  wireRenderMessages?: ((images: readonly { kind?: unknown; mimeType?: unknown }[]) => Array<{ role: string; content: string }>) | undefined;
-  continuation?: { bytes: Buffer; expectedConvId: string } | undefined;
-  captureContinuation?: boolean | undefined;
-}
+type OutputCommitState = { publishedBytes: number; toolCallCount: number; streamCommitted?: boolean | undefined };
+type AutomaticRecoveryKindFunction = (error: unknown, model: string, options: { allowAutoModel: boolean }) => string | null;
 
 // 输入：native provider 类；输出：桥接层构造视图；预期：仅用于本模块实例化。
-type NativeDirectProviderCtor = new (
+const NativeDirectProvider = NativeDirectProviderImpl as unknown as new (
   authManager: { getValidAccessToken: () => Promise<string> },
   options: {
     openTurn?: OpenTurnFunction | undefined;
@@ -115,39 +93,24 @@ type NativeDirectProviderCtor = new (
     accountId: string,
     payload: ChatBodyRecord,
     onDelta: (ev: DirectDelta) => void | Promise<void>,
-    context: RunTurnContext,
+    context: {
+      incrementalOutput: boolean;
+      includeThoughts?: boolean | undefined;
+      deferToolCalls: boolean;
+      signal?: AbortSignal | undefined;
+      recoveryCode?: string | null | undefined;
+      recoveryReason?: unknown;
+      getOutputCommitState: () => OutputCommitState;
+      timeoutMs: number;
+      preNormalized?: boolean | undefined;
+      wireMessages?: unknown[] | undefined;
+      wireImageOffset?: number | undefined;
+      wireRenderMessages?: ((images: readonly { kind?: unknown; mimeType?: unknown }[]) => Array<{ role: string; content: string }>) | undefined;
+      continuation?: { bytes: Buffer; expectedConvId: string } | undefined;
+      captureContinuation?: boolean | undefined;
+    },
   ) => Promise<DirectTurnResult>;
 };
-const NativeDirectProvider = NativeDirectProviderImpl as unknown as NativeDirectProviderCtor;
-
-// 输入：上游辅助函数；输出：本地类型视图；预期：运行时函数不变，仅收紧调用签名。
-const canCompleteInterruptedOutput = canCompleteInterruptedOutputImpl as (options: {
-  error?: unknown;
-  publishedBytes?: number;
-  callCount?: number;
-  hasVisibleText?: boolean;
-  aborted?: boolean;
-  allowPrefixPartialOnTransport?: boolean;
-  salvageToolErrors?: boolean;
-  toolErrors?: ReadonlySet<string> | null;
-}) => boolean;
-const measurePromptImagePayload = measurePromptImagePayloadImpl as (
-  body: unknown,
-) => { imageCount: number };
-const estimateUsage = estimateUsageImpl as (options: {
-  promptChars: number;
-  imageCount: number;
-  outputBytes: number;
-  cachedPromptChars?: number;
-}) => Record<string, unknown>;
-const toChatAnnotations = toChatAnnotationsImpl as (annotations: unknown[]) => unknown[];
-type AutomaticRecoveryKindFunction = (
-  error: unknown,
-  model: string,
-  options: { allowAutoModel: boolean },
-) => string | null;
-const defaultAutomaticRecoveryKindTyped =
-  defaultAutomaticRecoveryKind as AutomaticRecoveryKindFunction;
 
 // 输入：fetch 工厂依赖；输出：OpenCode fetch 桥接函数；预期：resolveAccessToken 必填。
 export interface OpenCodeFetchDeps {
@@ -174,7 +137,6 @@ const SSE_TEXT_ENCODER = new TextEncoder();
 const SSE_DONE_BYTES = SSE_TEXT_ENCODER.encode('data: [DONE]\n\n');
 const SSE_KEEPALIVE_BYTES = SSE_TEXT_ENCODER.encode(': keepalive\n\n');
 const KEEPALIVE_INTERVAL_MS = 15_000;
-const DEFAULT_TIMEOUT_MS = DEFAULT_OPENCODE_TIMEOUT_MS;
 const DEFAULT_SSE_HIGH_WATER_BYTES = 256 * 1024;
 const DEFAULT_SSE_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 const PREFIX_CACHE_OWNER = 'gemini-app';
@@ -187,15 +149,30 @@ const PRE_OUTPUT_CONTINUATION_FALLBACK_CODES = new Set([
   'NATIVE_INVALID_STATUS',
 ]);
 
+function isOutputCommitted(state: OutputCommitState): boolean {
+  return state.streamCommitted === true || state.publishedBytes > 0 || state.toolCallCount > 0;
+}
+
+function startDeadlineTimer(
+  controller: AbortController,
+  timeoutMs: number,
+  makeReason: () => Error,
+): ReturnType<typeof setTimeout> | null {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return null;
+  const timer = setTimeout(() => { controller.abort(makeReason()); }, timeoutMs);
+  timer.unref();
+  return timer;
+}
+
 // 输入：fetch 桥接依赖；输出：供 OpenCode 调用的 fetch 函数；预期：非聊天路径回落全局 fetch。
 export function createOpenCodeFetch({
   resolveAccessToken,
   getSubscriptionTier = () => 'unknown',
   openTurn = defaultOpenDirectTurn as unknown as OpenTurnFunction,
   uploadImages,
-  automaticRecoveryKind = defaultAutomaticRecoveryKindTyped,
+  automaticRecoveryKind = defaultAutomaticRecoveryKind as AutomaticRecoveryKindFunction,
   fallbackFetch = globalThis.fetch,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
+  timeoutMs = DEFAULT_OPENCODE_TIMEOUT_MS,
   postCompleteGraceMs,
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
   sseHighWaterBytes = DEFAULT_SSE_HIGH_WATER_BYTES,
@@ -222,10 +199,11 @@ export function createOpenCodeFetch({
       ? { maxEntries: prefixCacheMaxEntries, maxEntriesPerOwner: prefixCacheMaxEntries }
       : { maxEntriesPerOwner: 512 }),
   });
-  const resolvePrefixCache = (): boolean => {
-    const option = prefixCacheEnabledOption;
-    return typeof option === 'function' ? option() : (option ?? resolvePrefixCacheEnabled());
-  };
+  const resolvePrefixCache = (): boolean => (
+    typeof prefixCacheEnabledOption === 'function'
+      ? prefixCacheEnabledOption()
+      : (prefixCacheEnabledOption ?? resolvePrefixCacheEnabled())
+  );
 
   // 输入：原始请求体与增量回调；输出：直接轮次结果；预期：账号 epoch 固定后才允许重试，prefix cache 在首字输出前可回退完整重播。
   async function runWithRetry({ rawBody, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved, cachePartition, prefixCacheEnabled, onPrefixCacheHeader, onCachedPromptChars }: {
@@ -233,7 +211,7 @@ export function createOpenCodeFetch({
     requestedModel: string;
     signal?: AbortSignal | undefined;
     onDelta: (ev: DirectDelta) => void | Promise<void>;
-    getOutputCommitState: () => { publishedBytes: number; toolCallCount: number; streamCommitted?: boolean | undefined };
+    getOutputCommitState: () => OutputCommitState;
     onModelResolved?: ((model: string) => void) | undefined;
     cachePartition: string;
     prefixCacheEnabled: boolean;
@@ -294,10 +272,7 @@ export function createOpenCodeFetch({
       } catch (err) {
         const view = codedErrorView(err);
         const status =
-          typeof view.status === 'number' &&
-          Number.isFinite(view.status) &&
-          view.status >= 400 &&
-          view.status <= 599
+          typeof view.status === 'number' && Number.isFinite(view.status) && view.status >= 400 && view.status <= 599
             ? view.status
             : 401;
         const message =
@@ -419,11 +394,7 @@ export function createOpenCodeFetch({
             publishPrefixHeader();
             return deltaResult;
           } catch (deltaError) {
-            const commitState = getOutputCommitState();
-            const replayBlocked =
-              commitState.streamCommitted === true ||
-              commitState.publishedBytes > 0 ||
-              commitState.toolCallCount > 0;
+            const replayBlocked = isOutputCommitted(getOutputCommitState());
             const errView = codedErrorView(deltaError);
             const code = typeof errView.code === 'string' ? errView.code : '';
             const canFallbackInPlace = !replayBlocked && !signal?.aborted && PRE_OUTPUT_CONTINUATION_FALLBACK_CODES.has(code);
@@ -458,13 +429,8 @@ export function createOpenCodeFetch({
         return turnResult;
       } catch (err) {
         attempt.cleanup();
-        const commitState = getOutputCommitState();
-        const committed =
-          commitState.streamCommitted === true ||
-          commitState.publishedBytes > 0 ||
-          commitState.toolCallCount > 0;
         const errView = codedErrorView(err);
-        if (!committed && !signal?.aborted) {
+        if (!isOutputCommitted(getOutputCommitState()) && !signal?.aborted) {
           if ((errView.code === 'NATIVE_PERMISSION_OR_AUTH' || errView.code === 'NATIVE_AUTH_REJECTED') && !authRefreshed) {
             authRefreshed = true;
             needForceRefresh = true;
@@ -527,14 +493,16 @@ export function createOpenCodeFetch({
       prefixCacheHeader = value;
       prefixCacheBypassReason = value === 'bypass' ? bypassReason : null;
     };
-    const currentPrefixCacheHeader = (): string | null => prefixCacheHeader;
-    const currentPrefixCacheBypassReason = (): string | null => prefixCacheBypassReason;
+    const buildPrefixCacheHeaders = (): Record<string, string> => ({
+      ...(prefixCacheHeader ? { 'x-gemini-prefix-cache': prefixCacheHeader } : {}),
+      ...(prefixCacheHeader === 'bypass' && prefixCacheBypassReason
+        ? { 'x-gemini-prefix-cache-reason': prefixCacheBypassReason }
+        : {}),
+    });
     const onCachedPromptChars = (chars: number): void => { cachedPromptChars = chars; };
 
     const stream = Boolean(rawBody.stream);
-    const includeUsage = Boolean(
-      (rawBody.stream_options as { include_usage?: unknown } | undefined)?.include_usage,
-    );
+    const includeUsage = Boolean((rawBody.stream_options as { include_usage?: unknown } | undefined)?.include_usage);
     const needUsage = !stream || includeUsage;
     const promptChars = needUsage ? measurePromptChars(rawBody) : 0;
     const imageCount = needUsage ? measurePromptImagePayload(rawBody).imageCount : 0;
@@ -546,18 +514,11 @@ export function createOpenCodeFetch({
       const onCallerAbort = (): void => {
         jsonAbort.abort(callerSignal?.reason ?? new Error('Request aborted'));
       };
-      if (callerSignal?.aborted) {
-        onCallerAbort();
-      } else {
-        callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
-      }
-      let jsonDeadlineTimer: NodeJS.Timeout | null = null;
-      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-        jsonDeadlineTimer = setTimeout(() => {
-          jsonAbort.abort(Object.assign(new Error('OpenCode request timeout'), { code: 'REQUEST_DEADLINE', status: 504 }));
-        }, timeoutMs);
-        jsonDeadlineTimer.unref();
-      }
+      if (callerSignal?.aborted) onCallerAbort();
+      else callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+      const jsonDeadlineTimer = startDeadlineTimer(jsonAbort, timeoutMs, () =>
+        Object.assign(new Error('OpenCode request timeout'), { code: 'REQUEST_DEADLINE', status: 504 }),
+      );
       try {
         const result = await runWithRetry({
           rawBody,
@@ -586,10 +547,8 @@ export function createOpenCodeFetch({
             ? { reasoning_content: result.reasoning_content }
             : {}),
           ...(result.calls?.length ? { tool_calls: result.calls } : {}),
-          ...(result.annotations?.length ? { annotations: toChatAnnotations(result.annotations) } : {}),
+          ...(result.annotations?.length ? { annotations: toChatAnnotations(result.annotations as never) } : {}),
         };
-        const prefixCacheHeaderValue = currentPrefixCacheHeader();
-        const prefixCacheBypassReasonValue = currentPrefixCacheBypassReason();
         return new Response(
           JSON.stringify({
             id: result.id || completionId,
@@ -602,22 +561,13 @@ export function createOpenCodeFetch({
           }),
           {
             status: 200,
-            headers: {
-              'content-type': 'application/json',
-              ...(prefixCacheHeaderValue ? { 'x-gemini-prefix-cache': prefixCacheHeaderValue } : {}),
-              ...(prefixCacheHeaderValue === 'bypass' && prefixCacheBypassReasonValue
-                ? { 'x-gemini-prefix-cache-reason': prefixCacheBypassReasonValue }
-                : {}),
-            },
+            headers: { 'content-type': 'application/json', ...buildPrefixCacheHeaders() },
           },
         );
       } catch (err) {
         if ((jsonAbort.signal.reason as { code?: unknown } | undefined)?.code === 'REQUEST_DEADLINE') {
           const msg = err instanceof Error && err.message ? err.message : 'OpenCode request timeout';
-          return jsonErrorResponse(Object.assign(new Error(msg), {
-            code: 'NATIVE_TURN_TIMEOUT',
-            status: 504,
-          }));
+          return jsonErrorResponse(Object.assign(new Error(msg), { code: 'NATIVE_TURN_TIMEOUT', status: 504 }));
         }
         return jsonErrorResponse(err);
       } finally {
@@ -692,7 +642,12 @@ export function createOpenCodeFetch({
     let sentRole = false;
     let emittedAny = false;
     let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
-    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const resetPendingQueue = () => {
+      pendingChunks.length = 0;
+      pendingHead = 0;
+      pendingBytes = 0;
+    };
 
     const currentQueuedBytes = () => {
       const ctrlQueued = streamController
@@ -708,6 +663,9 @@ export function createOpenCodeFetch({
       for (const resolve of waiters) resolve();
     };
 
+    let deadlineTimer = startDeadlineTimer(streamAbort, timeoutMs, () =>
+      Object.assign(new Error('OpenCode stream timeout'), { code: 'NATIVE_TURN_TIMEOUT', status: 504 }),
+    );
     const cleanup = () => {
       if (keepaliveTimer) {
         clearInterval(keepaliveTimer);
@@ -721,22 +679,12 @@ export function createOpenCodeFetch({
       streamAbort.signal.removeEventListener('abort', wakeDrainWaiters);
     };
     streamAbort.signal.addEventListener('abort', wakeDrainWaiters, { once: true });
-    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-      deadlineTimer = setTimeout(() => {
-        streamAbort.abort(
-          Object.assign(new Error('OpenCode stream timeout'), { code: 'NATIVE_TURN_TIMEOUT', status: 504 }),
-        );
-      }, timeoutMs);
-      deadlineTimer.unref();
-    }
 
     const abortSlowConsumer = (err: unknown) => {
       if (!streamClosed) {
         streamClosed = true;
         streamError = err;
-        pendingChunks.length = 0;
-        pendingHead = 0;
-        pendingBytes = 0;
+        resetPendingQueue();
         cleanup();
         if (streamController) {
           const controller = streamController;
@@ -762,9 +710,7 @@ export function createOpenCodeFetch({
           streamController.enqueue(chunk);
         } catch {
           streamClosed = true;
-          pendingChunks.length = 0;
-          pendingHead = 0;
-          pendingBytes = 0;
+          resetPendingQueue();
           cleanup();
           streamAbort.abort(new Error('Stream consumer closed'));
           break;
@@ -832,9 +778,7 @@ export function createOpenCodeFetch({
     const finishSse = () => {
       cleanup();
       streamEnded = true;
-      if (streamController) {
-        flushPending();
-      }
+      if (streamController) flushPending();
       wakeDrainWaiters();
     };
 
@@ -842,29 +786,32 @@ export function createOpenCodeFetch({
       delta: Record<string, unknown>,
       finishReason: string | null = null,
       extra: Record<string, unknown> = {},
-    ): Promise<void> => {
-      const chunk = {
-        id: completionId,
-        object: 'chat.completion.chunk',
-        created,
-        model: effectiveModel,
-        choices: [{ index: 0, delta, finish_reason: finishReason }],
-        ...(includeUsage ? { usage: null } : {}),
-        ...extra,
-      };
-      return pushSse(`data: ${JSON.stringify(chunk)}\n\n`);
-    };
+    ): Promise<void> => pushSse(`data: ${JSON.stringify({
+      id: completionId,
+      object: 'chat.completion.chunk',
+      created,
+      model: effectiveModel,
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
+      ...(includeUsage ? { usage: null } : {}),
+      ...extra,
+    })}\n\n`);
 
-    const sendUsageChunk = (usage: Record<string, unknown>): Promise<void> => {
-      const chunk = {
+    const maybeSendUsageChunk = (): Promise<void> => {
+      if (!includeUsage) return Promise.resolve();
+      const usage = estimateUsage({
+        promptChars,
+        imageCount,
+        outputBytes: publishedBytes + publishedThoughtBytes,
+        cachedPromptChars,
+      });
+      return pushSse(`data: ${JSON.stringify({
         id: completionId,
         object: 'chat.completion.chunk',
         created,
         model: effectiveModel,
         choices: [],
         usage,
-      };
-      return pushSse(`data: ${JSON.stringify(chunk)}\n\n`);
+      })}\n\n`);
     };
 
     const ensureRoleSent = () => {
@@ -924,17 +871,9 @@ export function createOpenCodeFetch({
 
         ensureRoleSent();
         const finishReason = toolCallCount > 0 || result.calls?.length ? 'tool_calls' : 'stop';
-        const annotations = result.annotations?.length ? toChatAnnotations(result.annotations) : null;
+        const annotations = result.annotations?.length ? toChatAnnotations(result.annotations as never) : null;
         await sendDeltaChunk(annotations ? { annotations } : {}, finishReason);
-        if (includeUsage) {
-          const usage = estimateUsage({
-            promptChars,
-            imageCount,
-            outputBytes: publishedBytes + publishedThoughtBytes,
-            cachedPromptChars,
-          });
-          await sendUsageChunk(usage);
-        }
+        await maybeSendUsageChunk();
         await pushSse(SSE_DONE_BYTES);
       } catch (err) {
         if (!isStartSettled()) {
@@ -951,7 +890,7 @@ export function createOpenCodeFetch({
         try {
           if (
             canCompleteInterruptedOutput({
-              error: err,
+              error: err as never,
               publishedBytes,
               callCount: toolCallCount,
               hasVisibleText: publishedBytes > 0,
@@ -962,15 +901,7 @@ export function createOpenCodeFetch({
             })
           ) {
             await sendDeltaChunk({}, toolCallCount > 0 ? 'tool_calls' : 'stop', { incomplete: true });
-            if (includeUsage) {
-              const usage = estimateUsage({
-                promptChars,
-                imageCount,
-                outputBytes: publishedBytes + publishedThoughtBytes,
-                cachedPromptChars,
-              });
-              await sendUsageChunk(usage);
-            }
+            await maybeSendUsageChunk();
             await pushSse(SSE_DONE_BYTES);
           } else {
             const upstreamMessage = extractSafeUpstreamMessage(err, { singleLine: true });
@@ -1021,9 +952,7 @@ export function createOpenCodeFetch({
         cancel(reason) {
           callerAborted = true;
           streamClosed = true;
-          pendingChunks.length = 0;
-          pendingHead = 0;
-          pendingBytes = 0;
+          resetPendingQueue();
           cleanup();
           streamAbort.abort(reason instanceof Error ? reason : new Error('Stream cancelled by consumer'));
           wakeDrainWaiters();
@@ -1032,17 +961,12 @@ export function createOpenCodeFetch({
       new ByteLengthQueuingStrategy({ highWaterMark: highWaterBytes }),
     );
 
-    const prefixCacheHeaderValue = currentPrefixCacheHeader();
-    const prefixCacheBypassReasonValue = currentPrefixCacheBypassReason();
     return new Response(sseStream, {
       status: 200,
       headers: {
         'content-type': 'text/event-stream',
         'cache-control': 'no-cache',
-        ...(prefixCacheHeaderValue ? { 'x-gemini-prefix-cache': prefixCacheHeaderValue } : {}),
-        ...(prefixCacheHeaderValue === 'bypass' && prefixCacheBypassReasonValue
-          ? { 'x-gemini-prefix-cache-reason': prefixCacheBypassReasonValue }
-          : {}),
+        ...buildPrefixCacheHeaders(),
       },
     });
   };

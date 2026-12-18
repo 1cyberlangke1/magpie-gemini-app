@@ -46,7 +46,9 @@ export class NativeSearchMetadataError extends Error {
 function fail(code: string, message: string): never {
   throw new NativeSearchMetadataError(code, message);
 }
+
 type ProtoFieldList = ReturnType<typeof parse>;
+
 export interface NativeSearchCitation {
   startIndex: number | null;
   endIndex: number | null;
@@ -89,128 +91,67 @@ export interface NativeSearchMetadataResult {
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
-/**
- * Decode a varint from raw varint bytes.
- * Validates length (<= 10 bytes), uint64 overflow, and trailing bytes.
- */
+/** Decode a varint from raw varint bytes (<= 10 bytes, no uint64 overflow or trailing bytes). */
 function decodeVarint(bytes: Buffer): bigint {
-  if (!bytes.length) {
-    fail(
-      METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-      "Empty varint payload",
-    );
-  }
+  if (!bytes.length) fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Empty varint payload");
   let value = 0n;
   let shift = 0n;
   for (let i = 0; i < bytes.length; i++) {
-    if (i > 9) {
-      fail(
-        METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-        "Varint exceeds 10 bytes",
-      );
-    }
+    if (i > 9) fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Varint exceeds 10 bytes");
     const b = bytes[i] as number;
-    if (i === 9 && b > 1) {
-      fail(
-        METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-        "Varint overflows uint64",
-      );
-    }
+    if (i === 9 && b > 1) fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Varint overflows uint64");
     value |= BigInt(b & 0x7f) << shift;
     if ((b & 0x80) === 0) {
-      if (i !== bytes.length - 1) {
-        fail(
-          METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-          "Trailing bytes in varint payload",
-        );
-      }
+      if (i !== bytes.length - 1) fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Trailing bytes in varint payload");
       return value;
     }
     shift += 7n;
   }
-  return fail(
-    METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-    "Unterminated varint payload",
-  );
+  return fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Unterminated varint payload");
 }
 
-/**
- * Decode an int32 offset.
- * Rejects negative values (including 64-bit sign-extended two's complement)
- * and values exceeding int32 maximum (2147483647).
- */
-function decodeInt32Offset(bytes: Buffer): number {
+/** Decode a non-negative int32 varint (rejecting negative two's complement and > 2147483647). */
+function decodeNonNegativeInt32(bytes: Buffer, label: string): number {
   const raw = decodeVarint(bytes);
-  const signed64 = BigInt.asIntN(64, raw);
-  if (signed64 < 0n || raw > 2147483647n) {
-    fail(
-      METADATA_ERROR_CODES.INVALID_RANGE,
-      "Offset is negative or exceeds int32 range",
-    );
+  if (BigInt.asIntN(64, raw) < 0n || raw > 2147483647n) {
+    fail(METADATA_ERROR_CODES.INVALID_RANGE, `${label} is negative or exceeds int32 range`);
   }
   return Number(raw);
 }
 
-/**
- * Decode an int32 enum value.
- */
-function decodeEnum(bytes: Buffer): number {
-  const raw = decodeVarint(bytes);
-  const signed64 = BigInt.asIntN(64, raw);
-  if (signed64 < 0n || raw > 2147483647n) {
-    fail(
-      METADATA_ERROR_CODES.INVALID_RANGE,
-      "Enum value is negative or exceeds int32 range",
-    );
-  }
-  return Number(raw);
-}
-
-/**
- * Decode a boolean varint. Must be 0 or 1.
- */
+/** Decode a boolean varint (must be 0 or 1). */
 function decodeBool(bytes: Buffer): boolean {
   const raw = decodeVarint(bytes);
   if (raw === 0n) return false;
   if (raw === 1n) return true;
-  return fail(
-    METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-    "Invalid boolean varint value",
-  );
+  return fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Invalid boolean varint value");
 }
 
-/**
- * Decode a UTF-8 string with fatal validation and byte length check.
- * Never includes raw payload bytes in error messages.
- */
+/** Decode a UTF-8 string with fatal validation and byte length check. */
 function decodeString(bytes: Buffer, maxLength: number, fieldName: string): string {
   if (bytes.length > maxLength) {
-    fail(
-      METADATA_ERROR_CODES.STRING_TOO_LONG,
-      `${fieldName} exceeds maximum byte length`,
-    );
+    fail(METADATA_ERROR_CODES.STRING_TOO_LONG, `${fieldName} exceeds maximum byte length`);
   }
   try {
     return utf8Decoder.decode(bytes);
   } catch {
-    return fail(
-      METADATA_ERROR_CODES.INVALID_UTF8,
-      `Invalid UTF-8 sequence in ${fieldName}`,
-    );
+    return fail(METADATA_ERROR_CODES.INVALID_UTF8, `Invalid UTF-8 sequence in ${fieldName}`);
   }
 }
 
+function decodeSafeUrl(bytes: Buffer, fieldName: string): string | null {
+  const decoded = decodeString(bytes, METADATA_LIMITS.MAX_URL_LENGTH, fieldName);
+  return isSafeWebUrl(decoded) ? decoded : null;
+}
+
 /** Canonicalize HTTP(S) URL identity for internal exclusion, title lookup, and dedup. */
-/** 输入：任意 URL 值；输出：规范化键；行为：非字符串返回空串。 */
 export function canonicalWebUrlKey(urlString: unknown, { stripHash = false }: { stripHash?: boolean | undefined } = {}): string {
   if (typeof urlString !== "string") return "";
   const trimmed = urlString.trim();
   if (!trimmed) return "";
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return trimmed;
-    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return trimmed;
     parsed.username = "";
     parsed.password = "";
     const trimmedHost = parsed.hostname.replace(/\.+$/, "");
@@ -222,11 +163,9 @@ export function canonicalWebUrlKey(urlString: unknown, { stripHash = false }: { 
   }
 }
 
-/** Safe web URL validation SSOT lives in src/image-url.ts and is re-exported above. */
-
-/** Schema definition for known ROBINCitation fields. */
 export interface FieldSchemaRule { name: string; expectedWire: number; maxCount: number }
 export type FieldSchema = Record<number, FieldSchemaRule | undefined>;
+
 const CITATION_FIELD_SCHEMA: FieldSchema = Object.freeze({
   1: { name: "startIndex", expectedWire: 0, maxCount: 1 },
   2: { name: "endIndex", expectedWire: 0, maxCount: 1 },
@@ -237,7 +176,6 @@ const CITATION_FIELD_SCHEMA: FieldSchema = Object.freeze({
   7: { name: "faviconURL", expectedWire: 2, maxCount: 1 },
 });
 
-/** Schema definition for known ROBINRenderableSource fields. */
 const SOURCE_FIELD_SCHEMA: FieldSchema = Object.freeze({
   1: { name: "sourceId", expectedWire: 2, maxCount: 1 },
   2: { name: "iconURL", expectedWire: 2, maxCount: 1 },
@@ -251,134 +189,69 @@ const SOURCE_FIELD_SCHEMA: FieldSchema = Object.freeze({
   10: { name: "previewUploadedFile", expectedWire: 2, maxCount: 1 },
   11: { name: "openGmailAction", expectedWire: 2, maxCount: 1 },
   12: { name: "openByAppFunctionsAction", expectedWire: 2, maxCount: 1 },
-  18: {
-    name: "navigateToGeminiManageExtensions",
-    expectedWire: 2,
-    maxCount: 1,
-  },
-  25: {
-    name: "openPersonalCurationDocumentAction",
-    expectedWire: 2,
-    maxCount: 1,
-  },
+  18: { name: "navigateToGeminiManageExtensions", expectedWire: 2, maxCount: 1 },
+  25: { name: "openPersonalCurationDocumentAction", expectedWire: 2, maxCount: 1 },
 });
 
-/** Schema definition for known ROBINLinkAction_WebAction fields. */
 const WEB_ACTION_FIELD_SCHEMA: FieldSchema = Object.freeze({
   1: { name: "URL", expectedWire: 2, maxCount: 1 },
   2: { name: "forceAccount", expectedWire: 0, maxCount: 1 },
 });
 
-/** Non-web action field numbers on ROBINRenderableSource. */
 const NON_WEB_ACTION_FIELD_NUMBERS = new Set([9, 10, 11, 12, 18, 25]);
 
-/**
- * Validate field wire types and check for illegal duplicates against a known schema.
- * Unknown field numbers are tolerated without error and without recursion.
- */
-function validateFields(fields: ProtoFieldList, schema: FieldSchema, containerName: string): void {
-  const counts = new Map<number, number>();
-  for (const f of fields) {
-    const rule = schema[f.number];
-    if (rule) {
-      if (f.wire !== rule.expectedWire) {
-        fail(
-          METADATA_ERROR_CODES.INVALID_WIRE_TYPE,
-          `Field ${rule.name} (number ${String(f.number)}) in ${containerName} has invalid wire type ${String(f.wire)}, expected ${String(rule.expectedWire)}`,
-        );
-      }
-      const count = (counts.get(f.number) || 0) + 1;
-      if (count > rule.maxCount) {
-        fail(
-          METADATA_ERROR_CODES.DUPLICATE_FIELD,
-          `Duplicate field ${rule.name} (number ${String(f.number)}) in ${containerName}`,
-        );
-      }
-      counts.set(f.number, count);
-    }
-  }
-}
-
-/**
- * Decode a single ROBINCitation message.
- */
-function decodeCitation(payload: Buffer): NativeSearchCitation {
+/** Parse protobuf bytes and validate known field wire types and duplicates; tolerate unknown fields. */
+function parseAndValidate(payload: Buffer, schema: FieldSchema, containerName: string, parseErrorMessage: string): ProtoFieldList {
   let fields!: ProtoFieldList;
   try {
     fields = parse(payload);
   } catch {
-    fail(
-      METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-      "Failed to parse citation protobuf message",
-    );
+    fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, parseErrorMessage);
   }
+  const counts = new Map<number, number>();
+  for (const f of fields) {
+    const rule = schema[f.number];
+    if (!rule) continue;
+    if (f.wire !== rule.expectedWire) {
+      fail(
+        METADATA_ERROR_CODES.INVALID_WIRE_TYPE,
+        `Field ${rule.name} (number ${String(f.number)}) in ${containerName} has invalid wire type ${String(f.wire)}, expected ${String(rule.expectedWire)}`,
+      );
+    }
+    const count = (counts.get(f.number) || 0) + 1;
+    if (count > rule.maxCount) {
+      fail(METADATA_ERROR_CODES.DUPLICATE_FIELD, `Duplicate field ${rule.name} (number ${String(f.number)}) in ${containerName}`);
+    }
+    counts.set(f.number, count);
+  }
+  return fields;
+}
 
-  validateFields(fields, CITATION_FIELD_SCHEMA, "ROBINCitation");
-
-  let startIndex = null;
-  let endIndex = null;
-  let link = null;
-  let citationType = null;
-  let untrustedHtmlTitle = null;
-  let citationId = null;
-  let faviconURL = null;
+function decodeCitation(payload: Buffer): NativeSearchCitation {
+  const fields = parseAndValidate(payload, CITATION_FIELD_SCHEMA, "ROBINCitation", "Failed to parse citation protobuf message");
+  let startIndex: number | null = null;
+  let endIndex: number | null = null;
+  let link: string | null = null;
+  let citationType: number | null = null;
+  let untrustedHtmlTitle: string | null = null;
+  let citationId: string | null = null;
+  let faviconURL: string | null = null;
 
   for (const f of fields) {
     switch (f.number) {
-      case 1:
-        startIndex = decodeInt32Offset(f.payload);
-        break;
-      case 2:
-        endIndex = decodeInt32Offset(f.payload);
-        break;
-      case 3: {
-        const decoded = decodeString(
-          f.payload,
-          METADATA_LIMITS.MAX_URL_LENGTH,
-          "citation link",
-        );
-        link = isSafeWebUrl(decoded) ? decoded : null;
-        break;
-      }
-      case 4:
-        citationType = decodeEnum(f.payload);
-        break;
-      case 5:
-        // Plain untrusted string data; never treated as safe HTML markup
-        untrustedHtmlTitle = decodeString(
-          f.payload,
-          METADATA_LIMITS.MAX_TITLE_LENGTH,
-          "citation htmlTitle",
-        );
-        break;
-      case 6:
-        citationId = decodeString(
-          f.payload,
-          METADATA_LIMITS.MAX_ID_LENGTH,
-          "citation citationId",
-        );
-        break;
-      case 7: {
-        const decoded = decodeString(
-          f.payload,
-          METADATA_LIMITS.MAX_URL_LENGTH,
-          "citation faviconURL",
-        );
-        faviconURL = isSafeWebUrl(decoded) ? decoded : null;
-        break;
-      }
-      default:
-        // Unknown unrelated field: tolerated without recursion
-        break;
+      case 1: startIndex = decodeNonNegativeInt32(f.payload, "Offset"); break;
+      case 2: endIndex = decodeNonNegativeInt32(f.payload, "Offset"); break;
+      case 3: link = decodeSafeUrl(f.payload, "citation link"); break;
+      case 4: citationType = decodeNonNegativeInt32(f.payload, "Enum value"); break;
+      case 5: untrustedHtmlTitle = decodeString(f.payload, METADATA_LIMITS.MAX_TITLE_LENGTH, "citation htmlTitle"); break;
+      case 6: citationId = decodeString(f.payload, METADATA_LIMITS.MAX_ID_LENGTH, "citation citationId"); break;
+      case 7: faviconURL = decodeSafeUrl(f.payload, "citation faviconURL"); break;
+      default: break;
     }
   }
 
-  // Reject end < start when both offsets are given
   if (startIndex !== null && endIndex !== null && endIndex < startIndex) {
-    fail(
-      METADATA_ERROR_CODES.INVALID_RANGE,
-      "endIndex cannot be less than startIndex",
-    );
+    fail(METADATA_ERROR_CODES.INVALID_RANGE, "endIndex cannot be less than startIndex");
   }
 
   return {
@@ -394,85 +267,34 @@ function decodeCitation(payload: Buffer): NativeSearchCitation {
   };
 }
 
-/**
- * Decode ROBINLinkAction_WebAction.
- */
 function decodeWebAction(payload: Buffer): DecodedWebAction | null {
-  let fields!: ProtoFieldList;
-  try {
-    fields = parse(payload);
-  } catch {
-    fail(
-      METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-      "Failed to parse webAction protobuf message",
-    );
-  }
-
-  validateFields(fields, WEB_ACTION_FIELD_SCHEMA, "ROBINLinkAction_WebAction");
-
-  let rawUrl = null;
-  let forceAccount = null;
+  const fields = parseAndValidate(payload, WEB_ACTION_FIELD_SCHEMA, "ROBINLinkAction_WebAction", "Failed to parse webAction protobuf message");
+  let rawUrl: string | null = null;
+  let forceAccount: boolean | null = null;
 
   for (const f of fields) {
-    switch (f.number) {
-      case 1:
-        rawUrl = decodeString(
-          f.payload,
-          METADATA_LIMITS.MAX_URL_LENGTH,
-          "webAction URL",
-        );
-        break;
-      case 2:
-        forceAccount = decodeBool(f.payload);
-        break;
-      default:
-        break;
-    }
+    if (f.number === 1) rawUrl = decodeString(f.payload, METADATA_LIMITS.MAX_URL_LENGTH, "webAction URL");
+    else if (f.number === 2) forceAccount = decodeBool(f.payload);
   }
 
-  if (!rawUrl) {
-    return null;
-  }
-
+  if (!rawUrl) return null;
   if (!isSafeWebUrl(rawUrl)) {
-    return forceAccount === true
-      ? { excludedUrl: rawUrl, forceAccount: true }
-      : null;
+    return forceAccount === true ? { excludedUrl: rawUrl, forceAccount: true } : null;
   }
-
-  return {
-    url: rawUrl,
-    forceAccount,
-  };
+  return { url: rawUrl, forceAccount };
 }
 
-/**
- * Decode a single ROBINRenderableSource message.
- * Returns decoded source if it is a valid, safe public web source.
- * Excludes non-web sources and mixed/action-ambiguous sources.
- */
 function decodeRenderableSource(payload: Buffer): RenderableSourceResult {
-  let fields!: ProtoFieldList;
-  try {
-    fields = parse(payload);
-  } catch {
-    fail(
-      METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-      "Failed to parse renderable source protobuf message",
-    );
-  }
-
-  validateFields(fields, SOURCE_FIELD_SCHEMA, "ROBINRenderableSource");
-
-  let webActionField = null;
+  const fields = parseAndValidate(payload, SOURCE_FIELD_SCHEMA, "ROBINRenderableSource", "Failed to parse renderable source protobuf message");
+  let webActionField: ProtoFieldList[number] | null = null;
   let hasNonWebAction = false;
-  let sourceId = null;
-  let iconURL = null;
-  let attributionTitle = null;
-  let attributionSubtitle = null;
-  let sourceTitle = null;
-  let snippet = null;
-  let categoryName = null;
+  let sourceId: string | null = null;
+  let iconURL: string | null = null;
+  let attributionTitle: string | null = null;
+  let attributionSubtitle: string | null = null;
+  let sourceTitle: string | null = null;
+  let snippet: string | null = null;
+  let categoryName: string | null = null;
 
   for (const f of fields) {
     if (f.number === 8) {
@@ -481,74 +303,24 @@ function decodeRenderableSource(payload: Buffer): RenderableSourceResult {
       hasNonWebAction = true;
     } else {
       switch (f.number) {
-        case 1:
-          sourceId = decodeString(
-            f.payload,
-            METADATA_LIMITS.MAX_ID_LENGTH,
-            "sourceId",
-          );
-          break;
-        case 2: {
-          const decoded = decodeString(
-            f.payload,
-            METADATA_LIMITS.MAX_URL_LENGTH,
-            "iconURL",
-          );
-          iconURL = isSafeWebUrl(decoded) ? decoded : null;
-          break;
-        }
-        case 3:
-          attributionTitle = decodeString(
-            f.payload,
-            METADATA_LIMITS.MAX_TITLE_LENGTH,
-            "attributionTitle",
-          );
-          break;
-        case 4:
-          attributionSubtitle = decodeString(
-            f.payload,
-            METADATA_LIMITS.MAX_TITLE_LENGTH,
-            "attributionSubtitle",
-          );
-          break;
-        case 5:
-          sourceTitle = decodeString(
-            f.payload,
-            METADATA_LIMITS.MAX_TITLE_LENGTH,
-            "sourceTitle",
-          );
-          break;
-        case 6:
-          snippet = decodeString(
-            f.payload,
-            METADATA_LIMITS.MAX_SNIPPET_LENGTH,
-            "snippet",
-          );
-          break;
-        case 7:
-          categoryName = decodeString(
-            f.payload,
-            METADATA_LIMITS.MAX_CATEGORY_LENGTH,
-            "categoryName",
-          );
-          break;
-        default:
-          // Unknown / uninspected field tolerated without recursion
-          break;
+        case 1: sourceId = decodeString(f.payload, METADATA_LIMITS.MAX_ID_LENGTH, "sourceId"); break;
+        case 2: iconURL = decodeSafeUrl(f.payload, "iconURL"); break;
+        case 3: attributionTitle = decodeString(f.payload, METADATA_LIMITS.MAX_TITLE_LENGTH, "attributionTitle"); break;
+        case 4: attributionSubtitle = decodeString(f.payload, METADATA_LIMITS.MAX_TITLE_LENGTH, "attributionSubtitle"); break;
+        case 5: sourceTitle = decodeString(f.payload, METADATA_LIMITS.MAX_TITLE_LENGTH, "sourceTitle"); break;
+        case 6: snippet = decodeString(f.payload, METADATA_LIMITS.MAX_SNIPPET_LENGTH, "snippet"); break;
+        case 7: categoryName = decodeString(f.payload, METADATA_LIMITS.MAX_CATEGORY_LENGTH, "categoryName"); break;
+        default: break;
       }
     }
   }
 
-  // Non-web only or mixed actions (action-ambiguous): never turn into web results,
-  // but still preserve any bounded forceAccount exclusion identity.
-  if (!webActionField) {
-    return null;
-  }
+  if (!webActionField) return null;
   if (hasNonWebAction) {
     try {
       const mixedAction = decodeWebAction(webActionField.payload);
       if (mixedAction?.forceAccount === true) {
-        const excludedUrl = 'excludedUrl' in mixedAction ? mixedAction.excludedUrl : mixedAction.url;
+        const excludedUrl = "excludedUrl" in mixedAction ? mixedAction.excludedUrl : mixedAction.url;
         if (excludedUrl) return { excludedUrl, forceAccount: true };
       }
     } catch {
@@ -558,13 +330,8 @@ function decodeRenderableSource(payload: Buffer): RenderableSourceResult {
   }
 
   const webAction = decodeWebAction(webActionField.payload);
-  if (!webAction) {
-    // Missing, invalid, or unsafe non-excluded URL: omitted from web sources
-    return null;
-  }
-  if ('excludedUrl' in webAction) {
-    return { excludedUrl: webAction.excludedUrl, forceAccount: true };
-  }
+  if (!webAction) return null;
+  if ("excludedUrl" in webAction) return { excludedUrl: webAction.excludedUrl, forceAccount: true };
 
   return {
     sourceId,
@@ -579,66 +346,38 @@ function decodeRenderableSource(payload: Buffer): RenderableSourceResult {
   };
 }
 
-/**
- * Decode citations and web sources metadata from inner ROBINModelResponse bytes.
- *
- * Requirements & semantics:
- * - Pure bounded parsing; does NOT perform network requests or HTML execution.
- * - Unknown unrelated fields tolerated without recursion.
- * - Preserves bounded raw citation index values with explicit unknown-unit provenance.
- * - Excludes non-web actions and action-ambiguous sources from webSources.
- * - Distinguishes omitted fields from explicit 0.
- * - Rejects negative/out-of-range offsets or end < start when both are given.
- * - Explicitly avoids `searchExecuted=true`; metadata presence is descriptor-only.
- *
- * @param {Buffer|Uint8Array} modelResponseBytes - Raw serialized protobuf bytes.
- * @param {object} [options] - Optional custom bounds (defaults to METADATA_LIMITS).
- * @returns {object} Decoded metadata containing citations, webSources, counts, and descriptor evidence.
- */
-/** 输入：任意选项；输出：已校验上限；行为：未知键或越界值统一失败。 */
 export interface BoundedNativeSearchMetadataOptions {
   maxInputBytes: number;
   maxCitations: number;
   maxSources: number;
 }
+
 function boundedOptions(optionsInput: unknown): BoundedNativeSearchMetadataOptions {
-  let options: unknown = optionsInput;
-  if (options === undefined) options = {};
+  const options: unknown = optionsInput === undefined ? {} : optionsInput;
   if (!options || typeof options !== "object" || Array.isArray(options)) {
-    fail(
-      METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-      "Invalid metadata limits",
-    );
+    fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Invalid metadata limits");
   }
   const optionsRecord = options as Record<string, unknown>;
-  const allowed: Record<string, number> = {
+  const allowed: Record<keyof BoundedNativeSearchMetadataOptions, number> = {
     maxInputBytes: METADATA_LIMITS.MAX_INPUT_BYTES,
     maxCitations: METADATA_LIMITS.MAX_CITATIONS,
     maxSources: METADATA_LIMITS.MAX_SOURCES,
   };
   for (const key of Object.keys(optionsRecord)) {
-    if (!Object.hasOwn(allowed, key))
-      fail(
-        METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-        "Invalid metadata limits",
-      );
+    if (!Object.hasOwn(allowed, key)) {
+      fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Invalid metadata limits");
+    }
   }
-  const result: Record<string, number> = {};
-  for (const [key, hardLimit] of Object.entries(allowed)) {
-    const value = Object.hasOwn(optionsRecord, key) ? optionsRecord[key] : hardLimit;
-    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > hardLimit) {
-      fail(
-        METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-        "Invalid metadata limits",
-      );
+  const result = { ...allowed };
+  for (const key of Object.keys(allowed) as Array<keyof BoundedNativeSearchMetadataOptions>) {
+    if (!Object.hasOwn(optionsRecord, key)) continue;
+    const value = optionsRecord[key];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > allowed[key]) {
+      fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Invalid metadata limits");
     }
     result[key] = value;
   }
-  return {
-    maxInputBytes: result.maxInputBytes as number,
-    maxCitations: result.maxCitations as number,
-    maxSources: result.maxSources as number,
-  };
+  return result;
 }
 
 /** 输入：模型响应字节与上限选项；输出：引用/来源元数据；行为：纯解码不执行搜索。 */
@@ -665,25 +404,16 @@ function decodeNativeSearchMetadataInternal(
 ): NativeSearchMetadataResult {
   const options = boundedOptions(optionsInput);
   let bytes: Buffer;
-  if (!Buffer.isBuffer(modelResponseBytes)) {
-    if (modelResponseBytes instanceof Uint8Array) {
-      bytes = Buffer.from(modelResponseBytes.buffer, modelResponseBytes.byteOffset, modelResponseBytes.byteLength);
-    } else {
-      return fail(
-        METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-        "Expected Buffer or Uint8Array for modelResponseBytes",
-      );
-    }
-  } else {
+  if (Buffer.isBuffer(modelResponseBytes)) {
     bytes = modelResponseBytes;
+  } else if (modelResponseBytes instanceof Uint8Array) {
+    bytes = Buffer.from(modelResponseBytes.buffer, modelResponseBytes.byteOffset, modelResponseBytes.byteLength);
+  } else {
+    return fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Expected Buffer or Uint8Array for modelResponseBytes");
   }
 
-  const maxInputBytes = options.maxInputBytes;
-  if (bytes.length > maxInputBytes) {
-    fail(
-      METADATA_ERROR_CODES.INPUT_TOO_LARGE,
-      "Input exceeds maximum byte budget",
-    );
+  if (bytes.length > options.maxInputBytes) {
+    fail(METADATA_ERROR_CODES.INPUT_TOO_LARGE, "Input exceeds maximum byte budget");
   }
 
   let fields!: ProtoFieldList;
@@ -693,15 +423,9 @@ function decodeNativeSearchMetadataInternal(
     try {
       fields = parse(bytes);
     } catch {
-      fail(
-        METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA,
-        "Failed to parse model response protobuf wire format",
-      );
+      fail(METADATA_ERROR_CODES.MALFORMED_SEARCH_METADATA, "Failed to parse model response protobuf wire format");
     }
   }
-
-  const maxCitations = options.maxCitations;
-  const maxSources = options.maxSources;
 
   let rawCitationCount = 0;
   let rawSourceCount = 0;
@@ -710,33 +434,19 @@ function decodeNativeSearchMetadataInternal(
   for (const f of fields) {
     if (f.number === 6) {
       if (f.wire !== 2) {
-        fail(
-          METADATA_ERROR_CODES.INVALID_WIRE_TYPE,
-          `ModelResponse citation field 6 has invalid wire type ${String(f.wire)}, expected 2`,
-        );
+        fail(METADATA_ERROR_CODES.INVALID_WIRE_TYPE, `ModelResponse citation field 6 has invalid wire type ${String(f.wire)}, expected 2`);
       }
-      if (++rawCitationCount > maxCitations) {
-        fail(
-          METADATA_ERROR_CODES.COUNT_EXCEEDED,
-          "Citation count exceeds maximum allowed limit",
-        );
+      if (++rawCitationCount > options.maxCitations) {
+        fail(METADATA_ERROR_CODES.COUNT_EXCEEDED, "Citation count exceeds maximum allowed limit");
       }
     } else if (f.number === 14) {
       if (f.wire !== 2) {
-        fail(
-          METADATA_ERROR_CODES.INVALID_WIRE_TYPE,
-          `ModelResponse renderable source field 14 has invalid wire type ${String(f.wire)}, expected 2`,
-        );
+        fail(METADATA_ERROR_CODES.INVALID_WIRE_TYPE, `ModelResponse renderable source field 14 has invalid wire type ${String(f.wire)}, expected 2`);
       }
-      if (++rawSourceCount > maxSources) {
-        fail(
-          METADATA_ERROR_CODES.COUNT_EXCEEDED,
-          "Renderable source count exceeds maximum allowed limit",
-        );
+      if (++rawSourceCount > options.maxSources) {
+        fail(METADATA_ERROR_CODES.COUNT_EXCEEDED, "Renderable source count exceeds maximum allowed limit");
       }
     }
-    // Fields 3 (attributionMetadata), 12 (thoughts), 16 (structuredThoughtHeader),
-    // and other unrelated fields are deliberately ignored without inspection or recursion.
   }
 
   const citations: NativeSearchCitation[] = [];
@@ -749,17 +459,15 @@ function decodeNativeSearchMetadataInternal(
       citations.push(decodeCitation(f.payload));
     } else if (f.number === 14) {
       const source = decodeRenderableSource(f.payload);
-
-      if (source !== null) {
-        if ('excludedUrl' in source) {
-          const canonicalExcluded = canonicalWebUrlKey(source.excludedUrl);
-          if (canonicalExcluded && !excludedSeen.has(canonicalExcluded)) {
-            excludedSeen.add(canonicalExcluded);
-            excludedUrls.push(canonicalExcluded);
-          }
-        } else {
-          webSources.push(source);
+      if (source === null) continue;
+      if ("excludedUrl" in source) {
+        const canonicalExcluded = canonicalWebUrlKey(source.excludedUrl);
+        if (canonicalExcluded && !excludedSeen.has(canonicalExcluded)) {
+          excludedSeen.add(canonicalExcluded);
+          excludedUrls.push(canonicalExcluded);
         }
+      } else {
+        webSources.push(source);
       }
     }
   }
