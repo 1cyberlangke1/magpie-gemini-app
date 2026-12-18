@@ -144,6 +144,10 @@ function jsonTree(
   }
   seen.delete(value);
 }
+function setOwnProp(out: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__') Object.defineProperty(out, key, { value, enumerable: true, configurable: true, writable: true });
+  else out[key] = value;
+}
 // Input: unknown JSON-ish value. Output: deeply frozen deep clone.
 function cloneAndFreeze(v: unknown): unknown {
   if (!v || typeof v !== 'object') return v;
@@ -157,7 +161,8 @@ function cloneAndFreeze(v: unknown): unknown {
   const keys = Object.keys(src);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i] as string;
-    Object.defineProperty(out, k, { value: cloneAndFreeze(src[k]), enumerable: true, configurable: true, writable: true });
+    const cloned = cloneAndFreeze(src[k]);
+    setOwnProp(out, k, cloned);
   }
   return Object.freeze(out);
 }
@@ -181,11 +186,21 @@ export function stripSchemaAnnotations(value: unknown, seen: Map<unknown, unknow
   if (seen.has(value)) return seen.get(value);
   const out: Record<string, unknown> = {};
   seen.set(value, out);
-  for (const [key, child] of Object.entries(value)) {
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i] as string;
     if (SCHEMA_ANNOTATIONS.has(key)) continue;
+    const child = value[key];
     let nextValue: unknown;
     if (MAPPED_SCHEMA_STEP_KEYS.has(key) && isPlainObject(child)) {
-      nextValue = Object.fromEntries(Object.entries(child).map(([name, schema]) => [name, stripSchemaAnnotations(schema, seen, depth + 1)]));
+      const mapped: Record<string, unknown> = {};
+      const childKeys = Object.keys(child);
+      for (let j = 0; j < childKeys.length; j++) {
+        const name = childKeys[j] as string;
+        const stripped = stripSchemaAnnotations(child[name], seen, depth + 1);
+        setOwnProp(mapped, name, stripped);
+      }
+      nextValue = mapped;
     } else if (STRIP_DIRECT_SCHEMA_KEYS.has(key)) {
       nextValue = Array.isArray(child) ? child.map((item) => stripSchemaAnnotations(item, seen, depth + 1)) : stripSchemaAnnotations(child, seen, depth + 1);
     } else if (ARRAY_SCHEMA_STEP_KEYS.has(key) && Array.isArray(child)) {
@@ -193,12 +208,7 @@ export function stripSchemaAnnotations(value: unknown, seen: Map<unknown, unknow
     } else {
       nextValue = child;
     }
-    Object.defineProperty(out, key, {
-      value: nextValue,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+    setOwnProp(out, key, nextValue);
   }
   return out;
 }

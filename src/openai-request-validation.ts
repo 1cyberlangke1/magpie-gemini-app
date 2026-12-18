@@ -104,12 +104,15 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
     }
   };
   const rootRecord: Record<string, unknown> = plainObject(root) ? root : {};
-  for (const message of Array.isArray(rootRecord.messages) ? (rootRecord.messages as unknown[]).slice(0, MAX_MESSAGES) : []) {
+  const rawMessages = Array.isArray(rootRecord.messages) ? (rootRecord.messages as unknown[]) : null;
+  const messageScanLimit = rawMessages ? Math.min(rawMessages.length, MAX_MESSAGES) : 0;
+  for (let mi = 0; mi < messageScanLimit; mi++) {
+    const message = rawMessages?.[mi];
     if (!plainObject(message)) continue;
     if (message.role === 'user' && Array.isArray(message.content) && message.content.length <= 1024) for (const part of message.content) mark(part);
     if (message.role === 'assistant') {
-      markStripped(message, 'reasoning_content');
-      markStripped(message, 'reasoning');
+      if (Object.hasOwn(message, 'reasoning_content')) markStripped(message, 'reasoning_content');
+      if (Object.hasOwn(message, 'reasoning')) markStripped(message, 'reasoning');
       if (Array.isArray(message.tool_calls) && message.tool_calls.length <= 32) {
         for (const call of message.tool_calls) {
           if (plainObject(call) && plainObject(call.extra_content) && plainObject(call.extra_content.google)) {
