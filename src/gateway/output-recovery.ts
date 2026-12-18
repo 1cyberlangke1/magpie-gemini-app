@@ -92,7 +92,7 @@ export function isVerifiedEmptyResponse(error: CodedErrorView | null | undefined
   const isAuto = allowAutoModel && resolvedModel === 'gemini-auto';
   const modeOk = isAuto
     ? (e?.observedMode === null || e?.observedMode === undefined || (Number.isSafeInteger(e.observedMode) && (e.observedMode as number) >= 0 && (e.observedMode as number) <= 64))
-    : (MODEL_MODE_BY_ID[resolvedModel] !== undefined && e?.observedMode === MODEL_MODE_BY_ID[resolvedModel]);
+    : (Object.hasOwn(MODEL_MODE_BY_ID, resolvedModel) && e?.observedMode === MODEL_MODE_BY_ID[resolvedModel]);
   return error?.status === 502 && error.code === 'EMPTY_NATIVE_RESPONSE' &&
     e?.phase === 'validate' && e.upstreamHttpStatus === 200 && e.grpcStatus === 0 &&
     e.wireEnded === true && e.modelCompleted === true && modeOk &&
