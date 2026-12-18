@@ -12,7 +12,6 @@ import {
   DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
   DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
 } from './native-media-turn.ts';
-import type { MediaDiagnostics } from './native-media-turn.ts';
 import { sanitizeUpstreamMessage } from './native-evidence.ts';
 import type { ImageBlobCacheEntry } from './image-upload.ts';
 import type { downloadGeneratedImage, DownloadedGeneratedImage } from './native-image-download.ts';
@@ -158,7 +157,6 @@ export function createSameAccountTokenRefresher(opts: {
   refreshAccessToken?: (() => Promise<string> | string) | undefined;
   signal?: AbortSignal | null | undefined;
   remainingMs?: (() => number) | undefined;
-  diagnostics?: MediaDiagnostics | null | undefined;
   ensureCommittedError: (err: unknown) => MediaGenerationError;
 }): SameAccountTokenRefresher {
   let activeToken: unknown = opts.initialToken;
@@ -175,7 +173,6 @@ export function createSameAccountTokenRefresher(opts: {
     refreshOnce: async (): Promise<string | null> => {
       if (!canRefresh()) return null;
       refreshedOnce = true;
-      opts.diagnostics?.setPhase('download_auth_refresh');
       try {
         const fresh = await (opts.refreshAccessToken as () => Promise<string> | string)();
         if (typeof fresh === 'string' && fresh && !/\s/.test(fresh)) {
@@ -203,7 +200,6 @@ export async function downloadCommittedMediaWithAuthRetry<T>(opts: {
   downloadTimeoutMs: number;
   now?: (() => number) | undefined;
   signal?: AbortSignal | null | undefined;
-  diagnostics?: MediaDiagnostics | null | undefined;
   tokenRefresher: SameAccountTokenRefresher;
   download: (token: unknown, timeoutMs: number) => Promise<T>;
   authErrorCode: string;
@@ -245,7 +241,6 @@ export async function downloadCommittedMediaWithAuthRetry<T>(opts: {
     );
   };
 
-  opts.diagnostics?.setPhase('download');
   try {
     return await opts.download(opts.tokenRefresher.getToken(), computeDownloadBudget());
   } catch (err) {
@@ -264,8 +259,7 @@ export async function downloadCommittedMediaWithAuthRetry<T>(opts: {
         { generationCommitted: true },
       );
     }
-    opts.diagnostics?.setPhase('download');
-    try {
+      try {
       return await opts.download(freshToken, computeDownloadBudget());
     } catch (retryErr) {
       if (isDownloadAuthError(retryErr)) {
@@ -386,7 +380,6 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
   postAssetIdleMs?: number | null | undefined;
   openTurn?: typeof defaultOpenDirectTurn | undefined;
   onGenerationCommitted?: (() => void) | undefined;
-  diagnostics?: MediaDiagnostics | null | undefined;
   now?: (() => number) | undefined;
   placeholderRe: RegExp;
   decodeAssets: (fields: ProtoFieldList, previousAssets: TAsset[]) => DirectMediaFrameDecodeResult<TAsset>;
@@ -400,7 +393,6 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
 }): Promise<DirectNativeMediaTurnResult<TAsset>> {
   const now = opts.now ?? Date.now;
   const openTurn = opts.openTurn ?? defaultOpenDirectTurn;
-  opts.diagnostics?.setPhase('open');
   const { modeCategory, thinkingLevel, smartModelSelection } = opts.modelSpec;
   const turn = openTurn(opts.accessToken, {
     messages: [{ role: 'user', content: opts.prompt }],
@@ -413,7 +405,6 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
     nativeToolMode: opts.nativeToolMode,
     timeoutMs: Math.max(1, Math.min(opts.turnTimeoutMs, 600_000)),
     signal: opts.signal,
-    onHeaders: () => opts.diagnostics?.recordHeaders(),
   });
 
   let latestAssets: TAsset[] = [];
@@ -446,7 +437,6 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
       mediaLabel: opts.mediaLabel,
       postCompleteGraceMs: opts.postCompleteGraceMs === undefined ? DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS : opts.postCompleteGraceMs,
       postAssetIdleMs: opts.postAssetIdleMs === undefined ? DEFAULT_MEDIA_POST_ASSET_IDLE_MS : opts.postAssetIdleMs,
-      diagnostics: opts.diagnostics,
       onCommit: markCommitted,
       onFrame: (frameBytes) => {
         observedFrames++;
@@ -558,7 +548,6 @@ export async function prepareMediaReferenceImages(
     blobCache = null,
     uploadImages,
     signal,
-    diagnostics,
     now = Date.now,
     mediaTitle,
   }: {
@@ -566,8 +555,7 @@ export async function prepareMediaReferenceImages(
     blobCache?: ImageBlobCache | null | undefined;
     uploadImages: typeof uploadNativeImages;
     signal?: AbortSignal | null | undefined;
-    diagnostics?: MediaDiagnostics | null | undefined;
-    now?: (() => number) | undefined;
+      now?: (() => number) | undefined;
     mediaTitle: string;
   },
 ): Promise<{
@@ -578,7 +566,6 @@ export async function prepareMediaReferenceImages(
   let uploadedImages: ImageBlobCacheEntry[] = [];
   let usedCachedKeys: string[] = [];
   if (images && images.length > 0) {
-    diagnostics?.startUpload();
     const uploadTimeoutMs = Math.max(1, Math.min(budget.remainingMs(), 60_000));
     const resolved = await resolveNativeImageAttachments(budget.accessToken, [...images], {
       accountId,
@@ -591,7 +578,6 @@ export async function prepareMediaReferenceImages(
     });
     uploadedImages = resolved.attachments;
     usedCachedKeys = resolved.usedCachedKeys;
-    diagnostics?.finishUpload();
   }
   const turnRemaining = budget.remainingMs();
   if (!Number.isFinite(turnRemaining) || turnRemaining <= 0) {

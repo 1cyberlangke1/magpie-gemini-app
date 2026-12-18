@@ -323,32 +323,18 @@ export interface DecodedConversationTurnVideos extends DecodedGeneratedVideos {
 }
 
 export function decodeConversationTurnVideosDetailed(bytes: Buffer): DecodedConversationTurnVideos {
+  const empty = (malformed: boolean): DecodedConversationTurnVideos => ({
+    videos: [], gifs: [], pending: [], errors: [], malformed, sawVideoBlock: false, hasGeneratedVideoEvidence: false, attribution: null, modelDisplayName: null, text: '',
+  });
   const top = parseMessageStrict(bytes);
-  if (top.malformed) {
-    return { videos: [], gifs: [], pending: [], errors: [], malformed: true, sawVideoBlock: false, hasGeneratedVideoEvidence: false, attribution: null, modelDisplayName: null, text: '' };
-  }
-  const turnField = top.fields.find(f => f.number === 1);
-  if (!turnField) {
-    return { videos: [], gifs: [], pending: [], errors: [], malformed: false, sawVideoBlock: false, hasGeneratedVideoEvidence: false, attribution: null, modelDisplayName: null, text: '' };
-  }
-  if (turnField.wire !== 2) {
-    return { videos: [], gifs: [], pending: [], errors: [], malformed: true, sawVideoBlock: false, hasGeneratedVideoEvidence: false, attribution: null, modelDisplayName: null, text: '' };
-  }
-  const turnParsed = parseMessageStrict(turnField.payload);
-  if (turnParsed.malformed) {
-    return { videos: [], gifs: [], pending: [], errors: [], malformed: true, sawVideoBlock: false, hasGeneratedVideoEvidence: false, attribution: null, modelDisplayName: null, text: '' };
-  }
-  const respField = turnParsed.fields.find(f => f.number === 4);
-  if (!respField) {
-    return { videos: [], gifs: [], pending: [], errors: [], malformed: false, sawVideoBlock: false, hasGeneratedVideoEvidence: false, attribution: null, modelDisplayName: null, text: '' };
-  }
-  if (respField.wire !== 2) {
-    return { videos: [], gifs: [], pending: [], errors: [], malformed: true, sawVideoBlock: false, hasGeneratedVideoEvidence: false, attribution: null, modelDisplayName: null, text: '' };
-  }
-  const respParsed = parseMessageStrict(respField.payload);
-  if (respParsed.malformed) {
-    return { videos: [], gifs: [], pending: [], errors: [], malformed: true, sawVideoBlock: false, hasGeneratedVideoEvidence: false, attribution: null, modelDisplayName: null, text: '' };
-  }
+  if (top.malformed) return empty(true);
+  const turn = firstMessageFieldsStrict(top.fields, 1);
+  if (turn.malformed) return empty(true);
+  if (!turn.fields.length) return empty(false);
+  const resp = firstMessageFieldsStrict(turn.fields, 4);
+  if (resp.malformed) return empty(true);
+  if (!resp.fields.length) return empty(false);
+  const respParsed = { fields: resp.fields };
   const detailed = decodeGeneratedVideosDetailed(respParsed.fields);
   const attribution = optionalString(respParsed.fields, 17);
   const modelDisplayName = optionalString(respParsed.fields, 30);

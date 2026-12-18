@@ -64,10 +64,7 @@ export function buildMagpieToolHook(
   for (const tool of handlers.getTools()) {
     if (!isRetainedToolName(tool.name)) continue;
     if (enabledTools?.[tool.name] === false) continue;
-    const schema =
-      tool.inputSchema && typeof tool.inputSchema === 'object'
-        ? tool.inputSchema
-        : { type: 'object', properties: {} };
+    const schema = tool.inputSchema;
     hook[tool.name] = {
       description: typeof tool.description === 'string' && tool.description ? tool.description : tool.name,
       args: schema,

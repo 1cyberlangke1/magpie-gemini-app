@@ -9,8 +9,8 @@ import {
 } from '../../native-wire/robin-video.ts';
 import type { DecodedConversationTurnVideos } from '../../native-wire/robin-video.ts';
 import { connectHttp2 } from './outbound-proxy.ts';
-import { reject } from './native-video-errors.ts';
-import { classifyNativeTurnEnd } from './native-image-generation.ts';
+import { rejectMediaError as reject } from './native-media-errors.ts';
+import { classifyNativeTurnEnd } from './native-media-common.ts';
 import { sendUnaryGrpcRaw } from './unary-grpc-transport.ts';
 
 export const MAX_VIDEO_POLL_RESPONSE_BYTES = 16 * 1024 * 1024;

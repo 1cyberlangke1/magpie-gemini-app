@@ -76,3 +76,28 @@ export async function fetchWithProxy(url: string | URL, init: RequestInit = {}, 
   const headers = ensureOutboundUserAgentHeader(normalizeHeaders(init.headers), env);
   return fetchImpl(url, { ...init, headers });
 }
+
+/** Graceful HTTP/2 session shutdown that flushes RST_STREAM before hard-destroying after 250ms. */
+export function closeHttp2SessionGracefully(
+  session: http2.ClientHttp2Session | null | undefined,
+  onDestroy?: () => void,
+): void {
+  const destroy = (): void => {
+    onDestroy?.();
+    try { session?.destroy(); } catch { /* best effort */ }
+  };
+  if (typeof session?.close !== 'function') {
+    destroy();
+    return;
+  }
+  try { session.socket.unref(); } catch { /* best effort */ }
+  const cleanup = setTimeout(destroy, 250);
+  cleanup.unref();
+  try { session.once('close', () => { clearTimeout(cleanup); }); } catch { /* best effort */ }
+  try {
+    session.close();
+  } catch {
+    clearTimeout(cleanup);
+    destroy();
+  }
+}

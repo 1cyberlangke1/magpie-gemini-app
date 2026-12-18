@@ -1,7 +1,7 @@
 // Shared unary gRPC-over-HTTP/2 transport helpers (no retries or redirects).
 import http2 from 'node:http2';
 import { GrpcMessageReader, frameGrpcMessage } from '../../native-wire/robin-current.ts';
-import { connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
+import { closeHttp2SessionGracefully, connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
 import { decodeGrpcMessage } from './native-evidence.ts';
 import { bestEffort } from '../best-effort.ts';
 
@@ -117,18 +117,7 @@ export function sendUnaryGrpcRaw({
       const session = client;
       if (session) {
         if (gracefulClose) {
-          const destroySession = (): void => { bestEffort(() => { session.destroy(); }); };
-          bestEffort(() => { session.socket.unref(); });
-          const cleanup = setTimeout(destroySession, 250);
-          cleanup.unref();
-          bestEffort(() => { session.once('close', () => { clearTimeout(cleanup); }); });
-          try {
-            if (typeof session.close === 'function') session.close();
-            else { clearTimeout(cleanup); destroySession(); }
-          } catch {
-            clearTimeout(cleanup);
-            destroySession();
-          }
+          closeHttp2SessionGracefully(session);
         } else {
           bestEffort(() => { session.destroy(); });
         }

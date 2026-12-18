@@ -8,7 +8,7 @@ import {
   MAX_TOTAL_IMAGE_BYTES,
 } from '../image-input.ts';
 import type { DecodedImageBytes } from '../image-input.ts';
-import { reject } from './native-image-errors.ts';
+import { rejectMediaError as reject } from './native-media-errors.ts';
 import { isPlainObject } from './native-media-errors.ts';
 
 export { isPlainObject };

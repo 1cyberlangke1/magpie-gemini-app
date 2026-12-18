@@ -16,27 +16,12 @@ import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, 
 import type { ContinuationStore } from '../../src/gateway/continuation-store.ts';
 import type { ContinuationCache } from '../../src/gateway/continuation-cache.ts';
 import {
-  DEFAULT_OPENCODE_TIMEOUT_MS,
-  MIN_OPENCODE_TIMEOUT_MS,
-  MAX_OPENCODE_TIMEOUT_MS,
-  OPENCODE_TIMEOUT_MS_ENV,
   parseOpenCodeTimeoutMs,
   resolveOpenCodeAcceptTerms,
   resolveOpenCodeStreamThoughts,
   resolveOpenCodeTimeoutMs,
   resolvePrefixCacheEnabled,
 } from './options.ts';
-
-export {
-  DEFAULT_OPENCODE_TIMEOUT_MS,
-  MIN_OPENCODE_TIMEOUT_MS,
-  MAX_OPENCODE_TIMEOUT_MS,
-  OPENCODE_TIMEOUT_MS_ENV,
-  parseOpenCodeTimeoutMs,
-  resolveOpenCodeAcceptTerms,
-  resolveOpenCodeStreamThoughts,
-  resolveOpenCodeTimeoutMs,
-};
 
 // 输入：OAuth 客户端默认配置；输出：解析配置时读取的字段视图；预期：未知字段忽略。
 export interface OAuthProfile {

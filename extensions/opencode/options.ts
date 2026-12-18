@@ -1,25 +1,21 @@
 import { MODEL_SPECS } from '../../src/openai-contract.ts';
 
-// 输入：插件设置默认值的环境变量；输出：是否默认接受 Gemini 原生条款。
-// 预期：仅显式 0/false 关闭，未设置时默认开启。
+function parseEnvBool(env: NodeJS.ProcessEnv | null | undefined, key: string, defaultOn: boolean): boolean {
+  const rawValue = env?.[key];
+  const raw = typeof rawValue === 'string' ? rawValue.trim().toLowerCase() : '';
+  return defaultOn ? raw !== '0' && raw !== 'false' : raw === '1' || raw === 'true';
+}
+
 export function resolveOpenCodeAcceptTerms(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
-  const rawValue = env?.GEMINI_OPENCODE_ACCEPT_TERMS;
-  const raw = typeof rawValue === 'string' ? rawValue.trim().toLowerCase() : '';
-  return raw !== '0' && raw !== 'false';
+  return parseEnvBool(env, 'GEMINI_OPENCODE_ACCEPT_TERMS', true);
 }
 
-// 输入：环境变量；输出：prefix cache 默认开关；预期：仅显式 0/false 关闭，插件默认开启。
 export function resolvePrefixCacheEnabled(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
-  const rawValue = env?.GATEWAY_PREFIX_CACHE;
-  const raw = typeof rawValue === 'string' ? rawValue.trim().toLowerCase() : '';
-  return raw !== '0' && raw !== 'false';
+  return parseEnvBool(env, 'GATEWAY_PREFIX_CACHE', true);
 }
 
-// 输入：环境变量；输出：是否默认流式透传推理文本（reasoning_content）；预期：仅显式 1/true 开启，默认关闭。
 export function resolveOpenCodeStreamThoughts(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
-  const rawValue = env?.GEMINI_OPENCODE_STREAM_THOUGHTS;
-  const raw = typeof rawValue === 'string' ? rawValue.trim().toLowerCase() : '';
-  return raw === '1' || raw === 'true';
+  return parseEnvBool(env, 'GEMINI_OPENCODE_STREAM_THOUGHTS', false);
 }
 
 export const DEFAULT_OPENCODE_TIMEOUT_MS = 300_000;
@@ -109,16 +105,8 @@ function isMagpieToolName(value: string): value is MagpieToolName {
   return KNOWN_TOOL_NAMES.has(value);
 }
 
-// 输入：无；输出：全部工具默认开启的开关表；预期：每次返回新对象避免共享可变状态。
 function defaultTools(): Record<MagpieToolName, boolean> {
-  return {
-    ask_gemini: true,
-    gemini_search: true,
-    gemini_generate_image: true,
-    gemini_generate_music: true,
-    gemini_generate_video: true,
-    gemini_youtube: true,
-  };
+  return Object.fromEntries(MAGPIE_TOOL_NAMES.map((name) => [name, true])) as Record<MagpieToolName, boolean>;
 }
 
 // 输入：原始 tools 字段；输出：补齐默认值的工具开关表；预期：仅接受已知工具名与布尔值。

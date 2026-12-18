@@ -16,10 +16,43 @@ import { fault } from './oauth-client-defaults.ts';
 import type { FaultError } from './oauth-client-defaults.ts';
 import { bestEffort } from '../best-effort.ts';
 
-import { DEFAULT_MEDIA_POST_ASSET_IDLE_MS, DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS, formatMediaTimeoutMessage, selectMediaIdleDeadline } from './native-media-diagnostics.ts';
-import type { MediaDiagnostics, MediaDiagnosticsSnapshot } from './native-media-diagnostics.ts';
-export { DEFAULT_MEDIA_POST_ASSET_IDLE_MS, DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS, formatMediaTimeoutMessage, selectMediaIdleDeadline } from './native-media-diagnostics.ts';
-export type { MediaDiagnostics, MediaDiagnosticsSnapshot, MediaIdleDeadline, MediaIdleDeadlineState } from './native-media-diagnostics.ts';
+export const DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS = 2_000;
+export const DEFAULT_MEDIA_POST_ASSET_IDLE_MS = 15_000;
+
+export interface MediaIdleDeadlineState {
+  modelCompleted: boolean;
+  modelCompletedAt: number | null | undefined;
+  hasAsset: boolean;
+  hasTerminalText: boolean;
+  lastAssetProgressAt: number | null | undefined;
+  postCompleteGraceMs: number | null;
+  postAssetIdleMs: number | null;
+}
+export interface MediaIdleDeadline { kind: string | null; ms: number | null }
+export function selectMediaIdleDeadline(
+  {
+    modelCompleted,
+    modelCompletedAt,
+    hasAsset,
+    hasTerminalText,
+    lastAssetProgressAt,
+    postCompleteGraceMs,
+    postAssetIdleMs,
+  }: MediaIdleDeadlineState,
+  nowMs: number,
+): MediaIdleDeadline {
+  if (modelCompleted && (hasAsset || hasTerminalText)) {
+    if (postCompleteGraceMs === null) return { kind: null, ms: null };
+    const elapsed = modelCompletedAt !== null && modelCompletedAt !== undefined ? Math.max(0, nowMs - modelCompletedAt) : 0;
+    return { kind: 'complete_grace', ms: Math.max(0, postCompleteGraceMs - elapsed) };
+  }
+  if (hasAsset) {
+    if (postAssetIdleMs === null) return { kind: null, ms: null };
+    const elapsed = lastAssetProgressAt !== null && lastAssetProgressAt !== undefined ? Math.max(0, nowMs - lastAssetProgressAt) : 0;
+    return { kind: 'asset_idle', ms: Math.max(0, postAssetIdleMs - elapsed) };
+  }
+  return { kind: null, ms: null };
+}
 
 const IDLE_TIMEOUT_SENTINEL = Symbol('MEDIA_IDLE_TIMEOUT');
 
@@ -65,7 +98,6 @@ export interface ConsumeNativeMediaTurnOptions {
   postAssetIdleMs?: number | null | undefined;
   onFrame?: ((bytes: Buffer) => MediaFrameState) | undefined;
   onCommit?: (() => void) | undefined;
-  diagnostics?: MediaDiagnostics | null | undefined;
 }
 export interface ConsumeNativeMediaTurnResult {
   endEvent: NativeMediaTurnEvent | null;
@@ -76,7 +108,6 @@ export interface ConsumeNativeMediaTurnResult {
 }
 interface MediaTurnTimeoutError extends FaultError {
   publicMessage?: string;
-  mediaDiagnostics?: MediaDiagnosticsSnapshot | null;
   generationCommitted?: boolean;
 }
 type IdleTimeoutItem = { [IDLE_TIMEOUT_SENTINEL]: string };
@@ -91,7 +122,6 @@ export async function consumeNativeMediaTurn(
     postAssetIdleMs = DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
     onFrame,
     onCommit,
-    diagnostics,
   }: ConsumeNativeMediaTurnOptions = {},
 ): Promise<ConsumeNativeMediaTurnResult> {
   if (typeof turn.events[Symbol.asyncIterator] !== 'function') {
@@ -119,7 +149,6 @@ export async function consumeNativeMediaTurn(
   const triggerCommit = (): void => {
     if (committed) return;
     committed = true;
-    diagnostics?.markCommitted();
     if (typeof onCommit === 'function') {
       bestEffort(() => { onCommit(); });
     }
@@ -196,28 +225,22 @@ export async function consumeNativeMediaTurn(
       if (IDLE_TIMEOUT_SENTINEL in item) {
         const kind = item[IDLE_TIMEOUT_SENTINEL];
         if (kind === 'hard_deadline') {
-          const diagSnap = diagnostics?.snapshot() ?? null;
-          if (diagSnap && isCommitted()) diagSnap.generationCommitted = true;
+          const label = mediaLabel || 'media';
+          const labelCap = label.charAt(0).toUpperCase() + label.slice(1);
           const err = fault('NATIVE_TURN_TIMEOUT', 504) as MediaTurnTimeoutError;
-          err.publicMessage = formatMediaTimeoutMessage(mediaLabel, diagSnap);
-          if (diagSnap) err.mediaDiagnostics = diagSnap;
+          err.publicMessage = `${labelCap} generation timed out.${isCommitted() ? ' Generation was committed; do not retry automatically.' : ''}`;
           if (isCommitted()) err.generationCommitted = true;
           throw err;
         }
         exitReason = kind;
         wireEnded = false;
-        diagnostics?.recordExitReason(exitReason);
         bestEffort(() => { turn.cancel?.(); });
         break;
       }
       if (item.done) break;
       const ev = item.value;
-      if (ev.type === 'headers') {
-        diagnostics?.recordHeaders();
-        continue;
-      }
+      if (ev.type === 'headers') continue;
       if (ev.type === 'frame') {
-        diagnostics?.recordFrame();
         const state = onFrame(ev.bytes as Buffer);
         if (state.hasEvidence || state.hasAsset) {
           triggerCommit();
@@ -234,7 +257,6 @@ export async function consumeNativeMediaTurn(
             if (modelCompleted && becameReady) {
               modelCompletedAt = lastAssetProgressAt;
             }
-            diagnostics?.recordAsset();
           }
         }
         if (typeof state.hasTerminalText === 'boolean') {
@@ -247,20 +269,14 @@ export async function consumeNativeMediaTurn(
         if (state.modelCompleted && !modelCompleted) {
           modelCompleted = true;
           modelCompletedAt = now();
-          diagnostics?.recordModelCompleted();
         }
       } else if (ev.type === 'end') {
         endEvent = ev;
         wireEnded = true;
-        diagnostics?.recordWireEnd();
       }
     }
   } finally {
     bestEffort(() => { turn.cancel?.(); });
-  }
-
-  if (exitReason === 'wire_end') {
-    diagnostics?.recordExitReason('wire_end');
   }
 
   return {

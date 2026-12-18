@@ -9,10 +9,12 @@ import {
 import {
   downloadGeneratedImage,
   validateGeneratedImageUrl,
-} from './native-image-generation.ts';
-import type { DownloadedGeneratedImage } from './native-image-generation.ts';
+} from './native-image-download.ts';
+import type { DownloadedGeneratedImage } from './native-image-download.ts';
 import type { ProxyFetchImpl } from './outbound-proxy.ts';
-import { ensureCommittedError, errorField, errorPublicMessage, reject } from './native-video-errors.ts';
+import { ensureCommittedMediaError, errorField, errorPublicMessage, rejectMediaError as reject } from './native-media-errors.ts';
+
+const ensureCommittedError = (err: unknown) => ensureCommittedMediaError(err, 'VIDEO_GENERATION_FAILED', 'Video generation failed after commit.', { usePrimitiveDetail: true });
 import { sanitizeVideoFilename } from './native-video-request.ts';
 
 export const MAX_GENERATED_VIDEO_BYTES = 100 * 1024 * 1024;

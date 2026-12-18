@@ -1,6 +1,5 @@
 import { MODEL_SPECS, canonicalModel } from '../../src/openai-contract.ts';
-import { isCarbonExcludedTier, isNeonExcludedTier, isModelExcludedForTier } from '../../src/gateway/subscription.ts';
-export { isCarbonExcludedTier, isNeonExcludedTier, isModelExcludedForTier };
+import { isModelExcludedForTier } from '../../src/gateway/subscription.ts';
 
 // 输入：OpenCode 模型目录条目；输出：provider 配置中的模型定义形状；预期：字段与原运行时对象一致。
 export interface OpenCodeModelDefinition {

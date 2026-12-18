@@ -15,10 +15,8 @@ import { runNativeToolTurn } from '../../src/gateway/native-search-diagnostic.ts
 import { bestEffort } from '../../src/best-effort.ts';
 import { normalizeOpenCodeModelId } from './models.ts';
 import { DEFAULT_OPENCODE_TIMEOUT_MS, resolvePrefixCacheEnabled } from './options.ts';
-export { DEFAULT_OPENCODE_TIMEOUT_MS };
 import { codedErrorView, getRequestHeader, getRequestSignal, getRequestUrl, jsonErrorResponse, measurePromptChars, readRequestJson } from './fetch-request.ts';
 import type { ChatBodyRecord } from './fetch-request.ts';
-export type { ChatBodyRecord } from './fetch-request.ts';
 
 interface DirectToolCall {
   id?: string;

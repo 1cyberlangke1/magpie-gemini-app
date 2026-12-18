@@ -9,7 +9,7 @@ import {
 import type { DecodedImageBytes } from '../image-input.ts';
 import type { ProxyFetchImpl } from './outbound-proxy.ts';
 import { fetchBoundedMediaBytes } from './contribution-media-download.ts';
-import { errorField, reject } from './native-image-errors.ts';
+import { errorField, rejectMediaError as reject } from './native-media-errors.ts';
 import { hasControlChars } from '../text-guards.ts';
 
 export const MAX_GENERATED_IMAGE_BYTES = 20 * 1024 * 1024;

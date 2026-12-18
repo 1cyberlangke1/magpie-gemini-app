@@ -21,7 +21,7 @@ import { observeNative } from '../best-effort.ts';
 import { NativeTurnEventQueue } from './native-transport-queue.ts';
 import { NativePingWatchdog } from './native-transport-ping.ts';
 import type { NativeTransportEvent, NativeTransportEventIterator } from './native-transport-queue.ts';
-import { connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
+import { closeHttp2SessionGracefully, connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
 /** 输入：单条用户消息与生成选项；输出：事件迭代器与安全状态；行为：单次请求不重试。 */
 export interface NativeTurnMessage {
   role: string;
@@ -195,15 +195,7 @@ export function openDirectTurn(
   const closeSession = (): void => {
     if (sessionClosed) return;
     sessionClosed = true;
-    const session = client;
-    const destroy = (): void => { note('local_session_destroy'); bestEffort(() => { session?.destroy(); }); };
-    if (typeof session?.close !== "function") { destroy(); return; }
-    // Graceful session shutdown flushes RST_STREAM before closing the socket.
-    // A hard bound still prevents a peer from holding cleanup open forever.
-    bestEffort(() => { session.socket.unref(); });
-    const cleanup = setTimeout(destroy, 250); cleanup.unref();
-    session.once("close", () => { clearTimeout(cleanup); });
-    try { session.close(); } catch { clearTimeout(cleanup); destroy(); }
+    closeHttp2SessionGracefully(client, () => { note('local_session_destroy'); });
   };
   const stop = (): void => {
     clearTimeout(timer);

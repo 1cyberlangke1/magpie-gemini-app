@@ -3,7 +3,7 @@
  * aspect-ratio/size mapping, prompt building and request validation.
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
-import { reject } from './native-image-errors.ts';
+import { rejectMediaError as reject } from './native-media-errors.ts';
 import { resolveMediaModelSpec } from './native-media-errors.ts';
 import {
   isPlainObject,

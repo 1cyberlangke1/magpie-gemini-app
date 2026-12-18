@@ -3,10 +3,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { NATIVE_ATTACHMENT_EXTENSIONS } from '../../native-wire/robin-current.ts';
 import {
-  decodeDocumentDataUrl as decodeDocumentDataUrlImpl,
-  decodeImageBytes as decodeImageBytesImpl,
-  decodeImageDataUrl as decodeImageDataUrlImpl,
-  decodeMediaBytes as decodeMediaBytesImpl,
+  decodeDocumentDataUrl,
+  decodeImageBytes,
+  decodeImageDataUrl,
+  decodeMediaBytes,
   MAX_IMAGE_BYTES,
   MAX_TOTAL_IMAGE_BYTES,
 } from '../../src/image-input.ts';
@@ -49,12 +49,6 @@ interface MediaPartAdapter {
   buildInlinePart: (urlValue: string, budget: AttachmentByteBudget, imageCache?: ValidatedImageCache | null) => McpContentPart;
   buildLocalPart: (bytes: Buffer, filePath: string, budget: AttachmentByteBudget, imageCache?: ValidatedImageCache | null) => McpContentPart;
 }
-
-// 输入：上游实现；输出：本地类型视图；预期：运行时函数不变，仅收紧签名并隔离 src 类型演进。
-const decodeImageDataUrl = decodeImageDataUrlImpl as (url: string) => { data: Buffer; url: string };
-const decodeDocumentDataUrl = decodeDocumentDataUrlImpl as (url: string, cache?: unknown) => { data: Buffer; url: string };
-const decodeImageBytes = decodeImageBytesImpl as (bytes: Buffer, mimeType: string) => { data: Buffer };
-const decodeMediaBytes = decodeMediaBytesImpl as (bytes: Buffer, mimeType: string) => unknown;
 
 // Use O_NONBLOCK alongside O_NOFOLLOW so a FIFO path cannot stall the event loop before fstat rejects it.
 const LOCAL_READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
@@ -210,19 +204,15 @@ export async function readLocalImageBoundedAsync(filePath: string, byteBudget: A
   }
 }
 
-function isUnknownArray(value: unknown): value is unknown[] {
-  return Array.isArray(value);
-}
-
 function validateMediaEntryList(entries: unknown, kindPlural: 'images' | 'documents', maxCount: number): unknown[] | null {
   if (entries === undefined) return null;
-  if (!isUnknownArray(entries)) {
+  if (!Array.isArray(entries)) {
     throw Object.assign(new Error(`\`${kindPlural}\` must be an array`), { code: 'INVALID_ARGUMENTS' });
   }
   if (entries.length > maxCount) {
     throw Object.assign(new Error(`Too many ${kindPlural} (max ${String(maxCount)})`), { code: 'IMAGE_COUNT_EXCEEDED' });
   }
-  return entries;
+  return entries as unknown[];
 }
 
 function parseMediaEntry(item: unknown, kindSingular: 'image' | 'document'): MediaEntryKind {
@@ -484,23 +474,3 @@ export async function saveGeneratedMediaFile(
   }
 }
 
-// 输入：图片字节、MIME、路径与默认目录；输出：落盘路径；预期：转调通用媒体保存并使用图片错误码。
-export async function saveGeneratedImageFile(
-  bytes: Buffer,
-  mimeType: string,
-  requestedPath: string | null | undefined,
-  defaultDir: string,
-  { filenamePrefix = 'gemini-img', createDefaultDirMode = 0o700, baseDir = process.cwd() }: {
-    filenamePrefix?: string | undefined;
-    createDefaultDirMode?: number | undefined;
-    baseDir?: string | undefined;
-  } = {},
-): Promise<string> {
-  return await saveGeneratedMediaFile(bytes, mimeType, requestedPath, defaultDir, {
-    filenamePrefix,
-    createDefaultDirMode,
-    baseDir,
-    mediaLabel: 'image',
-    saveErrorCode: 'IMAGE_SAVE_FAILED',
-  });
-}

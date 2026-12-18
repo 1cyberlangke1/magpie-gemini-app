@@ -43,12 +43,10 @@ import {
   loadLocalOrInlineImagePartsAsync,
   loadReferenceImagesAsync,
   preflightGeneratedImageOutputPath,
-  saveGeneratedImageFile,
   saveGeneratedMediaFile,
   validateDocumentEntryList,
   validateImageEntryList,
 } from './media-attachments.ts';
-export { preflightGeneratedImageOutputPath, saveGeneratedImageFile, saveGeneratedMediaFile } from './media-attachments.ts';
 import type { ValidatedImageCache } from './media-attachments.ts';
 
 // 输入：MCP 工具参数；输出：记录视图；预期：未知字段保留给 normalize 层校验。
@@ -537,7 +535,7 @@ export function createMcpToolHandlers({
     if (!first) throw Object.assign(new Error('No generated image returned'), { code: 'NATIVE_TURN_FAILED' });
     assertNotAbortedBeforeSave(signal, 'Image');
     const savedPath = await saveCommittedMediaFile(() =>
-      saveGeneratedImageFile(first.data, first.mimeType, normalized.outputPath, defaultOutputDir),
+      saveGeneratedMediaFile(first.data, first.mimeType, normalized.outputPath, defaultOutputDir, { filenamePrefix: 'gemini-img', createDefaultDirMode: 0o700, mediaLabel: 'image', saveErrorCode: 'IMAGE_SAVE_FAILED' }),
     );
     const lines = [
       `Generated image saved to: ${savedPath}`,

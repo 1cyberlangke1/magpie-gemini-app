@@ -3,7 +3,7 @@
  * normalization, filename sanitization and request validation.
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
-import { reject } from './native-video-errors.ts';
+import { rejectMediaError as reject } from './native-media-errors.ts';
 import { resolveMediaModelSpec, validateMediaPromptRequest } from './native-media-errors.ts';
 import { normalizeReferenceImages } from './native-image-reference.ts';
 import type { NormalizedReferenceImage } from './native-image-reference.ts';
@@ -90,7 +90,7 @@ export function sanitizeVideoFilename(rawName: unknown, format: string = 'mp4'):
   if (!SAFE_VIDEO_FILENAME_RE.test(base) || base.includes('..')) {
     return fallback;
   }
-  const stem = base.replace(/\.(?:mp4|webm|mov|gif)$/i, '') || (isGif ? 'gemini-video' : 'gemini-video');
+  const stem = base.replace(/\.(?:mp4|webm|mov|gif)$/i, '') || 'gemini-video';
   return `${stem}${ext}`;
 }
 
