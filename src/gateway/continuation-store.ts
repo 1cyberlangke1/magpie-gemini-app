@@ -194,20 +194,17 @@ export function createContinuationStore({
       ...(state.stats ? { stats: state.stats } : {}),
     };
     const serialized = JSON.stringify(payload);
-    try {
-      if (!dirReady) {
-        await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-        dirReady = true;
-      }
-      await writer.write(serialized);
-    } catch (err) {
-      dirReady = false;
-      const code = (err as { code?: unknown } | null)?.code;
-      if (code === 'ENOENT') {
-        await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-        dirReady = true;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (!dirReady) {
+          await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+          dirReady = true;
+        }
         await writer.write(serialized);
-      } else {
+        break;
+      } catch (err) {
+        dirReady = false;
+        if (attempt === 0 && (err as { code?: unknown } | null)?.code === 'ENOENT') continue;
         throw err;
       }
     }
@@ -230,10 +227,7 @@ export function createContinuationStore({
     if (!getter) return inflightWrite;
     const raw = getter();
     const state: PersistedContinuationState = Array.isArray(raw) ? { entries: raw } : raw;
-    const next = inflightWrite.then(
-      () => writeNow(state),
-      () => writeNow(state),
-    ).catch(() => {
+    const next = inflightWrite.then(() => writeNow(state)).catch(() => {
       // Cache persistence is best-effort; never fail an active chat turn on disk errors.
     });
     inflightWrite = next;

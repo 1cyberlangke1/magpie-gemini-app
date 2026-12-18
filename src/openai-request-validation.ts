@@ -88,20 +88,11 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
     keySet.add(key);
   };
   const mark = (part: unknown): void => {
-    if (!plainObject(part)) return;
-    if (part.type === 'image_url') {
-      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
-      if (plainObject(part.image_url)) imageSlots.set(part.image_url, { key: 'url', kind: 'image' });
-    } else if (part.type === 'input_audio') {
-      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
-      if (plainObject(part.input_audio)) imageSlots.set(part.input_audio, { key: 'data', kind: 'media' });
-    } else if (part.type === 'video_url') {
-      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
-      if (plainObject(part.video_url)) imageSlots.set(part.video_url, { key: 'url', kind: 'media' });
-    } else if (part.type === 'file') {
-      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
-      if (plainObject(part.file)) imageSlots.set(part.file, { key: 'file_data', kind: 'media' });
-    }
+    if (!plainObject(part) || typeof part.type !== 'string' || !Object.hasOwn(MEDIA_PART_SPECS, part.type)) return;
+    const spec = MEDIA_PART_SPECS[part.type as MediaPartType];
+    if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
+    const payload = part[part.type];
+    if (plainObject(payload)) imageSlots.set(payload, spec.slot);
   };
   const rootRecord: Record<string, unknown> = plainObject(root) ? root : {};
   const rawMessages = Array.isArray(rootRecord.messages) ? (rootRecord.messages as unknown[]) : null;
@@ -165,11 +156,44 @@ export function requestBudget(root: unknown, { maxImages = MAX_IMAGES }: { maxIm
   };
   visit(root, 0);
 }
-export function text(value: unknown, options?: { nullable?: false | undefined }): string;
-export function text(value: unknown, options: { nullable: true }): string | null;
-// 输入：unknown 值与可空标记；输出：校验后的字符串（可空时可为 null）；预期：非法文本抛 INVALID_TEXT。
-export function text(value: unknown, { nullable = false }: { nullable?: boolean | undefined } = {}): string | null {
-  if (nullable && value === null) return null;
+type MediaPartType = 'image_url' | 'input_audio' | 'video_url' | 'file';
+interface MediaPartSpec {
+  readonly slot: { readonly key: string; readonly kind: 'image' | 'media' };
+  readonly roleError: string;
+  readonly allowedKeys: readonly string[];
+  readonly normalize: (payload: unknown, imageCache?: ValidatedImageCache) => CanonicalContentPart;
+}
+const MEDIA_PART_SPECS: Readonly<Record<MediaPartType, MediaPartSpec>> = Object.freeze({
+  image_url: {
+    slot: Object.freeze({ key: 'url', kind: 'image' }),
+    roleError: 'UNSUPPORTED_IMAGE_ROLE',
+    allowedKeys: ['url', 'detail'],
+    normalize: (payload, imageCache) => {
+      const imageUrl = payload as Record<string, unknown>;
+      return { type: 'image_url', image_url: { url: normalizeImageUrl(imageUrl.url, imageUrl.detail, imageCache), detail: 'auto' } };
+    },
+  },
+  input_audio: {
+    slot: Object.freeze({ key: 'data', kind: 'media' }),
+    roleError: 'UNSUPPORTED_MEDIA_ROLE',
+    allowedKeys: ['data', 'format'],
+    normalize: (payload, imageCache) => ({ type: 'input_audio', input_audio: normalizeAudioInput(payload, imageCache) }),
+  },
+  video_url: {
+    slot: Object.freeze({ key: 'url', kind: 'media' }),
+    roleError: 'UNSUPPORTED_MEDIA_ROLE',
+    allowedKeys: ['url'],
+    normalize: (payload, imageCache) => ({ type: 'video_url', video_url: { url: normalizeVideoUrl((payload as Record<string, unknown>).url, imageCache) } }),
+  },
+  file: {
+    slot: Object.freeze({ key: 'file_data', kind: 'media' }),
+    roleError: 'UNSUPPORTED_MEDIA_ROLE',
+    allowedKeys: ['file_data', 'filename'],
+    normalize: (payload, imageCache) => ({ type: 'file', file: normalizeDocumentFile(payload, imageCache) }),
+  },
+});
+
+function text(value: unknown): string {
   if (typeof value !== 'string' || !value.isWellFormed()) fail('INVALID_TEXT');
   const textValue = value as string;
   if (textValue.length > resolveMaxPromptChars() || (textValue.length * 3 > PROMPT_MAX_BYTES && Buffer.byteLength(textValue) > PROMPT_MAX_BYTES)) fail('PROMPT_TOO_LARGE', 413);
@@ -211,43 +235,28 @@ export function validateReplayAnnotations(annotations: unknown): void {
     validateUrlCitation(item.url_citation);
   }
 }
-export function content(value: unknown, { assistant = false, user = false, prefix = 'messages.content', imageCache }: { assistant?: boolean; user?: boolean; prefix?: string; imageCache?: ValidatedImageCache } = {}): string | CanonicalContentPart[] | null {
+export function content(value: unknown, { assistant = false, user = false, imageCache }: { assistant?: boolean; user?: boolean; imageCache?: ValidatedImageCache } = {}): string | CanonicalContentPart[] | null {
   if (value === null && assistant) return null;
   if (typeof value === 'string') return text(value);
   if (!Array.isArray(value) || !value.length || value.length > 1024) fail('INVALID_MESSAGE_CONTENT');
   const parts = (value as unknown[]).map((partRaw: unknown): CanonicalContentPart => {
+    if (!plainObject(partRaw)) fail('INVALID_REQUEST');
     const part = partRaw as Record<string, unknown>;
-    if (plainObject(part) && part.type === 'image_url') {
-      if (!user) fail('UNSUPPORTED_IMAGE_ROLE');
-      keys(part, ['type', 'image_url'], prefix);
-      keys(part.image_url, ['url', 'detail'], `${prefix}.image_url`);
-      const imageUrl = part.image_url as Record<string, unknown>;
-      return { type: 'image_url', image_url: { url: normalizeImageUrl(imageUrl.url, imageUrl.detail, imageCache), detail: 'auto' } };
+    const type = part.type;
+    if (typeof type === 'string' && Object.hasOwn(MEDIA_PART_SPECS, type)) {
+      const spec = MEDIA_PART_SPECS[type as MediaPartType];
+      if (!user) fail(spec.roleError);
+      keys(part, ['type', type], 'messages.content');
+      keys(part[type], spec.allowedKeys, `messages.content.${type}`);
+      return spec.normalize(part[type], imageCache);
     }
-    if (plainObject(part) && part.type === 'input_audio') {
-      if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
-      keys(part, ['type', 'input_audio'], prefix);
-      keys(part.input_audio, ['data', 'format'], `${prefix}.input_audio`);
-      return { type: 'input_audio', input_audio: normalizeAudioInput(part.input_audio, imageCache) };
-    }
-    if (plainObject(part) && part.type === 'video_url') {
-      if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
-      keys(part, ['type', 'video_url'], prefix);
-      keys(part.video_url, ['url'], `${prefix}.video_url`);
-      return { type: 'video_url', video_url: { url: normalizeVideoUrl((part.video_url as Record<string, unknown>).url, imageCache) } };
-    }
-    if (plainObject(part) && part.type === 'file') {
-      if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
-      keys(part, ['type', 'file'], prefix);
-      keys(part.file, ['file_data', 'filename'], `${prefix}.file`);
-      return { type: 'file', file: normalizeDocumentFile(part.file, imageCache) };
-    }
-    keys(part, ['type', 'text'], prefix);
-    if (part.type !== 'text') fail('UNSUPPORTED_CONTENT_TYPE');
+    keys(part, ['type', 'text'], 'messages.content');
+    if (type !== 'text') fail('UNSUPPORTED_CONTENT_TYPE');
     return { type: 'text', text: text(part.text) };
   });
-  const hasMediaPart = parts.some((part: CanonicalContentPart) => part.type === 'image_url' || part.type === 'input_audio' || part.type === 'video_url' || part.type === 'file');
-  return hasMediaPart ? parts : parts.map((part: CanonicalContentPart) => (part as { text: string }).text).join('');
+  return parts.some((part: CanonicalContentPart) => part.type !== 'text')
+    ? parts
+    : parts.map((part: CanonicalContentPart) => (part as { text: string }).text).join('');
 }
 export interface CanonicalSettings {
   model: string;

@@ -90,7 +90,8 @@ export async function downloadRemoteImages(images: RemoteImageInput[], { signal,
       for (let redirects = 0; ; redirects++) {
         if (controller.signal.aborted) await stopped;
         const host = url.hostname.replace(/^\[|\]$/g, '');
-        const addresses = isIP(host) ? [{ address: host, family: isIP(host) }] : await bounded(lookup(host, { all: true, verbatim: true }));
+        const ipFamily = isIP(host);
+        const addresses = ipFamily ? [{ address: host, family: ipFamily }] : await bounded(lookup(host, { all: true, verbatim: true }));
         if (!Array.isArray(addresses) || !addresses.length || addresses.length > 16 || addresses.some(item => !isPublicImageAddress(item.address) || isIP(item.address) !== item.family)) fail('UNSAFE_IMAGE_URL');
         const pinned = addresses[0] as { address: string; family: number };
         const response: DownloadAttemptResult = await bounded(new Promise<DownloadAttemptResult>((resolve, reject) => {
@@ -102,6 +103,7 @@ export async function downloadRemoteImages(images: RemoteImageInput[], { signal,
             if (error) { res?.destroy(); req?.destroy(); reject(error instanceof Error ? error : protocolError('IMAGE_DOWNLOAD_FAILED', 502)); } else resolve(value as DownloadAttemptResult);
           };
           const cancel = (): void => { finish(stopError ?? protocolError('IMAGE_DOWNLOAD_ABORTED', 499)); };
+          const onFail = (): void => { finish(protocolError('IMAGE_DOWNLOAD_FAILED', 502)); };
           try {
             if (sharedRemaining <= 0) fail('IMAGES_TOO_LARGE', 413);
             req = request(url, {
@@ -111,8 +113,8 @@ export async function downloadRemoteImages(images: RemoteImageInput[], { signal,
               lookup: (((_host: string, options: { all?: boolean } | undefined, callback: (...args: unknown[]) => void) => { callback(null, ...(options?.all ? [[pinned]] : [pinned.address, pinned.family])); }) as http.RequestOptions['lookup']),
             }, incoming => {
               res = incoming;
-              res.on('error', () => { finish(protocolError('IMAGE_DOWNLOAD_FAILED', 502)); });
-              res.on('aborted', () => { finish(protocolError('IMAGE_DOWNLOAD_FAILED', 502)); });
+              res.on('error', onFail);
+              res.on('aborted', onFail);
               if (res.statusCode !== undefined && REDIRECTS.has(res.statusCode)) {
                 const location = res.headers.location;
                 if (redirects >= 3 || typeof location !== 'string' || Buffer.byteLength(location) > 8192 || hasControlChars(location) || /\s/.test(location) || location.includes('\\')) { finish(protocolError('INVALID_IMAGE_REDIRECT')); return; }
@@ -149,7 +151,7 @@ export async function downloadRemoteImages(images: RemoteImageInput[], { signal,
                 finish(null, { data: Buffer.concat(chunks, size), mimeType });
               });
             });
-            req.on('error', () => { finish(protocolError('IMAGE_DOWNLOAD_FAILED', 502)); });
+            req.on('error', onFail);
             controller.signal.addEventListener('abort', cancel, { once: true });
             if (controller.signal.aborted) cancel(); else req.end();
           } catch (error) { finish(error); }

@@ -3,7 +3,6 @@
 declare global {
   interface String {
     isWellFormed(): boolean;
-    toWellFormed(): string;
   }
 }
 
@@ -98,21 +97,15 @@ export function resolvePromptToolLimits(options?: PromptToolLimitsInput | Prompt
 
 const declaration = (message: string): ToolSchemaError => error('INVALID_TOOL_DECLARATION', message);
 const badSchema = (message: string): ToolSchemaError => error('UNSUPPORTED_TOOL_SCHEMA', message);
-// Input: unknown thrown value. Output: string code/message or undefined. Expected: never throws on primitives.
-export function errorCode(errorValue: unknown): string | undefined {
-  if (errorValue && typeof errorValue === 'object' && 'code' in errorValue) {
-    const code = (errorValue as { code?: unknown }).code;
-    return typeof code === 'string' ? code : undefined;
+function errorStringProp(errorValue: unknown, key: 'code' | 'message'): string | undefined {
+  if (errorValue && typeof errorValue === 'object' && key in errorValue) {
+    const value = (errorValue as Record<string, unknown>)[key];
+    return typeof value === 'string' ? value : undefined;
   }
   return undefined;
 }
-export function errorMessage(errorValue: unknown): string | undefined {
-  if (errorValue && typeof errorValue === 'object' && 'message' in errorValue) {
-    const message = (errorValue as { message?: unknown }).message;
-    return typeof message === 'string' ? message : undefined;
-  }
-  return undefined;
-}
+export const errorCode = (errorValue: unknown): string | undefined => errorStringProp(errorValue, 'code');
+export const errorMessage = (errorValue: unknown): string | undefined => errorStringProp(errorValue, 'message');
 
 const DEFAULT_JSON_TREE_LIMITS: Readonly<Required<JsonTreeLimits>> = Object.freeze({
   maxNodes: LIMITS.nodes,
@@ -245,7 +238,7 @@ function definition(root: unknown, ref: unknown, { strictPointer = false }: { st
   if (typeof ref !== 'string' || !ref.startsWith('#/')) throw badSchema('External references are unsupported');
   const parts: string[] = ref.slice(2).split('/').map((x: string) => x.replace(/~1/g, '/').replace(/~0/g, '~'));
   const firstPart = parts[0] ?? '';
-  if (!['$defs', 'definitions'].includes(firstPart) || parts.length < 2 || parts.length > 36) throw badSchema('Unknown local reference');
+  if ((firstPart !== '$defs' && firstPart !== 'definitions') || parts.length < 2 || parts.length > 36) throw badSchema('Unknown local reference');
   let target: unknown = root;
   for (let i = 0; i < parts.length;) {
     const part = parts[i] ?? '';
@@ -362,7 +355,7 @@ function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rej
     for (let i = 0; i < NONNEG_INT_KEYS.length; i++) nonnegativeInt(s, NONNEG_INT_KEYS[i] as string);
     for (let i = 0; i < FINITE_NUM_KEYS.length; i++) finite(s, FINITE_NUM_KEYS[i] as string);
     if (s.multipleOf !== undefined && (s.multipleOf as number) <= 0) throw badSchema('Invalid multipleOf');
-    if (typeof s.uniqueItems === 'string' || typeof s.uniqueItems === 'number' || (own(s,'uniqueItems') && typeof s.uniqueItems !== 'boolean')) throw badSchema('Invalid uniqueItems');
+    if (own(s, 'uniqueItems') && typeof s.uniqueItems !== 'boolean') throw badSchema('Invalid uniqueItems');
     if (own(s,'required') && (!Array.isArray(s.required) || s.required.some((x: unknown) => typeof x !== 'string') || new Set(s.required).size !== s.required.length)) throw badSchema('Invalid required');
     if (own(s,'properties') && (!s.properties || typeof s.properties !== 'object' || Array.isArray(s.properties))) throw badSchema('Invalid properties');
     if (own(s,'additionalProperties') && typeof s.additionalProperties !== 'boolean' && (!s.additionalProperties || typeof s.additionalProperties !== 'object' || Array.isArray(s.additionalProperties))) throw badSchema('Invalid additionalProperties');
@@ -396,10 +389,10 @@ function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rej
       if (target && typeof target === 'object' && !walkedHeight.has(target)) walk(target, 0, new Set());
       refs(target, seen);
     }
-    for (const k of ['properties','$defs','definitions']) if (s[k] && typeof s[k]==='object') for(const v of Object.values(s[k] as Record<string, unknown>)) refs(v,seen);
-    for (const k of ['items','additionalProperties','additionalItems','not']) if (own(s,k)) { const children = k === 'items' && Array.isArray(s[k]) ? (s[k] as unknown[]) : [s[k]]; for (const child of children) refs(child,seen); }
-    if (s.prefixItems) for (const child of s.prefixItems as unknown[]) refs(child,seen);
-    for (const k of ['anyOf','oneOf','allOf']) if(s[k]) for(const v of s[k] as unknown[]) refs(v,seen);
+    for (const k of MAP_SCHEMA_KEYS) if (s[k] && typeof s[k] === 'object') for (const v of Object.values(s[k] as Record<string, unknown>)) refs(v, seen);
+    for (const k of DIRECT_CHILD_KEYS) if (own(s, k)) { const val = s[k]; if (k === 'items' && Array.isArray(val)) { for (const child of val) refs(child, seen); } else refs(val, seen); }
+    if (s.prefixItems) for (const child of s.prefixItems as unknown[]) refs(child, seen);
+    for (const k of COMBINATOR_KEYS) if (s[k]) for (const v of s[k] as unknown[]) refs(v, seen);
     if(s.patternProperties && typeof s.patternProperties==='object') for(const [p,v] of Object.entries(s.patternProperties as Record<string, unknown>)) if(p==='^(.*)$'||p==='^.*$') refs(v,seen);
   }
   refs(root);
@@ -411,8 +404,6 @@ const compiledToolSchemas = new WeakSet();
 const compiledOutputSchemas = new WeakSet();
 export const HISTORICAL_OBJECT_SCHEMA: SchemaValue = Object.freeze({ type: 'object' });
 compiledToolSchemas.add(HISTORICAL_OBJECT_SCHEMA);
-
-
 
 export function compilePromptToolsWithMeta(tools: unknown = [], toolLimits?: PromptToolLimitsInput | PromptToolLimits | null): { registry: Map<string, CompiledTool>; serializedTools: string } {
   if (!Array.isArray(tools)) throw declaration('Tools must be an array');
@@ -430,17 +421,16 @@ export function compilePromptToolsWithMeta(tools: unknown = [], toolLimits?: Pro
     if (!Object.hasOwn(tools, i)) throw declaration('Sparse array');
     const toolRaw: unknown = tools[i];
     if (toolRaw === tools) throw declaration('Cyclic JSON value');
-    if (toolRaw === null || typeof toolRaw !== 'object') throw error('UNSUPPORTED_TOOL_TYPE');
-    if (Array.isArray(toolRaw)) throw error('UNSUPPORTED_TOOL_TYPE');
-    if (Object.getPrototypeOf(toolRaw) !== Object.prototype && Object.getPrototypeOf(toolRaw) !== null) throw declaration('Non-plain JSON object');
-    const tool = toolRaw as Record<string, unknown>;
+    if (toolRaw === null || typeof toolRaw !== 'object' || Array.isArray(toolRaw)) throw error('UNSUPPORTED_TOOL_TYPE');
+    if (!plainObject(toolRaw)) throw declaration('Non-plain JSON object');
+    const tool: Record<string, unknown> = toolRaw;
     if (tool.type !== 'function') throw error('UNSUPPORTED_TOOL_TYPE');
     for (const k of Object.keys(tool)) if (k !== 'type' && k !== 'function') throw declaration(`Unexpected tool key ${k}`);
     const fnRaw = tool.function;
     if (fnRaw === tools || fnRaw === toolRaw) throw declaration('Cyclic JSON value');
     if (!fnRaw || typeof fnRaw !== 'object' || Array.isArray(fnRaw)) throw declaration('Invalid function declaration');
-    if (Object.getPrototypeOf(fnRaw) !== Object.prototype && Object.getPrototypeOf(fnRaw) !== null) throw declaration('Non-plain JSON object');
-    const fn = fnRaw as Record<string, unknown>;
+    if (!plainObject(fnRaw)) throw declaration('Non-plain JSON object');
+    const fn: Record<string, unknown> = fnRaw;
     for (const k of Object.keys(fn)) if (k !== 'name' && k !== 'description' && k !== 'parameters' && k !== 'strict') throw declaration(`Unexpected function key ${k}`);
     if (typeof fn.name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(fn.name)) throw declaration('Invalid function name');
     if (out.has(fn.name)) throw declaration('Duplicate function name');
@@ -504,12 +494,10 @@ export function compileOutputSchema(schema: unknown): SchemaValue {
   try {
     checkSchema(schema, { rejectUnsupportedKeywords: true });
   } catch (e) {
-    throw error(errorCode(e) === 'TOOL_SIZE_LIMIT' ? 'OUTPUT_SCHEMA_SIZE_LIMIT' : 'UNSUPPORTED_OUTPUT_SCHEMA', errorMessage(e) || 'Unsupported output schema', 400);
+    throw mapOutputSchemaError(e);
   }
-  const compiled = cloneAndFreeze(schema) as SchemaValue;
-  if (compiled && typeof compiled === 'object') {
-    compiledOutputSchemas.add(compiled);
-  }
+  const compiled = cloneAndFreeze(schema) as JsonObject;
+  compiledOutputSchemas.add(compiled);
   return compiled;
 }
 

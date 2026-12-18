@@ -20,21 +20,21 @@ export type EstimateUsage = {
 export function measurePromptImagePayload(body: unknown): { imageCount: number; imageUrlChars: number } {
   let imageCount = 0;
   let imageUrlChars = 0;
-  const scanParts = (parts: unknown): void => {
-    if (!Array.isArray(parts)) return;
-    for (const partRaw of parts as unknown[]) {
-      if (!partRaw || typeof partRaw !== 'object') continue;
-      const part = partRaw as Record<string, unknown>;
-      const imageUrl = part.image_url as Record<string, unknown> | undefined;
-      if (part.type === 'image_url' && imageUrl && typeof imageUrl === 'object' && typeof imageUrl.url === 'string') {
-        imageCount++;
-        imageUrlChars += imageUrl.url.length;
-      }
-    }
-  };
   const root = body as Record<string, unknown> | null | undefined;
   if (Array.isArray(root?.messages)) {
-    for (const messageRaw of root.messages as unknown[]) scanParts((messageRaw as Record<string, unknown> | null)?.content);
+    for (const messageRaw of root.messages as unknown[]) {
+      const parts = (messageRaw as Record<string, unknown> | null)?.content;
+      if (!Array.isArray(parts)) continue;
+      for (const partRaw of parts as unknown[]) {
+        if (!partRaw || typeof partRaw !== 'object') continue;
+        const part = partRaw as Record<string, unknown>;
+        const imageUrl = part.image_url as Record<string, unknown> | undefined;
+        if (part.type === 'image_url' && imageUrl && typeof imageUrl === 'object' && typeof imageUrl.url === 'string') {
+          imageCount++;
+          imageUrlChars += imageUrl.url.length;
+        }
+      }
+    }
   }
   return { imageCount, imageUrlChars };
 }

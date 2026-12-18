@@ -30,7 +30,6 @@ export interface CodedErrorView {
   nativeEvidence?: NativeEvidenceView | null | undefined;
   unverifiedOutput?: unknown;
   postOutputIdleStall?: unknown;
-  at?: unknown;
 }
 
 export interface NativeOutputInspection {
@@ -74,16 +73,10 @@ export function decodeThoughtPayloadWithMeta(
   { preferWrapped = false }: { preferWrapped?: boolean | undefined } = {},
 ): { text: string; wrapped: boolean } | null {
   if (!Buffer.isBuffer(payload) || payload.length === 0) return null;
-  if (preferWrapped) {
-    const wrapped = decodeWrappedThought12_1_1(payload);
-    if (wrapped !== null) return { text: wrapped, wrapped: true };
-    const direct = decodePlainThoughtUtf8(payload);
-    return direct !== null ? { text: direct, wrapped: false } : null;
-  }
-  const direct = decodePlainThoughtUtf8(payload);
-  if (direct !== null) return { text: direct, wrapped: false };
-  const wrapped = decodeWrappedThought12_1_1(payload);
-  return wrapped !== null ? { text: wrapped, wrapped: true } : null;
+  const first = preferWrapped ? decodeWrappedThought12_1_1(payload) : decodePlainThoughtUtf8(payload);
+  if (first !== null) return { text: first, wrapped: preferWrapped };
+  const second = preferWrapped ? decodePlainThoughtUtf8(payload) : decodeWrappedThought12_1_1(payload);
+  return second !== null ? { text: second, wrapped: !preferWrapped } : null;
 }
 export interface InspectNativeOutputOptions {
   includeThoughts?: boolean | undefined;
@@ -151,23 +144,28 @@ export function inspectNativeOutput(
     ...(completenessState !== null && Number.isSafeInteger(completenessState) && completenessState >= 0 && completenessState <= 0x7fffffff ? { nativeCompletenessState: completenessState } : {}),
   };
 }
+export function isExpectedObservedMode(mode: unknown, expected: number | undefined, isAuto: boolean): boolean {
+  return isAuto
+    ? (mode === null || mode === undefined || (Number.isSafeInteger(mode) && (mode as number) >= 0 && (mode as number) <= 64))
+    : (expected !== undefined && mode === expected);
+}
+export function hasNoFallbackOrDowngrade(e: NativeEvidenceView): boolean {
+  return (e.fallback === undefined || e.fallback === 0) && (e.downgradeReason === undefined || e.downgradeReason === 0);
+}
 export function isVerifiedEmptyResponse(error: CodedErrorView | null | undefined, model: unknown, { allowAutoModel = false }: { allowAutoModel?: boolean | undefined } = {}): boolean {
   const resolvedModel = canonicalModel(model);
   const e = error?.nativeEvidence;
   const isAuto = allowAutoModel && resolvedModel === 'gemini-auto';
-  const modeOk = isAuto
-    ? (e?.observedMode === null || e?.observedMode === undefined || (Number.isSafeInteger(e.observedMode) && (e.observedMode as number) >= 0 && (e.observedMode as number) <= 64))
-    : (Object.hasOwn(MODEL_MODE_BY_ID, resolvedModel) && e?.observedMode === MODEL_MODE_BY_ID[resolvedModel]);
+  const expected = Object.hasOwn(MODEL_MODE_BY_ID, resolvedModel) ? MODEL_MODE_BY_ID[resolvedModel] : undefined;
   return error?.status === 502 && error.code === 'EMPTY_NATIVE_RESPONSE' &&
     e?.phase === 'validate' && e.upstreamHttpStatus === 200 && e.grpcStatus === 0 &&
-    e.wireEnded === true && e.modelCompleted === true && modeOk &&
+    e.wireEnded === true && e.modelCompleted === true && isExpectedObservedMode(e.observedMode, expected, isAuto) &&
     EMPTY_REASON_VALUES.includes(e.emptyResponseReason) &&
     Number.isSafeInteger(e.nativeTextBytes) && (e.nativeTextBytes as number) >= 0 && (e.nativeTextBytes as number) <= 8 * 1024 * 1024 &&
     (e.emptyResponseReason === 'whitespace_only' ? (e.nativeTextBytes as number) > 0 : e.nativeTextBytes === 0) &&
     typeof e.nativeThoughtsPresent === 'boolean' && (e.emptyResponseReason !== 'thoughts_only' || e.nativeThoughtsPresent) &&
     e.nativeShareableTextBytes === 0 && e.nativeStructuredOutputPresent === false && e.nativeRefusalPresent === false &&
-    e.http2ResetCode === undefined &&
-    (isAuto || ((e.fallback === undefined || e.fallback === 0) && (e.downgradeReason === undefined || e.downgradeReason === 0)));
+    e.http2ResetCode === undefined && (isAuto || hasNoFallbackOrDowngrade(e));
 }
 
 /**

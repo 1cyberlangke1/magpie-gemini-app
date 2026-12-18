@@ -1,6 +1,6 @@
 // Request-scoped bounded recovery; never repair/execute an invalid tool call.
 import { MODEL_MODES, canonicalModel } from '../openai-contract.ts';
-import { isVerifiedEmptyResponse, type CodedErrorView, type NativeEvidenceView } from './output-recovery.ts';
+import { hasNoFallbackOrDowngrade, isExpectedObservedMode, isVerifiedEmptyResponse, type CodedErrorView, type NativeEvidenceView } from './output-recovery.ts';
 import { isExplicitQuotaFailure } from './quota-failover.ts';
 
 export interface RecoveryEvidenceView extends NativeEvidenceView {
@@ -15,7 +15,7 @@ export interface RecoveryErrorView extends CodedErrorView {
 }
 
 const MODEL_MODE_BY_ID: Readonly<Record<string, number>> = MODEL_MODES;
-const isOneOf = (value: unknown, allowed: readonly string[]): boolean => allowed.some((candidate) => candidate === value);
+const TRANSPORT_PHASES = new Set(['open', 'read', 'decode', 'end']);
 const codeIn = (set: ReadonlySet<string>, code: unknown): boolean => typeof code === 'string' && set.has(code);
 export const TOOL_ERRORS = new Set(['MALFORMED_TOOL_CALL', 'INVALID_TOOL_JSON', 'TRUNCATED_TOOL_CALL', 'INVALID_TOOL_CALL',
   'INVALID_TOOL_ARGUMENTS', 'UNDECLARED_TOOL', 'TOOL_ARGUMENT_SCHEMA_MISMATCH', 'TOOL_CHOICE_NOT_SATISFIED',
@@ -64,30 +64,27 @@ export function automaticRecoveryKind(
   const isAuto = allowAutoModel && resolvedModel === 'gemini-auto';
   const expected = Object.hasOwn(MODEL_MODE_BY_ID, resolvedModel) ? MODEL_MODE_BY_ID[resolvedModel] : undefined;
   if (!isAuto && expected === undefined) return null;
-  const modeOk = (mode: unknown): boolean => isAuto
-    ? (mode === null || mode === undefined || (Number.isSafeInteger(mode) && (mode as number) >= 0 && (mode as number) <= 64))
-    : mode === expected;
+  const modeOk = (mode: unknown): boolean => isExpectedObservedMode(mode, expected, isAuto);
   const e = error?.nativeEvidence;
   if (error?.code === 'OAUTH_REFRESH_FAILED' && error.status === 502) {
     if (!e) return 'transport';
     if (e.phase === 'auth' && e.upstreamHttpStatus === null && e.grpcStatus === null &&
-        e.nativeRefusalPresent !== true && (e.fallback === undefined || e.fallback === 0) &&
-        (e.downgradeReason === undefined || e.downgradeReason === 0)) {
+        e.nativeRefusalPresent !== true && hasNoFallbackOrDowngrade(e)) {
       return 'transport';
     }
     return null;
   }
   if (!e || (error.status !== 502 && error.status !== 503) || e.nativeRefusalPresent === true ||
-      (!isAuto && ((e.fallback !== undefined && e.fallback !== 0) || (e.downgradeReason !== undefined && e.downgradeReason !== 0)))) return null;
+      (!isAuto && !hasNoFallbackOrDowngrade(e))) return null;
   if (!isAuto && e.observedMode !== null && e.observedMode !== undefined && e.observedMode !== 0 && e.observedMode !== expected) return null;
   if (error.code === 'NATIVE_UPSTREAM_UNAVAILABLE' && error.status === 503 &&
-      isOneOf(e.phase, ['open', 'read', 'decode', 'end']) &&
+      codeIn(TRANSPORT_PHASES, e.phase) &&
       ((e.upstreamHttpStatus === 503 && (e.grpcStatus === null || e.grpcStatus === 0 || e.grpcStatus === 14)) ||
        ((e.upstreamHttpStatus === null || e.upstreamHttpStatus === 200) && e.grpcStatus === 14))) {
     return 'transport';
   }
   if (error.status !== 502) return null;
-  if (codeIn(TRANSPORT_ERRORS, error.code) && isOneOf(e.phase, ['open', 'read', 'decode', 'end']) &&
+  if (codeIn(TRANSPORT_ERRORS, error.code) && codeIn(TRANSPORT_PHASES, e.phase) &&
       (e.upstreamHttpStatus === null || e.upstreamHttpStatus === 200) && (e.grpcStatus === null || e.grpcStatus === 0)) return 'transport';
   if (error.code === 'NATIVE_IMAGE_UPLOAD_RESET' && e.phase === 'upload' &&
       e.upstreamHttpStatus === null && e.grpcStatus === null) return 'transport';

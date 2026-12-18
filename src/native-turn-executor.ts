@@ -11,7 +11,7 @@ import { quotaDowngradeCode } from './gateway/quota-failover.ts';
 import { TOOL_ERRORS, toolRecoveryInstruction } from './gateway/automatic-recovery.ts';
 import { validateStructuredOutputText } from './gateway/structured-output.ts';
 import { softErrorReason } from './gateway/soft-error.ts';
-import { observeNative } from './best-effort.ts';
+import { bestEffort, bestEffortValue, observeNative } from './best-effort.ts';
 import type { CollectedImage, CollectInputMessage } from './image-input.ts';
 import type { ImageBlobCacheEntry } from './gateway/image-upload.ts';
 import type { NativeOutputInspection } from './gateway/output-recovery.ts';
@@ -23,7 +23,6 @@ import { errorField } from './gateway/native-media-errors.ts';
 import { resolveNativeImageAttachments } from './gateway/image-upload.ts';
 import type { NativeTurnContext, NativeDeltaHandler, NativeTurnResult, NativeTurnEvent, NativeTurnHandle } from './native-turn-types.ts';
 import type { NativeDirectProvider } from './native-provider.ts';
-import { bestEffort, bestEffortValue } from './best-effort.ts';
 
 const fail = (code: string, status: number = 502): never => { throw protocolError(code, status); };
 const MAX_THOUGHT_STREAM_BYTES = 1024 * 1024;
@@ -40,6 +39,19 @@ const ASYNC_DEEP_THINK_MAX_LENGTH = 256;
 const NON_WHITESPACE_RE = /\S/;
 const CLOSING_FENCE_LINE_RE = /^ {0,3}`{3,}/;
 const PENDING_TOOL_OPEN_RE = /^ {0,3}`{3,}[ \t]*t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?[ \t]*$/;
+const AUTH_PASSTHROUGH_CODES = new Set(['NATIVE_PERMISSION_OR_AUTH', 'NATIVE_CREDENTIAL_REQUIRED', 'OAUTH_REFRESH_FAILED', 'ACCOUNT_LOGIN_REQUIRED']);
+const STALE_BLOB_CODES = new Set(['NATIVE_HTTP_REJECTED', 'NATIVE_INVALID_STATUS', 'NATIVE_PRECONDITION_REQUIRED', 'NATIVE_TURN_FAILED']);
+const REJECTED_SNAPSHOT_CODES = new Set(['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE']);
+const isAsyncDeepThinkPlaceholder = (text: string): boolean => text.length <= ASYNC_DEEP_THINK_MAX_LENGTH && ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(text);
+function partitionSplitterItems(items: SplitterEvent[]): { calls: SplitterToolCall[]; content: string } {
+  const calls: SplitterToolCall[] = [];
+  let content = '';
+  for (const item of items) {
+    if (item.type === 'call') calls.push(item.call);
+    else content += item.text;
+  }
+  return { calls, content };
+}
 
 const IDLE_TIMEOUT_SENTINEL = Symbol('IDLE_TIMEOUT_SENTINEL');
 export interface ProbeSnapshot {
@@ -166,6 +178,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   let observedFallback: number | bigint | null = null, downgradeReason: number | bigint | null = null, observedAttribution: string | null = null;
   const attributionMatches = (value: string | null | undefined): boolean => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));
   const attributionVerified = (): boolean => attributionMatches(observedAttribution);
+  const isModeVerified = (): boolean => !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
   let snapshotId: string | null = null, revisionCount = 0, quotaObservation: SafeQuota | null = null, quotaFrames = 0;
   let capturedContinuation: { conversationId: string; bytes: Buffer } | null = null, observed1003ConvId: string | null = null, convIdConflict = false;
   let continuationVerified = !continuationRequest;
@@ -290,15 +303,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     livePreCallContent = preCallContent;
     liveCalls = calls;
     liveSyncedLength = nextText.length;
-    if (rebaseToolError) {
-      liveToolError = rebaseToolError;
-      liveToolErrorTailStart = Number.isInteger(rebaseToolError.postFenceOffset) ? rebaseToolError.postFenceOffset as number : nextText.length;
-      liveToolErrorDeadline = postToolIdleMs === null ? null : Date.now() + postToolIdleMs;
-    } else {
-      liveToolError = null;
-      liveToolErrorTailStart = 0;
-      liveToolErrorDeadline = null;
-    }
+    liveToolError = rebaseToolError;
+    liveToolErrorTailStart = rebaseToolError ? (Number.isInteger(rebaseToolError.postFenceOffset) ? rebaseToolError.postFenceOffset as number : nextText.length) : 0;
+    liveToolErrorDeadline = rebaseToolError && postToolIdleMs !== null ? Date.now() + postToolIdleMs : null;
     return true;
   };
   const publish = async (items: SplitterEvent[], { final = false }: { final?: boolean } = {}): Promise<void> => {
@@ -382,7 +389,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     phase = 'auth';
     let token = '';
     try { token = await bounded(provider.authManager.getValidAccessToken(accountId, { accountTest: context.accountTest === true })); }
-    catch (error) { if (error instanceof ProtocolError || ['NATIVE_PERMISSION_OR_AUTH','NATIVE_CREDENTIAL_REQUIRED','OAUTH_REFRESH_FAILED','ACCOUNT_LOGIN_REQUIRED'].includes(errorCode(error) as string)) throw safeFailure(error); fail('NATIVE_AUTH_FAILED', 503); }
+    catch (error) { if (error instanceof ProtocolError || AUTH_PASSTHROUGH_CODES.has(errorCode(error) ?? '')) throw safeFailure(error); fail('NATIVE_AUTH_FAILED', 503); }
     if (controller.signal.aborted) await deadline;
     phase = 'upload';
     let attachments: ImageBlobCacheEntry[] = [], usedCachedKeys: string[] = [];
@@ -396,13 +403,10 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     }
     if (controller.signal.aborted) await deadline;
     // The product injects its independent transport; historical research ledgers are untouched.
-    const STALE_BLOB_CODES = new Set(['NATIVE_HTTP_REJECTED', 'NATIVE_INVALID_STATUS', 'NATIVE_PRECONDITION_REQUIRED', 'NATIVE_TURN_FAILED']);
     for (let blobAttempt = 0; ; blobAttempt++) {
       phase = 'open';
-      let markOpenHeaders: (() => void) | null = null;
       const opened = bestEffortValue(() => context.timing?.openStart?.());
-      if (typeof opened === 'function') markOpenHeaders = opened as () => void;
-      const markHeaders = markOpenHeaders;
+      const markHeaders = typeof opened === 'function' ? (opened as () => void) : null;
       turn = openTurn(token, { messages, images: attachments, temporaryChat: true,
         ...(continuationRequest ? { continuation: continuationRequest.bytes } : {}),
         modeCategory: isAutoModel ? null : modeCategory,
@@ -421,7 +425,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       cachedFallbackText = rawText;
       cachedFallbackRevision = revisionCount;
       cachedFallbackComplete = modelComplete;
-      if (!hasNonWhitespaceRawText || (rawText.length <= ASYNC_DEEP_THINK_MAX_LENGTH && ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText))) {
+      if (!hasNonWhitespaceRawText || isAsyncDeepThinkPlaceholder(rawText)) {
         return (cachedFallbackResult = { kind: 'none' });
       }
       let probeItems: SplitterEvent[];
@@ -437,8 +441,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       }
       if (liveCalls.length > 0) return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
       try {
-        const probeCalls: SplitterToolCall[] = probeItems.filter((it: SplitterEvent) => it.type === 'call').map((it: SplitterEvent) => (it as { call: SplitterToolCall }).call);
-        let probeContent = probeItems.filter((it: SplitterEvent) => it.type === 'content').map((it: SplitterEvent) => (it as { text: string }).text).join('');
+        const { calls: probeCalls, content: rawProbeContent } = partitionSplitterItems(probeItems);
+        let probeContent = rawProbeContent;
         if (!outputShape.nativeStructuredOutputPresent && softErrorReason(probeContent, body, probeCalls.length)) return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
         if (body.parallel_tool_calls === false && probeCalls.length > 1) return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
         validateToolCompletion(probeCalls, policy);
@@ -452,7 +456,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     // O(1) incremental idle classification for streaming turns via liveSplitter.state;
     // only falls back to full probe when a pending closing fence lacks trailing LF or !incremental.
     const classifyIdleSnapshot = (): ProbeSnapshot => {
-      if (!hasNonWhitespaceRawText || (rawText.length <= ASYNC_DEEP_THINK_MAX_LENGTH && ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText))) return { kind: 'none' };
+      if (!hasNonWhitespaceRawText || isAsyncDeepThinkPlaceholder(rawText)) return { kind: 'none' };
       const trailingLine = lastRawLf < 0 ? rawText : rawText.slice(lastRawLf + 1);
       if (!liveSplitter) {
         if (!idleSplitter || idleRevision !== revisionCount || rawText.length < idleSyncedLen) {
@@ -516,7 +520,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       return { kind: 'clean_output', hasCalls: false };
     };
     const nextEventWithIdle = async (): Promise<IteratorResult<NativeTurnEvent, undefined> | IdleTimeoutItem> => {
-      const verified = !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
+      const verified = isModeVerified();
       const snap: ProbeSnapshot = (verified && !liveToolError) ? classifyIdleSnapshot() : { kind: 'none' };
       const hasParsedCalls = liveCalls.length > 0 || snap.hasCalls === true;
       const awaitingOptionalTool = policy.enabled && policy.choice === 'auto' && !hasParsedCalls;
@@ -818,7 +822,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           sentReasoningLength = reasoningContent.length;
           await deliver({ reasoning_content: delta, response: getResponseMeta() });
         }
-        if (!firstVerifiedTextMarked && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified() && hasNonWhitespaceRawText) {
+        if (!firstVerifiedTextMarked && isModeVerified() && hasNonWhitespaceRawText) {
           firstVerifiedTextMarked = true;
           observeNative(context.timing, 'firstVerifiedText');
         }
@@ -835,8 +839,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
               // upstream completion/downgrade/refusal evidence is fully verified and
               // automatic tool_protocol recovery (or same-ID revision) can run cleanly.
               if (!sink.failed && TOOL_ERRORS.has(errorCode(splitError) ?? '')) {
-                liveToolError = splitError as ProtocolError;
-                liveToolErrorTailStart = Number.isInteger((splitError as ProtocolError).postFenceOffset) ? (splitError as ProtocolError).postFenceOffset as number : rawText.length;
+                const err = splitError as ProtocolError;
+                liveToolError = err;
+                liveToolErrorTailStart = Number.isInteger(err.postFenceOffset) ? err.postFenceOffset as number : rawText.length;
                 liveToolErrorDeadline = postToolIdleMs === null ? null : Date.now() + postToolIdleMs;
               } else {
                 throw splitError;
@@ -857,7 +862,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
             break;
           }
         }
-        if (!incremental && !allowTextSnapshotReplacement && rawText.length > 0 && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
+        if (!incremental && !allowTextSnapshotReplacement && rawText.length > 0 && isModeVerified()) {
           const markerIdx = rawText.indexOf('[Caller tool result]', lastCallerMarkerIdx);
           if (markerIdx !== -1) {
             const snap = probeFullRawText();
@@ -884,7 +889,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
             }
           }
         }
-        if (incremental && liveToolError && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
+        if (incremental && liveToolError && isModeVerified()) {
           const postErrorTail = rawText.slice(liveToolErrorTailStart);
           const postErrorTailBytes = Buffer.byteLength(postErrorTail);
           const graceExpired = liveToolErrorDeadline !== null && Date.now() >= liveToolErrorDeadline;
@@ -948,7 +953,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     if (!ended) fail('INCOMPLETE_NATIVE_RESPONSE');
     // An ordinary RPC close is not model completion. Async UI placeholders
     // must be non-retryable or PI will repeatedly submit fresh generations.
-    if (rawText.length <= ASYNC_DEEP_THINK_MAX_LENGTH && ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText)) fail('NATIVE_ASYNC_RESPONSE_UNSUPPORTED', 422);
+    if (isAsyncDeepThinkPlaceholder(rawText)) fail('NATIVE_ASYNC_RESPONSE_UNSUPPORTED', 422);
     if (!modelComplete) fail('INCOMPLETE_NATIVE_RESPONSE');
     if (!modeMatches(observedMode)) fail('MISSING_NATIVE_MODE_EVIDENCE');
     if (!attributionVerified()) fail('MODEL_DOWNGRADE_REJECTED');
@@ -975,8 +980,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       items = [...splitter.push(rawText), ...splitter.flush()];
       outputSuppressed = splitter.suppressed;
     }
-    const calls: SplitterToolCall[] = items.filter((item: SplitterEvent) => item.type === 'call').map((item: SplitterEvent) => (item as { call: SplitterToolCall }).call);
-    let content = items.filter((item: SplitterEvent) => item.type === 'content').map((item: SplitterEvent) => (item as { text: string }).text).join('');
+    const { calls, content: rawContent } = partitionSplitterItems(items);
+    let content = rawContent;
     if (!outputShape.nativeStructuredOutputPresent) {
       outputFailureReason = softErrorReason(content, body, calls.length);
       if (outputFailureReason) fail('NATIVE_SOFT_ERROR_RESPONSE');
@@ -993,8 +998,6 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       // frame; the upstream often holds the end frame open past the grace.
       (readExit === 'wire_end' || readExit === 'complete_grace') &&
       !outputSuppressed &&
-      ended &&
-      modelComplete &&
       httpStatus === 200 &&
       (grpc === 0 || grpc === null) &&
       !convIdConflict &&
@@ -1029,10 +1032,10 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     return result;
   } catch (caughtError) {
     let error: unknown = caughtError;
-    const modeVerified = !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
+    const modeVerified = isModeVerified();
     // Only an accepted snapshot may authorize releasing held tool calls; a rejected
     // frame (wrong identity or failed rebase) must never promote old draft calls.
-    const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(errorCode(error) as string);
+    const snapshotAccepted = !REJECTED_SNAPSHOT_CODES.has(errorCode(error) ?? '');
     const releaseHeld = snapshotAccepted && (errorField(error, 'postToolIdleStall') === true || modelComplete || errorCode(error) === 'NATIVE_TURN_TIMEOUT');
     if (incremental && !liveToolError && modeVerified && !isSinkFailed()) {
       try { await publish(requireSplitter().flush({ interrupted: true }), { final: releaseHeld }); }

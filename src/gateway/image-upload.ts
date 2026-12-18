@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import type http2 from 'node:http2';
 import { LRUCache } from 'lru-cache';
-import { protocolError } from '../tool-protocol.ts';
+import { errorCode, protocolError } from '../tool-protocol.ts';
+import { clampPositiveInt } from './native-media-errors.ts';
 import { MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES } from '../image-input.ts';
 import { connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.ts';
 import { NATIVE_ATTACHMENT_EXTENSIONS } from '../../native-wire/robin-current.ts';
@@ -18,6 +19,7 @@ export const MAX_UPLOAD_TIMEOUT_MS = 600_000;
 const fail = (suffix: string, status: number = 502): never => { throw protocolError(`NATIVE_IMAGE_UPLOAD_${suffix}`, status); };
 const mimeTypes = new Set(Object.keys(NATIVE_ATTACHMENT_EXTENSIONS));
 const drainError = (): void => {};
+const sha256Hex = (data: Buffer | string): string => crypto.createHash('sha256').update(data).digest('hex');
 export interface ImageBlobCacheEntry { blobId: string; mimeType: string; [key: string]: unknown }
 export interface ImageBlobCache {
   keyOf(accountId: string, mimeType: string, data: Buffer): string;
@@ -67,8 +69,7 @@ export function createImageBlobCache({ maxEntries = 2048, ttlMs = 15 * 60 * 1000
     dispose: (_value, key, reason) => { if (reason !== 'set') removeOwnerKey(key); },
   });
   function keyOf(accountId: string, mimeType: string, data: Buffer): string {
-    const digest = crypto.createHash('sha256').update(data).digest('hex');
-    return `${accountId}\0${mimeType}\0${digest}`;
+    return `${accountId}\0${mimeType}\0${sha256Hex(data)}`;
   }
   function get(key: string): ImageBlobCacheEntry | null {
     const entry = entries.get(key);
@@ -239,7 +240,7 @@ export async function uploadNativeImages(
       stream?.removeListener('data', onData);
       stream?.removeListener('end', onEnd);
       stream?.removeListener('error', onError);
-      stream?.removeListener('aborted', onAborted);
+      stream?.removeListener('aborted', onError);
       stream?.removeListener('close', onClose);
       stream?.on('error', drainError);
     };
@@ -268,7 +269,6 @@ export async function uploadNativeImages(
     };
     const onData = (chunk: Buffer | Uint8Array): void => { size += chunk.length; if (size > maxBody) { finish(protocolError('NATIVE_IMAGE_UPLOAD_INVALID_RESPONSE', 502)); bestEffort(() => { stream?.close(); }); return; } chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); };
     const onError = (): void => { const c = abortCode(); finish(c ? protocolError(`NATIVE_IMAGE_UPLOAD_${c[0]}`, c[1]) : protocolError('NATIVE_IMAGE_UPLOAD_RESET', 502)); };
-    const onAborted = (): void => { onError(); };
     let cleanEndRecorded = false;
     const onEnd = (): void => {
       ended = true;
@@ -291,12 +291,11 @@ export async function uploadNativeImages(
       ensureAlive();
       stream = (session as http2.ClientHttp2Session).request(headers);
       signal?.addEventListener('abort', onAbort, { once: true });
-      stream.on('response', onResponse); stream.on('data', onData); stream.on('end', onEnd); stream.on('error', onError); stream.on('aborted', onAborted); stream.on('close', onClose);
+      stream.on('response', onResponse); stream.on('data', onData); stream.on('end', onEnd); stream.on('error', onError); stream.on('aborted', onError); stream.on('close', onClose);
       if (signal?.aborted) onAbort();
       else if (body) stream.end(body); else stream.end();
     } catch (err) {
-      const errCode = typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : undefined;
-      if (typeof errCode === 'string' && errCode.startsWith('NATIVE_IMAGE_UPLOAD_')) { finish(err); return; }
+      if (errorCode(err)?.startsWith('NATIVE_IMAGE_UPLOAD_')) { finish(err); return; }
       const c = abortCode();
       finish(c ? protocolError(`NATIVE_IMAGE_UPLOAD_${c[0]}`, c[1]) : protocolError('NATIVE_IMAGE_UPLOAD_RESET', 502));
     }
@@ -323,8 +322,7 @@ export async function uploadNativeImages(
       releaseByteBudget(image.data.length);
     }
   };
-  const onSignalAbort = (): void => { wakeBudgetWaiters(); };
-  signal?.addEventListener('abort', onSignalAbort, { once: true });
+  signal?.addEventListener('abort', wakeBudgetWaiters, { once: true });
   try {
     try { session = connect(ORIGIN, { settings: { enablePush: false, maxHeaderListSize: 8192 } }); } catch { fail('RESET'); }
     if (!session || typeof session.request !== 'function') fail('RESET');
@@ -358,13 +356,12 @@ export async function uploadNativeImages(
     if (finalBatchError) throw finalBatchError;
     return results;
   } catch (error) {
-    const errorCode = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
-    if (typeof errorCode === 'string' && errorCode.startsWith('NATIVE_IMAGE_UPLOAD_')) throw error;
+    if (errorCode(error)?.startsWith('NATIVE_IMAGE_UPLOAD_')) throw error;
     const c = abortCode(); if (c) fail(...c);
     return fail('RESET');
   } finally {
     clearTimeout(timeout);
-    signal?.removeEventListener('abort', onSignalAbort);
+    signal?.removeEventListener('abort', wakeBudgetWaiters);
     wakeBudgetWaiters();
     const sessionRef = session;
     bestEffort(() => {
@@ -417,18 +414,12 @@ export async function resolveNativeImageAttachments(
   }: ResolveNativeImageAttachmentsOptions = {},
 ): Promise<ResolveNativeImageAttachmentsResult> {
   if (!Array.isArray(images) || !images.length) return { attachments: [], usedCachedKeys: [] };
-  const safeMaxUploadTimeoutMs =
-    typeof maxUploadTimeoutMs === 'number' && Number.isFinite(maxUploadTimeoutMs) && maxUploadTimeoutMs > 0
-      ? Math.min(Math.floor(maxUploadTimeoutMs), MAX_UPLOAD_TIMEOUT_MS)
-      : 180_000;
-  const safeTimeoutMs =
-    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
-      ? Math.floor(timeoutMs)
-      : 60_000;
+  const safeMaxUploadTimeoutMs = clampPositiveInt(maxUploadTimeoutMs, 180_000, { max: MAX_UPLOAD_TIMEOUT_MS });
+  const safeTimeoutMs = clampPositiveInt(timeoutMs, 60_000);
   const uploadTimeoutMs = Math.max(1, Math.min(safeTimeoutMs, safeMaxUploadTimeoutMs));
   const cache = !bypassCache ? blobCache : null;
   const scope = blobCache
-    ? `${accountId ? `${accountId}:` : ''}${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}`
+    ? `${accountId ? `${accountId}:` : ''}${sha256Hex(String(token)).slice(0, 16)}`
     : '';
   const cacheKeys: Array<string | null> = blobCache
     ? images.map(img =>
@@ -442,8 +433,7 @@ export async function resolveNativeImageAttachments(
         const existingKey = cacheKeys[i];
         if (existingKey) return existingKey;
         if (Buffer.isBuffer(img.data) && typeof img.mimeType === 'string') {
-          const digest = crypto.createHash('sha256').update(img.data).digest('hex');
-          return `${img.mimeType}\0${digest}`;
+          return `${img.mimeType}\0${sha256Hex(img.data)}`;
         }
         return null;
       })
@@ -516,8 +506,7 @@ export async function resolveNativeImageAttachments(
         }
         break;
       } catch (err) {
-        const errCode = typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : undefined;
-        const retryableReset = errCode === 'NATIVE_IMAGE_UPLOAD_RESET' && !signal?.aborted && attempt < 2 && now() + retryDelayMs + 50 < deadline;
+        const retryableReset = errorCode(err) === 'NATIVE_IMAGE_UPLOAD_RESET' && !signal?.aborted && attempt < 2 && now() + retryDelayMs + 50 < deadline;
         if (!retryableReset) throw err;
         await new Promise<void>((resolve, reject) => {
           const onAbort = () => { clearTimeout(t); reject(protocolError('NATIVE_IMAGE_UPLOAD_CANCELLED', 499)); };

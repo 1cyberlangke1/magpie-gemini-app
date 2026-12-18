@@ -9,15 +9,15 @@ import {
 } from '../../native-wire/robin-video.ts';
 import type { DecodedConversationTurnVideos } from '../../native-wire/robin-video.ts';
 import { connectHttp2 } from './outbound-proxy.ts';
-import { rejectMediaError as reject } from './native-media-errors.ts';
+import { assertAccessToken, rejectMediaError as reject } from './native-media-errors.ts';
 import { classifyNativeTurnEnd } from './native-media-common.ts';
+import { NATIVE_ORIGIN } from './native-transport-wire.ts';
 import { sendUnaryGrpcRaw } from './unary-grpc-transport.ts';
 
 export const MAX_VIDEO_POLL_RESPONSE_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_VIDEO_POLL_INTERVAL_MS = 5_000;
 
 const GET_CONVERSATION_TURN_RPC = '/assistant.mobile.robin.RobinService/GetConversationTurn';
-const ROBIN_ORIGIN = 'https://robinfrontend-pa.googleapis.com';
 
 export interface PollNativeVideoTurnIdentifiers {
   conversationId: string;
@@ -46,15 +46,11 @@ export async function pollNativeVideoTurn(
     signal,
     timeoutMs = 30_000,
     maxBytes = MAX_VIDEO_POLL_RESPONSE_BYTES,
-    origin = ROBIN_ORIGIN,
+    origin = NATIVE_ORIGIN,
     connect = connectHttp2,
   }: PollNativeVideoTurnOptions = {},
 ): Promise<DecodedConversationTurnVideos> {
-  if (typeof accessToken !== 'string' || !accessToken || /\s/.test(accessToken)) {
-    reject('NATIVE_CREDENTIAL_REQUIRED', 'Missing OAuth access token for video polling.', 503, {
-      generationCommitted: true,
-    });
-  }
+  assertAccessToken(accessToken, 'Missing OAuth access token for video polling.', { generationCommitted: true });
   if (signal?.aborted) {
     reject('REQUEST_CANCELLED', 'Video generation polling was cancelled.', 499, {
       generationCommitted: true,

@@ -12,13 +12,10 @@ import type { PromptToolLimits, PromptToolLimitsInput } from './prompt-tool-sche
 
 export function stripToolAnnotations(tools: unknown): unknown[] {
   if (!Array.isArray(tools)) return tools as unknown[];
-  return (tools as unknown[]).map((toolRaw: unknown): unknown => {
-    if (!plainObject(toolRaw)) return toolRaw;
-    const tool = toolRaw;
-    const fnRaw = tool.function ?? tool;
-    if (!plainObject(fnRaw)) return tool;
-    const fn = fnRaw;
-    if (fn.parameters === undefined) return tool;
+  return (tools as unknown[]).map((tool: unknown): unknown => {
+    if (!plainObject(tool)) return tool;
+    const fn = tool.function ?? tool;
+    if (!plainObject(fn) || fn.parameters === undefined) return tool;
     const cleaned: Record<string, unknown> = { ...fn, parameters: stripSchemaAnnotations(fn.parameters) };
     return tool.function ? { ...tool, function: cleaned } : cleaned;
   });

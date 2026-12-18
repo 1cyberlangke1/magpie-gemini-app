@@ -24,50 +24,29 @@ export interface IdleDeadlineSelection {
 }
 export function selectIdleDeadline(facts: IdleDeadlineFacts | null | undefined, now: number = Date.now()): IdleDeadlineSelection {
   if (!facts?.verified) return { kind: null, ms: null };
-  const elapsed = (anchor: number | null | undefined): number => (anchor !== null && anchor !== undefined ? Math.max(0, now - anchor) : 0);
-  const completeRemaining = (facts.modelComplete && facts.postCompleteGraceMs != null)
-    ? Math.max(0, facts.postCompleteGraceMs - elapsed(facts.modelCompleteAt))
-    : null;
+  const remaining = (budgetMs: number | null | undefined, anchor: number | null | undefined): number | null =>
+    budgetMs == null ? null : Math.max(0, budgetMs - (anchor != null ? Math.max(0, now - anchor) : 0));
+  const completeRemaining = facts.modelComplete ? remaining(facts.postCompleteGraceMs, facts.modelCompleteAt) : null;
   if (facts.hasLiveToolError || facts.hasClosedToolError) {
     const toolErrorRemaining = facts.hasLiveToolError
       ? (facts.postToolIdleMs == null ? null : Math.max(0, (facts.liveToolErrorDeadline ?? now) - now))
-      : (facts.postToolIdleMs == null ? null : Math.max(0, facts.postToolIdleMs - elapsed(facts.lastTextProgressAt)));
-    if (toolErrorRemaining !== null && (completeRemaining === null || toolErrorRemaining <= completeRemaining)) {
-      return { kind: 'post_tool_error', ms: toolErrorRemaining };
-    }
-    if (completeRemaining !== null) {
-      return { kind: 'post_tool_error', ms: completeRemaining };
-    }
-    return { kind: null, ms: null };
+      : remaining(facts.postToolIdleMs, facts.lastTextProgressAt);
+    const ms = toolErrorRemaining !== null && completeRemaining !== null
+      ? Math.min(toolErrorRemaining, completeRemaining)
+      : (toolErrorRemaining ?? completeRemaining);
+    return ms !== null ? { kind: 'post_tool_error', ms } : { kind: null, ms: null };
   }
-  if (facts.modelComplete && facts.hasText) {
-    return { kind: 'post_complete', ms: completeRemaining };
-  }
-  if (facts.hasLiveCalls && !facts.streamingTool) {
-    return {
-      kind: 'post_tool',
-      ms: facts.postToolIdleMs == null ? null : Math.max(0, facts.postToolIdleMs - elapsed(facts.lastTextProgressAt)),
-    };
-  }
+  if (facts.modelComplete && facts.hasText) return { kind: 'post_complete', ms: completeRemaining };
+  if (facts.hasLiveCalls && !facts.streamingTool) return { kind: 'post_tool', ms: remaining(facts.postToolIdleMs, facts.lastTextProgressAt) };
   if (facts.cleanOutput) {
     if (facts.awaitingOptionalTool) {
       const toolBudgetMs = (facts.postOutputToolIdleMs === undefined ? facts.postOutputIdleMs : facts.postOutputToolIdleMs) ?? null;
-      if (toolBudgetMs === null) return { kind: 'post_output', ms: null };
-      const progressAnchor = facts.lastGenerationProgressAt ?? facts.lastTextProgressAt;
-      const idleRemaining = Math.max(0, toolBudgetMs - elapsed(progressAnchor));
-      const maxHoldMs = facts.maxPostOutputThoughtHoldMs;
-      const capRemaining = (maxHoldMs !== null && maxHoldMs !== undefined && facts.lastTextProgressAt !== null && facts.lastTextProgressAt !== undefined)
-        ? Math.max(0, maxHoldMs - elapsed(facts.lastTextProgressAt))
-        : null;
-      return {
-        kind: 'post_output',
-        ms: capRemaining === null ? idleRemaining : Math.min(idleRemaining, capRemaining),
-      };
+      const idleRemaining = remaining(toolBudgetMs, facts.lastGenerationProgressAt ?? facts.lastTextProgressAt);
+      if (idleRemaining === null) return { kind: 'post_output', ms: null };
+      const capRemaining = facts.lastTextProgressAt != null ? remaining(facts.maxPostOutputThoughtHoldMs, facts.lastTextProgressAt) : null;
+      return { kind: 'post_output', ms: capRemaining === null ? idleRemaining : Math.min(idleRemaining, capRemaining) };
     }
-    return {
-      kind: 'post_output',
-      ms: facts.postOutputIdleMs == null ? null : Math.max(0, facts.postOutputIdleMs - elapsed(facts.lastTextProgressAt)),
-    };
+    return { kind: 'post_output', ms: remaining(facts.postOutputIdleMs, facts.lastTextProgressAt) };
   }
   return { kind: null, ms: null };
 }
