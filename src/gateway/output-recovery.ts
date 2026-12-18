@@ -53,10 +53,13 @@ export function inspectNativeOutput(fields: ProtoField[], preParsedModelFields: 
     return found[0];
   };
   const refusal = [13, 17].some(number => singular(fields, number) !== undefined);
+  const safeParse = (bytes: Buffer): ProtoField[] => {
+    try { return parse(bytes); } catch { throw protocolError('INVALID_NATIVE_RESPONSE', 502); }
+  };
   const model = singular(fields, 1);
-  const mf = model ? (Array.isArray(preParsedModelFields) ? preParsedModelFields : parse(model.payload)) : [];
+  const mf = model ? (Array.isArray(preParsedModelFields) ? preParsedModelFields : safeParse(model.payload)) : [];
   const shareable = singular(mf, 7), thoughts = singular(mf, 12);
-  const tf = thoughts ? parse(thoughts.payload) : [];
+  const tf = thoughts ? safeParse(thoughts.payload) : [];
   const thoughtText = singular(tf, 1);
   let thoughtBytes = thoughtText?.payload.length ?? 0;
   for (const field of tf) {

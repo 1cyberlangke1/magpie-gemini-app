@@ -88,7 +88,7 @@ export class PrefixCacheAttempt {
       !recoveryCode &&
       !recoveryReason,
     );
-    if (this.lease && !this.leaseSettled && !this.deltaAttempted && accountId !== this.lease.accountId) {
+    if (this.lease && !this.leaseSettled && !canUseDelta) {
       this.lease.releaseWithoutCommit();
       this.leaseSettled = true;
       this.lease = null;
@@ -153,6 +153,7 @@ export class PrefixCacheAttempt {
           savedWireBytes: this.winningSavedWireBytes,
         });
         this.leaseSettled = true;
+        this.lease = null;
       } else if (this.winningShouldSeed && this.winningSeedGuard) {
         this.#cache.commitSeed({
           owner: this.#owner,
@@ -164,9 +165,12 @@ export class PrefixCacheAttempt {
           guard: this.winningSeedGuard,
         });
       }
-    } else if (this.lease && !this.leaseSettled) {
-      this.lease.invalidate();
+    }
+    if (this.lease && !this.leaseSettled) {
+      if (this.deltaAttempted) this.lease.invalidate();
+      else this.lease.releaseWithoutCommit();
       this.leaseSettled = true;
+      this.lease = null;
     }
   }
 

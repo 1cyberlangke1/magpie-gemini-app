@@ -140,8 +140,8 @@ export class NativeDirectProvider {
    * gateway calls normalizer -> runTurn -> writer itself. */
   async executeChatCompletion(accountId: string, payload: unknown, res: ResponseWriterLike, context: NativeTurnContext = {}): Promise<void> {
     try {
-      const body = normalizeChatRequest(payload as ChatRequestPayload);
-      const result = await this.runTurn(accountId, body, (): void => {}, context);
+      const body = normalizeChatRequest(payload as ChatRequestPayload, { allowAutoModel: this.allowAutoModel });
+      const result = await this.runTurn(accountId, body, (): void => {}, { ...context, preNormalized: true });
       writeChatResponse(res, result, { stream: body.stream ?? false, includeUsage: body.stream_options?.include_usage ?? false });
     } catch (error) {
       const safe = safeFailure(error);
