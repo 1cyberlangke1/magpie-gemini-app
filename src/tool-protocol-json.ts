@@ -6,21 +6,6 @@ export type { JsonValue };
 const JSON_SCALAR_RE = /(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/y;
 const HEX4_RE = /[0-9a-fA-F]{4}/y;
 
-function isWellFormedUtf16(str: string): boolean {
-  for (let i = 0; i < str.length; i++) {
-    const code = str.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      if (i + 1 >= str.length) return false;
-      const next = str.charCodeAt(i + 1);
-      if (next < 0xdc00 || next > 0xdfff) return false;
-      i++;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /** Bounded JSON parser: rejects duplicate keys, non-finite numbers and deep or
  * oversized trees, rather than silently overwriting ambiguous arguments. */
 export function parseBoundedJson(textInput: unknown, { status = 400 }: { status?: number } = {}): JsonValue {
@@ -49,12 +34,12 @@ export function parseBoundedJson(textInput: unknown, { status = 400 }: { status?
       if (code === 34) {
         if (!hasEscape) {
           const raw = text.slice(start + 1, pos - 1);
-          if (hasSurrogate && !isWellFormedUtf16(raw)) bad('invalid_surrogate');
+          if (hasSurrogate && !raw.isWellFormed()) bad('invalid_surrogate');
           return raw;
         }
         let result: unknown;
         try { result = JSON.parse(text.slice(start, pos)); } catch { bad('invalid_syntax'); }
-        if (typeof result !== 'string' || !isWellFormedUtf16(result)) bad('invalid_surrogate');
+        if (typeof result !== 'string' || !result.isWellFormed()) bad('invalid_surrogate');
         return result as string;
       }
       if (code === 10 || code === 13) bad('raw_newline_in_string');

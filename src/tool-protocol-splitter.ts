@@ -225,6 +225,12 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
   };
   const scanInlineText = (text: string, raw: string, eol: string, events: SplitterEvent[], { interrupted = false, allowToolFence = true, persistTicks = true, rawOffset = 0 }: { interrupted?: boolean; allowToolFence?: boolean; persistTicks?: boolean; rawOffset?: number } = {}): void => {
     let ticks = persistTicks ? inlineTicks : 0;
+    if (ticks > 0) {
+      if (text.indexOf('`') === -1) { pushContent(events, raw); return; }
+    } else if (!interrupted && text.indexOf('`') === -1 && text.indexOf('[') === -1 && text.indexOf('\\') === -1) {
+      pushContent(events, raw);
+      return;
+    }
     let lastBacktickRun: Map<number, number> | null = null;
     let out: string | null = null;
     let copyFrom = 0;
