@@ -1,11 +1,74 @@
 /** Shared error and plain-object helpers for native media generation modules (image, music, video). */
 import { fault } from './oauth-client-defaults.ts';
 import type { FaultError } from './oauth-client-defaults.ts';
+import { plainObject as isPlainObject } from '../prompt-tool-schema.ts';
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Reflect.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+export { isPlainObject };
+
+export interface MediaGenModelSpec<TNum extends number | null = number | null> {
+  id: string;
+  routingModel: string;
+  modeCategory: TNum;
+  thinkingLevel: TNum;
+  smartModelSelection: boolean;
+}
+
+export function isValidAccessToken(token: unknown): token is string {
+  return typeof token === 'string' && token.length > 0 && !/\s/.test(token);
+}
+
+export function assertAccessToken(
+  token: unknown,
+  message: string = 'Missing OAuth access token.',
+  extra: Record<string, unknown> | null = null,
+): asserts token is string {
+  if (!isValidAccessToken(token)) rejectMediaError('NATIVE_CREDENTIAL_REQUIRED', message, 503, extra);
+}
+
+export function clampPositiveInt(
+  value: unknown,
+  fallback: number,
+  { min = 1, max = Number.POSITIVE_INFINITY }: { min?: number; max?: number } = {},
+): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.max(min, Math.min(Math.floor(value), max))
+    : fallback;
+}
+
+export function normalizeMediaEnum(
+  raw: unknown,
+  {
+    defaultValue,
+    allowed,
+    fieldName,
+    errorCode,
+    aliases,
+  }: {
+    defaultValue: string;
+    allowed: readonly string[];
+    fieldName: string;
+    errorCode: string;
+    aliases?: Readonly<Record<string, string>>;
+  },
+): string {
+  if (raw === undefined || raw === null || raw === '') return defaultValue;
+  if (typeof raw !== 'string') {
+    rejectMediaError(errorCode, `\`${fieldName}\` must be one of: ${allowed.join(', ')}.`);
+  }
+  const trimmed = raw.trim().toLowerCase();
+  const normalized = aliases && Object.hasOwn(aliases, trimmed) ? (aliases[trimmed] as string) : trimmed;
+  if (!allowed.includes(normalized)) {
+    rejectMediaError(errorCode, `Unsupported \`${fieldName}\` "${raw.trim()}". Supported: ${allowed.join(', ')}.`);
+  }
+  return normalized;
+}
+
+export function parseOptionalMediaBoolean(value: unknown, fieldName: string): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== 'boolean') {
+    rejectMediaError('INVALID_REQUEST', `\`${fieldName}\` must be a boolean.`);
+  }
+  return value;
 }
 
 /** 输入：错误码/消息/状态/附加字段；输出：永不返回；行为：附加公开字段后抛错。 */

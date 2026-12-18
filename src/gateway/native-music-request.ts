@@ -3,8 +3,7 @@
  * normalization and request validation.
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
-import { rejectMediaError as reject } from './native-media-errors.ts';
-import { resolveMediaModelSpec, validateMediaPromptRequest } from './native-media-errors.ts';
+import { normalizeMediaEnum, parseOptionalMediaBoolean, resolveMediaModelSpec, validateMediaPromptRequest, type MediaGenModelSpec } from './native-media-errors.ts';
 
 export const MAX_MUSIC_GEN_PROMPT_BYTES = 32 * 1024;
 // Sized so Base64 expansion (~4/3) + JSON-RPC envelope + optional cover stay under the
@@ -42,13 +41,7 @@ export const MUSIC_GEN_MODEL_SPECS = Object.freeze({
 });
 
 export const SUPPORTED_MUSIC_GEN_MODELS = Object.freeze(Object.keys(MUSIC_GEN_MODEL_SPECS));
-export interface MusicGenModelSpec {
-  id: string;
-  routingModel: string;
-  modeCategory: number | null;
-  thinkingLevel: number | null;
-  smartModelSelection: boolean;
-}
+export type MusicGenModelSpec = MediaGenModelSpec;
 
 const SAFE_MUSIC_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
@@ -59,15 +52,12 @@ export function resolveMusicGenModelSpec(rawModel: unknown = 'lyria', { allowAut
 
 /** 输入：原始格式；输出：规范化格式；行为：空值默认 mp3。 */
 export function normalizeMusicGenFormat(rawFormat: unknown = 'mp3'): string {
-  if (rawFormat === undefined || rawFormat === null || rawFormat === '') return 'mp3';
-  if (typeof rawFormat !== 'string') {
-    reject('UNSUPPORTED_MUSIC_FORMAT', `\`format\` must be one of: ${MUSIC_GEN_FORMATS.join(', ')}.`);
-  }
-  const normalized = rawFormat.trim().toLowerCase();
-  if (!MUSIC_GEN_FORMATS.includes(normalized)) {
-    reject('UNSUPPORTED_MUSIC_FORMAT', `Unsupported \`format\` "${rawFormat.trim()}". Supported: ${MUSIC_GEN_FORMATS.join(', ')}.`);
-  }
-  return normalized;
+  return normalizeMediaEnum(rawFormat, {
+    defaultValue: 'mp3',
+    allowed: MUSIC_GEN_FORMATS,
+    fieldName: 'format',
+    errorCode: 'UNSUPPORTED_MUSIC_FORMAT',
+  });
 }
 
 export function sanitizeMusicFilename(rawName: unknown, format: string = 'mp3'): string {
@@ -118,13 +108,7 @@ export function normalizeMusicGenerationRequest(
   const rawModel = validatedBody.model === undefined || validatedBody.model === null ? defaultModel : validatedBody.model;
   const modelSpec = resolveMusicGenModelSpec(rawModel, { allowAutoModel });
   const format = normalizeMusicGenFormat(validatedBody.format);
-  let includeCover = false;
-  if (validatedBody.include_cover !== undefined && validatedBody.include_cover !== null) {
-    if (typeof validatedBody.include_cover !== 'boolean') {
-      reject('INVALID_REQUEST', '`include_cover` must be a boolean.');
-    }
-    includeCover = validatedBody.include_cover;
-  }
+  const includeCover = parseOptionalMediaBoolean(validatedBody.include_cover, 'include_cover');
 
   return {
     prompt,

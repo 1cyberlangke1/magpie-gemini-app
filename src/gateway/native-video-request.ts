@@ -3,8 +3,7 @@
  * normalization, filename sanitization and request validation.
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
-import { rejectMediaError as reject } from './native-media-errors.ts';
-import { resolveMediaModelSpec, validateMediaPromptRequest } from './native-media-errors.ts';
+import { normalizeMediaEnum, parseOptionalMediaBoolean, rejectMediaError as reject, resolveMediaModelSpec, validateMediaPromptRequest, type MediaGenModelSpec } from './native-media-errors.ts';
 import { normalizeReferenceImages } from './native-image-reference.ts';
 import type { NormalizedReferenceImage } from './native-image-reference.ts';
 
@@ -39,13 +38,7 @@ export const VIDEO_GEN_MODEL_SPECS = Object.freeze({
 });
 
 export const SUPPORTED_VIDEO_GEN_MODELS = Object.freeze(Object.keys(VIDEO_GEN_MODEL_SPECS));
-export interface VideoGenModelSpec {
-  id: string;
-  routingModel: string;
-  modeCategory: number;
-  thinkingLevel: number;
-  smartModelSelection: boolean;
-}
+export type VideoGenModelSpec = MediaGenModelSpec<number>;
 
 const SAFE_VIDEO_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 
@@ -55,30 +48,26 @@ export function resolveVideoGenModelSpec(rawModel: unknown = 'veo'): VideoGenMod
 }
 
 /** 输入：原始画幅比；输出：规范化画幅；行为：landscape/portrait 别名映射。 */
+const VIDEO_ASPECT_ALIASES: Readonly<Record<string, string>> = { landscape: '16:9', portrait: '9:16' };
+
 export function normalizeVideoAspectRatio(rawRatio: unknown = '16:9'): string {
-  if (rawRatio === undefined || rawRatio === null || rawRatio === '') return '16:9';
-  if (typeof rawRatio !== 'string') {
-    reject('UNSUPPORTED_ASPECT_RATIO', `\`aspect_ratio\` must be one of: ${VIDEO_GEN_ASPECT_RATIOS.join(', ')}.`);
-  }
-  const trimmed = rawRatio.trim().toLowerCase();
-  const alias = trimmed === 'landscape' ? '16:9' : trimmed === 'portrait' ? '9:16' : trimmed;
-  if (!VIDEO_GEN_ASPECT_RATIOS.includes(alias)) {
-    reject('UNSUPPORTED_ASPECT_RATIO', `Unsupported \`aspect_ratio\` "${rawRatio.trim()}". Supported: ${VIDEO_GEN_ASPECT_RATIOS.join(', ')}.`);
-  }
-  return alias;
+  return normalizeMediaEnum(rawRatio, {
+    defaultValue: '16:9',
+    allowed: VIDEO_GEN_ASPECT_RATIOS,
+    fieldName: 'aspect_ratio',
+    errorCode: 'UNSUPPORTED_ASPECT_RATIO',
+    aliases: VIDEO_ASPECT_ALIASES,
+  });
 }
 
 /** 输入：原始格式；输出：规范化格式；行为：空值默认 mp4。 */
 export function normalizeVideoFormat(rawFormat: unknown = 'mp4'): string {
-  if (rawFormat === undefined || rawFormat === null || rawFormat === '') return 'mp4';
-  if (typeof rawFormat !== 'string') {
-    reject('UNSUPPORTED_VIDEO_FORMAT', `\`format\` must be one of: ${VIDEO_GEN_FORMATS.join(', ')}.`);
-  }
-  const normalized = rawFormat.trim().toLowerCase();
-  if (!VIDEO_GEN_FORMATS.includes(normalized)) {
-    reject('UNSUPPORTED_VIDEO_FORMAT', `Unsupported \`format\` "${rawFormat.trim()}". Supported: ${VIDEO_GEN_FORMATS.join(', ')}.`);
-  }
-  return normalized;
+  return normalizeMediaEnum(rawFormat, {
+    defaultValue: 'mp4',
+    allowed: VIDEO_GEN_FORMATS,
+    fieldName: 'format',
+    errorCode: 'UNSUPPORTED_VIDEO_FORMAT',
+  });
 }
 
 export function sanitizeVideoFilename(rawName: unknown, format: string = 'mp4'): string {
@@ -138,13 +127,7 @@ export function normalizeVideoGenerationRequest(
   const format = normalizeVideoFormat(validatedBody.format);
   const mimeType = format === 'gif' ? 'image/gif' : 'video/mp4';
 
-  let includeThumbnail = false;
-  if (validatedBody.include_thumbnail !== undefined && validatedBody.include_thumbnail !== null) {
-    if (typeof validatedBody.include_thumbnail !== 'boolean') {
-      reject('INVALID_REQUEST', '`include_thumbnail` must be a boolean.');
-    }
-    includeThumbnail = validatedBody.include_thumbnail;
-  }
+  const includeThumbnail = parseOptionalMediaBoolean(validatedBody.include_thumbnail, 'include_thumbnail');
 
   const effectiveMaxRefs =
     Number.isSafeInteger(maxReferenceImages) && maxReferenceImages > 0

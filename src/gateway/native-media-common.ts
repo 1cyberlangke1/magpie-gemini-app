@@ -15,7 +15,7 @@ import {
 import { sanitizeUpstreamMessage } from './native-evidence.ts';
 import type { ImageBlobCacheEntry } from './image-upload.ts';
 import type { downloadGeneratedImage, DownloadedGeneratedImage } from './native-image-download.ts';
-import { errorField, rejectMediaError } from './native-media-errors.ts';
+import { assertAccessToken, errorField, isValidAccessToken, rejectMediaError } from './native-media-errors.ts';
 import type { MediaGenerationError } from './native-media-errors.ts';
 import { bestEffort } from '../best-effort.ts';
 import { resolveNativeImageAttachments } from './image-upload.ts';
@@ -68,9 +68,7 @@ export function initMediaGenerationBudget(
     mediaLabel: MediaLabel;
   },
 ): MediaGenerationBudget {
-  if (typeof accessToken !== 'string' || !accessToken || /\s/.test(accessToken)) {
-    rejectMediaError('NATIVE_CREDENTIAL_REQUIRED', 'Missing OAuth access token.', 503);
-  }
+  assertAccessToken(accessToken);
   const labelCap = capitalize(opts.mediaLabel);
   if (opts.signal?.aborted) {
     rejectMediaError('REQUEST_CANCELLED', `${labelCap} generation was cancelled.`, 499);
@@ -175,7 +173,7 @@ export function createSameAccountTokenRefresher(opts: {
       refreshedOnce = true;
       try {
         const fresh = await (opts.refreshAccessToken as () => Promise<string> | string)();
-        if (typeof fresh === 'string' && fresh && !/\s/.test(fresh)) {
+        if (isValidAccessToken(fresh)) {
           activeToken = fresh;
           return fresh;
         }
@@ -356,8 +354,6 @@ export interface DirectNativeMediaTurnResult<TAsset> {
   attribution: string | null;
   modelDisplayName: string | null;
   assets: TAsset[];
-  exitReason: string;
-  wireEnded: boolean;
 }
 
 export async function runDirectNativeMediaTurn<TAsset>(opts: {
@@ -523,11 +519,9 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
   return {
     created: Math.floor(now() / 1000),
     model: opts.model,
-    attribution: attributionValue || (displayName ? `Used ${displayName} model` : null),
+    attribution: formatMediaAttribution(attributionValue, displayName),
     modelDisplayName: displayName || null,
     assets: latestAssets,
-    exitReason: turnResult.exitReason,
-    wireEnded: turnResult.wireEnded,
   };
 }
 
@@ -596,4 +590,8 @@ export async function prepareMediaReferenceImages(
     }
   };
   return { uploadedImages, turnRemaining, evictStaleCachedBlobs };
+}
+
+export function formatMediaAttribution(attribution: string | null | undefined, modelDisplayName: string | null | undefined): string | null {
+  return attribution || (modelDisplayName ? `Used ${modelDisplayName} model` : null);
 }

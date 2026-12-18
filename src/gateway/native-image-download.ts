@@ -8,9 +8,8 @@ import {
 } from '../image-input.ts';
 import type { DecodedImageBytes } from '../image-input.ts';
 import type { ProxyFetchImpl } from './outbound-proxy.ts';
-import { fetchBoundedMediaBytes } from './contribution-media-download.ts';
-import { errorField, rejectMediaError as reject } from './native-media-errors.ts';
-import { hasControlChars } from '../text-guards.ts';
+import { fetchBoundedMediaBytes, parseStrictGoogleHttpsUrl } from './contribution-media-download.ts';
+import { assertAccessToken, clampPositiveInt, errorField, rejectMediaError as reject } from './native-media-errors.ts';
 
 export const MAX_GENERATED_IMAGE_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000;
@@ -21,26 +20,14 @@ const ALLOWED_GENERATED_MIMES = new Set(SUPPORTED_IMAGE_MIMES);
 
 /** 输入：上游图片 URL；输出：规范化下载 URL；行为：严格 Google 域名/路径校验。 */
 export function validateGeneratedImageUrl(rawUrl: unknown, { allowGgPath = false }: { allowGgPath?: boolean | undefined } = {}): string {
-  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 2048 || hasControlChars(rawUrl) || /\s/.test(rawUrl)) {
-    reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream returned an invalid generated image URL.', 502);
-  }
-  let parsed!: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream returned an unparseable generated image URL.', 502);
-  }
+  const parsed = parseStrictGoogleHttpsUrl(rawUrl, {
+    maxLength: 2048,
+    hostname: 'lh3.googleusercontent.com',
+    errorCode: 'UNSAFE_GENERATED_IMAGE_URL',
+    mediaLabel: 'image',
+  });
   const pathRe = allowGgPath ? GENERATED_THUMBNAIL_PATH_RE : GENERATED_IMAGE_PATH_RE;
-  if (
-    parsed.protocol !== 'https:' ||
-    parsed.hostname !== 'lh3.googleusercontent.com' ||
-    parsed.port !== '' ||
-    parsed.username !== '' ||
-    parsed.password !== '' ||
-    parsed.search !== '' ||
-    parsed.hash !== '' ||
-    !pathRe.test(parsed.pathname)
-  ) {
+  if (parsed.search !== '' || !pathRe.test(parsed.pathname)) {
     reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream generated image URL failed strict Google origin verification.', 502);
   }
   const fullPath = parsed.pathname.includes('=') ? parsed.pathname : `${parsed.pathname}=s0`;
@@ -72,17 +59,13 @@ export async function downloadGeneratedImage(
     fetchImpl = fetch,
   }: DownloadGeneratedImageOptions = {},
 ): Promise<DownloadedGeneratedImage> {
-  if (typeof accessToken !== 'string' || !accessToken || /\s/.test(accessToken)) {
-    reject('NATIVE_CREDENTIAL_REQUIRED', 'Missing OAuth access token for generated image download.', 503);
-  }
+  assertAccessToken(accessToken, 'Missing OAuth access token for generated image download.');
   const targetUrl = validateGeneratedImageUrl(rawUrl, { allowGgPath });
   if (signal?.aborted) {
     reject('REQUEST_CANCELLED', 'Image download was cancelled.', 499);
   }
   const boundedTimeoutMs = Math.max(1, Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS);
-  const boundedMaxBytes = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0
-    ? Math.max(1, Math.floor(maxBytes))
-    : MAX_GENERATED_IMAGE_BYTES;
+  const boundedMaxBytes = clampPositiveInt(maxBytes, MAX_GENERATED_IMAGE_BYTES);
 
   let rawCt = '';
   const { bytes } = await fetchBoundedMediaBytes({

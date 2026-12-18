@@ -103,8 +103,6 @@ export interface ConsumeNativeMediaTurnResult {
   endEvent: NativeMediaTurnEvent | null;
   wireEnded: boolean;
   exitReason: string;
-  committed: boolean;
-  modelCompleted: boolean;
 }
 interface MediaTurnTimeoutError extends FaultError {
   publicMessage?: string;
@@ -282,7 +280,5 @@ export async function consumeNativeMediaTurn(
     endEvent,
     wireEnded,
     exitReason,
-    committed,
-    modelCompleted,
   };
 }

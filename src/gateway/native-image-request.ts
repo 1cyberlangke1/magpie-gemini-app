@@ -3,10 +3,8 @@
  * aspect-ratio/size mapping, prompt building and request validation.
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
-import { rejectMediaError as reject } from './native-media-errors.ts';
-import { resolveMediaModelSpec } from './native-media-errors.ts';
+import { isPlainObject, rejectMediaError as reject, resolveMediaModelSpec, type MediaGenModelSpec } from './native-media-errors.ts';
 import {
-  isPlainObject,
   MAX_IMAGE_GEN_REFERENCE_IMAGES,
   normalizeReferenceImages,
 } from './native-image-reference.ts';
@@ -77,13 +75,7 @@ export const IMAGE_GEN_MODEL_SPECS = Object.freeze({
 
 export const SUPPORTED_IMAGE_GEN_MODELS = Object.freeze(Object.keys(IMAGE_GEN_MODEL_SPECS));
 
-export interface ImageGenModelSpec {
-  id: string;
-  routingModel: string;
-  modeCategory: number | null;
-  thinkingLevel: number | null;
-  smartModelSelection: boolean;
-}
+export type ImageGenModelSpec = MediaGenModelSpec;
 
 /** 输入：原始模型名；输出：模型规格；行为：不支持即抛错。 */
 export function resolveImageGenModelSpec(rawModel: unknown = 'nano-banana', { allowAutoModel = false }: { allowAutoModel?: boolean | undefined } = {}): ImageGenModelSpec {

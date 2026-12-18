@@ -8,7 +8,7 @@
 import { validateMediaContainer } from '../image-input.ts';
 import { fetchWithProxy } from './outbound-proxy.ts';
 import type { ProxyFetchImpl } from './outbound-proxy.ts';
-import { errorField, rejectMediaError } from './native-media-errors.ts';
+import { assertAccessToken, errorField, rejectMediaError } from './native-media-errors.ts';
 import { bestEffort } from '../best-effort.ts';
 import { hasControlChars } from '../text-guards.ts';
 
@@ -134,14 +134,11 @@ export interface ValidateContributionDownloadUrlOptions {
   errorCode?: string | undefined;
   mediaLabel?: string | undefined;
 }
-export function validateContributionDownloadUrl(
+export function parseStrictGoogleHttpsUrl(
   rawUrl: unknown,
-  {
-    errorCode = 'UNSAFE_GENERATED_MEDIA_URL',
-    mediaLabel = 'media',
-  }: ValidateContributionDownloadUrlOptions = {},
-): string {
-  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 4096 || hasControlChars(rawUrl) || /\s/.test(rawUrl)) {
+  { maxLength, hostname, errorCode, mediaLabel }: { maxLength: number; hostname: string; errorCode: string; mediaLabel: string },
+): URL {
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > maxLength || hasControlChars(rawUrl) || /\s/.test(rawUrl)) {
     rejectDownload(errorCode, `Upstream returned an invalid generated ${mediaLabel} URL.`, 502);
   }
   let parsed: URL;
@@ -150,18 +147,34 @@ export function validateContributionDownloadUrl(
   } catch {
     rejectDownload(errorCode, `Upstream returned an unparseable generated ${mediaLabel} URL.`, 502);
   }
-  const cParam = parsed.searchParams.get('c');
   if (
     parsed.protocol !== 'https:' ||
-    parsed.hostname !== 'contribution.usercontent.google.com' ||
+    parsed.hostname !== hostname ||
     parsed.port !== '' ||
     parsed.username !== '' ||
     parsed.password !== '' ||
-    parsed.hash !== '' ||
-    parsed.pathname !== '/download' ||
-    !cParam ||
-    cParam.length > 3072
+    parsed.hash !== ''
   ) {
+    rejectDownload(errorCode, `Upstream generated ${mediaLabel} URL failed strict Google origin verification.`, 502);
+  }
+  return parsed;
+}
+
+export function validateContributionDownloadUrl(
+  rawUrl: unknown,
+  {
+    errorCode = 'UNSAFE_GENERATED_MEDIA_URL',
+    mediaLabel = 'media',
+  }: ValidateContributionDownloadUrlOptions = {},
+): string {
+  const parsed = parseStrictGoogleHttpsUrl(rawUrl, {
+    maxLength: 4096,
+    hostname: 'contribution.usercontent.google.com',
+    errorCode,
+    mediaLabel,
+  });
+  const cParam = parsed.searchParams.get('c');
+  if (parsed.pathname !== '/download' || !cParam || cParam.length > 3072) {
     rejectDownload(
       errorCode,
       `Upstream generated ${mediaLabel} URL failed strict Google origin verification.`,
@@ -225,9 +238,7 @@ export async function downloadContributionMedia(
     timeout: codes.timeout || 'GENERATED_MEDIA_DOWNLOAD_TIMEOUT',
   };
 
-  if (typeof accessToken !== 'string' || !accessToken || /\s/.test(accessToken)) {
-    rejectDownload('NATIVE_CREDENTIAL_REQUIRED', `Missing OAuth access token for generated ${mediaLabel} download.`, 503);
-  }
+  assertAccessToken(accessToken, `Missing OAuth access token for generated ${mediaLabel} download.`);
   const targetUrl = validateContributionDownloadUrl(rawUrl, { errorCode: c.unsafeUrl, mediaLabel });
   if (signal?.aborted) {
     rejectDownload('REQUEST_CANCELLED', `${(mediaLabel[0] as string).toUpperCase()}${mediaLabel.slice(1)} download was cancelled.`, 499);

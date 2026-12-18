@@ -35,22 +35,22 @@ import {
   createSameAccountTokenRefresher,
   downloadCommittedMediaWithAuthRetry,
   downloadSupplementalImageBestEffort,
+  formatMediaAttribution,
   extractClientGeneratePayload,
   extractModelDisplayName,
   initMediaGenerationBudget,
   prepareMediaReferenceImages,
   resolveMediaDeadlineAt,
 } from './native-media-common.ts';
-import { ensureCommittedMediaError, errorField, rejectMediaError as reject, type MediaGenerationError } from './native-media-errors.ts';
+import { errorField, rejectMediaError as reject, type MediaGenerationError } from './native-media-errors.ts';
 
 interface VideoGenerationError extends MediaGenerationError {
   cause?: unknown;
   conversationId?: string;
 }
-const ensureCommittedError = (err: unknown): VideoGenerationError => ensureCommittedMediaError(err, 'VIDEO_GENERATION_FAILED', 'Video generation failed after commit.', { usePrimitiveDetail: true });
 import { DEFAULT_VIDEO_GEN_TIMEOUT_MS } from './native-video-request.ts';
 import type { NormalizedVideoGenerationRequest } from './native-video-request.ts';
-import { downloadGeneratedVideo, downloadGeneratedGif, validateGeneratedGifUrl, validateGeneratedVideoUrl, DEFAULT_GENERATED_VIDEO_DOWNLOAD_TIMEOUT_MS, MAX_SUPPLEMENTAL_THUMBNAIL_TIMEOUT_MS } from './native-video-download.ts';
+import { downloadGeneratedVideo, downloadGeneratedGif, ensureCommittedVideoError as ensureCommittedError, validateGeneratedGifUrl, validateGeneratedVideoUrl, DEFAULT_GENERATED_VIDEO_DOWNLOAD_TIMEOUT_MS, MAX_SUPPLEMENTAL_THUMBNAIL_TIMEOUT_MS } from './native-video-download.ts';
 import type { DownloadedGeneratedGif } from './native-video-download.ts';
 import { pollNativeVideoTurn, DEFAULT_VIDEO_POLL_INTERVAL_MS } from './native-video-poll.ts';
 import { bestEffort, bestEffortValue } from '../best-effort.ts';
@@ -510,7 +510,7 @@ export async function startNativeVideoGeneration(
   return {
     created: Math.floor(now() / 1000),
     model: normalizedRequest.model,
-    attribution: attribution || (modelDisplayName ? `Used ${modelDisplayName} model` : null),
+    attribution: formatMediaAttribution(attribution, modelDisplayName),
     modelDisplayName: modelDisplayName || null,
     conversationId: cid,
     requestId,
@@ -818,7 +818,7 @@ export async function runNativeVideoGeneration(
     return {
       created: started.created,
       model: started.model,
-      attribution: attribution || (modelDisplayName ? `Used ${modelDisplayName} model` : null),
+      attribution: formatMediaAttribution(attribution, modelDisplayName),
       modelDisplayName: modelDisplayName || null,
       conversationCleanedUp,
       videos: [

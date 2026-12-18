@@ -12,9 +12,9 @@ import {
 } from './native-image-download.ts';
 import type { DownloadedGeneratedImage } from './native-image-download.ts';
 import type { ProxyFetchImpl } from './outbound-proxy.ts';
-import { ensureCommittedMediaError, errorField, errorPublicMessage, rejectMediaError as reject } from './native-media-errors.ts';
+import { clampPositiveInt, ensureCommittedMediaError, errorField, errorPublicMessage, rejectMediaError as reject } from './native-media-errors.ts';
 
-const ensureCommittedError = (err: unknown) => ensureCommittedMediaError(err, 'VIDEO_GENERATION_FAILED', 'Video generation failed after commit.', { usePrimitiveDetail: true });
+export const ensureCommittedVideoError = (err: unknown) => ensureCommittedMediaError(err, 'VIDEO_GENERATION_FAILED', 'Video generation failed after commit.', { usePrimitiveDetail: true });
 import { sanitizeVideoFilename } from './native-video-request.ts';
 
 export const MAX_GENERATED_VIDEO_BYTES = 100 * 1024 * 1024;
@@ -71,9 +71,7 @@ export async function downloadGeneratedGif(
     filename,
   }: DownloadGeneratedGifOptions = {},
 ): Promise<DownloadedGeneratedGif> {
-  const boundedMaxBytes = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0
-    ? Math.max(1, Math.min(Math.floor(maxBytes), MAX_GENERATED_VIDEO_BYTES))
-    : MAX_GENERATED_VIDEO_BYTES;
+  const boundedMaxBytes = clampPositiveInt(maxBytes, MAX_GENERATED_VIDEO_BYTES, { max: MAX_GENERATED_VIDEO_BYTES });
   const validatedUrl = validateGeneratedGifUrl(rawUrl);
   let downloaded!: DownloadedGeneratedImage;
   try {
@@ -87,7 +85,7 @@ export async function downloadGeneratedGif(
   } catch (err) {
     const code = errorField(err, 'code');
     if (code === 'REQUEST_CANCELLED' || code === 'NATIVE_CREDENTIAL_REQUIRED') {
-      throw ensureCommittedError(err);
+      throw ensureCommittedVideoError(err);
     }
     const mapped: Record<string, [string, string, number]> = {
       GENERATED_IMAGE_DOWNLOAD_AUTH: ['GENERATED_VIDEO_DOWNLOAD_AUTH', 'Google rejected OAuth authorization while downloading the generated GIF.', 502],
@@ -136,9 +134,7 @@ export async function downloadGeneratedVideo(
     fetchImpl = fetch,
   }: DownloadGeneratedVideoOptions = {},
 ): Promise<DownloadedGeneratedVideo> {
-  const boundedMaxBytes = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0
-    ? Math.max(1, Math.min(Math.floor(maxBytes), MAX_GENERATED_VIDEO_BYTES))
-    : MAX_GENERATED_VIDEO_BYTES;
+  const boundedMaxBytes = clampPositiveInt(maxBytes, MAX_GENERATED_VIDEO_BYTES, { max: MAX_GENERATED_VIDEO_BYTES });
   const { data, mimeType, targetUrl } = await downloadContributionMedia(rawUrl, accessToken, {
     expectedMimeType: 'video/mp4',
     maxBytes: boundedMaxBytes,

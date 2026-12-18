@@ -19,7 +19,6 @@ import {
   downloadCommittedMediaWithAuthRetry,
   downloadSupplementalImageBestEffort,
   initMediaGenerationBudget,
-  resolveMediaDeadlineAt,
   runDirectNativeMediaTurn,
 } from './native-media-common.ts';
 
@@ -137,10 +136,9 @@ export async function runNativeMusicGeneration(
     now = Date.now,
   }: RunNativeMusicGenerationOptions = {},
 ): Promise<RunNativeMusicGenerationResult> {
-  const effectiveDeadlineAt = resolveMediaDeadlineAt(deadlineAt, timeoutMs, now);
   const budget = initMediaGenerationBudget(accessToken, {
     signal,
-    deadlineAt: effectiveDeadlineAt,
+    deadlineAt,
     timeoutMs,
     now,
     mediaLabel: 'music',
@@ -204,12 +202,12 @@ export async function runNativeMusicGeneration(
       initialToken: accessToken,
       refreshAccessToken,
       signal,
-      remainingMs: () => effectiveDeadlineAt - now(),
+      remainingMs: budget.remainingMs,
       ensureCommittedError,
     });
     const downloaded = await downloadCommittedMediaWithAuthRetry({
       mediaLabel: 'music',
-      effectiveDeadlineAt,
+      effectiveDeadlineAt: budget.effectiveDeadlineAt,
       downloadTimeoutMs,
       now,
       signal,
@@ -227,7 +225,7 @@ export async function runNativeMusicGeneration(
       url: selected.coverUrl,
       enabled: normalizedRequest.includeCover,
       maxTimeoutMs: coverTimeoutMs,
-      remainingMs: () => Math.floor(effectiveDeadlineAt - now()),
+      remainingMs: budget.remainingMs,
       signal,
       tokenRefresher,
       downloadImage: downloadCover,
