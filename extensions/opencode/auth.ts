@@ -214,17 +214,18 @@ const loggedOutError = (): Error =>
 const accountChangedError = (): Error =>
   oauthError('Google Gemini OAuth account changed during token refresh; retry request.', 'OAUTH_ACCOUNT_CHANGED');
 
+const SUBSCRIPTION_PLAN_LABELS: ReadonlyMap<string, string> = new Map([
+  ['free', 'Free'],
+  ['pro', 'Pro'],
+  ['ultra', 'Ultra'],
+  ['plus', 'Plus'],
+  ['ultra_neon', 'Ultra Neon'],
+]);
+
 export function formatSubscriptionPlan(tier: string | null | undefined): string {
   const raw = typeof tier === 'string' ? tier.trim() : '';
   if (!raw || raw === 'unknown') return '';
-  const labels: Readonly<Record<string, string>> = {
-    free: 'Free',
-    pro: 'Pro',
-    ultra: 'Ultra',
-    plus: 'Plus',
-    ultra_neon: 'Ultra Neon',
-  };
-  return labels[raw.toLowerCase()] ?? raw;
+  return SUBSCRIPTION_PLAN_LABELS.get(raw.toLowerCase()) ?? raw;
 }
 
 // 输入：Google GetUsageInfo 行的英文标签；输出：Magpie i18n 可翻译的窗口名。

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { startLoopbackLogin as realStartLoopbackLogin, refreshNativeCredential as realRefreshNativeCredential } from '../native-wire/oauth-loopback.ts';
 
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
-import { localizeUsageWindowName } from '../extensions/opencode/auth.ts';
+import { formatSubscriptionPlan, localizeUsageWindowName } from '../extensions/opencode/auth.ts';
 
 
 import { VIRTUAL_BASE_URL } from '../extensions/opencode/models.ts';
@@ -490,3 +490,15 @@ void test('OpenCode auth handles account switch and logout cleanly without stale
   assert.deepEqual(retrySeenTokens, ['retry-A-tok']);
 });
 
+
+void test('formatSubscriptionPlan ignores Object.prototype keys and formats known tiers', () => {
+  assert.equal(formatSubscriptionPlan('free'), 'Free');
+  assert.equal(formatSubscriptionPlan('PRO'), 'Pro');
+  assert.equal(formatSubscriptionPlan('ultra_neon'), 'Ultra Neon');
+  assert.equal(formatSubscriptionPlan('unknown'), '');
+  assert.equal(formatSubscriptionPlan('  '), '');
+  assert.equal(formatSubscriptionPlan('constructor'), 'constructor');
+  assert.equal(formatSubscriptionPlan('CONSTRUCTOR'), 'CONSTRUCTOR');
+  assert.equal(formatSubscriptionPlan('__proto__'), '__proto__');
+  assert.equal(formatSubscriptionPlan('toString'), 'toString');
+});
