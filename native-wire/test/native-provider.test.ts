@@ -258,7 +258,7 @@ void test('SSE does not start or release calls/text before the successful end is
 
 void test('nonmonotonic, malformed, native-tool, duplicate evidence and frame budgets fail safely', async () => {
   await rejects(fixture([event(frame('hello')), event(frame('changed')), end()]).p.runTurn('a', request()), 'NON_MONOTONIC_NATIVE_RESPONSE');
-  await rejects(fixture([event(Buffer.from([0xff])), end()]).p.runTurn('a', request()), 'NATIVE_TURN_FAILED');
+  await rejects(fixture([event(Buffer.from([0xff])), end()]).p.runTurn('a', request()), 'INVALID_NATIVE_RESPONSE');
   await rejects(fixture([event(frame('ok', { nativeTools: true })), end()]).p.runTurn('a', request()), 'UNSUPPORTED_NATIVE_TOOL_EVENT');
   const duplicate = m(1003, m(1, Buffer.concat([v(41, 8), v(41, 6)])));
   await rejects(fixture([event(duplicate), end()]).p.runTurn('a', request()), 'INVALID_NATIVE_RESPONSE');

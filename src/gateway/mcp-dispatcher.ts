@@ -69,7 +69,7 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
   };
   const supportsToolsListChanged = typeof handlers.onToolsChanged === 'function';
 
-  const inflight = new Map<McpRequestId, AbortController>();
+  const inflight = new Map<McpRequestId, Set<AbortController>>();
   let clientSupportsMcpApps = false;
 
   function detectMcpAppsCapability(params: unknown): boolean {
@@ -117,9 +117,15 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
     if (method === 'notifications/cancelled') {
       const targetId = params?.requestId;
       if ((typeof targetId === 'string' || typeof targetId === 'number') && inflight.has(targetId)) {
-        bestEffort(() => {
-          inflight.get(targetId)?.abort(new Error((params?.reason as string | undefined) || 'Cancelled by client'));
-        });
+        const controllers = inflight.get(targetId);
+        if (controllers) {
+          const cancelReason = (params?.reason as string | undefined) || 'Cancelled by client';
+          for (const controller of controllers) {
+            bestEffort(() => {
+              controller.abort(new Error(cancelReason));
+            });
+          }
+        }
       }
       return null;
     }
@@ -190,7 +196,12 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
         if (outerSignal.aborted) controller.abort(outerSignal.reason);
         else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
       }
-      inflight.set(id, controller);
+      let idControllers = inflight.get(id);
+      if (!idControllers) {
+        idControllers = new Set<AbortController>();
+        inflight.set(id, idControllers);
+      }
+      idControllers.add(controller);
       try {
         const result = await (toolHandlers as McpToolHandlers).callTool(toolName, toolArgs, {
           signal: controller.signal,
@@ -206,7 +217,10 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
         });
       } finally {
         if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
-        inflight.delete(id);
+        idControllers.delete(controller);
+        if (idControllers.size === 0 && inflight.get(id) === idControllers) {
+          inflight.delete(id);
+        }
       }
     }
 
@@ -214,8 +228,10 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
   }
 
   function cancelAll() {
-    for (const controller of inflight.values()) {
-      bestEffort(() => { controller.abort(new Error('Server shutting down')); });
+    for (const controllers of inflight.values()) {
+      for (const controller of controllers) {
+        bestEffort(() => { controller.abort(new Error('Server shutting down')); });
+      }
     }
     inflight.clear();
   }

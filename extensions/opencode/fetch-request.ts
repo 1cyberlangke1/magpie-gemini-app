@@ -120,7 +120,7 @@ export function getRequestUrl(input: string | URL | Request): string {
   return '';
 }
 
-// 输入：fetch 输入与 init；输出：指定请求头（不区分大小写，init 优先）；预期：缺失返回空字符串。
+// 输入：fetch 输入与 init；输出：指定请求头（不区分大小写，init.headers 定义时覆盖 Request.headers）；预期：缺失返回空字符串。
 export function getRequestHeader(input: string | URL | Request, init: RequestInit | undefined, name: string): string {
   const wanted = name.toLowerCase();
   const read = (headers: unknown): string => {
@@ -141,8 +141,7 @@ export function getRequestHeader(input: string | URL | Request, init: RequestIni
     }
     return '';
   };
-  const fromInit = read(init?.headers);
-  if (fromInit) return fromInit;
+  if (init?.headers !== undefined) return read(init.headers);
   if (input instanceof Request) return input.headers.get(wanted) ?? '';
   return '';
 }

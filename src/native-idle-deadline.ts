@@ -30,8 +30,8 @@ export function selectIdleDeadline(facts: IdleDeadlineFacts | null | undefined, 
     : null;
   if (facts.hasLiveToolError || facts.hasClosedToolError) {
     const toolErrorRemaining = facts.hasLiveToolError
-      ? (facts.postToolIdleMs === null ? null : Math.max(0, (facts.liveToolErrorDeadline ?? now) - now))
-      : (facts.postToolIdleMs === null ? null : Math.max(0, (facts.postToolIdleMs as number) - elapsed(facts.lastTextProgressAt)));
+      ? (facts.postToolIdleMs == null ? null : Math.max(0, (facts.liveToolErrorDeadline ?? now) - now))
+      : (facts.postToolIdleMs == null ? null : Math.max(0, facts.postToolIdleMs - elapsed(facts.lastTextProgressAt)));
     if (toolErrorRemaining !== null && (completeRemaining === null || toolErrorRemaining <= completeRemaining)) {
       return { kind: 'post_tool_error', ms: toolErrorRemaining };
     }
@@ -46,7 +46,7 @@ export function selectIdleDeadline(facts: IdleDeadlineFacts | null | undefined, 
   if (facts.hasLiveCalls && !facts.streamingTool) {
     return {
       kind: 'post_tool',
-      ms: facts.postToolIdleMs === null ? null : Math.max(0, (facts.postToolIdleMs as number) - elapsed(facts.lastTextProgressAt)),
+      ms: facts.postToolIdleMs == null ? null : Math.max(0, facts.postToolIdleMs - elapsed(facts.lastTextProgressAt)),
     };
   }
   if (facts.cleanOutput) {
@@ -66,7 +66,7 @@ export function selectIdleDeadline(facts: IdleDeadlineFacts | null | undefined, 
     }
     return {
       kind: 'post_output',
-      ms: facts.postOutputIdleMs === null ? null : Math.max(0, (facts.postOutputIdleMs as number) - elapsed(facts.lastTextProgressAt)),
+      ms: facts.postOutputIdleMs == null ? null : Math.max(0, facts.postOutputIdleMs - elapsed(facts.lastTextProgressAt)),
     };
   }
   return { kind: null, ms: null };

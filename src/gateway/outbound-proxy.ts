@@ -35,10 +35,18 @@ export function connectHttp2(origin: string | URL, options: Http2ConnectOptions 
   return http2.connect(origin, options);
 }
 
-/** 输入：HeadersInit/普通对象；输出：普通头映射；行为：保留原 forEach 分支语义。 */
+/** 输入：HeadersInit/普通对象；输出：普通头映射；行为：支持元组数组并保留原 forEach/对象分支语义。 */
 function normalizeHeaders(headers: unknown): Record<string, string> {
   const out: Record<string, string> = {};
   if (!headers) return out;
+  if (Array.isArray(headers)) {
+    for (const entry of headers as unknown[]) {
+      if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1] !== undefined) {
+        out[entry[0]] = String(entry[1]);
+      }
+    }
+    return out;
+  }
   const forEachMethod = (headers as { forEach?: unknown }).forEach;
   if (typeof forEachMethod === 'function') {
     (forEachMethod as (callback: (value: string, key: string) => void) => void).call(headers, (value: string, key: string) => { out[key] = value; });

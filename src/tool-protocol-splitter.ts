@@ -488,7 +488,13 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
     pOut = '';
   };
   const safePendingPreview = (str: string): string => {
-    if (TILDE_FENCE_OPEN_RE.test(str)) return str;
+    if (/^ {0,3}~{1,2}$/.test(str)) return '';
+    const tilde = TILDE_FENCE_OPEN_RE.exec(str);
+    if (tilde) {
+      const label = str.slice(tilde[0].length).trim();
+      if (!label || 'tool_call'.startsWith(label) || label.startsWith('tool_call')) return '';
+      return str;
+    }
     if (pLineOffset !== consumedChars) {
       pBlockReset = BLOCK_PREFIX_RE.test(str);
       resetPreview(pBlockReset ? 0 : inlineTicks);
