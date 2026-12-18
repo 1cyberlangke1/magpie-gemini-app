@@ -379,6 +379,7 @@ export function createOpenCodeAuthHook({
       access: initial.access || '',
       expires: typeof initial.expires === 'number' && Number.isFinite(initial.expires) ? initial.expires : 0,
     };
+    let diskRefresh: string | null = initial.refresh;
     let tierState: { identity: string | null; tier: string } = { identity: null, tier: 'unknown' };
     let accountEpoch = 0;
     let inflightRefresh: Promise<ResolvedAccessToken> | null = null;
@@ -390,6 +391,7 @@ export function createOpenCodeAuthHook({
       const current = await getAuth();
       if (!current || current.type !== 'oauth' || typeof current.refresh !== 'string' || !current.refresh) {
         liveCred = null;
+        diskRefresh = null;
         tierState = { identity: null, tier: 'unknown' };
         accountEpoch++;
         throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
@@ -433,6 +435,7 @@ export function createOpenCodeAuthHook({
     const resolveTierForIdentity = async (
       accessToken: string,
       identity: string,
+      expectedDiskRefresh: string,
       { signal }: { signal?: AbortSignal | undefined } = {},
     ): Promise<string> => {
       if (tierState.identity === identity && tierState.tier !== 'unknown') return tierState.tier;
@@ -442,7 +445,7 @@ export function createOpenCodeAuthHook({
       }
       const probePromise = (async () => {
         const tier = await detectSubscriptionTier(accessToken);
-        await verifyIdentityMatches(identity);
+        await verifyIdentityMatches(expectedDiskRefresh);
         if (tier !== 'unknown') {
           tierState = { identity, tier };
           displayTierState = { identity, tier };
@@ -466,6 +469,7 @@ export function createOpenCodeAuthHook({
       const latest = await getAuth();
       if (!latest || latest.type !== 'oauth' || typeof latest.refresh !== 'string' || !latest.refresh) {
         liveCred = null;
+        diskRefresh = null;
         tierState = { identity: null, tier: 'unknown' };
         accountEpoch++;
         throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
@@ -475,12 +479,13 @@ export function createOpenCodeAuthHook({
       }
 
       // Account switch detected: replace in-memory state immediately and bump accountEpoch.
-      if (!liveCred || latest.refresh !== liveCred.refresh) {
+      if (!liveCred || latest.refresh !== diskRefresh) {
         liveCred = {
           refresh: latest.refresh,
           access: latest.access || '',
           expires: typeof latest.expires === 'number' && Number.isFinite(latest.expires) ? latest.expires : 0,
         };
+        diskRefresh = latest.refresh;
         tierState = { identity: null, tier: 'unknown' };
         accountEpoch++;
       } else if (latest.access && typeof latest.expires === 'number' && Number.isFinite(latest.expires) && latest.expires > liveCred.expires) {
@@ -501,13 +506,15 @@ export function createOpenCodeAuthHook({
       const activeEpoch = accountEpoch;
       if (!forceRefresh && liveCred.access && liveCred.expires > now() + 60_000) {
         const currentIdentity = liveCred.refresh;
+        const currentDiskRefresh = diskRefresh;
         const currentAccess = liveCred.access;
-        const subscriptionTier = await resolveTierForIdentity(currentAccess, currentIdentity, { signal });
+        const subscriptionTier = await resolveTierForIdentity(currentAccess, currentIdentity, currentDiskRefresh, { signal });
         const accountKey = computeAccountKey(latest, currentIdentity);
         return { accessToken: currentAccess, subscriptionTier, accountEpoch: activeEpoch, accountKey };
       }
 
       const startRefreshIdentity = liveCred.refresh;
+      const startDiskRefresh = diskRefresh;
       if (signal?.aborted) throw abortErrorFor(signal);
       if (inflightRefresh && inflightRefreshIdentity === startRefreshIdentity) {
         return await raceWithSignal(inflightRefresh, signal);
@@ -526,30 +533,50 @@ export function createOpenCodeAuthHook({
         // auth identity AFTER all network awaits so account switch / logout during tier detection
         // can never overwrite the new account or return a stale token.
         const tier = await detectSubscriptionTier(refreshed.accessToken);
-        const current = await verifyIdentityMatches(startRefreshIdentity);
+        const current = await verifyIdentityMatches(startDiskRefresh);
         const nextCred = {
           refresh: refreshed.refreshToken || startRefreshIdentity,
           access: refreshed.accessToken,
           expires: computeExpiresAtMs(refreshed.expiresInSeconds, now),
         };
+        let persistedToDisk = false;
+        if (typeof client?.auth?.set === 'function') {
+          try {
+            await client.auth.set({
+              path: { id: PROVIDER_ID },
+              body: {
+                ...current,
+                type: 'oauth',
+                refresh: nextCred.refresh,
+                access: nextCred.access,
+                expires: nextCred.expires,
+              },
+            });
+            persistedToDisk = true;
+          } catch {
+            // Non-fatal: keep refreshed access token in memory even if client persistence fails.
+          }
+        }
+        const isSignedOut = (): boolean => liveCred === null;
+        if (accountEpoch !== activeEpoch) {
+          if (isSignedOut()) {
+            throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
+              code: 'OAUTH_LOGGED_OUT',
+              status: 401,
+            });
+          }
+          throw Object.assign(new Error('Google Gemini OAuth account changed during token refresh; retry request.'), {
+            code: 'OAUTH_ACCOUNT_CHANGED',
+            status: 401,
+          });
+        }
         liveCred = nextCred;
+        if (persistedToDisk) {
+          diskRefresh = nextCred.refresh;
+        }
         if (tier !== 'unknown') {
           tierState = { identity: nextCred.refresh, tier };
           displayTierState = { identity: nextCred.refresh, tier };
-        }
-        try {
-          await client?.auth?.set?.({
-            path: { id: PROVIDER_ID },
-            body: {
-              ...current,
-              type: 'oauth',
-              refresh: nextCred.refresh,
-              access: nextCred.access,
-              expires: nextCred.expires,
-            },
-          });
-        } catch {
-          // Non-fatal: keep refreshed access token in memory even if client persistence fails.
         }
         const accountKey = computeAccountKey({ ...current, refresh: nextCred.refresh }, nextCred.refresh);
         return { accessToken: nextCred.access, subscriptionTier: tier, accountEpoch: activeEpoch, accountKey };

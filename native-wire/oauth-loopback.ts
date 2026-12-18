@@ -80,13 +80,14 @@ function safeEqual(a: string | null | undefined, b: string | null | undefined): 
   return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 function validateConfig(config: LoopbackLoginConfig): asserts config is LoopbackLoginConfig & { clientId: string; scopes: readonly string[] } {
-  const { clientId, scopes, refreshScopes, redirectHost, listenHost, nativeLoopback } = config;
+  const { clientId, scopes, refreshScopes, redirectHost, listenHost, nativeLoopback, loginTimeoutMs } = config;
   if (typeof clientId !== 'string' || !/^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/.test(clientId)) throw new Error('Invalid explicit OAuth client ID');
   if (!Array.isArray(scopes) || !scopes.length || scopes.some(scope => typeof scope !== 'string' || /\s/.test(scope))) throw new Error('Explicit scopes required');
   if (refreshScopes !== undefined && (!Array.isArray(refreshScopes) || !refreshScopes.length || refreshScopes.some(scope => typeof scope !== 'string' || /\s/.test(scope)))) throw new Error('Invalid explicit refresh scopes');
   if (redirectHost !== undefined && !['localhost','127.0.0.1'].includes(redirectHost)) throw new Error('Redirect must be loopback');
   if (listenHost !== undefined && !['127.0.0.1','0.0.0.0'].includes(listenHost)) throw new Error('Unsupported bind address');
   if (nativeLoopback !== undefined && typeof nativeLoopback !== 'boolean') throw new Error('Invalid native mode');
+  if (loginTimeoutMs !== undefined && (!Number.isSafeInteger(loginTimeoutMs) || loginTimeoutMs < 1 || loginTimeoutMs > 2_147_483_647)) throw new Error('Invalid login timeout');
 }
 async function tokenRequest(body: URLSearchParams, config: LoopbackLoginConfig, { fetchImpl = fetchWithProxy, timeoutMs = 12_000, signal }: LoopbackLoginDependencies = {}): Promise<OAuthTokens> {
   const boundedSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
@@ -160,7 +161,11 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
         const detail = oauthFailureDetail(error);
         console.error(`[gemini-app] OAuth token exchange failed: ${detail}`);
         if (!res.destroyed) { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(`Token exchange was rejected (${detail}); no credentials were saved.`); } rejectDone(error);
-      } finally { clearTimeout(timer); server.close(); }
+      } finally {
+        clearTimeout(timer);
+        if (res.destroyed || res.writableFinished || !res.writableEnded) server.closeAllConnections();
+        server.close();
+      }
     } catch {
       // Invalid requests must neither escape this async listener nor cancel
       // another request's valid, already-running credential exchange.

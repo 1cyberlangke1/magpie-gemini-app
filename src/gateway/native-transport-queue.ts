@@ -81,7 +81,7 @@ export class NativeTurnEventQueue implements AsyncIterator<NativeTransportEvent>
   }
   /** 输入：终态错误；输出：无；行为：拒绝当前等待者并关闭队列。 */
   fail(error: FaultError): void {
-    if (this.closed) return;
+    if (this.closed || this.endedFlag) return;
     this.error = error;
     this.closed = true;
     if (this.waiting) {

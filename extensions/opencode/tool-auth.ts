@@ -223,9 +223,9 @@ export function createMagpieToolAuth(
       const set = authApi?.set;
       if (typeof set === 'function') {
         await set({ path: { id: PROVIDER_ID }, body: nextStored });
+        // A refresh-token rotation is still the same signed-in account; keep accountEpoch stable.
+        currentIdentity = nextRefresh;
       }
-      // A refresh-token rotation is still the same signed-in account; keep accountEpoch stable.
-      currentIdentity = nextRefresh;
       return buildCredential(nextStored, refreshed.accessToken, nextRefresh, nextExpires, epoch);
     });
     return result as McpCredential;

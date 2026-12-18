@@ -246,7 +246,7 @@ function applyVideoBlockState(currentState: VideoBlockState, detailed: DecodedGe
 }
 
 function sleepAbortable(ms: number, signal?: AbortSignal | null): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
+  if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
   return new Promise<void>((resolve, rejectPromise) => {
     if (signal?.aborted) {
       const err = fault('REQUEST_CANCELLED', 499) as VideoGenerationError;
@@ -362,7 +362,7 @@ export async function startNativeVideoGeneration(
   }
 
   const turnRemaining = budget.remainingMs();
-  if (turnRemaining <= 0) {
+  if (!Number.isFinite(turnRemaining) || turnRemaining <= 0) {
     reject('NATIVE_TURN_TIMEOUT', 'Video generation deadline expired after uploading reference images.', 504);
   }
 
@@ -635,7 +635,7 @@ export async function runNativeVideoGeneration(
   }: RunNativeVideoGenerationOptions = {},
 ): Promise<RunNativeVideoGenerationResult> {
   const targetFormat = normalizedRequest.format === 'gif' ? 'gif' : 'mp4';
-  const effectiveDeadlineAt = resolveMediaDeadlineAt(deadlineAt, timeoutMs, now);
+  const effectiveDeadlineAt = resolveMediaDeadlineAt(deadlineAt, timeoutMs, now, DEFAULT_VIDEO_GEN_TIMEOUT_MS);
   const remainingMs = (): number => Math.floor(effectiveDeadlineAt - now());
   const tokenRefresher = createSameAccountTokenRefresher({
     initialToken: accessToken,
@@ -700,7 +700,10 @@ export async function runNativeVideoGeneration(
       }
       const clientInstanceId = crypto.randomUUID();
       let consecutiveTransient = 0;
-      const effectivePollInterval = Math.max(0, Number.isFinite(pollIntervalMs) ? Math.floor(pollIntervalMs) : DEFAULT_VIDEO_POLL_INTERVAL_MS);
+      const effectivePollInterval =
+        typeof pollIntervalMs === 'number' && Number.isFinite(pollIntervalMs) && pollIntervalMs >= 0
+          ? Math.floor(pollIntervalMs)
+          : DEFAULT_VIDEO_POLL_INTERVAL_MS;
       let skipNextSleep = false;
 
       while (blockState.kind === 'pending') {
@@ -710,7 +713,7 @@ export async function runNativeVideoGeneration(
           });
         }
         const remBeforeSleep = remainingMs();
-        if (remBeforeSleep <= 0) {
+        if (!Number.isFinite(remBeforeSleep) || remBeforeSleep <= 0) {
           reject('NATIVE_TURN_TIMEOUT', 'Timed out waiting for Google Veo video generation to finish.', 504, {
             generationCommitted: true,
           });
@@ -722,7 +725,7 @@ export async function runNativeVideoGeneration(
         skipNextSleep = false;
 
         const rem = remainingMs();
-        if (rem <= 0) {
+        if (!Number.isFinite(rem) || rem <= 0) {
           reject('NATIVE_TURN_TIMEOUT', 'Timed out waiting for Google Veo video generation to finish.', 504, {
             generationCommitted: true,
           });
@@ -753,7 +756,8 @@ export async function runNativeVideoGeneration(
           if (errorField(pollErr, 'code') === 'NATIVE_PERMISSION_OR_AUTH' && !tokenRefresher.isRefreshed()) {
             const freshToken = await tokenRefresher.refreshOnce();
             if (freshToken) {
-              if (remainingMs() <= 0) {
+              const remAfterRefresh = remainingMs();
+              if (!Number.isFinite(remAfterRefresh) || remAfterRefresh <= 0) {
                 reject('NATIVE_TURN_TIMEOUT', 'Timed out waiting for Google Veo video generation to finish.', 504, {
                   generationCommitted: true,
                 });
@@ -768,7 +772,8 @@ export async function runNativeVideoGeneration(
           const isTransient =
             errorField(pollErr, 'code') === 'NATIVE_UPSTREAM_UNAVAILABLE' ||
             errorField(pollErr, 'code') === 'NATIVE_TURN_TIMEOUT';
-          if (isTransient && consecutiveTransient < 3 && remainingMs() > 0) {
+          const remForTransient = remainingMs();
+          if (isTransient && consecutiveTransient < 3 && Number.isFinite(remForTransient) && remForTransient > 0) {
             consecutiveTransient++;
             continue;
           }
