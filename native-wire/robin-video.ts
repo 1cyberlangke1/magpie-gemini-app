@@ -7,15 +7,12 @@
 import { lengthDelimited as message, varintField, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
 import {
   buildRequestMetadata,
+  createStrictReader,
   decodeDurationMs,
-  firstMessageFieldsStrict,
-  forEachMessageNode,
-  forEachSubMessage,
   isPositiveSafeInt,
   optionalScalar,
   optionalString,
-  optionalStringStrict,
-  parseMessageStrict,
+  stringField,
   type RequestMetadataOptions,
 } from './robin-current.ts';
 
@@ -29,11 +26,7 @@ export const VIDEO_ERROR_TYPES: Readonly<Record<number, string>> = Object.freeze
   6: 'GENERATION_CANCELED',
 });
 
-function string(number: number, value: unknown): Buffer {
-  if (typeof value !== 'string') throw new TypeError('Expected string');
-  if (!value.isWellFormed()) throw new Error('Invalid UTF-16');
-  return message(number, Buffer.from(value, 'utf8'));
-}
+const string = (number: number, value: unknown): Buffer => stringField(number, value, true);
 
 /** Build ClientGetConversationTurnRequest for polling async video generation turns
  * via /assistant.mobile.robin.RobinService/GetConversationTurn.
@@ -136,173 +129,136 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
   const errors: VideoGenerationError[] = [];
   const seenUrls = new Set<string>();
   const seenGifUrls = new Set<string>();
-  let malformed = false;
+  const r = createStrictReader();
   let sawVideoBlock = false;
   let hasGeneratedVideoEvidence = false;
 
-  if (forEachMessageNode(fields, (nodeFields) => {
-        for (const blockField of nodeFields) {
-          if (blockField.number === 21) {
-            if (blockField.wire !== 2) { malformed = true; continue; }
-            const imgBlockParsed = parseMessageStrict(blockField.payload);
-            if (imgBlockParsed.malformed) { malformed = true; continue; }
-            if (forEachSubMessage(imgBlockParsed.fields, 1, (gf) => {
-              const previewRes = optionalStringStrict(gf, 1);
-              const downloadRes = optionalStringStrict(gf, 2);
-              const att8 = firstMessageFieldsStrict(gf, 8);
-              const att8MimeRes = optionalStringStrict(att8.fields, 12);
-              const att8NameRes = optionalStringStrict(att8.fields, 3);
-              const att8UrlRes = optionalStringStrict(att8.fields, 4);
-              const contentMeta11 = firstMessageFieldsStrict(gf, 11);
-              const contentUriRes = optionalStringStrict(contentMeta11.fields, 1);
-              const editMeta13 = firstMessageFieldsStrict(gf, 13);
-              const editMeta132 = firstMessageFieldsStrict(editMeta13.fields, 2);
-              const att1324 = firstMessageFieldsStrict(editMeta132.fields, 4);
-              const att1324NameRes = optionalStringStrict(att1324.fields, 3);
-              const att1324UrlRes = optionalStringStrict(att1324.fields, 4);
-              const att1324MimeRes = optionalStringStrict(att1324.fields, 12);
-              const size14 = firstMessageFieldsStrict(gf, 14);
-              if (
-                previewRes.malformed || downloadRes.malformed ||
-                att8.malformed || att8MimeRes.malformed || att8NameRes.malformed || att8UrlRes.malformed ||
-                contentMeta11.malformed || contentUriRes.malformed ||
-                editMeta13.malformed || editMeta132.malformed || att1324.malformed ||
-                att1324NameRes.malformed || att1324UrlRes.malformed || att1324MimeRes.malformed ||
-                size14.malformed
-              ) {
-                malformed = true;
-              }
-              const mimeRaw = (att8MimeRes.value || att1324MimeRes.value || '').trim().toLowerCase();
-              const contentUri = contentUriRes.value || '';
-              const isGifArtifact =
-                mimeRaw === 'image/gif' ||
-                contentUri.startsWith('http://googleusercontent.com/generated_animated_image/') ||
-                contentUri.startsWith('https://googleusercontent.com/generated_animated_image/');
-              if (!isGifArtifact) return;
-              sawVideoBlock = true;
+  r.nodes(fields, (nodeFields) => {
+    for (const blockField of nodeFields) {
+      if (blockField.number === 21) {
+        if (blockField.wire !== 2) { r.malformed = true; continue; }
+        const imgBlock = r.parse(blockField.payload);
+        if (!imgBlock) continue;
+        r.sub(imgBlock, 1, (gf) => {
+          const preview = r.str(gf, 1);
+          const download = r.str(gf, 2);
+          const att8 = r.msg(gf, 8);
+          const att8Mime = r.str(att8, 12);
+          const att8Name = r.str(att8, 3);
+          const att8Url = r.str(att8, 4);
+          const contentUri = r.str(r.msg(gf, 11), 1) || '';
+          const att1324 = r.msg(r.msg(r.msg(gf, 13), 2), 4);
+          const att1324Name = r.str(att1324, 3);
+          const att1324Url = r.str(att1324, 4);
+          const att1324Mime = r.str(att1324, 12);
+          const size14 = r.msg(gf, 14);
+          const mimeRaw = (att8Mime || att1324Mime || '').trim().toLowerCase();
+          const isGifArtifact =
+            mimeRaw === 'image/gif' ||
+            contentUri.startsWith('http://googleusercontent.com/generated_animated_image/') ||
+            contentUri.startsWith('https://googleusercontent.com/generated_animated_image/');
+          if (!isGifArtifact) return;
+          sawVideoBlock = true;
+          hasGeneratedVideoEvidence = true;
+          const gifUrl = download || att8Url || att1324Url || preview;
+          if (!gifUrl || seenGifUrls.has(gifUrl)) return;
+          seenGifUrls.add(gifUrl);
+          const width = optionalScalar(size14, 1);
+          const height = optionalScalar(size14, 2);
+          const gifFilename = att8Name || att1324Name || null;
+          gifs.push({
+            url: gifUrl,
+            mimeType: 'image/gif',
+            ...(gifFilename ? { filename: gifFilename } : {}),
+            ...(isPositiveSafeInt(width) ? { width } : {}),
+            ...(isPositiveSafeInt(height) ? { height } : {}),
+          });
+        });
+        continue;
+      }
+      if (blockField.number !== 38) continue;
+      sawVideoBlock = true;
+      if (blockField.wire !== 2) { r.malformed = true; continue; }
+      const blockFields = r.parse(blockField.payload);
+      if (!blockFields) continue;
+      r.sub(blockFields, 1, (vidFields) => {
+        for (const stateField of vidFields) {
+          if (stateField.number === 1) {
+            if (stateField.wire !== 2) { r.malformed = true; continue; }
+            const av = r.parse(stateField.payload);
+            if (!av) continue;
+            const servingUrl = r.str(av, 1);
+            const thumbnailUrl = r.str(av, 2);
+            const meta3 = r.msg(av, 3);
+            const dur31 = r.msg(meta3, 1);
+            const genMeta4 = r.msg(av, 4);
+            const animAtt91 = r.msg(r.msg(av, 9), 1);
+            const animUrl = r.str(animAtt91, 4);
+            const animName = r.str(animAtt91, 3);
+            const animMime = (r.str(animAtt91, 12) || '').trim().toLowerCase();
+            const durationMs = decodeDurationMs(dur31);
+            const width = optionalScalar(meta3, 2);
+            const height = optionalScalar(meta3, 3);
+            const veoMode = optionalScalar(genMeta4, 2);
+            if (
+              servingUrl ||
+              thumbnailUrl ||
+              animUrl ||
+              isPositiveSafeInt(durationMs) ||
+              isPositiveSafeInt(width) ||
+              isPositiveSafeInt(height)
+            ) {
               hasGeneratedVideoEvidence = true;
-              const gifUrl = downloadRes.value || att8UrlRes.value || att1324UrlRes.value || previewRes.value;
-              if (!gifUrl || seenGifUrls.has(gifUrl)) return;
-              seenGifUrls.add(gifUrl);
-              const width = optionalScalar(size14.fields, 1);
-              const height = optionalScalar(size14.fields, 2);
-              const gifFilename = att8NameRes.value || att1324NameRes.value || null;
+            }
+            if (animUrl && (!animMime || animMime === 'image/gif') && !seenGifUrls.has(animUrl)) {
+              seenGifUrls.add(animUrl);
               gifs.push({
-                url: gifUrl,
+                url: animUrl,
                 mimeType: 'image/gif',
-                ...(gifFilename ? { filename: gifFilename } : {}),
+                ...(animName ? { filename: animName } : {}),
+                ...(thumbnailUrl ? { thumbnailUrl } : {}),
                 ...(isPositiveSafeInt(width) ? { width } : {}),
                 ...(isPositiveSafeInt(height) ? { height } : {}),
+                ...(isPositiveSafeInt(durationMs) ? { durationMs } : {}),
               });
-            })) malformed = true;
-            continue;
-          }
-          if (blockField.number !== 38) continue;
-          sawVideoBlock = true;
-          if (blockField.wire !== 2) { malformed = true; continue; }
-          const blockParsed = parseMessageStrict(blockField.payload);
-          if (blockParsed.malformed) { malformed = true; continue; }
-          if (forEachSubMessage(blockParsed.fields, 1, (vidFields) => {
-            for (const stateField of vidFields) {
-              if (stateField.number === 1) {
-                if (stateField.wire !== 2) { malformed = true; continue; }
-                const availParsed = parseMessageStrict(stateField.payload);
-                if (availParsed.malformed) { malformed = true; continue; }
-                const av = availParsed.fields;
-                const urlRes = optionalStringStrict(av, 1);
-                const thumbRes = optionalStringStrict(av, 2);
-                if (urlRes.malformed || thumbRes.malformed) malformed = true;
-                const servingUrl = urlRes.value;
-                const thumbnailUrl = thumbRes.value;
-                const meta3 = firstMessageFieldsStrict(av, 3);
-                const dur31 = firstMessageFieldsStrict(meta3.fields, 1);
-                const genMeta4 = firstMessageFieldsStrict(av, 4);
-                const animImg9 = firstMessageFieldsStrict(av, 9);
-                const animAtt91 = firstMessageFieldsStrict(animImg9.fields, 1);
-                const animUrlRes = optionalStringStrict(animAtt91.fields, 4);
-                const animNameRes = optionalStringStrict(animAtt91.fields, 3);
-                const animMimeRes = optionalStringStrict(animAtt91.fields, 12);
-                if (
-                  meta3.malformed || dur31.malformed || genMeta4.malformed ||
-                  animImg9.malformed || animAtt91.malformed ||
-                  animUrlRes.malformed || animNameRes.malformed || animMimeRes.malformed
-                ) {
-                  malformed = true;
-                }
-                const durationMs = decodeDurationMs(dur31.fields);
-                const width = optionalScalar(meta3.fields, 2);
-                const height = optionalScalar(meta3.fields, 3);
-                const veoMode = optionalScalar(genMeta4.fields, 2);
-                const animUrl = animUrlRes.value;
-                const animMime = (animMimeRes.value || '').trim().toLowerCase();
-                const hasRecognized = Boolean(
-                  servingUrl ||
-                  thumbnailUrl ||
-                  animUrl ||
-                  isPositiveSafeInt(durationMs) ||
-                  isPositiveSafeInt(width) ||
-                  isPositiveSafeInt(height),
-                );
-                if (hasRecognized) hasGeneratedVideoEvidence = true;
-                if (animUrl && (!animMime || animMime === 'image/gif') && !seenGifUrls.has(animUrl)) {
-                  seenGifUrls.add(animUrl);
-                  gifs.push({
-                    url: animUrl,
-                    mimeType: 'image/gif',
-                    ...(animNameRes.value ? { filename: animNameRes.value } : {}),
-                    ...(thumbnailUrl ? { thumbnailUrl } : {}),
-                    ...(isPositiveSafeInt(width) ? { width } : {}),
-                    ...(isPositiveSafeInt(height) ? { height } : {}),
-                    ...(isPositiveSafeInt(durationMs) ? { durationMs } : {}),
-                  });
-                }
-                if (!servingUrl || seenUrls.has(servingUrl)) continue;
-                seenUrls.add(servingUrl);
-                videos.push({
-                  url: servingUrl,
-                  mimeType: 'video/mp4',
-                  ...(thumbnailUrl ? { thumbnailUrl } : {}),
-                  ...(isPositiveSafeInt(width) ? { width } : {}),
-                  ...(isPositiveSafeInt(height) ? { height } : {}),
-                  ...(isPositiveSafeInt(durationMs) ? { durationMs } : {}),
-                  ...(isPositiveSafeInt(veoMode) ? { veoMode } : {}),
-                });
-              } else if (stateField.number === 2) {
-                if (stateField.wire !== 2) { malformed = true; continue; }
-                hasGeneratedVideoEvidence = true;
-                const pendParsed = parseMessageStrict(stateField.payload);
-                if (pendParsed.malformed) {
-                  malformed = true;
-                  pending.push({ statusMessage: null });
-                } else {
-                  const msgRes = optionalStringStrict(pendParsed.fields, 1);
-                  if (msgRes.malformed) malformed = true;
-                  pending.push({ statusMessage: msgRes.value || null });
-                }
-              } else if (stateField.number === 3) {
-                if (stateField.wire !== 2) { malformed = true; continue; }
-                hasGeneratedVideoEvidence = true;
-                const errParsed = parseMessageStrict(stateField.payload);
-                if (errParsed.malformed) {
-                  malformed = true;
-                  errors.push({ errorType: 0, errorName: 'UNSPECIFIED', userMessage: null });
-                } else {
-                  const errorType = optionalScalar(errParsed.fields, 1) ?? 0;
-                  const msgRes = optionalStringStrict(errParsed.fields, 2);
-                  if (msgRes.malformed) malformed = true;
-                  errors.push({
-                    errorType,
-                    errorName: VIDEO_ERROR_TYPES[errorType] || 'UNSPECIFIED',
-                    userMessage: msgRes.value || null,
-                  });
-                }
-              }
             }
-          })) malformed = true;
+            if (!servingUrl || seenUrls.has(servingUrl)) continue;
+            seenUrls.add(servingUrl);
+            videos.push({
+              url: servingUrl,
+              mimeType: 'video/mp4',
+              ...(thumbnailUrl ? { thumbnailUrl } : {}),
+              ...(isPositiveSafeInt(width) ? { width } : {}),
+              ...(isPositiveSafeInt(height) ? { height } : {}),
+              ...(isPositiveSafeInt(durationMs) ? { durationMs } : {}),
+              ...(isPositiveSafeInt(veoMode) ? { veoMode } : {}),
+            });
+          } else if (stateField.number === 2) {
+            if (stateField.wire !== 2) { r.malformed = true; continue; }
+            hasGeneratedVideoEvidence = true;
+            const pendFields = r.parse(stateField.payload);
+            pending.push({ statusMessage: pendFields ? r.str(pendFields, 1) || null : null });
+          } else if (stateField.number === 3) {
+            if (stateField.wire !== 2) { r.malformed = true; continue; }
+            hasGeneratedVideoEvidence = true;
+            const errFields = r.parse(stateField.payload);
+            if (!errFields) {
+              errors.push({ errorType: 0, errorName: 'UNSPECIFIED', userMessage: null });
+            } else {
+              const errorType = optionalScalar(errFields, 1) ?? 0;
+              errors.push({
+                errorType,
+                errorName: VIDEO_ERROR_TYPES[errorType] || 'UNSPECIFIED',
+                userMessage: r.str(errFields, 2) || null,
+              });
+            }
+          }
         }
-  })) malformed = true;
+      });
+    }
+  });
 
-  return { videos, gifs, pending, errors, malformed, sawVideoBlock, hasGeneratedVideoEvidence };
+  return { videos, gifs, pending, errors, malformed: r.malformed, sawVideoBlock, hasGeneratedVideoEvidence };
 }
 
 /** Decode ClientGetConversationTurnResponse (field 1 = ConversationTurn -> field 4 = response)
@@ -318,25 +274,19 @@ export function decodeConversationTurnVideosDetailed(bytes: Buffer): DecodedConv
   const empty = (malformed: boolean): DecodedConversationTurnVideos => ({
     videos: [], gifs: [], pending: [], errors: [], malformed, sawVideoBlock: false, hasGeneratedVideoEvidence: false, attribution: null, modelDisplayName: null, text: '',
   });
-  const top = parseMessageStrict(bytes);
-  if (top.malformed) return empty(true);
-  const turn = firstMessageFieldsStrict(top.fields, 1);
-  if (turn.malformed) return empty(true);
-  if (!turn.fields.length) return empty(false);
-  const resp = firstMessageFieldsStrict(turn.fields, 4);
-  if (resp.malformed) return empty(true);
-  if (!resp.fields.length) return empty(false);
-  const detailed = decodeGeneratedVideosDetailed(resp.fields);
-  const attribution = optionalString(resp.fields, 17);
-  const modelDisplayName = optionalString(resp.fields, 30);
-  let text = '';
-  const mr = firstMessageFieldsStrict(resp.fields, 1);
-  if (!mr.malformed) {
-    const display = firstMessageFieldsStrict(mr.fields, 2);
-    if (!display.malformed) {
-      text = optionalString(display.fields, 1) || '';
-    }
-  }
+  const r = createStrictReader();
+  const top = r.parse(bytes);
+  if (!top) return empty(true);
+  const turn = r.msg(top, 1);
+  const resp = turn.length ? r.msg(turn, 4) : [];
+  if (r.malformed) return empty(true);
+  if (!resp.length) return empty(false);
+  const detailed = decodeGeneratedVideosDetailed(resp);
+  const attribution = optionalString(resp, 17);
+  const modelDisplayName = optionalString(resp, 30);
+  const textReader = createStrictReader();
+  const display = textReader.msg(textReader.msg(resp, 1), 2);
+  const text = textReader.malformed ? '' : (optionalString(display, 1) || '');
   return {
     ...detailed,
     attribution: attribution || null,

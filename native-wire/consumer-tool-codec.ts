@@ -2,13 +2,14 @@
  * zero executor, authentication, network or desktop-app I/O.
  */
 import crypto from 'node:crypto';
-import { lengthDelimited as m, varintField as v, varint as unsignedVarint, MAX_MESSAGE_BYTES } from './protobuf.ts';
+import { lengthDelimited as m, varintField as v, packedVarintField, MAX_MESSAGE_BYTES } from './protobuf.ts';
 import { buildClientGenerate, buildRequestMetadata, attachmentKindForMime, MUSIC_DESKTOP_CAPABILITIES, NATIVE_VERSION, type ClientGenerateIdentifiers, type NativeImageAttachmentInput, type RequestMetadataOptions } from './robin-current.ts';
 export const TOOL_LIMITS = Object.freeze({ tools: 64, calls: 32, depth: 16, nodes: 4096, bytes: 256 * 1024, frameBytes: 1024 * 1024 });
 // The proven Mac client locks BOTH the Argon mode and the deep-thinking level on
 // every request. Sending mode alone was a fidelity gap, not a deliberate choice.
 const ARGON_MODE_CATEGORY = 8;
 const ARGON_THINKING_LEVEL = 2;
+const MUSIC_DESKTOP_INFO = m(3, packedVarintField(7, MUSIC_DESKTOP_CAPABILITIES));
 export class ConsumerToolError extends Error {
   code: string;
   status: number;
@@ -21,9 +22,9 @@ const object = (value: unknown): value is Record<string, unknown> => {
   const proto = Reflect.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 };
-function string(value: unknown, max = TOOL_LIMITS.bytes, empty = true): string {
-  if (typeof value !== 'string' || (!empty && !value.length) || Buffer.byteLength(value) > max || !value.isWellFormed() || value.charCodeAt(0) === 0xfeff) rejectTool('INVALID_TOOL_STRING');
-  return value;
+function assertToolString(value: unknown, max = TOOL_LIMITS.bytes, preEncoded?: Buffer): void {
+  if (typeof value !== 'string' || !value.isWellFormed() || value.charCodeAt(0) === 0xfeff) rejectTool('INVALID_TOOL_STRING');
+  if (preEncoded !== undefined ? (!Buffer.isBuffer(preEncoded) || preEncoded.length > max) : Buffer.byteLength(value) > max) rejectTool('INVALID_TOOL_STRING');
 }
 function sequence(value: unknown): Buffer {
   if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > 0x7fffffff) rejectTool('INVALID_TURN_SEQUENCE');
@@ -50,12 +51,8 @@ export interface ConsumerToolInitialOptions {
 
 export function buildConsumerToolInitial({ userText, userTextBytes, images = [], systemText, turnSequence = 1, clientMetadata, identifiers, continuation, modeCategory, thinkingLevel = ARGON_THINKING_LEVEL, temporaryChat = true, allowNativeTools = false, nativeToolMode = null, smartModelSelection = false, videoAspectRatio = '16:9', videoFormat = 'mp4' }: ConsumerToolInitialOptions = {}, { maxInputBytes = TOOL_LIMITS.bytes }: { maxInputBytes?: number | undefined } = {}): Buffer {
   if (!Number.isSafeInteger(maxInputBytes) || maxInputBytes < 1 || maxInputBytes > MAX_MESSAGE_BYTES) rejectTool('INVALID_NATIVE_INPUT_LIMIT');
-  if (userTextBytes !== undefined) {
-    if (typeof userText !== 'string' || !Buffer.isBuffer(userTextBytes) || userTextBytes.length > maxInputBytes || !userText.isWellFormed() || userText.charCodeAt(0) === 0xfeff) rejectTool('INVALID_TOOL_STRING');
-  } else {
-    string(userText, maxInputBytes);
-  }
-  if (systemText !== undefined) string(systemText);
+  assertToolString(userText, maxInputBytes, userTextBytes);
+  if (systemText !== undefined) assertToolString(systemText);
   if (typeof allowNativeTools !== 'boolean') rejectTool('INVALID_NATIVE_TOOLS_PERMISSION');
   if (nativeToolMode !== null && nativeToolMode !== 'google' && nativeToolMode !== 'youtube_tool' && nativeToolMode !== 'image_generation' && nativeToolMode !== 'music_generation' && nativeToolMode !== 'video_generation') rejectTool('INVALID_NATIVE_TOOL_MODE');
   if (nativeToolMode !== null && !allowNativeTools) rejectTool('INVALID_NATIVE_TOOL_MODE');
@@ -93,7 +90,7 @@ export function buildConsumerToolInitial({ userText, userTextBytes, images = [],
   if (typeof temporaryChat !== 'boolean') rejectTool('INVALID_TEMPORARY_CHAT');
   const disableNativeTools = !allowNativeTools;
   const base = buildClientGenerate({ userText, ...(userTextBytes !== undefined ? { userTextBytes } : {}), images, systemText, identifiers, clientMetadata: metadata, temporaryChat, smartModelSelection, disableNativeTools, generateMessageTree: imageGenerationCapabilities || musicGenerationCapabilities || videoGenerationCapabilities, musicGeneration: musicGenerationCapabilities, videoGeneration: videoGenerationCapabilities, videoAspectRatio, videoFormat });
-  const musicDesktopInfo = musicGenerationCapabilities ? m(3, m(7, Buffer.concat(MUSIC_DESKTOP_CAPABILITIES.map(unsignedVarint)))) : null;
+  const musicDesktopInfo = musicGenerationCapabilities ? MUSIC_DESKTOP_INFO : null;
   const omitMode = smartModelSelection && (modeCategory === undefined || modeCategory === null);
   const requestedMode = omitMode ? null : (modeCategory === undefined ? ARGON_MODE_CATEGORY : modeCategory);
   if (!omitMode && (requestedMode === null || !Number.isSafeInteger(requestedMode) || requestedMode < 0 || requestedMode > 255)) rejectTool('INVALID_MODE_CATEGORY');

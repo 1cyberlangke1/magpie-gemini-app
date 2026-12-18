@@ -1,19 +1,20 @@
 /** Gemini native HTTP/2 protobuf wire codec (ROBINRequestMetadata & ClientGenerate).
  * Pure message framing and field serialization; zero network, credential or IPC I/O.
  */
-import { lengthDelimited as message, varintField, varint, parse, decodeVarint, decodeSafeUint, findUniqueField, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
+import { lengthDelimited as message, varintField, packedVarintField, parse, decodeVarint, decodeSafeUint, findUniqueField, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
 import { TextDecoder } from 'node:util';
 import { hasControlChars } from '../src/text-guards.ts';
 
 export const NATIVE_VERSION = '1.135.1.1291';
 const utf8 = new TextDecoder('utf-8', { fatal: true });
-function text(value: unknown): Buffer {
+export function stringField(number: number, value: unknown, checkWellFormed = false): Buffer {
   if (typeof value !== 'string') throw new TypeError('Expected string');
-  const bytes = Buffer.from(value);
+  if (checkWellFormed && !value.isWellFormed()) throw new Error('Invalid UTF-16');
+  const bytes = Buffer.from(value, 'utf8');
   if (bytes.length > MAX_MESSAGE_BYTES) throw new RangeError('Text exceeds message budget');
-  return bytes;
+  return message(number, bytes);
 }
-const string = (field: number, value: unknown): Buffer => message(field, text(value));
+const string = stringField;
 function field(fields: readonly ProtoField[], number: number): Buffer | undefined {
   const first = findUniqueField(fields, number, () => {
     throw new Error(`Duplicate message ${String(number)}`);
@@ -81,7 +82,7 @@ export function buildRequestMetadata({ clientType, languageCode, interfaceLangua
   if (musicGenerationCapabilities) for (const cap of MUSIC_GENERATION_CAPABILITIES) pushCap(cap);
   if (videoGenerationCapabilities) for (const cap of VIDEO_GENERATION_CAPABILITIES) pushCap(cap);
   if (subscriptionTierCapability) pushCap(529);
-  if (capabilities.length) fields.push(message(6, message(2, Buffer.concat(capabilities.map(varint)))));
+  if (capabilities.length) fields.push(message(6, packedVarintField(2, capabilities)));
   if (clientInstanceId !== undefined) fields.push(string(23, clientInstanceId));
   return Buffer.concat(fields);
 }
@@ -127,8 +128,8 @@ function imageAttachments(images: readonly unknown[]): Buffer[] {
   return images.map((image: unknown, index: number): Buffer => {
     const record: Readonly<Record<string, unknown>> = typeof image === 'object' && image !== null ? image as Readonly<Record<string, unknown>> : {};
     const mimeType = record.mimeType;
-    const extension = typeof mimeType === 'string' && Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType) ? NATIVE_ATTACHMENT_EXTENSIONS[mimeType] : null;
     const kind = attachmentKindForMime(mimeType);
+    const extension = kind && typeof mimeType === 'string' ? NATIVE_ATTACHMENT_EXTENSIONS[mimeType] : null;
     const id = record.blobId;
     if (!extension || !kind || Object.hasOwn(record, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s/.test(id) || hasControlChars(id) || !id.isWellFormed()) throw new TypeError('Invalid native image');
     // Verified UserQueryAttachment.Blob.FileType: image=1, video=2, audio=4, PDF=11.
@@ -216,7 +217,7 @@ export function buildClientGenerate({ userText, userTextBytes, images = [], syst
   if (systemText !== undefined) fields.push(message(29, string(4, systemText)));
   // Temporary chat keeps the turn out of the account's saved conversation history.
   if (temporaryChat) fields.push(varintField(31, 1));
-  if (videoCompanionIds !== null) fields.push(message(35, message(1, Buffer.concat(videoCompanionIds.map(varint)))));
+  if (videoCompanionIds !== null) fields.push(message(35, packedVarintField(1, videoCompanionIds)));
   fields.push(varintField(55, 0), varintField(56, smartModelSelection ? 1 : 0));
   const output = Buffer.concat(fields);
   if (output.length > MAX_MESSAGE_BYTES) throw new RangeError('Message exceeds budget');
@@ -243,8 +244,6 @@ export interface DecodedClientGenerateResponse {
   hasToolOperations: boolean;
   unknownFieldNumbers: number[];
 }
-
-const KNOWN_CLIENT_GENERATE_RESPONSE_FIELDS = new Set([1, 2, 7, 9, 11, 30, 31, 39, 40, 41, 42]);
 
 /** Decode already-parsed ClientGenerateResponse fields (single-pass helper). */
 export function decodeClientGenerateResponseFields(fields: readonly ProtoField[], { includeModels = true }: { includeModels?: boolean | undefined } = {}): DecodedClientGenerateResponse {
@@ -275,10 +274,6 @@ export function decodeClientGenerateResponseFields(fields: readonly ProtoField[]
   for (let i = 0; i < fields.length; i++) {
     const entry = fields[i];
     if (entry === undefined) continue;
-    if (!KNOWN_CLIENT_GENERATE_RESPONSE_FIELDS.has(entry.number)) {
-      unknownFieldNumbers.push(entry.number);
-      continue;
-    }
     switch (entry.number) {
       case 1:
         if (includeModels) {
@@ -322,6 +317,9 @@ export function decodeClientGenerateResponseFields(fields: readonly ProtoField[]
         break;
       case 42:
         thinkingLevel = readScalarField(thinkingLevel, entry);
+        break;
+      default:
+        unknownFieldNumbers.push(entry.number);
         break;
     }
   }
@@ -406,15 +404,56 @@ export interface GeneratedImage {
 export const isPositiveSafeInt = (v: number | null): v is number =>
   v !== null && Number.isSafeInteger(v) && v > 0;
 
+export interface StrictProtoReader {
+  malformed: boolean;
+  str(fields: readonly ProtoField[], number: number): string | null;
+  msg(fields: readonly ProtoField[], number: number): readonly ProtoField[];
+  parse(payload: Buffer): readonly ProtoField[] | null;
+  sub(fields: readonly ProtoField[], number: number, onFields: (subFields: readonly ProtoField[]) => void, strictWire?: boolean): void;
+  nodes(fields: readonly ProtoField[], onNode: (nodeFields: readonly ProtoField[]) => void): void;
+}
+
+export function createStrictReader(): StrictProtoReader {
+  const reader: StrictProtoReader = {
+    malformed: false,
+    str(fields, number) {
+      const res = optionalStringStrict(fields, number);
+      if (res.malformed) reader.malformed = true;
+      return res.value;
+    },
+    msg(fields, number) {
+      const res = firstMessageFieldsStrict(fields, number);
+      if (res.malformed) reader.malformed = true;
+      return res.fields;
+    },
+    parse(payload) {
+      const res = parseMessageStrict(payload);
+      if (res.malformed) { reader.malformed = true; return null; }
+      return res.fields;
+    },
+    sub(fields, number, onFields, strictWire = true) {
+      if (forEachSubMessage(fields, number, onFields, strictWire)) reader.malformed = true;
+    },
+    nodes(fields, onNode) {
+      if (forEachMessageNode(fields, onNode)) reader.malformed = true;
+    },
+  };
+  return reader;
+}
+
 export function forEachSubMessage(
   fields: readonly ProtoField[],
   number: number,
   onFields: (subFields: readonly ProtoField[]) => void,
+  strictWire = true,
 ): boolean {
   let malformed = false;
   for (const f of fields) {
     if (f.number !== number) continue;
-    if (f.wire !== 2) { malformed = true; continue; }
+    if (f.wire !== 2) {
+      if (strictWire) malformed = true;
+      continue;
+    }
     const parsed = parseMessageStrict(f.payload);
     if (parsed.malformed) { malformed = true; continue; }
     onFields(parsed.fields);
@@ -426,24 +465,13 @@ export function forEachMessageNode(
   fields: readonly ProtoField[],
   onNode: (nodeFields: readonly ProtoField[]) => void,
 ): boolean {
-  let malformed = false;
-  for (const model of fields) {
-    if (model.number !== 1 || model.wire !== 2) continue;
-    const modelParsed = parseMessageStrict(model.payload);
-    if (modelParsed.malformed) { malformed = true; continue; }
-    for (const treeField of modelParsed.fields) {
-      if (treeField.number !== 5 || treeField.wire !== 2) continue;
-      const treeParsed = parseMessageStrict(treeField.payload);
-      if (treeParsed.malformed) { malformed = true; continue; }
-      for (const nodeField of treeParsed.fields) {
-        if (nodeField.number !== 1 || nodeField.wire !== 2) continue;
-        const nodeParsed = parseMessageStrict(nodeField.payload);
-        if (nodeParsed.malformed) { malformed = true; continue; }
-        onNode(nodeParsed.fields);
-      }
-    }
-  }
-  return malformed;
+  const r = createStrictReader();
+  r.sub(fields, 1, (modelFields) => {
+    r.sub(modelFields, 5, (treeFields) => {
+      r.sub(treeFields, 1, onNode, false);
+    }, false);
+  }, false);
+  return r.malformed;
 }
 
 /** Decode google.protobuf.Duration (seconds=1, nanos=2) into rounded milliseconds. */
@@ -466,74 +494,56 @@ export interface DecodedGeneratedImages {
 export function decodeGeneratedImagesDetailed(fields: readonly ProtoField[]): DecodedGeneratedImages {
   const images: GeneratedImage[] = [];
   const seenUrls = new Set<string>();
-  let malformed = false;
+  const r = createStrictReader();
   let hasGeneratedImageEvidence = false;
-  if (forEachMessageNode(fields, (nodeFields) => {
-        for (const blockField of nodeFields) {
-          if (blockField.number !== 21 || blockField.wire !== 2) continue;
-          const blockParsed = parseMessageStrict(blockField.payload);
-          if (blockParsed.malformed) { malformed = true; continue; }
-          for (const imgField of blockParsed.fields) {
-            if (imgField.number !== 1 || imgField.wire !== 2) continue;
-            const imgParsed = parseMessageStrict(imgField.payload);
-            if (imgParsed.malformed) { malformed = true; continue; }
-            const img = imgParsed.fields;
-            const payload3 = firstMessageFieldsStrict(img, 3);
-            const content31 = firstMessageFieldsStrict(payload3.fields, 1);
-            const wrap311 = firstMessageFieldsStrict(content31.fields, 1);
-            const asset3114 = firstMessageFieldsStrict(wrap311.fields, 4);
-            const meta314 = firstMessageFieldsStrict(content31.fields, 4);
-            const dims = firstMessageFieldsStrict(asset3114.fields, 16);
-            const fileMeta8 = firstMessageFieldsStrict(img, 8);
-            if (
-              payload3.malformed ||
-              content31.malformed ||
-              wrap311.malformed ||
-              asset3114.malformed ||
-              meta314.malformed ||
-              dims.malformed ||
-              fileMeta8.malformed
-            ) {
-              malformed = true;
-            }
-            const url = optionalString(img, 1) || optionalString(asset3114.fields, 4);
-            const altDownloadUrl = optionalString(img, 2);
-            const mimeType = optionalString(fileMeta8.fields, 12) || optionalString(asset3114.fields, 12);
-            const imageId = optionalString(img, 10) || optionalString(content31.fields, 9);
-            const generator = optionalString(meta314.fields, 19);
-            const width = optionalScalar(dims.fields, 1);
-            const height = optionalScalar(dims.fields, 2);
-            const fileSize = optionalScalar(dims.fields, 3);
-            // Any recognized non-empty image attribute proves upstream started/committed
-            // an image generation (even if URL is absent or in an unrecognized field),
-            // preventing quota double-burn on transient retry.
-            if (
-              url ||
-              altDownloadUrl ||
-              imageId ||
-              generator ||
-              mimeType ||
-              isPositiveSafeInt(width) ||
-              isPositiveSafeInt(height) ||
-              isPositiveSafeInt(fileSize)
-            ) {
-              hasGeneratedImageEvidence = true;
-            }
-            if (!url || seenUrls.has(url)) continue;
-            seenUrls.add(url);
-            images.push({
-              url,
-              ...(mimeType ? { mimeType } : {}),
-              ...(imageId ? { imageId } : {}),
-              ...(generator ? { generator } : {}),
-              ...(isPositiveSafeInt(width) ? { width } : {}),
-              ...(isPositiveSafeInt(height) ? { height } : {}),
-              ...(isPositiveSafeInt(fileSize) ? { fileSize } : {}),
-            });
-          }
+  r.nodes(fields, (nodeFields) => {
+    r.sub(nodeFields, 21, (blockFields) => {
+      r.sub(blockFields, 1, (img) => {
+        const payload3 = r.msg(img, 3);
+        const content31 = r.msg(payload3, 1);
+        const wrap311 = r.msg(content31, 1);
+        const asset3114 = r.msg(wrap311, 4);
+        const meta314 = r.msg(content31, 4);
+        const dims = r.msg(asset3114, 16);
+        const fileMeta8 = r.msg(img, 8);
+        const url = optionalString(img, 1) || optionalString(asset3114, 4);
+        const altDownloadUrl = optionalString(img, 2);
+        const mimeType = optionalString(fileMeta8, 12) || optionalString(asset3114, 12);
+        const imageId = optionalString(img, 10) || optionalString(content31, 9);
+        const generator = optionalString(meta314, 19);
+        const width = optionalScalar(dims, 1);
+        const height = optionalScalar(dims, 2);
+        const fileSize = optionalScalar(dims, 3);
+        // Any recognized non-empty image attribute proves upstream started/committed
+        // an image generation (even if URL is absent or in an unrecognized field),
+        // preventing quota double-burn on transient retry.
+        if (
+          url ||
+          altDownloadUrl ||
+          imageId ||
+          generator ||
+          mimeType ||
+          isPositiveSafeInt(width) ||
+          isPositiveSafeInt(height) ||
+          isPositiveSafeInt(fileSize)
+        ) {
+          hasGeneratedImageEvidence = true;
         }
-  })) malformed = true;
-  return { images, malformed, hasGeneratedImageEvidence };
+        if (!url || seenUrls.has(url)) return;
+        seenUrls.add(url);
+        images.push({
+          url,
+          ...(mimeType ? { mimeType } : {}),
+          ...(imageId ? { imageId } : {}),
+          ...(generator ? { generator } : {}),
+          ...(isPositiveSafeInt(width) ? { width } : {}),
+          ...(isPositiveSafeInt(height) ? { height } : {}),
+          ...(isPositiveSafeInt(fileSize) ? { fileSize } : {}),
+        });
+      }, false);
+    }, false);
+  });
+  return { images, malformed: r.malformed, hasGeneratedImageEvidence };
 }
 
 
@@ -570,98 +580,91 @@ interface MusicDownloadOption {
 export function decodeGeneratedMusicDetailed(fields: readonly ProtoField[]): DecodedGeneratedMusic {
   const tracks: GeneratedMusicTrack[] = [];
   const seenKeys = new Set<string>();
-  let malformed = false;
+  const r = createStrictReader();
   let hasGeneratedTrackEvidence = false;
-  if (forEachMessageNode(fields, (nodeFields) => {
-        if (forEachSubMessage(nodeFields, 38, (blockFields) => {
-          if (forEachSubMessage(blockFields, 1, (wrapFields) => {
-            if (forEachSubMessage(wrapFields, 1, (trk) => {
-              const primaryUrlRes = optionalStringStrict(trk, 1);
-              const coverUrlRes = optionalStringStrict(trk, 2);
-              const primaryUrl = primaryUrlRes.value;
-              const coverUrl = coverUrlRes.value;
-              if (primaryUrlRes.malformed || coverUrlRes.malformed) malformed = true;
-              const meta3 = firstMessageFieldsStrict(trk, 3);
-              const dur31 = firstMessageFieldsStrict(meta3.fields, 1);
-              const opts8 = firstMessageFieldsStrict(trk, 8);
-              if (meta3.malformed || dur31.malformed || opts8.malformed) {
-                malformed = true;
-              }
-              const durationMs = decodeDurationMs(dur31.fields);
-              const coverWidth = optionalScalar(meta3.fields, 2);
-              const coverHeight = optionalScalar(meta3.fields, 3);
+  r.nodes(fields, (nodeFields) => {
+    r.sub(nodeFields, 38, (blockFields) => {
+      r.sub(blockFields, 1, (wrapFields) => {
+        r.sub(wrapFields, 1, (trk) => {
+          const primaryUrl = r.str(trk, 1);
+          const coverUrl = r.str(trk, 2);
+          const meta3 = r.msg(trk, 3);
+          const dur31 = r.msg(meta3, 1);
+          const opts8 = r.msg(trk, 8);
+          const durationMs = decodeDurationMs(dur31);
+          const coverWidth = optionalScalar(meta3, 2);
+          const coverHeight = optionalScalar(meta3, 3);
 
-              // Any recognized non-empty track attribute proves upstream generated a track
-              // (even if download options are malformed or missing), preventing quota double-burn.
-              const trackHasRecognizedFields = Boolean(
-                primaryUrl ||
-                coverUrl ||
-                isPositiveSafeInt(durationMs) ||
-                isPositiveSafeInt(coverWidth) ||
-                isPositiveSafeInt(coverHeight) ||
-                opts8.fields.some(f => f.number === 1),
-              );
-              if (trackHasRecognizedFields) {
-                hasGeneratedTrackEvidence = true;
-              }
+          // Any recognized non-empty track attribute proves upstream generated a track
+          // (even if download options are malformed or missing), preventing quota double-burn.
+          if (
+            primaryUrl ||
+            coverUrl ||
+            isPositiveSafeInt(durationMs) ||
+            isPositiveSafeInt(coverWidth) ||
+            isPositiveSafeInt(coverHeight) ||
+            opts8.some(f => f.number === 1)
+          ) {
+            hasGeneratedTrackEvidence = true;
+          }
 
-              const picked: Record<'exactAudio' | 'kindAudio' | 'exactVideo' | 'kindVideo', MusicDownloadOption | null> = {
-                exactAudio: null, kindAudio: null, exactVideo: null, kindVideo: null,
-              };
+          const picked: Record<'exactAudio' | 'kindAudio' | 'exactVideo' | 'kindVideo', MusicDownloadOption | null> = {
+            exactAudio: null, kindAudio: null, exactVideo: null, kindVideo: null,
+          };
 
-              if (forEachSubMessage(opts8.fields, 1, (opt) => {
-                const optUrlRes = optionalStringStrict(opt, 1);
-                if (optUrlRes.malformed) { malformed = true; return; }
-                const optUrl = optUrlRes.value;
-                const optMime = optionalString(opt, 6);
-                const optKind = optionalScalar(opt, 7);
-                const optFilename = optionalString(opt, 8);
-                if (!optUrl) return;
-                const mimeLower = typeof optMime === 'string' ? optMime.trim().toLowerCase() : '';
-                // Exact MIME match always wins; optKind is only a fallback when MIME is absent.
-                // Never let an explicit incompatible MIME (e.g. audio/wav) clobber audio/mpeg.
-                if (mimeLower === 'audio/mpeg') {
-                  if (!picked.exactAudio) picked.exactAudio = { url: optUrl, mimeType: 'audio/mpeg', filename: optFilename };
-                } else if (mimeLower === 'video/mp4') {
-                  if (!picked.exactVideo) picked.exactVideo = { url: optUrl, mimeType: 'video/mp4', filename: optFilename };
-                } else if (!mimeLower) {
-                  if (optKind === 2 && !picked.kindAudio) picked.kindAudio = { url: optUrl, mimeType: 'audio/mpeg', filename: optFilename };
-                  else if (optKind === 1 && !picked.kindVideo) picked.kindVideo = { url: optUrl, mimeType: 'video/mp4', filename: optFilename };
-                }
-              })) malformed = true;
+          r.sub(opts8, 1, (opt) => {
+            const optUrlRes = optionalStringStrict(opt, 1);
+            if (optUrlRes.malformed) { r.malformed = true; return; }
+            const optUrl = optUrlRes.value;
+            const optMime = optionalString(opt, 6);
+            const optKind = optionalScalar(opt, 7);
+            const optFilename = optionalString(opt, 8);
+            if (!optUrl) return;
+            const mimeLower = typeof optMime === 'string' ? optMime.trim().toLowerCase() : '';
+            // Exact MIME match always wins; optKind is only a fallback when MIME is absent.
+            // Never let an explicit incompatible MIME (e.g. audio/wav) clobber audio/mpeg.
+            if (mimeLower === 'audio/mpeg') {
+              if (!picked.exactAudio) picked.exactAudio = { url: optUrl, mimeType: 'audio/mpeg', filename: optFilename };
+            } else if (mimeLower === 'video/mp4') {
+              if (!picked.exactVideo) picked.exactVideo = { url: optUrl, mimeType: 'video/mp4', filename: optFilename };
+            } else if (!mimeLower) {
+              if (optKind === 2 && !picked.kindAudio) picked.kindAudio = { url: optUrl, mimeType: 'audio/mpeg', filename: optFilename };
+              else if (optKind === 1 && !picked.kindVideo) picked.kindVideo = { url: optUrl, mimeType: 'video/mp4', filename: optFilename };
+            }
+          });
 
-              const chosenAudio = picked.exactAudio || picked.kindAudio;
-              const chosenVideo = picked.exactVideo || picked.kindVideo;
-              const audioUrl = chosenAudio?.url || null;
-              const audioMimeType = chosenAudio?.mimeType || null;
-              const audioFilename = chosenAudio?.filename || null;
-              let videoUrl = chosenVideo?.url || null;
-              let videoMimeType = chosenVideo?.mimeType || null;
-              const videoFilename = chosenVideo?.filename || null;
+          const chosenAudio = picked.exactAudio || picked.kindAudio;
+          const chosenVideo = picked.exactVideo || picked.kindVideo;
+          const audioUrl = chosenAudio?.url || null;
+          const audioMimeType = chosenAudio?.mimeType || null;
+          const audioFilename = chosenAudio?.filename || null;
+          let videoUrl = chosenVideo?.url || null;
+          let videoMimeType = chosenVideo?.mimeType || null;
+          const videoFilename = chosenVideo?.filename || null;
 
-              if (!videoUrl && primaryUrl) {
-                videoUrl = primaryUrl;
-                videoMimeType = 'video/mp4';
-              }
+          if (!videoUrl && primaryUrl) {
+            videoUrl = primaryUrl;
+            videoMimeType = 'video/mp4';
+          }
 
-              const dedupeKey = audioUrl || videoUrl;
-              if (!dedupeKey || seenKeys.has(dedupeKey)) return;
-              seenKeys.add(dedupeKey);
-              tracks.push({
-                ...(audioUrl ? { audioUrl, audioMimeType: audioMimeType || 'audio/mpeg' } : {}),
-                ...(audioFilename ? { audioFilename } : {}),
-                ...(videoUrl ? { videoUrl, videoMimeType: videoMimeType || 'video/mp4' } : {}),
-                ...(videoFilename ? { videoFilename } : {}),
-                ...(coverUrl ? { coverUrl } : {}),
-                ...(isPositiveSafeInt(coverWidth) ? { coverWidth } : {}),
-                ...(isPositiveSafeInt(coverHeight) ? { coverHeight } : {}),
-                ...(isPositiveSafeInt(durationMs) ? { durationMs } : {}),
-              });
-            })) malformed = true;
-          })) malformed = true;
-        })) malformed = true;
-  })) malformed = true;
-  return { tracks, malformed, hasGeneratedTrackEvidence };
+          const dedupeKey = audioUrl || videoUrl;
+          if (!dedupeKey || seenKeys.has(dedupeKey)) return;
+          seenKeys.add(dedupeKey);
+          tracks.push({
+            ...(audioUrl && audioMimeType ? { audioUrl, audioMimeType } : {}),
+            ...(audioFilename ? { audioFilename } : {}),
+            ...(videoUrl && videoMimeType ? { videoUrl, videoMimeType } : {}),
+            ...(videoFilename ? { videoFilename } : {}),
+            ...(coverUrl ? { coverUrl } : {}),
+            ...(isPositiveSafeInt(coverWidth) ? { coverWidth } : {}),
+            ...(isPositiveSafeInt(coverHeight) ? { coverHeight } : {}),
+            ...(isPositiveSafeInt(durationMs) ? { durationMs } : {}),
+          });
+        });
+      });
+    });
+  });
+  return { tracks, malformed: r.malformed, hasGeneratedTrackEvidence };
 }
 
 /** Extension 1014 wrapper field 1 -> streaming ContinuationIdentifiers

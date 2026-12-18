@@ -79,11 +79,15 @@ function safeEqual(a: string | null | undefined, b: string | null | undefined): 
   const left = Buffer.from(a || ''), right = Buffer.from(b || '');
   return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
+const ALLOWED_OAUTH_ERRORS = new Set(['invalid_grant', 'invalid_client', 'unauthorized_client', 'invalid_scope', 'access_denied']);
+const isValidScopes = (value: unknown): value is readonly string[] =>
+  Array.isArray(value) && value.length > 0 && !value.some(scope => typeof scope !== 'string' || /\s/.test(scope));
+
 function validateConfig(config: LoopbackLoginConfig): asserts config is LoopbackLoginConfig & { clientId: string; scopes: readonly string[] } {
   const { clientId, scopes, refreshScopes, redirectHost, listenHost, nativeLoopback, loginTimeoutMs } = config;
   if (typeof clientId !== 'string' || !/^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/.test(clientId)) throw new Error('Invalid explicit OAuth client ID');
-  if (!Array.isArray(scopes) || !scopes.length || scopes.some(scope => typeof scope !== 'string' || /\s/.test(scope))) throw new Error('Explicit scopes required');
-  if (refreshScopes !== undefined && (!Array.isArray(refreshScopes) || !refreshScopes.length || refreshScopes.some(scope => typeof scope !== 'string' || /\s/.test(scope)))) throw new Error('Invalid explicit refresh scopes');
+  if (!isValidScopes(scopes)) throw new Error('Explicit scopes required');
+  if (refreshScopes !== undefined && !isValidScopes(refreshScopes)) throw new Error('Invalid explicit refresh scopes');
   if (redirectHost !== undefined && !['localhost','127.0.0.1'].includes(redirectHost)) throw new Error('Redirect must be loopback');
   if (listenHost !== undefined && !['127.0.0.1','0.0.0.0'].includes(listenHost)) throw new Error('Unsupported bind address');
   if (nativeLoopback !== undefined && typeof nativeLoopback !== 'boolean') throw new Error('Invalid native mode');
@@ -98,9 +102,8 @@ async function tokenRequest(body: URLSearchParams, config: LoopbackLoginConfig, 
   const accessToken: unknown = dataRecord.access_token;
   if (!response.ok || typeof accessToken !== 'string') {
     // Never echo token endpoint bodies: they can contain credentials or account data.
-    const allowed = new Set(['invalid_grant','invalid_client','unauthorized_client','invalid_scope','access_denied']);
     const errorCode: unknown = dataRecord.error;
-    const failure: CodedError = codedError(`OAuth exchange rejected (HTTP ${String(response.status)})`, typeof errorCode === 'string' && allowed.has(errorCode) ? errorCode : 'OAUTH_REJECTED');
+    const failure: CodedError = codedError(`OAuth exchange rejected (HTTP ${String(response.status)})`, typeof errorCode === 'string' && ALLOWED_OAUTH_ERRORS.has(errorCode) ? errorCode : 'OAUTH_REJECTED');
     failure.status = response.status;
     const description = safeErrorDescription(dataRecord.error_description);
     if (description) failure.description = description;
@@ -213,8 +216,7 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
   if (config.forceConsent) url.searchParams.set('prompt', 'consent');
   const stopServer = (keepSocket?: net.Socket, closeAll = true): void => {
     clearTimeout(timer);
-    closePeers(keepSocket);
-    if (closeAll) closePeers();
+    closePeers(closeAll ? undefined : keepSocket);
     server.close();
   };
   const exchangeAuthCode = (code: string): Promise<OAuthTokens> => {

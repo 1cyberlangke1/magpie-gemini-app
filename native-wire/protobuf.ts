@@ -48,20 +48,25 @@ function writeVarint32(buf: Buffer, offset: number, value: number): number {
   return pos;
 }
 
-export function varint(value: number | bigint): Buffer {
+function toFastUint32(value: number | bigint): number {
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value)) throw new RangeError('Invalid integer');
     if (value < 0) throw new RangeError('Outside uint64');
-    if (value <= 0xffffffff) {
-      const out = Buffer.allocUnsafe(varintSize32(value));
-      writeVarint32(out, 0, value);
-      return out;
-    }
-  } else if (typeof value !== 'bigint') {
-    throw new RangeError('Invalid integer');
+    return value <= 0xffffffff ? value : -1;
+  }
+  if (typeof value !== 'bigint') throw new RangeError('Invalid integer');
+  if (value < 0n || value > 0xffffffffffffffffn) throw new RangeError('Outside uint64');
+  return value <= 0xffffffffn ? Number(value) : -1;
+}
+
+export function varint(value: number | bigint): Buffer {
+  const fast = toFastUint32(value);
+  if (fast >= 0) {
+    const out = Buffer.allocUnsafe(varintSize32(fast));
+    writeVarint32(out, 0, fast);
+    return out;
   }
   let n = BigInt(value);
-  if (n < 0n || n > 0xffffffffffffffffn) throw new RangeError('Outside uint64');
   const out: number[] = [];
   do {
     out.push(Number(n & 127n) | (n > 127n ? 128 : 0));
@@ -71,25 +76,20 @@ export function varint(value: number | bigint): Buffer {
 }
 
 function readVarint(input: Buffer, start: number): VarintResult {
-  const len = input.length;
-  if (start >= len) throw new Error('Truncated varint');
   const b0 = input[start];
   if (b0 === undefined) throw new Error('Truncated varint');
   if (b0 < 128) return { value: b0, end: start + 1 };
 
-  if (start + 1 >= len) throw new Error('Truncated varint');
   const b1 = input[start + 1];
   if (b1 === undefined) throw new Error('Truncated varint');
   let lo = (b0 & 127) | ((b1 & 127) << 7);
   if (b1 < 128) return { value: lo, end: start + 2 };
 
-  if (start + 2 >= len) throw new Error('Truncated varint');
   const b2 = input[start + 2];
   if (b2 === undefined) throw new Error('Truncated varint');
   lo |= (b2 & 127) << 14;
   if (b2 < 128) return { value: lo, end: start + 3 };
 
-  if (start + 3 >= len) throw new Error('Truncated varint');
   const b3 = input[start + 3];
   if (b3 === undefined) throw new Error('Truncated varint');
   lo |= (b3 & 127) << 21;
@@ -97,7 +97,6 @@ function readVarint(input: Buffer, start: number): VarintResult {
 
   let n = BigInt(lo);
   for (let i = 4; i < 10; i++) {
-    if (start + i >= len) throw new Error('Truncated varint');
     const b = input[start + i];
     if (b === undefined) throw new Error('Truncated varint');
     if (i === 9 && b > 1) throw new Error('Varint overflows uint64');
@@ -164,22 +163,11 @@ export function varintField(number: number, value: number | bigint): Buffer {
   if (!Number.isInteger(number) || number < 1 || number > MAX_FIELD) throw new RangeError('Invalid field number');
   const tag = (number * 8) >>> 0;
   const tagSize = varintSize32(tag);
-  if (typeof value === 'number') {
-    if (!Number.isSafeInteger(value)) throw new RangeError('Invalid integer');
-    if (value < 0) throw new RangeError('Outside uint64');
-    if (value <= 0xffffffff) {
-      const out = Buffer.allocUnsafe(tagSize + varintSize32(value));
-      const pos = writeVarint32(out, 0, tag);
-      writeVarint32(out, pos, value);
-      return out;
-    }
-  } else if (typeof value !== 'bigint') {
-    throw new RangeError('Invalid integer');
-  } else if (value >= 0n && value <= 0xffffffffn) {
-    const numVal = Number(value);
-    const out = Buffer.allocUnsafe(tagSize + varintSize32(numVal));
+  const fast = toFastUint32(value);
+  if (fast >= 0) {
+    const out = Buffer.allocUnsafe(tagSize + varintSize32(fast));
     const pos = writeVarint32(out, 0, tag);
-    writeVarint32(out, pos, numVal);
+    writeVarint32(out, pos, fast);
     return out;
   }
   const encoded = varint(value);
@@ -187,6 +175,10 @@ export function varintField(number: number, value: number | bigint): Buffer {
   writeVarint32(out, 0, tag);
   encoded.copy(out, tagSize);
   return out;
+}
+
+export function packedVarintField(number: number, values: readonly (number | bigint)[]): Buffer {
+  return lengthDelimited(number, Buffer.concat(values.map(varint)));
 }
 
 // Unknown fields retain their original key/length/value bytes, even noncanonical
