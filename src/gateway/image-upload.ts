@@ -146,17 +146,25 @@ export async function uploadNativeImages(
   let session: http2.ClientHttp2Session | undefined, timeout: NodeJS.Timeout | undefined, sessionFailed = false, batchError: Error | null = null;
   let inFlightBytes = 0, activeUploads = 0;
   const activeStops = new Set<(err: unknown) => void>();
-  const budgetWaiters: Array<{ bytes: number; resolve: () => void }> = [];
+  const budgetWaiters: Array<{ bytes: number; resolve: () => void } | undefined> = [];
+  let budgetHead = 0;
   const wakeBudgetWaiters = (): void => {
-    while (budgetWaiters.length) {
-      const next = budgetWaiters[0];
-      if (!next) break;
+    while (budgetHead < budgetWaiters.length) {
+      const next = budgetWaiters[budgetHead];
+      if (!next) { budgetHead++; continue; }
       if (activeUploads === 0 || inFlightBytes + next.bytes <= maxInFlightBytes || batchError || sessionFailed || signal?.aborted) {
-        budgetWaiters.shift();
+        budgetWaiters[budgetHead++] = undefined;
         next.resolve();
       } else {
         break;
       }
+    }
+    if (budgetHead >= budgetWaiters.length) {
+      budgetWaiters.length = 0;
+      budgetHead = 0;
+    } else if (budgetHead >= 64 && budgetHead * 2 >= budgetWaiters.length) {
+      budgetWaiters.splice(0, budgetHead);
+      budgetHead = 0;
     }
   };
   const acquireByteBudget = async (bytes: number): Promise<void> => {

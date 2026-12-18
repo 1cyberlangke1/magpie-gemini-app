@@ -246,13 +246,26 @@ function buildRawSpanMapper(answerText: string, report: unknown, citations: read
   const rawIsAscii = rawByteLen === rawAnswer.length;
   const rawOffsetMap = rawIsAscii ? null : buildUtf8ToUtf16Map(rawBuf, collectCitationOffsets(citations, rawByteLen));
   const ranges = stripped.strippedRanges;
+  const rangeCount = ranges.length;
+  const prefixRemoved = new Int32Array(rangeCount + 1);
+  for (let i = 0; i < rangeCount; i++) {
+    const [rStart, rEnd] = ranges[i] as [number, number];
+    prefixRemoved[i + 1] = (prefixRemoved[i] as number) + (rEnd - rStart);
+  }
   const isUtf8Boundary = (offset: number): boolean => offset === 0 || offset === rawByteLen || ((rawBuf[offset] as number) & 0xc0) !== 0x80;
   const mapRawChar = (rawIdx: number): number => {
-    let removed = 0;
-    for (const [rStart, rEnd] of ranges) {
-      if (rStart >= rawIdx) break;
-      removed += (rawIdx < rEnd ? rawIdx : rEnd) - rStart;
+    let lo = 0, hi = rangeCount;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if ((ranges[mid] as [number, number])[0] < rawIdx) lo = mid + 1;
+      else hi = mid;
     }
+    if (lo === 0) return rawIdx;
+    const prevIdx = lo - 1;
+    const [rStart, rEnd] = ranges[prevIdx] as [number, number];
+    const removed = rawIdx < rEnd
+      ? (prefixRemoved[prevIdx] as number) + (rawIdx - rStart)
+      : (prefixRemoved[lo] as number);
     return rawIdx - removed;
   };
   return {

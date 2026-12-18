@@ -180,7 +180,7 @@ export interface CreateToolCallSplitterOptions {
 }
 
 export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBytes(12).toString('hex'), policy = compileToolPolicy([]), onStripSpan = null, stripGroundingSpans = true }: CreateToolCallSplitterOptions = {}): ToolCallSplitter {
-  let pending = '', scanned = 0, seen = 0, closed = false, suppressed = false, bytes = 0, consumedChars = 0;
+  let pending = '', pendingBytes = 0, pendingEndsHighSurrogate = false, scanned = 0, seen = 0, closed = false, suppressed = false, bytes = 0, consumedChars = 0;
   let mode: 'text' | 'tool' | 'ordinary' = 'text', marker = '`', fenceLength = 3, toolBody = '', toolBytes = 0, headerBytes = 0, inlineTicks = 0;
   let hasVisibleContent = false, leadingWhitespace = '', heldMarkerLine: string | null = null, heldMarkerOffset = 0;
   const ids = new Set<string>();
@@ -415,25 +415,25 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       const lineStartOffset = consumedChars + consumed;
       runLine(pending.slice(consumed, end + 1), false, lineStartOffset);
       consumed = end + 1; from = consumed;
-      if (suppressed) { consumedChars += consumed; pending = ''; scanned = 0; return events; }
+      if (suppressed) { consumedChars += consumed; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0; return events; }
     }
-    if (consumed) { consumedChars += consumed; pending = pending.slice(consumed); }
+    if (consumed) { consumedChars += consumed; pendingBytes -= Buffer.byteLength(pending.slice(0, consumed)); pending = pending.slice(consumed); if (!pending) pendingEndsHighSurrogate = false; }
     scanned = pending.length;
     if (!final && !suppressed && mode === 'text' && !inlineTicks && seen === 0 && pending) {
       if (heldMarkerLine !== null) {
         if (classifyCallerResultWire(pending, { jsonOnly: true }) === 'match') {
           handleZeroCallHallucination(heldMarkerOffset);
-          consumedChars += pending.length; pending = ''; scanned = 0; return events;
+          consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0; return events;
         } else if (classifyCallerResultWire(pending) === 'match') {
           pushContent(events, heldMarkerLine);
           heldMarkerLine = null;
           heldMarkerOffset = 0;
           handleZeroCallHallucination(consumedChars);
-          consumedChars += pending.length; pending = ''; scanned = 0; return events;
+          consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0; return events;
         }
       } else if (classifyCallerResultWire(pending) === 'match') {
         handleZeroCallHallucination(consumedChars);
-        consumedChars += pending.length; pending = ''; scanned = 0; return events;
+        consumedChars += pending.length; pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0; return events;
       }
     }
     if (final && pending) {
@@ -445,7 +445,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
           if (classifyCallerResultWire(pending, { jsonOnly: true }) !== 'none') {
             heldMarkerLine = null;
             heldMarkerOffset = 0;
-            pending = ''; scanned = 0;
+            pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0;
             return events;
           }
           // heldMarkerLine is confirmed prose; still guard pending if it starts a new wire prefix.
@@ -453,11 +453,11 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
             pushContent(events, heldMarkerLine);
             heldMarkerLine = null;
             heldMarkerOffset = 0;
-            pending = ''; scanned = 0;
+            pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0;
             return events;
           }
         } else if (classifyCallerResultWire(pending) !== 'none') {
-          pending = ''; scanned = 0;
+          pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0;
           return events;
         }
       }
@@ -465,7 +465,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         const lineStartOffset = consumedChars;
         runLine(pending, true, lineStartOffset, interrupted);
         consumedChars += pending.length;
-        pending = ''; scanned = 0;
+        pending = ''; pendingBytes = 0; pendingEndsHighSurrogate = false; scanned = 0;
         if (suppressed) return events;
       }
     }
@@ -479,7 +479,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       leadingWhitespace = '';
     }
     if (mode === 'tool') {
-      if (headerBytes + toolBytes + Buffer.byteLength(pending) > TOOL_LIMITS.bytes) fail('TOOL_SIZE_LIMIT', 502);
+      if (headerBytes + toolBytes + pendingBytes > TOOL_LIMITS.bytes) fail('TOOL_SIZE_LIMIT', 502);
       if (final) fail('TRUNCATED_TOOL_CALL', 502);
     }
     return events;
@@ -637,9 +637,17 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
   return {
     push(text: string): SplitterEvent[] {
       if (closed) fail('SPLITTER_CLOSED', 502);
-      if (typeof text !== 'string' || (bytes += Buffer.byteLength(text)) > 8 * 1024 * 1024) fail('RESPONSE_TOO_LARGE', 502);
+      if (typeof text !== 'string') fail('RESPONSE_TOO_LARGE', 502);
+      const textBytes = Buffer.byteLength(text);
+      if ((bytes += textBytes) > 8 * 1024 * 1024) fail('RESPONSE_TOO_LARGE', 502);
       if (suppressed) return [];
-      pending += text;
+      if (text) {
+        const firstCode = text.charCodeAt(0);
+        pendingBytes += textBytes - (pendingEndsHighSurrogate && firstCode >= 0xdc00 && firstCode <= 0xdfff ? 2 : 0);
+        const lastCode = text.charCodeAt(text.length - 1);
+        pendingEndsHighSurrogate = lastCode >= 0xd800 && lastCode <= 0xdbff;
+        pending += text;
+      }
       return drain(false);
     },
     flush({ interrupted = false }: { interrupted?: boolean } = {}): SplitterEvent[] {

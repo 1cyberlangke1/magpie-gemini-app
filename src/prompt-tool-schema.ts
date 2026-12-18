@@ -329,13 +329,19 @@ const MAP_SCHEMA_KEYS = ['properties', '$defs', 'definitions'] as const;
 const DIRECT_CHILD_KEYS = ['items', 'additionalProperties', 'additionalItems', 'not'] as const;
 
 function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rejectUnsupportedKeywords?: boolean } = {}): void {
-  const walked = new WeakSet<object>();
+  const walkedHeight = new WeakMap<object, number>();
   const refState = { sawRef: false };
-  function walk(sInput: unknown, depth: number = 0, visited: Set<unknown> = new Set()): void {
+  function walk(sInput: unknown, depth: number = 0, visited: Set<unknown> = new Set()): number {
     if (depth > LIMITS.depth) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.depth');
-    if (typeof sInput === 'boolean') return;
+    if (typeof sInput === 'boolean') return 0;
     if (!sInput || typeof sInput !== 'object' || Array.isArray(sInput)) throw badSchema('Schema must be an object');
-    if (visited.has(sInput)) throw badSchema('Cyclic schema'); visited.add(sInput); walked.add(sInput);
+    if (visited.has(sInput)) throw badSchema('Cyclic schema');
+    const cachedHeight = walkedHeight.get(sInput);
+    if (cachedHeight !== undefined) {
+      if (depth + cachedHeight > LIMITS.depth) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.depth');
+      return cachedHeight;
+    }
+    visited.add(sInput);
     const s = sInput as Record<string, unknown>;
     if (own(s, '$ref')) refState.sawRef = true;
     if (rejectUnsupportedKeywords) {
@@ -365,12 +371,19 @@ function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rej
     if (own(s,'prefixItems') && !Array.isArray(s.prefixItems)) throw badSchema('Invalid prefixItems');
     for (let i = 0; i < DEF_KEYS.length; i++) { const k = DEF_KEYS[i] as string; if (own(s,k) && (!s[k] || typeof s[k] !== 'object' || Array.isArray(s[k]))) throw badSchema('Invalid definitions'); }
     if (own(s,'patternProperties') && (!s.patternProperties || typeof s.patternProperties !== 'object' || Array.isArray(s.patternProperties))) throw badSchema('Invalid patternProperties');
-    for (let i = 0; i < MAP_SCHEMA_KEYS.length; i++) { const mapObj = s[MAP_SCHEMA_KEYS[i] as string]; if (mapObj && typeof mapObj === 'object') { const vals = Object.values(mapObj as Record<string, unknown>); for (let j = 0; j < vals.length; j++) walk(vals[j], depth + 1, visited); } }
-    for (let i = 0; i < DIRECT_CHILD_KEYS.length; i++) { const k = DIRECT_CHILD_KEYS[i] as string; if (own(s, k)) { const val = s[k]; if (k === 'items' && Array.isArray(val)) { for (let j = 0; j < val.length; j++) walk(val[j], depth + 1, visited); } else { walk(val, depth + 1, visited); } } }
-    if (s.prefixItems) for (const child of s.prefixItems as unknown[]) walk(child,depth+1,visited);
-    for (let i = 0; i < COMBINATOR_KEYS.length; i++) { const arr = s[COMBINATOR_KEYS[i] as string]; if (arr) { const list = arr as unknown[]; for (let j = 0; j < list.length; j++) walk(list[j], depth + 1, visited); } }
-    if (s.patternProperties && typeof s.patternProperties==='object' && !Array.isArray(s.patternProperties)) for (const [p,v] of Object.entries(s.patternProperties as Record<string, unknown>)) { if (p !== '^(.*)$' && p !== '^.*$') { if (rejectUnsupportedKeywords) throw badSchema('Unsupported patternProperties pattern'); continue; } walk(v,depth+1,visited); }
+    let maxHeight = 0;
+    const visitChild = (child: unknown): void => {
+      const h = walk(child, depth + 1, visited) + 1;
+      if (h > maxHeight) maxHeight = h;
+    };
+    for (let i = 0; i < MAP_SCHEMA_KEYS.length; i++) { const mapObj = s[MAP_SCHEMA_KEYS[i] as string]; if (mapObj && typeof mapObj === 'object') { const vals = Object.values(mapObj as Record<string, unknown>); for (let j = 0; j < vals.length; j++) visitChild(vals[j]); } }
+    for (let i = 0; i < DIRECT_CHILD_KEYS.length; i++) { const k = DIRECT_CHILD_KEYS[i] as string; if (own(s, k)) { const val = s[k]; if (k === 'items' && Array.isArray(val)) { for (let j = 0; j < val.length; j++) visitChild(val[j]); } else { visitChild(val); } } }
+    if (s.prefixItems) for (const child of s.prefixItems as unknown[]) visitChild(child);
+    for (let i = 0; i < COMBINATOR_KEYS.length; i++) { const arr = s[COMBINATOR_KEYS[i] as string]; if (arr) { const list = arr as unknown[]; for (let j = 0; j < list.length; j++) visitChild(list[j]); } }
+    if (s.patternProperties && typeof s.patternProperties==='object' && !Array.isArray(s.patternProperties)) for (const [p,v] of Object.entries(s.patternProperties as Record<string, unknown>)) { if (p !== '^(.*)$' && p !== '^.*$') { if (rejectUnsupportedKeywords) throw badSchema('Unsupported patternProperties pattern'); continue; } visitChild(v); }
     visited.delete(s);
+    walkedHeight.set(s, maxHeight);
+    return maxHeight;
   }
   walk(root);
   if (!refState.sawRef) return;
@@ -380,7 +393,7 @@ function checkSchema(root: unknown, { rejectUnsupportedKeywords = false }: { rej
     const s = sInput as Record<string, unknown>;
     if (own(s,'$ref')) {
       const target = definition(root, s.$ref, { strictPointer: rejectUnsupportedKeywords });
-      if (target && typeof target === 'object' && !walked.has(target)) walk(target, 0, new Set());
+      if (target && typeof target === 'object' && !walkedHeight.has(target)) walk(target, 0, new Set());
       refs(target, seen);
     }
     for (const k of ['properties','$defs','definitions']) if (s[k] && typeof s[k]==='object') for(const v of Object.values(s[k] as Record<string, unknown>)) refs(v,seen);
@@ -562,12 +575,22 @@ function validateValueAgainstSchema(value: unknown, schema: SchemaValue, mismatc
   }
   try { jsonTree(value,{nodes:0}); } catch { mismatch(); }
   const root=schema;
+  const refCache = new Map<string, SchemaValue>();
   function visit(v: unknown,sInput: SchemaValue,depth: number = 0): void {
     take(); if(depth>LIMITS.depth){exhausted=true;mismatch();}
     if(sInput===true)return;if(sInput===false)mismatch();
     const s = sInput as Record<string, unknown>;
     if(v===null&&s.nullable===true)return;
-    if(own(s,'$ref'))visit(v,definition(root,s.$ref,{strictPointer:strictApplicability}),depth+1);
+    if(own(s,'$ref')){
+      const ref=s.$ref;
+      if(typeof ref==='string'){
+        let target=refCache.get(ref);
+        if(target===undefined){target=definition(root,ref,{strictPointer:strictApplicability});refCache.set(ref,target);}
+        visit(v,target,depth+1);
+      }else{
+        visit(v,definition(root,ref,{strictPointer:strictApplicability}),depth+1);
+      }
+    }
     if(own(s,'const')&&!equal(v,s.const))mismatch();
     if(s.enum&&!(s.enum as unknown[]).some((x: unknown)=>equal(v,x)))mismatch();
     if(s.allOf)for(const x of s.allOf as SchemaValue[])visit(v,x,depth+1);

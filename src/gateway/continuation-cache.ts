@@ -524,7 +524,7 @@ export class ContinuationCache {
   #store: ContinuationStore | null = null;
   #byKey = new Map<string, ContinuationEntry>();
   #byConvId = new Map<string, ContinuationEntry>();
-  #ownerCounts = new Map<string, number>();
+  #byOwner = new Map<string, Set<ContinuationEntry>>();
   #epoch = 0;
   #hits = 0;
   #misses = 0;
@@ -628,17 +628,17 @@ export class ContinuationCache {
       };
       if (this.#isExpired(entry, now)) continue;
       if (this.#byKey.has(entry.key) || this.#byConvId.has(entry.convId)) continue;
-      while ((this.#ownerCounts.get(entry.owner) ?? 0) >= this.maxEntriesPerOwner) {
+      while ((this.#byOwner.get(entry.owner)?.size ?? 0) >= this.maxEntriesPerOwner) {
         if (!this.#evictOldest(entry.owner, false)) break;
       }
-      if ((this.#ownerCounts.get(entry.owner) ?? 0) >= this.maxEntriesPerOwner) continue;
+      if ((this.#byOwner.get(entry.owner)?.size ?? 0) >= this.maxEntriesPerOwner) continue;
       while (this.#byKey.size >= this.maxEntries) {
         if (!this.#evictOldest(null, false)) break;
       }
       if (this.#byKey.size >= this.maxEntries) continue;
       this.#byKey.set(entry.key, entry);
       this.#byConvId.set(entry.convId, entry);
-      this.#ownerCounts.set(entry.owner, (this.#ownerCounts.get(entry.owner) ?? 0) + 1);
+      this.#addOwnerEntry(entry);
     }
   }
 
@@ -736,6 +736,30 @@ export class ContinuationCache {
     );
   }
 
+  #addOwnerEntry(entry: ContinuationEntry): void {
+    let bucket = this.#byOwner.get(entry.owner);
+    if (!bucket) {
+      bucket = new Set();
+      this.#byOwner.set(entry.owner, bucket);
+    }
+    bucket.add(entry);
+  }
+
+  #touchOwnerEntry(entry: ContinuationEntry): void {
+    const bucket = this.#byOwner.get(entry.owner);
+    if (bucket) {
+      bucket.delete(entry);
+      bucket.add(entry);
+    }
+  }
+
+  #deleteOwnerEntry(entry: ContinuationEntry): void {
+    const bucket = this.#byOwner.get(entry.owner);
+    if (!bucket) return;
+    bucket.delete(entry);
+    if (bucket.size === 0) this.#byOwner.delete(entry.owner);
+  }
+
   #deleteEntry(entry: ContinuationEntry, countEviction = false): void {
     const existed = this.#byKey.get(entry.key) === entry;
     if (existed) this.#byKey.delete(entry.key);
@@ -745,9 +769,7 @@ export class ContinuationCache {
         entry.leased = false;
         this.#leasedCount = Math.max(0, this.#leasedCount - 1);
       }
-      const nextCount = (this.#ownerCounts.get(entry.owner) ?? 1) - 1;
-      if (nextCount <= 0) this.#ownerCounts.delete(entry.owner);
-      else this.#ownerCounts.set(entry.owner, nextCount);
+      this.#deleteOwnerEntry(entry);
       if (countEviction) this.#evictions++;
     }
     entry.alive = false;
@@ -763,9 +785,9 @@ export class ContinuationCache {
   }
 
   #evictOldest(owner: string | null = null, countEviction = true): boolean {
-    for (const entry of this.#byKey.values()) {
+    const iter = owner === null ? this.#byKey.values() : (this.#byOwner.get(owner)?.values() ?? []);
+    for (const entry of iter) {
       if (entry.leased) continue;
-      if (owner !== null && entry.owner !== owner) continue;
       this.#deleteEntry(entry, countEviction);
       return true;
     }
@@ -842,7 +864,7 @@ export class ContinuationCache {
         const commitNow = this.now();
         const nextTurns = entry.turns + 1;
         // Check expiry BEFORE removing old key from #byKey so #deleteEntry
-        // accurately decrements #ownerCounts without leaking owner quota.
+        // accurately removes the entry from #byOwner without leaking owner quota.
         if (commitNow - entry.createdAt > this.maxAgeMs || nextTurns >= this.maxTurnsPerConversation) {
           this.#deleteEntry(entry, true);
           if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
@@ -871,6 +893,7 @@ export class ContinuationCache {
           entry.accountLabel = accountLabel.trim();
         }
         this.#byKey.set(nextKey, entry);
+        this.#touchOwnerEntry(entry);
         if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
           this.#savedWireBytes += Math.floor(savedWireBytes);
         }
@@ -924,12 +947,13 @@ export class ContinuationCache {
       if (entry.owner === owner) replacedOwnerCount++;
     }
 
-    const ownerCountAfterReplace = (this.#ownerCounts.get(owner) ?? 0) - replacedOwnerCount;
+    const ownerBucket = this.#byOwner.get(owner);
+    const ownerCountAfterReplace = (ownerBucket?.size ?? 0) - replacedOwnerCount;
     const ownerEvictNeeded = Math.max(0, ownerCountAfterReplace - (this.maxEntriesPerOwner - 1));
     const toEvict = new Set<ContinuationEntry>();
     if (ownerEvictNeeded > 0) {
-      for (const candidate of this.#byKey.values()) {
-        if (candidate.leased || replaced.has(candidate) || candidate.owner !== owner) continue;
+      for (const candidate of ownerBucket?.values() ?? []) {
+        if (candidate.leased || replaced.has(candidate)) continue;
         toEvict.add(candidate);
         if (toEvict.size >= ownerEvictNeeded) break;
       }
@@ -975,7 +999,7 @@ export class ContinuationCache {
     };
     this.#byKey.set(key, entry);
     this.#byConvId.set(convId, entry);
-    this.#ownerCounts.set(owner, (this.#ownerCounts.get(owner) ?? 0) + 1);
+    this.#addOwnerEntry(entry);
     this.#seeds++;
     this.#schedulePersist();
     return true;
@@ -1001,7 +1025,7 @@ export class ContinuationCache {
     this.#leasedCount = 0;
     this.#byKey.clear();
     this.#byConvId.clear();
-    this.#ownerCounts.clear();
+    this.#byOwner.clear();
     if (persist) this.#schedulePersist();
     else if (hadEntries) this.#notify();
   }

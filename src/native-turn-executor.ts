@@ -157,7 +157,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   const requiresHydrogen = body.model === 'gemini-hydrogen';
   const requiresNeon = body.model === 'gemini-neon';
   const requiresCarbon = body.model === 'gemini-carbon';
-  let rawText = '', lastCallerMarkerIdx = 0, hasNonWhitespaceRawText = false, frames = 0, received = 0;
+  let rawText = '', lastRawLf = -1, lastCallerMarkerIdx = 0, hasNonWhitespaceRawText = false, frames = 0, received = 0;
   let observedMode: number | bigint | null = null, observedThinking: number | null = null;
   let modelComplete = false, modelCompleteAt: number | null = null, lastTextProgressAt: number | null = null, lastGenerationProgressAt: number | null = null, ended = false, grpc: number | null = null, httpStatus: number | null = null, downgrade = false, phase = 'auth';
   let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
@@ -428,8 +428,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       if (!hasNonWhitespaceRawText || (rawText.length <= ASYNC_DEEP_THINK_MAX_LENGTH && ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText))) return { kind: 'none' };
       if (!liveSplitter) return probeFullRawText();
       const state = liveSplitter.state;
-      const lastLf = rawText.lastIndexOf('\n');
-      const trailingLine = lastLf < 0 ? rawText : rawText.slice(lastLf + 1);
+      const trailingLine = lastRawLf < 0 ? rawText : rawText.slice(lastRawLf + 1);
       if (state === 'tool_fence') {
         if (trailingLine && CLOSING_FENCE_LINE_RE.test(trailingLine)) return probeFullRawText();
         return { kind: 'streaming_tool' };
@@ -664,8 +663,14 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
             textProgressed = true;
             if (!extendsPrior) {
               hasNonWhitespaceRawText = NON_WHITESPACE_RE.test(info.text);
-            } else if (!hasNonWhitespaceRawText) {
-              hasNonWhitespaceRawText = NON_WHITESPACE_RE.test(info.text.slice(rawText.length));
+              lastRawLf = info.text.lastIndexOf('\n');
+            } else {
+              if (!hasNonWhitespaceRawText) {
+                hasNonWhitespaceRawText = NON_WHITESPACE_RE.test(info.text.slice(rawText.length));
+              }
+              for (let i = info.text.length - 1; i >= rawText.length; i--) {
+                if (info.text.charCodeAt(i) === 10) { lastRawLf = i; break; }
+              }
             }
           }
           rawText = info.text;
