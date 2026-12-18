@@ -100,19 +100,6 @@ function rejectSymlinkPath(filePath: string, resolved: string): void {
   }
 }
 
-function prepareLocalImageRead(filePath: string): string {
-  const resolved = path.resolve(filePath);
-  rejectSymlinkPath(filePath, resolved);
-  return resolved;
-}
-
-function openLocalImageError(filePath: string, cause: unknown): Error {
-  return Object.assign(new Error(`Image file not found or symlink refused: ${filePath}`), {
-    code: 'INVALID_IMAGE_PATH',
-    cause,
-  });
-}
-
 function assertWithinAttachmentBudget(byteBudget: AttachmentByteBudget | null, extraBytes: number): void {
   if (byteBudget && byteBudget.usedBytes + extraBytes > byteBudget.maxTotalBytes) {
     throw Object.assign(
@@ -136,9 +123,9 @@ function assertLocalImageStat(stat: fs.Stats, filePath: string, byteBudget: Atta
   assertWithinAttachmentBudget(byteBudget, stat.size);
 }
 
-function createBoundedChunkCollector(byteBudget: AttachmentByteBudget | null, initialChunk?: Buffer) {
-  const chunks: Buffer[] = initialChunk ? [initialChunk] : [];
-  let total = initialChunk ? initialChunk.length : 0;
+function createBoundedChunkCollector(byteBudget: AttachmentByteBudget | null, initialChunk: Buffer) {
+  const chunks: Buffer[] = [initialChunk];
+  let total = initialChunk.length;
   return {
     push(buf: Buffer, bytesRead: number): void {
       total += bytesRead;
@@ -150,23 +137,22 @@ function createBoundedChunkCollector(byteBudget: AttachmentByteBudget | null, in
       assertWithinAttachmentBudget(byteBudget, total);
       chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
     },
-    finish(): Buffer {
-      if (total === 0) {
-        throw Object.assign(new Error('Image file is empty'), { code: 'INVALID_IMAGE_BYTES' });
-      }
-      return Buffer.concat(chunks, total);
-    },
+    finish: (): Buffer => Buffer.concat(chunks, total),
   };
 }
 
-// 输入：本地路径与字节预算；输出：文件字节；预期：异步版本语义与同步版一致。
+// 输入：本地路径与字节预算；输出：文件字节；预期：拒绝符号链接、非常规文件与超限内容。
 export async function readLocalImageBoundedAsync(filePath: string, byteBudget: AttachmentByteBudget | null = null): Promise<Buffer> {
-  const resolved = prepareLocalImageRead(filePath);
+  const resolved = path.resolve(filePath);
+  rejectSymlinkPath(filePath, resolved);
   let handle: fs.promises.FileHandle;
   try {
     handle = await fs.promises.open(resolved, LOCAL_READ_FLAGS);
-  } catch (err) {
-    throw openLocalImageError(filePath, err);
+  } catch (cause) {
+    throw Object.assign(new Error(`Image file not found or symlink refused: ${filePath}`), {
+      code: 'INVALID_IMAGE_PATH',
+      cause,
+    });
   }
   try {
     const stat = await handle.stat();
@@ -334,7 +320,6 @@ const DOCUMENT_PART_ADAPTER: MediaPartAdapter = {
 };
 
 // 输入：图片条目与缓存/预算；输出：Chat 图片部件；预期：内联与本地路径统一转 data URL/缓存 URL。
-// 输入：图片条目与缓存/预算；输出：Chat 图片部件；预期：异步版本语义与同步版一致。
 export async function loadLocalOrInlineImagePartsAsync(images: unknown, options: AttachmentLoadOptions = {}): Promise<McpContentPart[]> {
   return loadMediaPartsAsync(images, options, IMAGE_PART_ADAPTER);
 }
@@ -350,7 +335,6 @@ export function parseDocumentEntry(item: unknown): MediaEntryKind {
 }
 
 // 输入：文档条目与缓存/预算；输出：Chat 文件部件；预期：PDF 内联与本地路径统一处理。
-// 输入：文档条目与缓存/预算；输出：Chat 文件部件；预期：异步版本语义与同步版一致。
 export async function loadLocalOrInlineDocumentPartsAsync(documents: unknown, options: AttachmentLoadOptions = {}): Promise<McpContentPart[]> {
   return loadMediaPartsAsync(documents, options, DOCUMENT_PART_ADAPTER);
 }
@@ -360,7 +344,6 @@ export async function loadReferenceImagesAsync(
   rawImages: unknown,
   maxImages: number,
 ): Promise<Array<string | { data: Buffer; mimeType: string }> | undefined> {
-  if (rawImages === undefined) return undefined;
   const list = validateImageEntryList(rawImages, { maxImages });
   if (!list) return undefined;
   const budget = createAttachmentByteBudget();

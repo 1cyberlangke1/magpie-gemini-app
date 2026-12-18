@@ -1,4 +1,4 @@
-import { buildMagpieToolDefinitions, type McpToolDefinition, type McpToolHandlersDeps, type McpToolResult } from '../mcp/tools.ts';
+import { buildMagpieToolDefinitions, createMcpToolHandlers, type McpToolDefinition, type McpToolHandlersDeps, type McpToolResult } from '../mcp/tools.ts';
 import { createMagpieToolAuth, type MagpieToolAuthClient } from './tool-auth.ts';
 import { MAGPIE_TOOL_NAMES, type MagpieToolName } from './options.ts';
 
@@ -95,33 +95,22 @@ export function createMagpiePluginToolHook({
   const hasEnabledTool = MAGPIE_TOOL_NAMES.some((name) => tools?.[name] !== false);
   if (!hasEnabledTool) return {};
 
-  let handlersPromise: Promise<MagpieToolHandlerSource> | null = null;
-  const getHandlers = (): Promise<MagpieToolHandlerSource> => {
-    if (!handlersPromise) {
-      handlersPromise = import('../mcp/tools.ts')
-        .then(({ createMcpToolHandlers }) => {
-          const authManager = createMagpieToolAuth(client);
-          return createMcpToolHandlers({
-            ...deps,
-            ...(defaultModel !== undefined ? { defaultModel } : {}),
-            authManager,
-            enableYoutube: true,
-          });
-        })
-        .catch((err: unknown) => {
-          handlersPromise = null;
-          throw err;
-        });
+  let handlers: MagpieToolHandlerSource | null = null;
+  const getHandlers = (): MagpieToolHandlerSource => {
+    if (!handlers) {
+      handlers = createMcpToolHandlers({
+        ...deps,
+        ...(defaultModel !== undefined ? { defaultModel } : {}),
+        authManager: createMagpieToolAuth(client),
+        enableYoutube: true,
+      });
     }
-    return handlersPromise;
+    return handlers;
   };
 
   const lazyHandlers: MagpieToolHandlerSource = {
     getTools: () => buildMagpieToolDefinitions({ includeYoutube: true }),
-    callTool: async (name, args, options) => {
-      const handlers = await getHandlers();
-      return await handlers.callTool(name, args, options);
-    },
+    callTool: (name, args, options) => getHandlers().callTool(name, args, options),
   };
   return buildMagpieToolHook(lazyHandlers, tools);
 }
