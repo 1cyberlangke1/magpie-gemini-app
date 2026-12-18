@@ -391,16 +391,8 @@ export async function startPageServer({
       return { kind: 'sse', headers };
     }
     const asset = STATIC_FILES[url.pathname];
-    if (!asset) {
-      return {
-        kind: 'response',
-        status: 404,
-        headers: { ...baseHeaders, ...TEXT_PLAIN_HEADERS },
-        body: isHead ? null : 'Not found',
-      };
-    }
-    const data = await loadStaticAsset(asset.file);
-    if (!data) {
+    const data = asset ? await loadStaticAsset(asset.file) : null;
+    if (!asset || !data) {
       return {
         kind: 'response',
         status: 404,

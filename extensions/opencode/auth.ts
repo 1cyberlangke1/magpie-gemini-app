@@ -4,12 +4,16 @@ import {
   refreshNativeCredential as defaultRefreshNativeCredential,
 } from '../../native-wire/oauth-loopback.ts';
 import { acceptGoogleMainTerms as defaultAcceptGoogleMainTerms } from '../../src/gateway/terms.ts';
-import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription.ts';
-import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.ts';
+import {
+  fetchGoogleSubscription as defaultFetchGoogleSubscription,
+  decodeSubscription as defaultDecodeSubscription,
+} from '../../src/gateway/subscription.ts';
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.ts';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.ts';
-import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota.ts';
-import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quota.ts';
+import {
+  fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo,
+  decodeUsageInfo as defaultDecodeUsageInfo,
+} from '../../src/gateway/quota.ts';
 import { GEMINI_APP_ICON, PROVIDER_ID, VIRTUAL_BASE_URL } from './models.ts';
 import { bestEffort } from '../../src/best-effort.ts';
 import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
@@ -96,7 +100,7 @@ export type IdentifyGoogleAccountFunction = (
 export type DecodeUsageInfoFunction = (payload: Uint8Array) => {
   usageRows?: Array<{
     label?: string | null | undefined;
-    providerPercent?: number | undefined;
+    providerPercent?: number | null | undefined;
     providerTimestamp?: string | null | undefined;
   }> | null | undefined;
 };
@@ -139,23 +143,6 @@ export interface OpenCodeAuthHookDeps {
   now?: (() => number) | undefined;
 }
 
-// 输入：上游默认实现；输出：本地类型视图；预期：运行时函数不变，仅收紧调用签名。
-const defaultStartLoopbackLoginTyped =
-  defaultStartLoopbackLogin as StartLoopbackLoginFunction;
-const defaultRefreshNativeCredentialTyped =
-  defaultRefreshNativeCredential as RefreshNativeCredentialFunction;
-const defaultAcceptGoogleMainTermsTyped =
-  defaultAcceptGoogleMainTerms as AcceptGoogleMainTermsFunction;
-const defaultFetchGoogleSubscriptionTyped =
-  defaultFetchGoogleSubscription as FetchPayloadFunction;
-const defaultDecodeSubscriptionTyped =
-  defaultDecodeSubscription as DecodeSubscriptionFunction;
-const defaultIdentifyGoogleAccountTyped =
-  defaultIdentifyGoogleAccount as IdentifyGoogleAccountFunction;
-const defaultFetchGoogleUsageInfoTyped =
-  defaultFetchGoogleUsageInfo as FetchPayloadFunction;
-const defaultDecodeUsageInfoTyped =
-  defaultDecodeUsageInfo as DecodeUsageInfoFunction;
 const defaultOAuthProfile: OAuthProfile = { ...DEFAULT_OAUTH_PROFILE, scopes: [...DEFAULT_OAUTH_PROFILE.scopes] };
 
 const FLEXIBLE_API_SCOPE = 'https://www.googleapis.com/auth/flexible-api';
@@ -292,15 +279,15 @@ export function createOpenCodeAuthHook({
   prefixCacheStore,
   prefixCachePersist,
   continuationCache,
-  startLoopbackLogin = defaultStartLoopbackLoginTyped,
-  refreshNativeCredential = defaultRefreshNativeCredentialTyped,
-  acceptGoogleMainTerms = defaultAcceptGoogleMainTermsTyped,
+  startLoopbackLogin = defaultStartLoopbackLogin,
+  refreshNativeCredential = defaultRefreshNativeCredential,
+  acceptGoogleMainTerms = defaultAcceptGoogleMainTerms,
   fetchGoogleSubscription,
   fetchGoogleUsageInfo,
-  fetchUsageInfo = defaultFetchGoogleUsageInfoTyped,
-  decodeUsageInfo = defaultDecodeUsageInfoTyped,
-  decodeSubscription = defaultDecodeSubscriptionTyped,
-  identifyGoogleAccount = defaultIdentifyGoogleAccountTyped,
+  fetchUsageInfo = defaultFetchGoogleUsageInfo,
+  decodeUsageInfo = defaultDecodeUsageInfo,
+  decodeSubscription = defaultDecodeSubscription,
+  identifyGoogleAccount = defaultIdentifyGoogleAccount,
   defaultProfile = defaultOAuthProfile,
   openTurn,
   uploadImages,
@@ -310,7 +297,7 @@ export function createOpenCodeAuthHook({
   // 设置页保存后宿主重载插件，本次加载内是否接受条款的值固定。
   const defaultAcceptTerms = acceptTerms ?? resolveOpenCodeAcceptTerms(env);
   const subscriptionFetch: FetchPayloadFunction =
-    fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscriptionTyped;
+    fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscription;
   // Advisory display-only tier for provider.models(); each loader maintains its own isolated { identity, tier }.
   let displayTierState: { identity: string | null; tier: string } = { identity: null, tier: 'unknown' };
   const knownAccountLabels = new Map<string, string>();
@@ -455,10 +442,8 @@ export function createOpenCodeAuthHook({
     let pendingDiskRefreshEpoch: number | null = null;
     let tierState: { identity: string | null; tier: string } = { identity: null, tier: 'unknown' };
     let accountEpoch = 0;
-    let inflightRefresh: Promise<ResolvedAccessToken> | null = null;
-    let inflightRefreshIdentity: string | null = null;
-    let inflightTierProbe: Promise<string> | null = null;
-    let inflightTierProbeIdentity: string | null = null;
+    const inflightRefreshSlot: { promise: Promise<ResolvedAccessToken> | null; identity: string | null } = { promise: null, identity: null };
+    const inflightTierSlot: { promise: Promise<string> | null; identity: string | null } = { promise: null, identity: null };
     let cachedAccountIdentity: { identityKey: string; accountKey: string; accountLabel?: string | undefined } | null = null;
 
     const resolveAccountIdentity = (
@@ -539,6 +524,35 @@ export function createOpenCodeAuthHook({
       });
     };
 
+    const assertActiveEpoch = (expectedEpoch: number, requireDiskRefresh = false): { refresh: string; access: string; expires: number } => {
+      if (accountEpoch !== expectedEpoch || !liveCred || (requireDiskRefresh && !diskRefresh)) {
+        throw liveCred ? accountChangedError() : loggedOutError();
+      }
+      return liveCred;
+    };
+
+    const runSingleflight = async <T>(
+      slot: { promise: Promise<T> | null; identity: string | null },
+      identity: string,
+      signal: AbortSignal | undefined,
+      fn: () => Promise<T>,
+    ): Promise<T> => {
+      if (signal?.aborted) throw abortErrorFor(signal);
+      if (slot.promise && slot.identity === identity) {
+        return await raceWithSignal(slot.promise, signal);
+      }
+      const promise = fn();
+      slot.promise = promise;
+      slot.identity = identity;
+      void promise.finally(() => {
+        if (slot.promise === promise) {
+          slot.promise = null;
+          slot.identity = null;
+        }
+      }).catch(() => {});
+      return await raceWithSignal(promise, signal);
+    };
+
     const resolveTierForIdentity = async (
       accessToken: string,
       identity: string,
@@ -546,42 +560,17 @@ export function createOpenCodeAuthHook({
       { signal }: { signal?: AbortSignal | undefined } = {},
     ): Promise<string> => {
       if (tierState.identity === identity && tierState.tier !== 'unknown') return tierState.tier;
-      if (signal?.aborted) throw abortErrorFor(signal);
-      if (inflightTierProbe && inflightTierProbeIdentity === identity) {
-        return await raceWithSignal(inflightTierProbe, signal);
-      }
-      const probePromise = (async () => {
+      return await runSingleflight(inflightTierSlot, identity, signal, async () => {
         const tier = await detectSubscriptionTier(accessToken);
-        const currentLive = (): { refresh: string; access: string; expires: number } | null => liveCred;
-        if (accountEpoch !== startEpoch || !liveCred || !diskRefresh) {
-          if (!liveCred) {
-            throw loggedOutError();
-          }
-          throw accountChangedError();
-        }
-        await verifyIdentityMatches(diskRefresh);
-        const postVerifyLive = currentLive();
-        if (accountEpoch !== startEpoch || !postVerifyLive) {
-          if (!postVerifyLive) {
-            throw loggedOutError();
-          }
-          throw accountChangedError();
-        }
+        assertActiveEpoch(startEpoch, true);
+        await verifyIdentityMatches(diskRefresh as string);
+        const postVerifyLive = assertActiveEpoch(startEpoch);
         if (tier !== 'unknown') {
           tierState = { identity: postVerifyLive.refresh, tier };
           displayTierState = { identity: postVerifyLive.refresh, tier };
         }
         return tier;
-      })();
-      inflightTierProbe = probePromise;
-      inflightTierProbeIdentity = identity;
-      void probePromise.finally(() => {
-        if (inflightTierProbe === probePromise) {
-          inflightTierProbe = null;
-          inflightTierProbeIdentity = null;
-        }
-      }).catch(() => {});
-      return await raceWithSignal(probePromise, signal);
+      });
     };
 
     const resolveAccessToken = async (
@@ -636,12 +625,7 @@ export function createOpenCodeAuthHook({
 
       const startRefreshIdentity = liveCred.refresh;
       const startDiskRefresh = diskRefresh;
-      if (signal?.aborted) throw abortErrorFor(signal);
-      if (inflightRefresh && inflightRefreshIdentity === startRefreshIdentity) {
-        return await raceWithSignal(inflightRefresh, signal);
-      }
-
-      const refreshPromise = (async () => {
+      return await runSingleflight(inflightRefreshSlot, startRefreshIdentity, signal, async () => {
         const nextCred = await refreshTokens(startRefreshIdentity);
         // Probe subscription tier BEFORE mutating live state or writing back, then re-verify
         // auth identity AFTER all network awaits so account switch / logout during tier detection
@@ -670,13 +654,7 @@ export function createOpenCodeAuthHook({
             }
           }
         }
-        const isSignedOut = (): boolean => liveCred === null;
-        if (accountEpoch !== activeEpoch) {
-          if (isSignedOut()) {
-            throw loggedOutError();
-          }
-          throw accountChangedError();
-        }
+        assertActiveEpoch(activeEpoch);
         liveCred = nextCred;
         if (persistedToDisk) {
           diskRefresh = nextCred.refresh;
@@ -693,16 +671,7 @@ export function createOpenCodeAuthHook({
           accountKey,
           ...(accountLabel ? { accountLabel } : {}),
         };
-      })();
-      inflightRefresh = refreshPromise;
-      inflightRefreshIdentity = startRefreshIdentity;
-      void refreshPromise.finally(() => {
-        if (inflightRefresh === refreshPromise) {
-          inflightRefresh = null;
-          inflightRefreshIdentity = null;
-        }
-      }).catch(() => {});
-      return await raceWithSignal(refreshPromise, signal);
+      });
     };
 
     const providerOptions = provider?.options;
@@ -774,16 +743,30 @@ export function createOpenCodeAuthHook({
       }
       return nextCred.access;
     };
-    let accessToken = typeof auth.access === 'string' ? auth.access : '';
-    if (!accessToken || typeof auth.expires !== 'number' || !Number.isFinite(auth.expires) || auth.expires <= now() + 5_000) {
+    const tryRefreshUsageToken = async (): Promise<
+      { ok: true; token: string } | { ok: false; failure: { error: string; windows: []; signIn: 'expired' } }
+    > => {
       try {
-        accessToken = await refreshUsageToken();
-        refreshedInCall = true;
+        const token = await refreshUsageToken();
+        return { ok: true, token };
       } catch (err) {
         const rawCode = (err as { code?: unknown } | null)?.code;
-        const code = (typeof rawCode === 'string' && rawCode) || 'OAUTH_REFRESH_FAILED';
-        return { error: code, windows: [], signIn: 'expired' as const };
+        return {
+          ok: false,
+          failure: {
+            error: (typeof rawCode === 'string' && rawCode) || 'OAUTH_REFRESH_FAILED',
+            windows: [],
+            signIn: 'expired',
+          },
+        };
       }
+    };
+    let accessToken = typeof auth.access === 'string' ? auth.access : '';
+    if (!accessToken || typeof auth.expires !== 'number' || !Number.isFinite(auth.expires) || auth.expires <= now() + 5_000) {
+      const refreshed = await tryRefreshUsageToken();
+      if (!refreshed.ok) return refreshed.failure;
+      accessToken = refreshed.token;
+      refreshedInCall = true;
     }
     try {
       let response: { payload: Uint8Array };
@@ -792,17 +775,9 @@ export function createOpenCodeAuthHook({
       } catch (err) {
         const rawCode = (err as { code?: unknown } | null)?.code;
         if (rawCode === 'QUOTA_AUTH_REJECTED' && !refreshedInCall) {
-          try {
-            accessToken = await refreshUsageToken();
-            refreshedInCall = true;
-          } catch (refreshErr) {
-            const refreshCode = (refreshErr as { code?: unknown } | null)?.code;
-            return {
-              error: (typeof refreshCode === 'string' && refreshCode) || 'OAUTH_REFRESH_FAILED',
-              windows: [],
-              signIn: 'expired' as const,
-            };
-          }
+          const refreshed = await tryRefreshUsageToken();
+          if (!refreshed.ok) return refreshed.failure;
+          accessToken = refreshed.token;
           response = await fetchUsageInfo(accessToken, { timeoutMs: 10_000 });
         } else {
           throw err;

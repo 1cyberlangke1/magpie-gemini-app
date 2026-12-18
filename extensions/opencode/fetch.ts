@@ -358,14 +358,6 @@ export function createOpenCodeFetch({
             if (!canFallbackInPlace) throw deltaError;
             attempt.markFallback();
             publishPrefixHeader();
-            const fallbackResult = await provider.runTurn(accountCacheId, canonicalBody, onDelta, {
-              ...baseContext,
-              captureContinuation: shouldCaptureSeed,
-            });
-            attempt.markFullReplay(attemptSeedGuard, shouldCaptureSeed);
-            attempt.finish(fallbackResult, accountCacheId, prefixCacheEnabled && resolvePrefixCache(), currentAccountLabel);
-            publishPrefixHeader();
-            return fallbackResult;
           }
         }
 

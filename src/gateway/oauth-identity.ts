@@ -21,7 +21,7 @@ export type IdentityFetch = (
 export interface IdentifyGoogleAccountOptions {
   fetchImpl?: IdentityFetch;
   timeoutMs?: number;
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
 }
 function isIdentityData(value: unknown): value is GoogleIdentityData {
   return value !== null && typeof value === "object" && !Array.isArray(value);

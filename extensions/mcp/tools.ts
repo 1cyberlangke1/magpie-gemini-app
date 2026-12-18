@@ -43,20 +43,14 @@ export type { McpToolDefinition };
 const ALLOWED_DIRECT_MODELS = Object.freeze(Object.keys(MODEL_SPECS));
 
 export function buildMagpieToolDefinitions({ includeYoutube = false }: { includeYoutube?: boolean | undefined } = {}): ReadonlyArray<McpToolDefinition> {
-  return Object.freeze(
-    buildMcpToolDefinitions({
-      includeYoutube,
-      models: ALLOWED_DIRECT_MODELS,
-    }),
-  );
+  return buildMcpToolDefinitions({ includeYoutube, models: ALLOWED_DIRECT_MODELS });
 }
 
 function formatMcpCitationsMarkdown(annotations: unknown): string {
   if (!Array.isArray(annotations) || !annotations.length) return '';
-  const items: unknown[] = annotations;
   const seen = new Set<string>();
   const lines: string[] = [];
-  for (const item of items) {
+  for (const item of annotations) {
     const itemRecord = item !== null && typeof item === 'object' ? item as Record<string, unknown> : null;
     if (!itemRecord) continue;
     const rawCitation = itemRecord.url_citation;
@@ -167,9 +161,7 @@ function formatFriendlyMcpError(err: unknown, loginCommand: string = 'magpie plu
     return `Google rejected the request (${code})${detail}. Check account/model eligibility, or if native Gemini Terms of Service have not been accepted yet, enable "Accept terms after sign-in" in the Gemini App settings page and sign in again with \`${loginCommand}\`.`;
   }
   const msg: string =
-    (typeof view?.publicMessage === 'string' && view.publicMessage) ||
-    (typeof view?.message === 'string' && view.message) ||
-    formatUnknownText(err) || 'Unknown error';
+    (typeof view?.publicMessage === 'string' && view.publicMessage) || formatErrorMessage(err);
   const base = code && !msg.includes(code) ? `[${code}] ${msg}` : msg;
   return upstreamMessage ? `${base} (upstream: ${upstreamMessage})` : base;
 }
@@ -230,19 +222,38 @@ function preflightDistinctOutputPaths(primaryRaw: unknown, secondaryRaw: unknown
   }
 }
 
-function assertNotAbortedBeforeSave(signal: AbortSignal | undefined, mediaTitle: string): void {
+function assertNotAborted(signal: AbortSignal | undefined, message: string, committed = false): void {
   if (signal?.aborted) {
-    throw Object.assign(new Error(`${mediaTitle} generation was cancelled before saving file.`), {
+    throw Object.assign(new Error(message), {
       code: 'REQUEST_CANCELLED',
       status: 499,
-      generationCommitted: true,
+      ...(committed ? { generationCommitted: true } : {}),
     });
   }
 }
 
-async function saveCommittedMediaFile(saveFn: () => Promise<string>): Promise<string> {
+async function commitPrimaryMediaFile<T extends { data: Buffer; mimeType: string }>(
+  first: T | undefined,
+  options: {
+    signal?: AbortSignal | undefined;
+    mediaTitle: string;
+    emptyMessage: string;
+    outputPath: string | null | undefined;
+    defaultDir: string;
+    saveOptions: Parameters<typeof saveGeneratedMediaFile>[4];
+  },
+): Promise<{ first: T; savedPath: string }> {
+  if (!first) throw Object.assign(new Error(options.emptyMessage), { code: 'NATIVE_TURN_FAILED' });
+  assertNotAborted(options.signal, `${options.mediaTitle} generation was cancelled before saving file.`, true);
   try {
-    return await saveFn();
+    const savedPath = await saveGeneratedMediaFile(
+      first.data,
+      first.mimeType,
+      options.outputPath,
+      options.defaultDir,
+      options.saveOptions,
+    );
+    return { first, savedPath };
   } catch (saveErr) {
     if (saveErr && typeof saveErr === 'object') {
       (saveErr as { generationCommitted?: boolean }).generationCommitted = true;
@@ -256,7 +267,7 @@ async function saveOptionalSupplementalImage(
   shouldSave: boolean,
   explicitPath: string | null | undefined,
   defaultDir: string,
-  options: { filenamePrefix: string; mediaLabel: string; warningLabel: string },
+  options: { filenamePrefix: string; mediaLabel: string },
 ): Promise<{ path: string | null; warning: string | null }> {
   if (!asset || !shouldSave) return { path: null, warning: null };
   try {
@@ -270,23 +281,32 @@ async function saveOptionalSupplementalImage(
     return { path: savedPath, warning: null };
   } catch (err) {
     // Supplemental asset save failure must never discard or obscure the saved primary media.
-    return { path: null, warning: `Failed to save optional ${options.warningLabel}: ${formatErrorMessage(err)}` };
+    return { path: null, warning: `Failed to save optional ${options.mediaLabel}: ${formatErrorMessage(err)}` };
   }
 }
 
-function buildMediaToolContent(
-  lines: string[],
-  inlineImage?: { data: Buffer; mimeType: string } | null,
-): McpContentItem[] {
-  const content: McpContentItem[] = [{ type: 'text', text: lines.join('\n') }];
-  if (inlineImage && inlineImage.data.length <= MAX_INLINE_MCP_IMAGE_BYTES) {
+function buildMediaToolResult(options: {
+  lines: string[];
+  attribution?: string | null | undefined;
+  inlinePreview?: { data: Buffer; mimeType: string } | null | undefined;
+  meta: Record<string, unknown>;
+}): McpToolResult {
+  const allLines = options.attribution ? [...options.lines, `Model: ${options.attribution}`] : options.lines;
+  const content: McpContentItem[] = [{ type: 'text', text: allLines.join('\n') }];
+  if (options.inlinePreview && options.inlinePreview.data.length <= MAX_INLINE_MCP_IMAGE_BYTES) {
     content.push({
       type: 'image',
-      data: inlineImage.data.toString('base64'),
-      mimeType: inlineImage.mimeType,
+      data: options.inlinePreview.data.toString('base64'),
+      mimeType: options.inlinePreview.mimeType,
     });
   }
-  return content;
+  return {
+    content,
+    _meta: {
+      ...options.meta,
+      ...(options.attribution ? { attribution: options.attribution } : {}),
+    },
+  };
 }
 
 function formatDurationSec(durationMs?: number): string | null {
@@ -334,9 +354,8 @@ export function createMcpToolHandlers({
   defaultModel,
   enableYoutube = false,
 }: McpToolHandlersDeps = {} as McpToolHandlersDeps) {
-  const youtubeEnabled = enableYoutube;
   const imageBlobCache = createImageBlobCache();
-  const allTools = buildMagpieToolDefinitions({ includeYoutube: youtubeEnabled });
+  const allTools = buildMagpieToolDefinitions({ includeYoutube: enableYoutube });
   const getTools = () => allTools;
 
   // Pin retry strictly to the original request's account epoch so switching accounts
@@ -352,16 +371,30 @@ export function createMcpToolHandlers({
 
   async function runMediaGenerationWithAuthRetry<TResult>(
     cred: McpCredential,
-    { signal, deadlineAt }: { signal?: AbortSignal | undefined; deadlineAt: number },
-    runOnce: (accessToken: string, helpers: {
-      refreshAccessToken?: (() => Promise<string>) | undefined;
-      remainingTimeoutMs: () => number;
-    }) => Promise<TResult>,
+    { signal, deadlineAt, includeImageUpload = false }: {
+      signal?: AbortSignal | undefined;
+      deadlineAt: number;
+      includeImageUpload?: boolean | undefined;
+    },
+    runOnce: (accessToken: string, commonOptions: Record<string, unknown>) => Promise<TResult>,
   ): Promise<TResult> {
     const refreshAccessToken = () => refreshSameAccountAccess(cred, signal);
-    const remainingTimeoutMs = () => Math.max(1, deadlineAt - Date.now());
+    const buildCommonOptions = (allowRefresh: boolean): Record<string, unknown> => ({
+      signal,
+      deadlineAt,
+      timeoutMs: Math.max(1, deadlineAt - Date.now()),
+      ...(allowRefresh ? { refreshAccessToken } : {}),
+      ...(includeImageUpload
+        ? {
+            accountId: cred.accountKey || cred.accountId || 'mcp',
+            blobCache: imageBlobCache,
+            ...(uploadImages ? { uploadImages } : {}),
+          }
+        : {}),
+      openTurn,
+    });
     try {
-      return await runOnce(cred.access, { refreshAccessToken, remainingTimeoutMs });
+      return await runOnce(cred.access, buildCommonOptions(true));
     } catch (err) {
       // Only retry full generation on pre-commit auth failures; never replay a committed generation.
       if (
@@ -371,7 +404,7 @@ export function createMcpToolHandlers({
         Date.now() < deadlineAt
       ) {
         const freshAccess = await refreshAccessToken();
-        return await runOnce(freshAccess, { remainingTimeoutMs });
+        return await runOnce(freshAccess, buildCommonOptions(false));
       }
       throw err;
     }
@@ -534,14 +567,12 @@ export function createMcpToolHandlers({
 
   async function handleGeminiGenerateImage(
     args: McpToolArgs,
-    { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {},
+    { signal }: { signal?: AbortSignal | undefined } = {},
   ): Promise<McpToolResult> {
     assertMcpArgsObject(args);
     preflightOptionalOutputPath(args.output_path);
-    if (signal?.aborted) {
-      throw Object.assign(new Error('Image generation was cancelled.'), { code: 'REQUEST_CANCELLED', status: 499 });
-    }
-    const deadlineAt = Date.now() + (reqTimeoutMs ?? timeoutMs);
+    assertNotAborted(signal, 'Image generation was cancelled.');
+    const deadlineAt = Date.now() + timeoutMs;
     const loadedImages = await loadReferenceImagesAsync(args.images, MAX_IMAGE_GEN_REFERENCE_IMAGES);
     const cred = await authManager.getValidCredential({ signal });
     const defaultGenModel = resolveConfirmedTier(cred) === 'free' ? 'gemini-auto' : 'nano-banana';
@@ -551,52 +582,46 @@ export function createMcpToolHandlers({
       { allowAutoModel: true, defaultModel: requestedModel, loadReferenceImages: (items) => items as never },
     );
 
-    const result = await runMediaGenerationWithAuthRetry(cred, { signal, deadlineAt }, (accessToken, { refreshAccessToken, remainingTimeoutMs }) =>
+    const result = await runMediaGenerationWithAuthRetry(cred, { signal, deadlineAt, includeImageUpload: true }, (accessToken, common) =>
       runNativeImageGeneration(accessToken, normalized as never, {
-        signal,
-        deadlineAt,
-        timeoutMs: remainingTimeoutMs(),
-        accountId: cred.accountKey || cred.accountId || 'mcp',
-        blobCache: imageBlobCache,
-        ...(refreshAccessToken ? { refreshAccessToken } : {}),
-        ...(uploadImages ? { uploadImages: uploadImages as never } : {}),
-        openTurn: openTurn as never,
+        ...common,
         downloadImage: downloadGeneratedImage as never,
       }),
     );
 
-    const first = result.images[0];
-    if (!first) throw Object.assign(new Error('No generated image returned'), { code: 'NATIVE_TURN_FAILED' });
-    assertNotAbortedBeforeSave(signal, 'Image');
-    const savedPath = await saveCommittedMediaFile(() =>
-      saveGeneratedMediaFile(first.data, first.mimeType, normalized.outputPath, defaultOutputDir, { filenamePrefix: 'gemini-img', createDefaultDirMode: 0o700, mediaLabel: 'image', saveErrorCode: 'IMAGE_SAVE_FAILED' }),
-    );
-    const lines = [
-      `Generated image saved to: ${savedPath}`,
-      `Dimensions: ${String(first.width)}x${String(first.height)} (${first.mimeType}, ${String(first.data.length)} bytes)`,
-      ...(result.attribution ? [`Model: ${result.attribution}`] : []),
-    ];
-    return {
-      content: buildMediaToolContent(lines, first),
-      _meta: {
+    const { first, savedPath } = await commitPrimaryMediaFile(result.images[0], {
+      signal,
+      mediaTitle: 'Image',
+      emptyMessage: 'No generated image returned',
+      outputPath: normalized.outputPath,
+      defaultDir: defaultOutputDir,
+      saveOptions: { filenamePrefix: 'gemini-img', createDefaultDirMode: 0o700, mediaLabel: 'image', saveErrorCode: 'IMAGE_SAVE_FAILED' },
+    });
+    return buildMediaToolResult({
+      lines: [
+        `Generated image saved to: ${savedPath}`,
+        `Dimensions: ${String(first.width)}x${String(first.height)} (${first.mimeType}, ${String(first.data.length)} bytes)`,
+      ],
+      attribution: result.attribution,
+      inlinePreview: first,
+      meta: {
         path: savedPath,
         mimeType: first.mimeType,
         width: first.width,
         height: first.height,
         bytes: first.data.length,
         model: result.model,
-        ...(result.attribution ? { attribution: result.attribution } : {}),
       },
-    };
+    });
   }
 
   async function handleGeminiGenerateMusic(
     args: McpToolArgs,
-    { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {},
+    { signal }: { signal?: AbortSignal | undefined } = {},
   ): Promise<McpToolResult> {
     assertMcpArgsObject(args);
     preflightDistinctOutputPaths(args.output_path, args.cover_output_path, 'cover_output_path');
-    const deadlineAt = Date.now() + (reqTimeoutMs ?? timeoutMs);
+    const deadlineAt = Date.now() + timeoutMs;
     const cred = await authManager.getValidCredential({ signal });
     const defaultGenModel = resolveConfirmedTier(cred) === 'free' ? 'gemini-auto' : 'lyria';
     const normalized = normalizeGeminiGenerateMusicArgs(args, {
@@ -605,48 +630,40 @@ export function createMcpToolHandlers({
       defaultModel: defaultGenModel,
     });
 
-    const result = await runMediaGenerationWithAuthRetry(cred, { signal, deadlineAt }, (accessToken, { refreshAccessToken, remainingTimeoutMs }) =>
+    const result = await runMediaGenerationWithAuthRetry(cred, { signal, deadlineAt }, (accessToken, common) =>
       runNativeMusicGeneration(accessToken, normalized as never, {
-        signal,
-        deadlineAt,
-        timeoutMs: remainingTimeoutMs(),
-        ...(refreshAccessToken ? { refreshAccessToken } : {}),
-        openTurn: openTurn as never,
+        ...common,
         downloadMusic: downloadGeneratedMusic as never,
         downloadCover: downloadGeneratedImage as never,
       }),
     );
 
-    const first = result.tracks[0];
-    if (!first) throw Object.assign(new Error('No generated music track returned'), { code: 'NATIVE_TURN_FAILED' });
-    assertNotAbortedBeforeSave(signal, 'Music');
-    const savedPath = await saveCommittedMediaFile(() =>
-      saveGeneratedMediaFile(
-        first.data,
-        first.mimeType,
-        normalized.outputPath,
-        defaultMusicOutputDir,
-        { filenamePrefix: 'gemini-music', mediaLabel: 'music', saveErrorCode: 'MUSIC_SAVE_FAILED' },
-      ),
-    );
+    const { first, savedPath } = await commitPrimaryMediaFile(result.tracks[0], {
+      signal,
+      mediaTitle: 'Music',
+      emptyMessage: 'No generated music track returned',
+      outputPath: normalized.outputPath,
+      defaultDir: defaultMusicOutputDir,
+      saveOptions: { filenamePrefix: 'gemini-music', mediaLabel: 'music', saveErrorCode: 'MUSIC_SAVE_FAILED' },
+    });
     const { path: savedCoverPath, warning: coverWarning } = await saveOptionalSupplementalImage(
       first.cover,
       Boolean(normalized.coverOutputPath || args.include_cover === true),
       normalized.coverOutputPath,
       defaultMusicOutputDir,
-      { filenamePrefix: 'gemini-music-cover', mediaLabel: 'cover art', warningLabel: 'cover art' },
+      { filenamePrefix: 'gemini-music-cover', mediaLabel: 'cover art' },
     );
     const durSec = formatDurationSec(first.durationMs);
-    const lines = [
-      `Generated music track saved to: ${savedPath}`,
-      `Track: ${first.filename} (${first.mimeType}, ${String(first.data.length)} bytes${durSec ? `, ${durSec}` : ''})`,
-      ...(savedCoverPath ? [`Cover art saved to: ${savedCoverPath} (${String(first.cover?.width)}x${String(first.cover?.height)})`] : []),
-      ...(coverWarning ? [`Warning: ${coverWarning}`] : []),
-      ...(result.attribution ? [`Model: ${result.attribution}`] : []),
-    ];
-    return {
-      content: buildMediaToolContent(lines, first.cover),
-      _meta: {
+    return buildMediaToolResult({
+      lines: [
+        `Generated music track saved to: ${savedPath}`,
+        `Track: ${first.filename} (${first.mimeType}, ${String(first.data.length)} bytes${durSec ? `, ${durSec}` : ''})`,
+        ...(savedCoverPath ? [`Cover art saved to: ${savedCoverPath} (${String(first.cover?.width)}x${String(first.cover?.height)})`] : []),
+        ...(coverWarning ? [`Warning: ${coverWarning}`] : []),
+      ],
+      attribution: result.attribution,
+      inlinePreview: first.cover,
+      meta: {
         path: savedPath,
         ...(savedCoverPath ? { coverPath: savedCoverPath } : {}),
         ...(coverWarning ? { coverWarning } : {}),
@@ -656,21 +673,18 @@ export function createMcpToolHandlers({
         bytes: first.data.length,
         ...(first.durationMs ? { durationMs: first.durationMs } : {}),
         model: result.model,
-        ...(result.attribution ? { attribution: result.attribution } : {}),
       },
-    };
+    });
   }
 
   async function handleGeminiGenerateVideo(
     args: McpToolArgs,
-    { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {},
+    { signal }: { signal?: AbortSignal | undefined } = {},
   ): Promise<McpToolResult> {
     assertMcpArgsObject(args);
     preflightDistinctOutputPaths(args.output_path, args.thumbnail_output_path, 'thumbnail_output_path');
-    if (signal?.aborted) {
-      throw Object.assign(new Error('Video generation was cancelled.'), { code: 'REQUEST_CANCELLED', status: 499 });
-    }
-    const deadlineAt = Date.now() + (reqTimeoutMs ?? Math.max(timeoutMs, DEFAULT_VIDEO_GEN_TIMEOUT_MS));
+    assertNotAborted(signal, 'Video generation was cancelled.');
+    const deadlineAt = Date.now() + Math.max(timeoutMs, DEFAULT_VIDEO_GEN_TIMEOUT_MS);
     const loadedImages = await loadReferenceImagesAsync(args.images, MAX_VIDEO_GEN_REFERENCE_IMAGES);
     const cred = await authManager.getValidCredential({ signal });
     const normalized = normalizeGeminiGenerateVideoArgs(
@@ -678,17 +692,10 @@ export function createMcpToolHandlers({
       { allowModel: false, defaultModel: 'veo', loadReferenceImages: (items) => items as never },
     );
 
-    const result = await runMediaGenerationWithAuthRetry(cred, { signal, deadlineAt }, (accessToken, { refreshAccessToken, remainingTimeoutMs }) =>
+    const result = await runMediaGenerationWithAuthRetry(cred, { signal, deadlineAt, includeImageUpload: true }, (accessToken, common) =>
       runNativeVideoGeneration(accessToken, normalized as never, {
-        signal,
-        deadlineAt,
-        timeoutMs: remainingTimeoutMs(),
-        accountId: cred.accountKey || cred.accountId || 'mcp',
-        blobCache: imageBlobCache,
+        ...common,
         ...(videoPollIntervalMs !== undefined ? { pollIntervalMs: videoPollIntervalMs } : {}),
-        ...(refreshAccessToken ? { refreshAccessToken } : {}),
-        ...(uploadImages ? { uploadImages: uploadImages as never } : {}),
-        openTurn: openTurn as never,
         pollTurn: pollVideoTurn as never,
         downloadVideo: downloadGeneratedVideo as never,
         downloadThumbnail: downloadGeneratedImage as never,
@@ -696,39 +703,36 @@ export function createMcpToolHandlers({
       }),
     );
 
-    const first = result.videos[0];
-    if (!first) throw Object.assign(new Error('No generated video returned'), { code: 'NATIVE_TURN_FAILED' });
-    assertNotAbortedBeforeSave(signal, 'Video');
-    const isGif = first.format === 'gif';
-    const savedPath = await saveCommittedMediaFile(() =>
-      saveGeneratedMediaFile(
-        first.data,
-        first.mimeType,
-        normalized.outputPath,
-        defaultVideoOutputDir,
-        { filenamePrefix: isGif ? 'gemini-gif' : 'gemini-video', mediaLabel: isGif ? 'GIF' : 'video', saveErrorCode: 'VIDEO_SAVE_FAILED' },
-      ),
-    );
+    const firstVideo = result.videos[0];
+    const isGif = firstVideo?.format === 'gif';
+    const { first, savedPath } = await commitPrimaryMediaFile(firstVideo, {
+      signal,
+      mediaTitle: 'Video',
+      emptyMessage: 'No generated video returned',
+      outputPath: normalized.outputPath,
+      defaultDir: defaultVideoOutputDir,
+      saveOptions: { filenamePrefix: isGif ? 'gemini-gif' : 'gemini-video', mediaLabel: isGif ? 'GIF' : 'video', saveErrorCode: 'VIDEO_SAVE_FAILED' },
+    });
     const { path: savedThumbnailPath, warning: thumbnailWarning } = await saveOptionalSupplementalImage(
       first.thumbnail,
       Boolean(normalized.thumbnailOutputPath || args.include_thumbnail === true),
       normalized.thumbnailOutputPath,
       defaultVideoOutputDir,
-      { filenamePrefix: 'gemini-video-thumb', mediaLabel: 'thumbnail', warningLabel: 'thumbnail' },
+      { filenamePrefix: 'gemini-video-thumb', mediaLabel: 'thumbnail' },
     );
     const durSec = formatDurationSec(first.durationMs);
     const dims = first.width && first.height ? `${String(first.width)}x${String(first.height)}` : null;
-    const lines = [
-      `Generated video saved to: ${savedPath}`,
-      `Video: ${first.filename} (${first.mimeType}, ${String(first.data.length)} bytes${dims ? `, ${dims}` : ''}${durSec ? `, ${durSec}` : ''})`,
-      ...(savedThumbnailPath ? [`Thumbnail saved to: ${savedThumbnailPath} (${String(first.thumbnail?.width)}x${String(first.thumbnail?.height)})`] : []),
-      ...(thumbnailWarning ? [`Warning: ${thumbnailWarning}`] : []),
-      ...(result.attribution ? [`Model: ${result.attribution}`] : []),
-    ];
     const inlinePreview = isGif && first.data.length <= MAX_INLINE_MCP_IMAGE_BYTES ? first : first.thumbnail;
-    return {
-      content: buildMediaToolContent(lines, inlinePreview),
-      _meta: {
+    return buildMediaToolResult({
+      lines: [
+        `Generated video saved to: ${savedPath}`,
+        `Video: ${first.filename} (${first.mimeType}, ${String(first.data.length)} bytes${dims ? `, ${dims}` : ''}${durSec ? `, ${durSec}` : ''})`,
+        ...(savedThumbnailPath ? [`Thumbnail saved to: ${savedThumbnailPath} (${String(first.thumbnail?.width)}x${String(first.thumbnail?.height)})`] : []),
+        ...(thumbnailWarning ? [`Warning: ${thumbnailWarning}`] : []),
+      ],
+      attribution: result.attribution,
+      inlinePreview,
+      meta: {
         path: savedPath,
         ...(savedThumbnailPath ? { thumbnailPath: savedThumbnailPath } : {}),
         ...(thumbnailWarning ? { thumbnailWarning } : {}),
@@ -740,12 +744,11 @@ export function createMcpToolHandlers({
         ...(first.height ? { height: first.height } : {}),
         ...(first.durationMs ? { durationMs: first.durationMs } : {}),
         model: result.model,
-        ...(result.attribution ? { attribution: result.attribution } : {}),
         ...(result.conversationCleanedUp !== null
           ? { conversationCleanedUp: result.conversationCleanedUp }
           : {}),
       },
-    };
+    });
   }
 
   const toolHandlers: Record<
@@ -766,7 +769,7 @@ export function createMcpToolHandlers({
     { signal }: { signal?: AbortSignal | undefined } = {},
   ): Promise<McpToolResult> {
     try {
-      if (name === 'gemini_youtube' && !youtubeEnabled) {
+      if (name === 'gemini_youtube' && !enableYoutube) {
         return {
           isError: true,
           content: [{ type: 'text', text: '[FEATURE_DISABLED] (NATIVE_YOUTUBE_DISABLED) YouTube Summary is not enabled for this tool handler.' }],
