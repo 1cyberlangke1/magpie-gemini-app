@@ -356,6 +356,12 @@ function formatDirectTurnResult(
   };
 }
 
+function assertMcpArgsObject(args: unknown): asserts args is McpToolArgs {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
+  }
+}
+
 function preflightOptionalOutputPath(raw: unknown): string | null {
   return typeof raw === 'string' && raw.trim()
     ? preflightGeneratedImageOutputPath(raw.trim())
@@ -828,6 +834,7 @@ export function createMcpToolHandlers({
   }
 
   async function runGeminiGenerateImage(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<GeneratedImageFileData> {
+    assertMcpArgsObject(args);
     if (signal?.aborted) {
       throw Object.assign(new Error('Image generation was cancelled.'), { code: 'REQUEST_CANCELLED', status: 499 });
     }
@@ -875,6 +882,7 @@ export function createMcpToolHandlers({
   }
 
   async function handleGeminiGenerateImage(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<McpToolResult> {
+    assertMcpArgsObject(args);
     preflightOptionalOutputPath(args.output_path);
     const generated = await runGeminiGenerateImage(args, { signal, timeoutMs: reqTimeoutMs });
     assertNotAbortedBeforeSave(signal, 'Image');
@@ -946,6 +954,7 @@ export function createMcpToolHandlers({
   }
 
   async function handleGeminiGenerateMusic(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<McpToolResult> {
+    assertMcpArgsObject(args);
     preflightDistinctOutputPaths(args.output_path, args.cover_output_path, 'cover_output_path');
     const generated = await runGeminiGenerateMusic(args, { signal, timeoutMs: reqTimeoutMs });
     assertNotAbortedBeforeSave(signal, 'Music');
@@ -995,6 +1004,7 @@ export function createMcpToolHandlers({
   }
 
   async function runGeminiGenerateVideo(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs, allowModel = false }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined; allowModel?: boolean | undefined } = {}): Promise<GeneratedVideoFileData> {
+    assertMcpArgsObject(args);
     if (signal?.aborted) {
       throw Object.assign(new Error('Video generation was cancelled.'), { code: 'REQUEST_CANCELLED', status: 499 });
     }
@@ -1049,6 +1059,7 @@ export function createMcpToolHandlers({
   }
 
   async function handleGeminiGenerateVideo(args: McpToolArgs, { signal, timeoutMs: reqTimeoutMs }: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}): Promise<McpToolResult> {
+    assertMcpArgsObject(args);
     preflightDistinctOutputPaths(args.output_path, args.thumbnail_output_path, 'thumbnail_output_path');
     const generated = await runGeminiGenerateVideo(args, { signal, timeoutMs: reqTimeoutMs });
     assertNotAbortedBeforeSave(signal, 'Video');

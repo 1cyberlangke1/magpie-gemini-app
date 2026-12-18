@@ -9,7 +9,7 @@ import {
   decodeConsumerOperation,
   ConsumerToolError,
 } from '../native-wire/consumer-tool-codec.ts';
-import { decodeNativeSearchMetadata } from '../src/gateway/native-search-metadata.ts';
+import { decodeNativeSearchMetadata, decodeNativeSearchMetadataFromFields } from '../src/gateway/native-search-metadata.ts';
 import { isThoughtSummaryStatus } from '../src/gateway/native-evidence.ts';
 import {
   INTERNAL_RAW_ANSWER,
@@ -55,14 +55,14 @@ void test('decodeNativeSearchMetadata reuses pre-parsed modelFields without re-p
   const parsed = parse(modelBytes);
 
   const direct = decodeNativeSearchMetadata(modelBytes);
-  const reused = decodeNativeSearchMetadata(modelBytes, parsed);
+  const reused = decodeNativeSearchMetadataFromFields(modelBytes, parsed);
 
   assert.deepEqual(reused, direct);
   assert.equal(reused.citations.length, 1);
   assert.equal(reused.webSources.length, 1);
 
   // Passing an intentionally unparseable buffer alongside valid pre-parsed fields proves parse(bytes) was skipped.
-  const reusedWithoutReparse = decodeNativeSearchMetadata(Buffer.from([0xff, 0xff]), parsed);
+  const reusedWithoutReparse = decodeNativeSearchMetadataFromFields(Buffer.from([0xff, 0xff]), parsed);
   assert.equal(reusedWithoutReparse.citations.length, 1);
   assert.equal(reusedWithoutReparse.webSources.length, 1);
 });

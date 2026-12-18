@@ -797,7 +797,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
             break;
           }
         }
-        if (!incremental && !allowTextSnapshotReplacement && rawText.length > 0 && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
+        if (!incremental && !allowTextSnapshotReplacement && rawText.length > 0 && rawText.includes('[Caller tool result]') && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
           const snap = probeFullRawText();
           if (snap.kind === 'closed_tool_error' && snap.error?.toolProtocolReason === 'hallucinated_caller_result') {
             liveToolError = snap.error;

@@ -793,33 +793,23 @@ export class ContinuationCache {
    * Returns a lease object on hit, or null on miss (never blocks).
    */
   acquireLease({ owner, partition, prefixHash, availableAccountIds }: { owner: string; partition?: string | null | undefined; prefixHash: string; availableAccountIds?: ReadonlySet<string> | null | undefined }): ContinuationLease | null {
-    if (!owner || !prefixHash) {
+    const miss = (): null => {
       this.#misses++;
+      this.#schedulePersist();
       return null;
-    }
+    };
+    if (!owner || !prefixHash) return miss();
     const now = this.now();
     this.#purgeExpired(now);
     const key = this.#hmac(owner, partition, prefixHash);
     const entry = this.#byKey.get(key);
-    if (!entry) {
-      this.#misses++;
-      return null;
-    }
-    if (entry.leased) {
-      // Concurrent fork on the same prefix: miss immediately, zero lock wait.
-      this.#misses++;
-      return null;
-    }
+    if (!entry) return miss();
+    if (entry.leased) return miss();
     if (this.#isExpired(entry, now)) {
       this.#deleteEntry(entry, true);
-      this.#misses++;
-      return null;
+      return miss();
     }
-    if (availableAccountIds && !availableAccountIds.has(entry.accountId)) {
-      // Bound account is busy/disabled/excluded -> failover via Full Replay without blocking.
-      this.#misses++;
-      return null;
-    }
+    if (availableAccountIds && !availableAccountIds.has(entry.accountId)) return miss();
 
     entry.leased = true;
     this.#leasedCount++;
@@ -907,7 +897,7 @@ export class ContinuationCache {
             entry.leased = false;
             this.#leasedCount = Math.max(0, this.#leasedCount - 1);
           }
-          this.#notify();
+          this.#schedulePersist();
         }
       },
     };
@@ -927,7 +917,7 @@ export class ContinuationCache {
     const key = this.#hmac(owner, partition, nextPrefixHash);
     const existingKey = this.#byKey.get(key);
     if (existingConv?.leased || existingKey?.leased) return false;
-    if (this.maxEntriesPerOwner <= 0 || this.maxEntries <= 0) return false;
+    if (this.maxEntriesPerOwner <= 0 || this.maxEntries <= 0 || this.maxTurnsPerConversation <= 1) return false;
 
     const replaced = new Set<ContinuationEntry>();
     if (existingConv) replaced.add(existingConv);

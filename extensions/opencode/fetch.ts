@@ -516,7 +516,10 @@ export function createOpenCodeFetch({
     let effectiveModel = requestedModel;
     const cachePartition = getRequestHeader(input, init, 'x-magpie-session');
     const prefixCacheEnabledNow = resolvePrefixCache();
-    if (!prefixCacheEnabledNow) continuationCache.clear({ persist: false });
+    if (!prefixCacheEnabledNow) {
+      const snap = continuationCache.snapshot();
+      if (snap.entries > 0 || snap.leased > 0) continuationCache.clear({ persist: false });
+    }
     let prefixCacheHeader: string | null = null;
     let prefixCacheBypassReason: string | null = null;
     let cachedPromptChars = 0;

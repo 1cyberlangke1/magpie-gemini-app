@@ -644,13 +644,26 @@ function boundedOptions(optionsInput: unknown): BoundedNativeSearchMetadataOptio
 /** 输入：模型响应字节与上限选项；输出：引用/来源元数据；行为：纯解码不执行搜索。 */
 export function decodeNativeSearchMetadata(
   modelResponseBytes: unknown,
-  optionsOrFields: unknown = {},
-  optionsArg?: unknown,
+  optionsInput: unknown = {},
 ): NativeSearchMetadataResult {
-  const preParsedFields: ProtoFieldList | null = Array.isArray(optionsOrFields)
-    ? (optionsOrFields as ProtoFieldList)
-    : null;
-  const options = boundedOptions(preParsedFields ? optionsArg : optionsOrFields);
+  return decodeNativeSearchMetadataInternal(modelResponseBytes, null, optionsInput);
+}
+
+/** 输入：模型响应字节与已解析字段列表；输出：引用/来源元数据；行为：复用已解析字段避免重复解码。 */
+export function decodeNativeSearchMetadataFromFields(
+  modelResponseBytes: unknown,
+  preParsedFields: ProtoFieldList,
+  optionsInput: unknown = {},
+): NativeSearchMetadataResult {
+  return decodeNativeSearchMetadataInternal(modelResponseBytes, preParsedFields, optionsInput);
+}
+
+function decodeNativeSearchMetadataInternal(
+  modelResponseBytes: unknown,
+  preParsedFields: ProtoFieldList | null,
+  optionsInput: unknown = {},
+): NativeSearchMetadataResult {
+  const options = boundedOptions(optionsInput);
   let bytes: Buffer;
   if (!Buffer.isBuffer(modelResponseBytes)) {
     if (modelResponseBytes instanceof Uint8Array) {

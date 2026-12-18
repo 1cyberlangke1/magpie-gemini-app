@@ -16,7 +16,7 @@ import {
 } from "../openai-contract.ts";
 import { attachmentKindForMime } from "../../native-wire/robin-current.ts";
 import { protocolError } from "../tool-protocol.ts";
-import { decodeNativeSearchMetadata } from "./native-search-metadata.ts";
+import { decodeNativeSearchMetadataFromFields } from "./native-search-metadata.ts";
 import type { NativeSearchCitation, NativeSearchWebSource } from "./native-search-metadata.ts";
 import type { NativeTurnHandle, NativeTurnResult, OpenTurnFunction } from "../native-provider.ts";
 import type { AuthManagerLike, NativeTurnContext } from "../native-provider.ts";
@@ -410,7 +410,7 @@ export async function runNativeSearchDiagnostic({
                     }
                   }
                   if (!isYoutubeMode && modelFields.some((f) => f.number === 6 || f.number === 14)) {
-                    const metadata = decodeNativeSearchMetadata(model.payload, modelFields);
+                    const metadata = decodeNativeSearchMetadataFromFields(model.payload, modelFields);
                     rawSourceCount += metadata.counts.totalRawSources;
                     const excludedUrls = Array.isArray(metadata.excludedUrls) ? metadata.excludedUrls : [];
                     if (metadata.citations.length || metadata.webSources.length || excludedUrls.length) {

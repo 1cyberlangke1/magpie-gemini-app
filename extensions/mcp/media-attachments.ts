@@ -499,7 +499,7 @@ export async function saveGeneratedMediaFile(
     saveErrorCode?: string | undefined;
   } = {},
 ): Promise<string> {
-  const ext = NATIVE_ATTACHMENT_EXTENSIONS[mimeType] || 'bin';
+  const ext = (typeof mimeType === 'string' && Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType) ? NATIVE_ATTACHMENT_EXTENSIONS[mimeType] : undefined) || 'bin';
   const noFollow = fs.constants.O_NOFOLLOW || 0;
   const nonBlock = fs.constants.O_NONBLOCK || 0;
   // Create-only semantics (O_EXCL) prevent truncating or overwriting existing files,
