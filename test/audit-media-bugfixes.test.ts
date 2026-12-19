@@ -113,7 +113,6 @@ void describe('audit media generation and attachment bugfixes', () => {
             pollIntervalMs: 0,
             openTurn: openTurn as unknown as RunNativeVideoGenerationOptions['openTurn'],
             pollTurn: pollTurn as unknown as RunNativeVideoGenerationOptions['pollTurn'],
-            deleteConversation: () => Promise.resolve({ ok: true }),
           }),
         (err: unknown) => {
           assert.equal((err as { code?: unknown }).code, code);
@@ -184,11 +183,12 @@ void describe('audit media generation and attachment bugfixes', () => {
     );
   });
 
-  void it('3. runNativeVideoGeneration still calls deleteConversation when openTurn throws a primitive after commit with conversationId', async () => {
+  void it('3. runNativeVideoGeneration uses temporaryChat and preserves commit metadata when openTurn throws a primitive after commit', async () => {
     const req = normalizeVideoGenerationRequest({ prompt: 'a cat riding a skateboard' });
-    const deletedIds: string[] = [];
+    let seenTemporaryChat: boolean | undefined;
 
-    const openTurn = () => {
+    const openTurn = (_token: string, options: { temporaryChat?: boolean }) => {
+      seenTemporaryChat = options.temporaryChat;
       async function* gen(): AsyncGenerator<NativeTransportEvent, void, void> {
         await Promise.resolve();
         yield { type: 'frame', bytes: buildVideoPendingFrame('c_prim_throw_1', 'r_prim_throw_1') };
@@ -202,18 +202,13 @@ void describe('audit media generation and attachment bugfixes', () => {
       () =>
         runNativeVideoGeneration('ya29.test-token', req, {
           openTurn: openTurn as unknown as RunNativeVideoGenerationOptions['openTurn'],
-          deleteConversation: (_token, cid) => {
-            deletedIds.push(String(cid));
-            return Promise.resolve({ ok: true });
-          },
         }),
       (err: unknown) => {
         assert.equal((err as { generationCommitted?: unknown }).generationCommitted, true);
-        assert.equal((err as { conversationId?: unknown }).conversationId, 'c_prim_throw_1');
         return true;
       },
     );
-    assert.deepEqual(deletedIds, ['c_prim_throw_1']);
+    assert.equal(seenTemporaryChat, true);
   });
 
   void it('4. runNativeMusicGeneration preserves committed music track when cover auth refresh throws NATIVE_TURN_TIMEOUT', async () => {

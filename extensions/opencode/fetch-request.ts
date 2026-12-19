@@ -57,9 +57,11 @@ export function jsonErrorResponse(error: unknown): Response {
   const upstreamMessage = extractSafeUpstreamMessage(error, { singleLine: true });
   const message: unknown = code === 'NATIVE_PRECONDITION_REQUIRED'
     ? `[${code}] Google rejected this request as a precondition failure${upstreamMessage ? ` (upstream: ${upstreamMessage})` : ''}. Try gemini-app/gemini-auto to check whether an explicit model mode is restricted, or if native Gemini Terms of Service have not been accepted, run /connect again (with GEMINI_OPENCODE_ACCEPT_TERMS unset or 1) or accept terms in the official Gemini mobile app.`
-    : upstreamMessage
-      ? `${code} (upstream: ${upstreamMessage})`
-      : view.message || code;
+    : code === 'MODEL_DOWNGRADE_REJECTED'
+      ? `[${code}] Google downgraded the requested model to Auto${upstreamMessage ? ` (upstream: ${upstreamMessage})` : ''}. Ensure Gemini History is enabled at https://myactivity.google.com/product/gemini (Google forces Auto when History is off), check account plan eligibility, or switch to gemini-app/gemini-auto.`
+      : upstreamMessage
+        ? `${code} (upstream: ${upstreamMessage})`
+        : view.message || code;
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (status === 413 || NON_RETRYABLE_ERROR_CODES.has(code)) {
     headers['x-should-retry'] = 'false';

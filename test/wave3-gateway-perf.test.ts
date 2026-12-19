@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { lengthDelimited, parse, varintField } from '../native-wire/protobuf.ts';
 import { decodeNativeSearchMetadata, decodeNativeSearchMetadataFromFields } from '../src/gateway/native-search-metadata.ts';
-import { isThoughtSummaryStatus } from '../src/gateway/native-evidence.ts';
+import { inspectNativeToolReports } from '../native-wire/robin-current.ts';
 import {
   INTERNAL_RAW_ANSWER,
   extractNativeSearchAnnotationsAndSources,
@@ -61,20 +61,25 @@ void test('decodeNativeSearchMetadata reuses pre-parsed modelFields without re-p
   assert.equal(reusedWithoutReparse.webSources.length, 1);
 });
 
-void test('isThoughtSummaryStatus accepts valid UTF-8 and rejects BOM or invalid UTF-8', () => {
-  const buildStatus = (labelBytes: Buffer) =>
-    parse(Buffer.concat([lengthDelimited(1, labelBytes), lengthDelimited(6, lengthDelimited(1, labelBytes))]));
+void test('inspectNativeToolReports accepts valid UTF-8 thought summaries and rejects BOM or invalid UTF-8', () => {
+  const buildResponseWithStatus = (labelBytes: Buffer) =>
+    parse(
+      lengthDelimited(
+        8,
+        Buffer.concat([lengthDelimited(1, labelBytes), lengthDelimited(6, lengthDelimited(1, labelBytes))]),
+      ),
+    );
 
-  assert.equal(isThoughtSummaryStatus(buildStatus(Buffer.from('Thinking about the answer', 'utf8'))), true);
-  assert.equal(isThoughtSummaryStatus(buildStatus(Buffer.from('思考中 🚀', 'utf8'))), true);
+  assert.equal(inspectNativeToolReports(buildResponseWithStatus(Buffer.from('Thinking about the answer', 'utf8'))).unexpected, 0);
+  assert.equal(inspectNativeToolReports(buildResponseWithStatus(Buffer.from('思考中 🚀', 'utf8'))).unexpected, 0);
 
-  // Leading 3-byte UTF-8 BOM must be rejected.
+  // Leading 3-byte UTF-8 BOM must be rejected as unexpected tool report.
   const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('Thinking', 'utf8')]);
-  assert.equal(isThoughtSummaryStatus(buildStatus(withBom)), false);
+  assert.equal(inspectNativeToolReports(buildResponseWithStatus(withBom)).unexpected, 1);
 
-  // Invalid UTF-8 bytes must be rejected.
+  // Invalid UTF-8 bytes must be rejected as unexpected tool report.
   const invalidUtf8 = Buffer.from([0x54, 0x68, 0xff, 0xfe]);
-  assert.equal(isThoughtSummaryStatus(buildStatus(invalidUtf8)), false);
+  assert.equal(inspectNativeToolReports(buildResponseWithStatus(invalidUtf8)).unexpected, 1);
 });
 
 // 3. Citation UTF-8 -> UTF-16 index parity (ASCII, 2-byte, 3-byte CJK, 4-byte emoji, mid-codepoint, grounding markers)

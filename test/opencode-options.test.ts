@@ -144,7 +144,7 @@ void test('package options parse defaults, env fallback, tools and validation', 
       {},
     ),
     {
-      defaultModel: 'gemini-hydrogen',
+      defaultModel: 'gemini-helium',
       acceptTerms: false,
       prefixCache: false,
       prefixCacheMaxEntries: 256,

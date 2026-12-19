@@ -437,7 +437,7 @@ void test("native-search diagnostic supports gemini-hydrogen across thinking lev
       allowNativeTools: true,
     });
     assert.equal(report.ok, true, `${textValue(reqLevel)}->${textValue(obsLevel)}`);
-    assert.equal(report.requestedModel, "gemini-hydrogen");
+    assert.equal(report.requestedModel, "gemini-helium");
     assert.equal(report.resolvedModeCategory, 1);
     assert.equal(report.requestedThinkingLevel, reqLevel);
     assert.equal(report.thinkingLevel, obsLevel);

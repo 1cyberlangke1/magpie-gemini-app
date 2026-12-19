@@ -200,7 +200,7 @@ void test('ask_gemini and gemini_search work in direct mode and free-tier auto m
   assert.equal(must(seenTurns.at(-1)).opts.modeCategory, 3);
   subscriptionRpc = 'GetUserStatus';
 
-  // 4. gemini_search routes native_search=true through gemini-hydrogen (level 1) with allowNativeTools=true and renders verified Markdown sources
+  // 4. gemini_search routes native_search=true through gemini-auto (level 1) with allowNativeTools=true and renders verified Markdown sources
   tier = 'plus';
   const searchRes = await handlers.callTool('gemini_search', { query: 'latest node lts' });
   assert.equal(searchRes.isError, undefined, searchRes.content[0]?.text);
@@ -209,8 +209,9 @@ void test('ask_gemini and gemini_search work in direct mode and free-tier auto m
   assert.match(must(searchRes.content[0]).text, /- \[Example A\]\(https:\/\/example\.com\/a\)/);
   assert.match(must(searchRes.content[0]).text, /- \[Example B\]\(https:\/\/example\.com\/b\)/);
   assert.equal(must(seenTurns.at(-1)).opts.allowNativeTools, true);
-  assert.equal(must(seenTurns.at(-1)).opts.modeCategory, 1);
-  assert.equal(must(seenTurns.at(-1)).opts.thinkingLevel, 1);
+  assert.equal(must(seenTurns.at(-1)).opts.smartModelSelection, true);
+  assert.equal(must(seenTurns.at(-1)).opts.modeCategory, null);
+  assert.equal(must(seenTurns.at(-1)).opts.thinkingLevel, null);
 
   // 5. Direct contract: unauthenticated calls surface login guidance; schema stays direct native.
   const unsignedHandlers = asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
@@ -261,7 +262,7 @@ void test('MCP tool definitions expose only the retained plugin tools with opt-i
 
 void test('MCP ask_gemini offers gemini-carbon in the direct schema, sends native mode 8 on Ultra, and still routes Free to gemini-auto', async () => {
   const direct = (asParam<{ properties: { model: { enum: string[] } } }>(must(MCP_TOOL_DEFINITIONS.find((x) => x.name === 'ask_gemini')).inputSchema)).properties.model.enum;
-  assert.deepEqual(direct, ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto']);
+  assert.deepEqual(direct, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto']);
   // The handlers expose the same direct enum (the standalone extension is direct native HTTP/2 only).
   const handlerEnum = must((asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({ authManager: {} })))).tools.find((x) => x.name === 'ask_gemini')).inputSchema.properties.model.enum;
   assert.deepEqual(handlerEnum, direct);

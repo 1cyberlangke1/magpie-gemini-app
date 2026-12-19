@@ -103,18 +103,24 @@ function asyncFromSync(events: Iterable<NativeTurnEvent>): AsyncIterable<NativeT
 }
 
 void test('advertised models are exact modes 3/8/1/6, selected model labels, gemini-argon alias, and unique result ids', async () => {
-  assert.deepEqual(NATIVE_MODELS, ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
+  assert.deepEqual(NATIVE_MODELS, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite']);
   const ids = new Set();
-  for (const [model, mode] of [['gemini-neon', 3], ['gemini-carbon', 8], ['gemini-hydrogen', 1], ['gemini-flash-lite', 6]] as Array<[string, number]>) {
-    const { p, state } = fixture([event(frame('ok', { mode })), end()]);
+  for (const [model, mode, expectTemp, expectThinking] of [
+    ['gemini-neon', 3, false, 2],
+    ['gemini-carbon', 8, false, 2],
+    ['gemini-helium', 1, false, 2],
+    ['gemini-helium-low', 1, false, 1],
+    ['gemini-flash-lite', 6, true, 2],
+  ] as Array<[string, number, boolean, number]>) {
+    const { p, state } = fixture([event(frame('ok', { mode, thinking: expectThinking })), end()]);
     const result = await p.runTurn('a', request({ model: 'models/' + model }));
     assert.equal(result.model, model); assert.equal(result.content, 'ok');
     assert.match(result.id, /^chatcmpl-/); ids.add(result.id);
     assert.equal(firstOptions(state).modeCategory, mode);
     assert.equal(Object.hasOwn(firstOptions(state), 'generationLedgerPath'), false);
     assert.equal(result.resolvedModeCategory, mode);
-    assert.equal(firstOptions(state).temporaryChat, true);
-    assert.equal(firstOptions(state).thinkingLevel, 2);
+    assert.equal(firstOptions(state).temporaryChat, expectTemp);
+    assert.equal(firstOptions(state).thinkingLevel, expectThinking);
     assert.equal(state.cancelled, 1);
     assert.equal(result.raw, undefined); assert.equal(result.continuation, undefined);
   }
@@ -379,11 +385,11 @@ void test('gemini-carbon enforces mode 8 plus Carbon attribution across incremen
 });
 
 void test('gemini-hydrogen enforces field 30 Hydrogen attribution across buffered, incremental and error paths', async () => {
-  for (const attribution of ['Used 4 Hydrogen High model', 'Used 4 Hydrogen model']) {
+  for (const attribution of ['Used 4 Helium High model', 'Used 4 Helium model', 'Used 4 Hydrogen High model', 'Used 4 Hydrogen model']) {
     const deltas: Array<Record<string, unknown>> = [];
     const { p } = fixture([event(frame('ok', { mode: 1, attribution })), end()]);
     const result = await p.runTurn('a', request({ model: 'gemini-hydrogen' }), item => deltas.push(item), { incrementalOutput: true });
-    assert.equal(result.model, 'gemini-hydrogen');
+    assert.equal(result.model, 'gemini-helium');
     assert.equal(result.attribution, attribution);
     assert.equal(deltas.filter(d => d.content).map(d => d.content).join(''), 'ok');
   }
@@ -594,7 +600,7 @@ void test('F7: GrpcMessageReader assembles fragmented, zero-length, and 1 MiB fr
 
   // Error boundaries remain intact: compressed flag, budget overflow, truncated stream.
   const badComp = new GrpcMessageReader();
-  assert.throws(() => badComp.push(Buffer.from([1, 0, 0, 0, 1, 0x41])), /Compressed/);
+  assert.throws(() => badComp.push(Buffer.from([2, 0, 0, 0, 1, 0x41])), /Invalid gRPC frame flag/);
   const smallBudget = new GrpcMessageReader({ maxBytes: 8 });
   assert.throws(() => smallBudget.push(frameGrpcMessage(Buffer.alloc(9))), RangeError);
   const trunc = new GrpcMessageReader();

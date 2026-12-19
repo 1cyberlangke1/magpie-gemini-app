@@ -1,5 +1,5 @@
 // MCP tool argument normalization (input: raw tool args; output: gateway-ready bodies or coded errors).
-import { MODEL_SPECS, canonicalModel, isNativeYoutubeModeAllowed, extractPublicYouTubeVideoId } from '../openai-contract.ts';
+import { MODEL_SPECS, canonicalModel, ignoresThinkingInput, isNativeYoutubeModeAllowed, extractPublicYouTubeVideoId } from '../openai-contract.ts';
 import { MAX_IMAGE_GEN_REFERENCE_IMAGES, normalizeImageGenerationRequest } from './native-image-generation.ts';
 import { normalizeMusicGenerationRequest } from './native-music-generation.ts';
 import { MAX_VIDEO_GEN_REFERENCE_IMAGES, normalizeVideoGenerationRequest } from './native-video-generation.ts';
@@ -116,15 +116,36 @@ export type McpAttachmentPart = Record<string, unknown>;
 export type AskGeminiArgsResult = {
   model: string;
   messages: McpMessage[];
-  thinking_level?: number | undefined;
+  thinking_level?: unknown;
+}
+
+export function applyAskGeminiThinking(
+  payload: Record<string, unknown>,
+  effectiveModel: string,
+  { nativeTool = false }: { nativeTool?: boolean | undefined } = {},
+): Record<string, unknown> {
+  if (ignoresThinkingInput(effectiveModel, { nativeTool })) {
+    if (!['thinking_level', 'reasoning_effort', 'reasoning'].some((key) => Object.hasOwn(payload, key))) {
+      return payload;
+    }
+    const next: Record<string, unknown> = { ...payload };
+    delete next.thinking_level;
+    delete next.reasoning_effort;
+    delete next.reasoning;
+    return next;
+  }
+  const raw = Object.hasOwn(payload, 'thinking_level') ? payload.thinking_level : undefined;
+  const level = normalizeMcpThinkingLevel(raw);
+  return payload.thinking_level === level ? payload : { ...payload, thinking_level: level };
 }
 
 export function normalizeAskGeminiArgs(
   args: Record<string, unknown>,
-  { allowedModels = Object.keys(MODEL_SPECS), loadImages, loadDocuments }: {
+  { allowedModels = Object.keys(MODEL_SPECS), loadImages, loadDocuments, deferThinking = false }: {
     allowedModels?: readonly string[] | undefined;
     loadImages?: ((images: unknown) => McpAttachmentPart[]) | undefined;
     loadDocuments?: ((documents: unknown) => McpAttachmentPart[]) | undefined;
+    deferThinking?: boolean | undefined;
   } = {},
 ): AskGeminiArgsResult {
   assertArgsObject(args);
@@ -134,7 +155,9 @@ export function normalizeAskGeminiArgs(
   if (!allowedModels.includes(model)) {
     throw codedError(`Unsupported model "${rawModel}". Supported: ${allowedModels.join(', ')}`, 'UNSUPPORTED_MODEL');
   }
-  const thinkingLevel = normalizeMcpThinkingLevel(args.thinking_level);
+  const ignoreThinking = ignoresThinkingInput(model);
+  const deferThinkingNow = deferThinking && !ignoreThinking;
+  const thinkingLevel = ignoreThinking || deferThinkingNow ? null : normalizeMcpThinkingLevel(args.thinking_level);
   const assertAttachmentCount = (count: number): void => {
     if (count > MAX_MCP_TOOL_IMAGES) {
       throw codedError(
@@ -157,13 +180,16 @@ export function normalizeAskGeminiArgs(
   return {
     model,
     messages,
-    ...(model === 'gemini-auto' ? {} : { thinking_level: thinkingLevel }),
+    ...(ignoreThinking
+      ? {}
+      : deferThinkingNow
+        ? (args.thinking_level !== undefined ? { thinking_level: args.thinking_level } : {})
+        : { thinking_level: thinkingLevel }),
   };
 }
 
 export type GeminiSearchArgsResult = {
   model: string;
-  thinking_level: number;
   native_search: boolean;
   messages: McpMessage[];
 }
@@ -173,8 +199,7 @@ export function normalizeGeminiSearchArgs(args: Record<string, unknown>): Gemini
   const query = parseRequiredString(args.query, 'query');
   const system = parseOptionalString(args.system, 'system');
   return {
-    model: 'gemini-hydrogen',
-    thinking_level: 1,
+    model: 'gemini-auto',
     native_search: true,
     messages: buildUserMessages(system, query),
   };
@@ -200,14 +225,14 @@ export function normalizeGeminiYoutubeArgs(args: Record<string, unknown>): Gemin
   const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
   const rawPrompt = parseOptionalString(args.prompt, 'prompt').trim();
   const system = parseOptionalString(args.system, 'system');
-  const { model } = parseModelArg(args.model, 'gemini-hydrogen');
-  const defaultThinking = model === 'gemini-hydrogen' ? 1 : 2;
+  const { model } = parseModelArg(args.model, 'gemini-helium');
+  const defaultThinking = model === 'gemini-helium' ? 1 : 2;
   const thinkingLevel = args.thinking_level === undefined || args.thinking_level === null
     ? defaultThinking
     : normalizeMcpThinkingLevel(args.thinking_level);
   if (!isNativeYoutubeModeAllowed(model, thinkingLevel)) {
     throw codedError(
-      `Unsupported model/thinking_level for gemini_youtube (${model}, level ${String(thinkingLevel)}). Supported: gemini-hydrogen (0..2) or gemini-neon (2).`,
+      `Unsupported model/thinking_level for gemini_youtube (${model}, level ${String(thinkingLevel)}). Supported: gemini-helium (0..2) or gemini-neon (2).`,
       'UNSUPPORTED_NATIVE_YOUTUBE_MODE',
   );
   }
@@ -218,7 +243,7 @@ export function normalizeGeminiYoutubeArgs(args: Record<string, unknown>): Gemin
     model,
     thinking_level: thinkingLevel,
     native_youtube: true,
-    messages: buildUserMessages(system, userText),
+    messages: buildUserMessages(system.trim(), userText),
   };
 }
 

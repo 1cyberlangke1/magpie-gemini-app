@@ -106,7 +106,7 @@ void test("product transport sends exactly three native frames and half-closes p
   assert.equal(field(initial, 1013), undefined);
   const metadata = must(field(initial, 1));
   assert.deepEqual(field(template, 13), metadata, "outer and generate metadata must match");
-  assert.equal(NATIVE_COMPATIBILITY_VERSION, "1.135.1.1291");
+  assert.equal(NATIVE_COMPATIBILITY_VERSION, "1.159.4.1815");
   assert.equal(NATIVE_COMPATIBILITY_VERSION, NATIVE_VERSION);
   assert.equal(must(field(must(field(metadata, 3)), 1)).toString(), NATIVE_COMPATIBILITY_VERSION);
   assert.equal(number(field(metadata, 4)), 21);

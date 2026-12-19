@@ -82,7 +82,7 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
   return Object.freeze([
     {
       name: 'ask_gemini',
-      description: 'Ask Gemini (256k Neon/Carbon/Hydrogen, Flash Lite, or Auto) for review, long-context, PDF, or image analysis.',
+      description: 'Ask Gemini (256k Neon/Carbon/Helium; 128k Helium Low, Flash Lite, or Auto) for review, long-context, PDF, or image analysis.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -100,10 +100,10 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
             type: 'string',
             enum: [...models],
             description:
-              'Model ID (omit to use default): gemini-neon (256k), gemini-carbon (Pro/Ultra, 256k), gemini-hydrogen (fast, 256k), gemini-flash-lite (128k)' +
+              'Model ID (omit to use default): gemini-neon (256k), gemini-carbon (Pro/Ultra, 256k), gemini-helium (fast, 256k), gemini-helium-low (fast, 128k, fixed low thinking, ignores thinking_level), gemini-flash-lite (128k)' +
               (models.includes('gemini-auto') ? ', gemini-auto (Free/dynamic).' : '.'),
           },
-          thinking_level: thinkingLevelSchema('Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2).'),
+          thinking_level: thinkingLevelSchema('Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2). Ignored by models without a thinking control (gemini-helium-low, gemini-auto).'),
           images: attachmentArraySchema(
             MAX_MCP_TOOL_IMAGES,
             `Optional PNG/JPEG/WebP/GIF files or data URLs (max ${String(MAX_MCP_TOOL_IMAGES)} combined with documents).`,
@@ -119,7 +119,7 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
     },
     {
       name: 'gemini_search',
-      description: 'Google Search-grounded query via Gemini Hydrogen with verified source citations.',
+      description: 'Google Search via Gemini Auto in temporary chat. Requires a verified Google invocation; includes citations when available.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -160,10 +160,10 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
                 },
                 model: {
                   type: 'string',
-                  enum: ['gemini-hydrogen', 'gemini-neon'],
-                  description: 'gemini-hydrogen (default) or gemini-neon (thinking 2).',
+                  enum: ['gemini-helium', 'gemini-neon'],
+                  description: 'gemini-helium (default) or gemini-neon (thinking 2).',
                 },
-                thinking_level: thinkingLevelSchema('0..2 on gemini-hydrogen (default: 1), or 2 on gemini-neon.'),
+                thinking_level: thinkingLevelSchema('0..2 on gemini-helium (default: 1), or 2 on gemini-neon.'),
               },
             },
           },
@@ -232,7 +232,7 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
     },
     {
       name: 'gemini_generate_video',
-      description: 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; non-temporary chat with best-effort cleanup).',
+      description: 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; temporary chat).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,

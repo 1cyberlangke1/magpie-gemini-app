@@ -316,8 +316,8 @@ void describe('wave2 wire performance and consolidation', () => {
       const budgetReader = new GrpcMessageReader({ maxBytes: 4 });
       assert.throws(() => budgetReader.push(frameGrpcMessage(Buffer.alloc(5))), RangeError);
 
-      const compReader = new GrpcMessageReader();
-      assert.throws(() => compReader.push(Buffer.from([1, 0, 0, 0, 1, 0x41])), /Compressed/);
+      const badFlagReader = new GrpcMessageReader();
+      assert.throws(() => badFlagReader.push(Buffer.from([2, 0, 0, 0, 1, 0x41])), /Invalid gRPC frame flag/);
 
       const truncReader = new GrpcMessageReader();
       truncReader.push(framed.subarray(0, 8));

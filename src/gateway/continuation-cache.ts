@@ -472,11 +472,25 @@ function normalizeAccountLabel(label: unknown): string | undefined {
   return trimmed || undefined;
 }
 
+export interface ContinuationAccountSnapshot {
+  accountId: string;
+  entries: number;
+  available: number;
+  leased: number;
+  turns: number;
+}
+
 export interface ContinuationSnapshot extends PersistedContinuationStats {
   enabled: boolean;
   entries: number;
+  available: number;
   maxEntries: number;
+  maxEntriesPerOwner: number;
+  idleTtlMs: number;
+  maxAgeMs: number;
+  maxTurnsPerConversation: number;
   leased: number;
+  accounts?: ContinuationAccountSnapshot[] | undefined;
 }
 
 export interface ContinuationEntryView extends ContinuationEntryMetadata {
@@ -1003,8 +1017,9 @@ export class ContinuationCache {
     this.#schedulePersist();
   }
 
-  clear({ persist = true }: { persist?: boolean } = {}): void {
-    const hadEntries = this.#byKey.size > 0 || this.#leasedCount > 0;
+  clear({ persist = true }: { persist?: boolean } = {}): number {
+    const removed = this.#byKey.size;
+    const hadEntries = removed > 0 || this.#leasedCount > 0;
     this.#epoch++;
     for (const entry of this.#byKey.values()) {
       entry.alive = false;
@@ -1021,6 +1036,7 @@ export class ContinuationCache {
     this.#lastCreatedTs = Number.NEGATIVE_INFINITY;
     if (persist) this.#schedulePersist();
     else if (hadEntries) this.#notify();
+    return removed;
   }
 
   async flushPersistence(): Promise<void> {
@@ -1031,13 +1047,42 @@ export class ContinuationCache {
     this.#store?.dispose();
   }
 
-  snapshot({ enabled = false }: { enabled?: boolean | undefined } = {}): ContinuationSnapshot {
+  snapshot({ enabled = false, includeAccounts = false }: { enabled?: boolean | undefined; includeAccounts?: boolean | undefined } = {}): ContinuationSnapshot {
+    this.#purgeExpired(this.now());
+    const entries = this.#byKey.size;
+    const leased = this.#leasedCount;
+    const byAccount = includeAccounts ? new Map<string, ContinuationAccountSnapshot>() : null;
+    if (byAccount) {
+      for (const entry of this.#byKey.values()) {
+        let bucket = byAccount.get(entry.accountId);
+        if (!bucket) {
+          bucket = { accountId: entry.accountId, entries: 0, available: 0, leased: 0, turns: 0 };
+          byAccount.set(entry.accountId, bucket);
+        }
+        bucket.entries++;
+        if (entry.leased) bucket.leased++;
+        else bucket.available++;
+        bucket.turns += entry.turns;
+      }
+    }
     return {
       enabled,
-      entries: this.#byKey.size,
+      entries,
+      available: entries - leased,
       maxEntries: this.maxEntries,
-      leased: this.#leasedCount,
+      maxEntriesPerOwner: this.maxEntriesPerOwner,
+      idleTtlMs: this.idleTtlMs,
+      maxAgeMs: this.maxAgeMs,
+      maxTurnsPerConversation: this.maxTurnsPerConversation,
+      leased,
       ...this.#statsSnapshot(),
+      ...(byAccount
+        ? {
+            accounts: [...byAccount.values()].sort(
+              (a, b) => b.entries - a.entries || a.accountId.localeCompare(b.accountId),
+            ),
+          }
+        : {}),
     };
   }
 }

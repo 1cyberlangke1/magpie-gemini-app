@@ -39,16 +39,17 @@ void test('OpenCode config hook registers gemini-app provider from MODEL_SPECS a
   assert.equal(must(cfg.provider[PROVIDER_ID]).options.baseURL, VIRTUAL_BASE_URL);
   assert.equal(must(cfg.provider[PROVIDER_ID]).options.customFlag, true);
   assert.equal(must(must(cfg.provider[PROVIDER_ID]).models['gemini-neon']).name, 'Custom Neon');
-  assert.equal(must(must(must(cfg.provider[PROVIDER_ID]).models['gemini-hydrogen']).limit).context, 256000);
+  assert.equal(must(must(must(cfg.provider[PROVIDER_ID]).models['gemini-helium']).limit).context, 256000);
+  assert.equal(must(must(must(cfg.provider[PROVIDER_ID]).models['gemini-helium-low']).limit).context, 128000);
 
-  // Free tier filter keeps only gemini-auto; Pro keeps all models; Plus hides gemini-neon and gemini-carbon
-  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'free')), ['gemini-auto']);
+  // Free tier filter keeps gemini-helium-low and gemini-auto; Pro keeps all models; Plus hides gemini-neon and gemini-carbon
+  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'free')), ['gemini-auto', 'gemini-helium-low']);
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'pro')), Object.keys(MODEL_SPECS));
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'plus')), MODEL_IDS_FOR_PLUS);
 }));
 
 void test('OpenCode registers gemini-carbon with Neon-equivalent metadata and lists it for Pro, Ultra, or unknown tiers (hidden on Free and Plus)', () => {
-  const expectedOrder = ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'];
+  const expectedOrder = ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto'];
   assert.deepEqual(Object.keys(OPENCODE_MODELS), expectedOrder);
   const carbon = OPENCODE_MODELS['gemini-carbon'];
   assert.equal(must(carbon).id, 'gemini-carbon');
@@ -68,7 +69,7 @@ void test('OpenCode registers gemini-carbon with Neon-equivalent metadata and li
     assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, tier)), expectedOrder, `tier ${textValue(tier)} keeps Carbon`);
   }
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'plus')), MODEL_IDS_FOR_PLUS, 'tier plus hides Neon and Carbon');
-  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'free')), ['gemini-auto']);
+  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'free')), ['gemini-auto', 'gemini-helium-low']);
   // The filter copies its input: hiding Carbon never mutates the shared model table.
   assert.deepEqual(Object.keys(OPENCODE_MODELS), expectedOrder);
   // Tier strings that look like prototype keys behave like an unknown tier.

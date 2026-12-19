@@ -1,4 +1,5 @@
 import { MODEL_SPECS } from '../../src/openai-contract.ts';
+import { MODEL_ALIASES } from '../../src/openai-models.ts';
 
 function parseEnvBool(env: NodeJS.ProcessEnv | null | undefined, key: string, defaultOn: boolean): boolean {
   const rawValue = env?.[key];
@@ -192,10 +193,11 @@ export function parseMagpiePackageOptions(
       throw new Error('Invalid plugin option defaultModel: must be a string.');
     }
     const trimmed = record.defaultModel.trim();
-    if (!ALLOWED_DEFAULT_MODELS.includes(trimmed)) {
+    const resolved = MODEL_ALIASES[trimmed] ?? trimmed;
+    if (!ALLOWED_DEFAULT_MODELS.includes(resolved)) {
       throw new Error(`Unsupported defaultModel "${trimmed}". Allowed: ${ALLOWED_DEFAULT_MODELS.join(', ')}`);
     }
-    defaultModel = trimmed;
+    defaultModel = resolved;
   }
   return {
     defaultModel,

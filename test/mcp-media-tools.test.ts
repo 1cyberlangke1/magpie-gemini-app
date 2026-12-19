@@ -226,15 +226,17 @@ void test('gemini_generate_video happy path polls turn, saves video + thumbnail,
 
   const videoPath = path.join(tmpDir, 'clip.mp4');
   const thumbPath = path.join(tmpDir, 'thumb.png');
-  const deletedConversations: string[] = [];
+  let seenTemporaryChat: boolean | undefined;
   let pollCalls = 0;
 
   const handlers = createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({
     authManager: makeAuthManager({ tier: 'pro' }),
     defaultVideoOutputDir: tmpDir,
     videoPollIntervalMs: 1,
-    openTurn: () =>
-      makeFakeTurn([buildVideoPendingFrame('c_vid_happy_1', 'r_vid_happy_1')]),
+    openTurn: (_token: string, opts: { temporaryChat?: boolean }) => {
+      seenTemporaryChat = opts.temporaryChat;
+      return makeFakeTurn([buildVideoPendingFrame('c_vid_happy_1', 'r_vid_happy_1')]);
+    },
     pollVideoTurn: () =>
       runAsync(() => {
         pollCalls++;
@@ -258,11 +260,6 @@ void test('gemini_generate_video happy path polls turn, saves video + thumbnail,
         width: 1,
         height: 1,
       })),
-    deleteConversation: (_token: string, convId: string) =>
-      runAsync(() => {
-        deletedConversations.push(convId);
-        return { ok: true };
-      }),
   }));
 
   const res = await handlers.callTool('gemini_generate_video', {
@@ -274,7 +271,7 @@ void test('gemini_generate_video happy path polls turn, saves video + thumbnail,
 
   assert.equal(res.isError, undefined, firstText(res));
   assert.equal(pollCalls, 1);
-  assert.deepEqual(deletedConversations, ['c_vid_happy_1']);
+  assert.equal(seenTemporaryChat, true);
   assert.deepEqual(fs.readFileSync(videoPath), FAKE_MP4);
   assert.deepEqual(fs.readFileSync(thumbPath), TINY_PNG);
   assert.equal(res.content.length, 2);
@@ -285,7 +282,6 @@ void test('gemini_generate_video happy path polls turn, saves video + thumbnail,
   assert.equal(meta.format, 'mp4');
   assert.equal(meta.width, 1280);
   assert.equal(meta.height, 720);
-  assert.equal(meta.conversationCleanedUp, true);
 });
 
 void test('gemini_youtube returns FEATURE_DISABLED when disabled and succeeds when enabled', async () => {

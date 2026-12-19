@@ -5,7 +5,7 @@ import { createImageBlobCache } from '../../src/gateway/image-upload.ts';
 import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.ts';
 import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.ts';
 import { measurePromptImagePayload, estimateUsage } from '../../src/openai-usage.ts';
-import { CANONICAL_BUILT, normalizeChatRequest, toChatAnnotations } from '../../src/openai-contract.ts';
+import { CANONICAL_BUILT, freeTierEffectiveModel, ignoresThinkingInput, normalizeChatRequest, toChatAnnotations } from '../../src/openai-contract.ts';
 import { ContinuationCache, buildContinuationPlan } from '../../src/gateway/continuation-cache.ts';
 import type { ContinuationBodyView, ContinuationGuard, ContinuationPlan } from '../../src/gateway/continuation-cache.ts';
 import { resolveContinuationStore, type ContinuationStore } from '../../src/gateway/continuation-store.ts';
@@ -244,12 +244,15 @@ export function createOpenCodeFetch({
       }
 
       // Compute effective model & gemini-auto AFTER resolving the active account's token and tier.
-      const effectiveModel = currentTier === 'free' ? 'gemini-auto' : requestedModel;
+      // Free accounts may select only the free-tier models; anything else resolves to Auto.
+      const effectiveModel = currentTier === 'free' ? freeTierEffectiveModel(requestedModel) : requestedModel;
       const isAuto = effectiveModel === 'gemini-auto';
       const payload: ChatBodyRecord = { ...rawBody, model: effectiveModel };
-      if (isAuto) {
+      // Models without a caller-facing thinking control ignore caller thinking hints entirely.
+      if (ignoresThinkingInput(effectiveModel, { nativeTool: Boolean(payload.native_search || payload.native_youtube) })) {
         delete payload.thinking_level;
         delete payload.reasoning_effort;
+        delete payload.reasoningEffort;
         delete payload.reasoning;
       }
       onModelResolved?.(effectiveModel);

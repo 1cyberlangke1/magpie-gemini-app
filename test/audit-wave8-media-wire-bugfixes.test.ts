@@ -195,7 +195,6 @@ void describe('Bug 1: non-finite / NaN timeouts in native-media-common and nativ
             pollIntervalMs: Number.NaN,
             openTurn: openTurn as unknown as RunNativeVideoGenerationOptions['openTurn'],
             pollTurn: pollTurn as unknown as RunNativeVideoGenerationOptions['pollTurn'],
-            deleteConversation: () => Promise.resolve({ ok: true }),
           }),
         (err: unknown) => {
           assert.equal((err as { code?: unknown }).code, 'REQUEST_CANCELLED');
@@ -240,7 +239,6 @@ void describe('Bug 1: non-finite / NaN timeouts in native-media-common and nativ
             pollIntervalMs: -10,
             openTurn: openTurn as unknown as RunNativeVideoGenerationOptions['openTurn'],
             pollTurn: pollTurn as unknown as RunNativeVideoGenerationOptions['pollTurn'],
-            deleteConversation: () => Promise.resolve({ ok: true }),
           }),
         (err: unknown) => {
           assert.equal((err as { code?: unknown }).code, 'NATIVE_TURN_TIMEOUT');

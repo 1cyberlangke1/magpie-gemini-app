@@ -1,4 +1,4 @@
-import { MODEL_SPECS, canonicalModel } from '../../src/openai-contract.ts';
+import { FREE_TIER_MODELS, MODEL_SPECS, canonicalModel } from '../../src/openai-contract.ts';
 import { isModelExcludedForTier } from '../../src/gateway/subscription.ts';
 
 // 输入：OpenCode 模型目录条目；输出：provider 配置中的模型定义形状；预期：字段与原运行时对象一致。
@@ -111,15 +111,19 @@ export function normalizeOpenCodeModelId(raw: unknown): string {
   return canonicalModel(trimmed);
 }
 
-// 输入：模型映射与订阅层级；输出：该层级可用模型子集；预期：Free 仅保留 auto，其余按层级排除规则过滤。
+// 输入：模型映射与订阅层级；输出：该层级可用模型子集；预期：Free 仅保留 FREE_TIER_MODELS，其余按层级排除规则过滤。
 export function filterOpenCodeModels<T>(
   models: Record<string, T> | null | undefined,
   subscriptionTier: string | null | undefined,
 ): Record<string, T> {
   if (!models || typeof models !== 'object') return {};
   if (subscriptionTier === 'free') {
-    const auto = models['gemini-auto'];
-    return auto ? { 'gemini-auto': auto } : {};
+    const filtered: Record<string, T> = {};
+    for (const id of FREE_TIER_MODELS) {
+      const value = Object.hasOwn(models, id) ? models[id] : undefined;
+      if (value !== undefined) filtered[id] = value;
+    }
+    return filtered;
   }
   const filtered: Record<string, T> = {};
   for (const [id, model] of Object.entries(models)) {

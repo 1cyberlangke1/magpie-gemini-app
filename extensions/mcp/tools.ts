@@ -21,7 +21,7 @@ import {
 } from '../../src/gateway/native-video-generation.ts';
 import { createValidatedImageCache } from '../../src/image-input.ts';
 import { createImageBlobCache } from '../../src/gateway/image-upload.ts';
-import { MODEL_SPECS } from '../../src/openai-contract.ts';
+import { MODEL_SPECS, freeTierEffectiveModel } from '../../src/openai-contract.ts';
 import { isModelExcludedForTier } from '../../src/gateway/subscription.ts';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts';
 import {
@@ -30,6 +30,7 @@ import {
   type McpToolDefinition,
 } from '../../src/gateway/mcp-tool-definitions.ts';
 import {
+  applyAskGeminiThinking,
   normalizeAskGeminiArgs,
   normalizeGeminiSearchArgs,
   normalizeGeminiYoutubeArgs,
@@ -153,7 +154,10 @@ function formatFriendlyMcpError(err: unknown, loginCommand: string = 'magpie plu
     return `Google authentication failed (${code}). Run \`${loginCommand}\` to sign in again.`;
   }
   if (code === 'NATIVE_QUOTA_EXHAUSTED' || code === 'QUOTA_RATE_LIMITED') {
-    return `Google Gemini quota exhausted or rate-limited (${code}). Try \`gemini-hydrogen\` or wait for quota reset.`;
+    return `Google Gemini quota exhausted or rate-limited (${code}). Try \`gemini-helium\` or wait for quota reset.`;
+  }
+  if (code === 'MODEL_DOWNGRADE_REJECTED') {
+    return `Google downgraded the requested model to Auto (${code}). Ensure Gemini History is enabled at https://myactivity.google.com/product/gemini (Google forces Auto when History is off), check account plan eligibility, or use \`gemini-auto\`.`;
   }
   const upstreamMessage = extractSafeUpstreamMessage(err, { singleLine: true });
   if (code === 'NATIVE_PRECONDITION_REQUIRED') {
@@ -426,13 +430,16 @@ export function createMcpToolHandlers({
       !modelExplicit && defaultModel && defaultModel !== 'auto' ? defaultModel : payload.model;
     const effectiveModel = !payload.native_search && !payload.native_youtube
       ? confirmedTier === 'free'
-        ? 'gemini-auto'
+        ? freeTierEffectiveModel(baseModel)
         : !modelExplicit && isModelExcludedForTier(baseModel, confirmedTier)
-          ? 'gemini-hydrogen'
+          ? 'gemini-helium'
           : baseModel
       : payload.model;
-    const effectivePayload: Record<string, unknown> = { ...payload, model: effectiveModel };
-    if (effectiveModel === 'gemini-auto') delete effectivePayload.thinking_level;
+    const effectivePayload = applyAskGeminiThinking(
+      { ...payload, model: effectiveModel },
+      effectiveModel as string,
+      { nativeTool: Boolean(payload.native_search || payload.native_youtube) },
+    );
     const effectiveTimeout = reqTimeoutMs ?? timeoutMs;
     const deadlineAt = effectiveTimeout > 0 ? Date.now() + effectiveTimeout : null;
     const remainingTimeoutMs = () => {
@@ -509,6 +516,7 @@ export function createMcpToolHandlers({
       allowedModels: ALLOWED_DIRECT_MODELS,
       loadImages: () => [],
       loadDocuments: () => [],
+      deferThinking: true,
     });
     let imageCache: ValidatedImageCache | undefined;
     if (args.images !== undefined || args.documents !== undefined) {
@@ -533,6 +541,7 @@ export function createMcpToolHandlers({
           allowedModels: ALLOWED_DIRECT_MODELS,
           loadImages: () => preloadedImages,
           loadDocuments: () => preloadedDocuments,
+          deferThinking: true,
         });
       }
     }
@@ -699,7 +708,6 @@ export function createMcpToolHandlers({
         pollTurn: pollVideoTurn as never,
         downloadVideo: downloadGeneratedVideo as never,
         downloadThumbnail: downloadGeneratedImage as never,
-        ...(deleteConversation ? { deleteConversation: deleteConversation as never } : {}),
       }),
     );
 
@@ -744,9 +752,6 @@ export function createMcpToolHandlers({
         ...(first.height ? { height: first.height } : {}),
         ...(first.durationMs ? { durationMs: first.durationMs } : {}),
         model: result.model,
-        ...(result.conversationCleanedUp !== null
-          ? { conversationCleanedUp: result.conversationCleanedUp }
-          : {}),
       },
     });
   }
