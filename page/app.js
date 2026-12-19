@@ -284,6 +284,55 @@
     lang = String(navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
   }
   const words = WORDS[lang];
+  const loadStoredMaskPref = () => {
+    if (typeof hostMaskEmails === 'boolean') return hostMaskEmails;
+    try {
+      const stored = localStorage.getItem('magpie.maskEmails');
+      if (stored === '0' || stored === 'false') return false;
+      if (stored === '1' || stored === 'true') return true;
+    } catch {
+      // Ignore storage restrictions inside sandbox.
+    }
+    return true;
+  };
+  let maskEmails = loadStoredMaskPref();
+  const accountMaskOverrides = new Map();
+  const isAccountMasked = (accountId) =>
+    (accountId && accountMaskOverrides.has(accountId) ? accountMaskOverrides.get(accountId) : maskEmails);
+  const createEyeIcon = (masked) => {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const paths = masked
+      ? ['M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0']
+      : [
+          'M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49',
+          'M14.084 14.158a3 3 0 0 1-4.242-4.242',
+          'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143',
+          'm2 2 20 20',
+        ];
+    for (const d of paths) {
+      const p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', d);
+      svg.append(p);
+    }
+    if (masked) {
+      const c = document.createElementNS(ns, 'circle');
+      c.setAttribute('cx', '12');
+      c.setAttribute('cy', '12');
+      c.setAttribute('r', '3');
+      svg.append(c);
+    }
+    return svg;
+  };
 
   const normalize = (raw) => {
     const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
@@ -762,6 +811,9 @@
           el.textContent = values[i];
         }
       }
+      if (detailValueEls[0]) {
+        detailValueEls[0].classList.toggle('pii-blur', maskEmails);
+      }
     }
   };
 
@@ -886,12 +938,13 @@
       rec.tile.classList.toggle('leased', Boolean(entry.leased));
       const accountText = displayAccount(entry);
       const modelText = shortModel(entry.partition, entry.convId);
-      const nextTitle = `${accountText} · ${modelText} · ${entry.convId}`;
+      const nextTitle = maskEmails ? `${modelText} · ${entry.convId}` : `${accountText} · ${modelText} · ${entry.convId}`;
       if (rec.tile.title !== nextTitle) rec.tile.title = nextTitle;
       const color = colorForAccount(entry.accountId);
       if (rec.dot.style.background !== color) rec.dot.style.background = color;
       const nextAccount = accountText || '—';
       if (rec.accountEl.textContent !== nextAccount) rec.accountEl.textContent = nextAccount;
+      rec.accountEl.classList.toggle('pii-blur', maskEmails);
       if (rec.sub.textContent !== modelText) rec.sub.textContent = modelText;
       const nextTurns = `×${entry.turns}`;
       if (rec.turnsEl.textContent !== nextTurns) rec.turnsEl.textContent = nextTurns;
@@ -919,6 +972,36 @@
   };
   lruViewport?.addEventListener('scroll', scheduleVirtualRender, { passive: true });
   window.addEventListener('resize', scheduleVirtualRender);
+
+  const renderCacheLegend = (entries) => {
+    if (!lruLegend) return;
+    const counts = new Map();
+    const labels = new Map();
+    for (const e of entries) {
+      counts.set(e.accountId, (counts.get(e.accountId) || 0) + 1);
+      if (!labels.has(e.accountId) || e.accountLabel) {
+        labels.set(e.accountId, displayAccount(e));
+      }
+    }
+    lruLegend.replaceChildren();
+    lruLegend.hidden = counts.size === 0;
+    for (const [acct, count] of counts.entries()) {
+      const item = document.createElement('span');
+      item.className = 'legend-item';
+      const dot = document.createElement('span');
+      dot.className = 'acct-dot';
+      dot.style.background = colorForAccount(acct);
+      const acctLabel = labels.get(acct) || shortAccount(acct);
+      const nameSpan = document.createElement('span');
+      nameSpan.className = maskEmails ? 'pii-blur' : '';
+      nameSpan.textContent = acctLabel;
+      const countSpan = document.createElement('span');
+      countSpan.textContent = ` (${count})`;
+      if (!maskEmails) item.title = `${acctLabel} (${count})`;
+      item.append(dot, nameSpan, countSpan);
+      lruLegend.append(item);
+    }
+  };
 
   const renderCache = (payload) => {
     const snap = payload?.snapshot || {
@@ -948,31 +1031,7 @@
     renderVisibleTiles(true);
     if (lruEmpty) lruEmpty.hidden = entries.length > 0;
 
-    if (lruLegend) {
-      const counts = new Map();
-      const labels = new Map();
-      for (const e of entries) {
-        counts.set(e.accountId, (counts.get(e.accountId) || 0) + 1);
-        if (!labels.has(e.accountId) || e.accountLabel) {
-          labels.set(e.accountId, displayAccount(e));
-        }
-      }
-      lruLegend.replaceChildren();
-      lruLegend.hidden = counts.size === 0;
-      for (const [acct, count] of counts.entries()) {
-        const item = document.createElement('span');
-        item.className = 'legend-item';
-        const dot = document.createElement('span');
-        dot.className = 'acct-dot';
-        dot.style.background = colorForAccount(acct);
-        const label = document.createElement('span');
-        const labelText = `${labels.get(acct) || shortAccount(acct)} (${count})`;
-        label.textContent = labelText;
-        item.title = labelText;
-        item.append(dot, label);
-        lruLegend.append(item);
-      }
-    }
+    renderCacheLegend(entries);
 
     renderDetail(entries);
   };
@@ -1137,59 +1196,20 @@
   let privacyLoadError = '';
   let privacyBusy = false;
   let pendingPrivacyAction = null;
-  const loadStoredMaskPref = () => {
-    if (typeof hostMaskEmails === 'boolean') return hostMaskEmails;
-    try {
-      const stored = localStorage.getItem('magpie.maskEmails');
-      if (stored === '0' || stored === 'false') return false;
-      if (stored === '1' || stored === 'true') return true;
-    } catch {
-      // Ignore storage restrictions inside sandbox.
-    }
-    return true;
-  };
-  let maskEmails = loadStoredMaskPref();
-  const accountMaskOverrides = new Map();
-  const isAccountMasked = (accountId) =>
-    (accountId && accountMaskOverrides.has(accountId) ? accountMaskOverrides.get(accountId) : maskEmails);
-  const createEyeIcon = (masked) => {
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('width', '14');
-    svg.setAttribute('height', '14');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
-    svg.setAttribute('aria-hidden', 'true');
-    const paths = masked
-      ? ['M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0']
-      : [
-          'M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49',
-          'M14.084 14.158a3 3 0 0 1-4.242-4.242',
-          'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143',
-          'm2 2 20 20',
-        ];
-    for (const d of paths) {
-      const p = document.createElementNS(ns, 'path');
-      p.setAttribute('d', d);
-      svg.append(p);
-    }
-    if (masked) {
-      const c = document.createElementNS(ns, 'circle');
-      c.setAttribute('cx', '12');
-      c.setAttribute('cy', '12');
-      c.setAttribute('r', '3');
-      svg.append(c);
-    }
-    return svg;
-  };
+
+  const cacheMaskToggleBtn = document.getElementById('cache-mask-toggle');
   const syncMaskToggleButton = () => {
-    if (!privacyMaskToggleBtn) return;
-    privacyMaskToggleBtn.textContent = maskEmails ? words.privacyMaskShow : words.privacyMaskHide;
-    privacyMaskToggleBtn.setAttribute('aria-pressed', String(maskEmails));
+    if (privacyMaskToggleBtn) {
+      privacyMaskToggleBtn.textContent = maskEmails ? words.privacyMaskShow : words.privacyMaskHide;
+      privacyMaskToggleBtn.setAttribute('aria-pressed', String(maskEmails));
+    }
+    if (cacheMaskToggleBtn) {
+      const tip = maskEmails ? words.privacyMaskShow : words.privacyMaskHide;
+      cacheMaskToggleBtn.title = tip;
+      cacheMaskToggleBtn.setAttribute('aria-label', tip);
+      cacheMaskToggleBtn.setAttribute('aria-pressed', String(!maskEmails));
+      cacheMaskToggleBtn.replaceChildren(createEyeIcon(maskEmails));
+    }
   };
   const applyMaskToConfirm = () => {
     if (!privacyConfirmText || !pendingPrivacyAction) return;
@@ -1392,28 +1412,35 @@
     }
   };
 
-  syncMaskToggleButton();
-  privacyMaskToggleBtn?.addEventListener('click', () => {
-    maskEmails = !maskEmails;
+  const applyGlobalMaskEmails = (nextMask, persist) => {
+    maskEmails = nextMask;
     accountMaskOverrides.clear();
-    try {
-      localStorage.setItem('magpie.maskEmails', maskEmails ? '1' : '0');
-    } catch {
-      // Ignore storage restrictions.
+    if (persist) {
+      try {
+        localStorage.setItem('magpie.maskEmails', maskEmails ? '1' : '0');
+      } catch {
+        // Ignore storage restrictions.
+      }
     }
     syncMaskToggleButton();
     renderPrivacy();
     applyMaskToConfirm();
+    renderVisibleTiles(true);
+    renderCacheLegend(currentEntries);
+    renderDetail(currentEntries);
+  };
+  syncMaskToggleButton();
+  privacyMaskToggleBtn?.addEventListener('click', () => {
+    applyGlobalMaskEmails(!maskEmails, true);
+  });
+  cacheMaskToggleBtn?.addEventListener('click', () => {
+    applyGlobalMaskEmails(!maskEmails, true);
   });
   if (typeof magpie?.onTheme === 'function') {
     magpie.onTheme((nextTheme) => {
       const nextMask = readHostMaskFlag(nextTheme);
       if (typeof nextMask === 'boolean' && nextMask !== maskEmails) {
-        maskEmails = nextMask;
-        accountMaskOverrides.clear();
-        syncMaskToggleButton();
-        renderPrivacy();
-        applyMaskToConfirm();
+        applyGlobalMaskEmails(nextMask, false);
       }
     });
   }
