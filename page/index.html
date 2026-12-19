@@ -17,6 +17,7 @@
       </div>
       <div id="view-tabs" class="segs" role="tablist" aria-label="视图">
         <button id="tab-config" type="button" class="opt on" role="tab" aria-selected="true" aria-controls="panel-config">配置</button>
+        <button id="tab-privacy" type="button" class="opt" role="tab" aria-selected="false" aria-controls="panel-privacy">隐私</button>
         <button id="tab-cache" type="button" class="opt" role="tab" aria-selected="false" aria-controls="panel-cache">缓存</button>
       </div>
     </header>
@@ -86,8 +87,10 @@
           <button id="save" type="button" class="primary">保存</button>
         </footer>
       </form>
+    </section>
 
-      <div id="privacy-card" class="card privacy-card">
+    <section id="panel-privacy" role="tabpanel" aria-labelledby="tab-privacy" hidden>
+      <div id="privacy-card" class="card">
         <section class="section">
           <div class="privacy-head">
             <div class="privacy-title-wrap">
@@ -107,7 +110,7 @@
           </div>
           <div class="privacy-foot">
             <span id="privacy-status" class="status" role="status" aria-live="polite"></span>
-            <a id="privacy-autodelete-link" class="privacy-link small" href="https://myactivity.google.com/product/gemini" target="_blank" rel="noopener noreferrer">Google 活动记录自动删除 ↗</a>
+            <button id="privacy-autodelete-copy" type="button" class="ghost-btn privacy-copy-btn">复制活动记录链接</button>
           </div>
         </section>
       </div>

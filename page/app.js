@@ -26,6 +26,7 @@
       viewTabsLabel: '视图',
       presetsLabel: '预设',
       tabConfig: '配置',
+      tabPrivacy: '隐私',
       tabCache: '缓存',
       modelHeading: '默认模型',
       modelLabel: '向 Gemini 提问',
@@ -108,7 +109,8 @@
       privacyMemoryDesc: '账号级个性化上下文记忆；建议关闭以配合请求级隔离',
       privacyHistoryLabel: 'Gemini 历史记录',
       privacyHistoryDesc: '显式模型（Neon / Carbon / Helium）与 YouTube 分析要求开启；建议保持开启并设置自动删除',
-      privacyAutoDeleteLink: 'Google 活动记录自动删除 ↗',
+      privacyAutoDeleteCopy: '复制活动记录链接',
+      privacyAutoDeleteCopied: '已复制活动记录链接，请粘贴到浏览器打开',
       privacyOn: '已开启',
       privacyOff: '已关闭',
       privacyUnknown: '未知',
@@ -132,6 +134,7 @@
       viewTabsLabel: 'View',
       presetsLabel: 'Presets',
       tabConfig: 'Settings',
+      tabPrivacy: 'Privacy',
       tabCache: 'Cache',
       modelHeading: 'Default model',
       modelLabel: 'Ask Gemini',
@@ -214,7 +217,8 @@
       privacyMemoryDesc: 'Account-level personal context memory; recommended OFF alongside per-request isolation',
       privacyHistoryLabel: 'Gemini History',
       privacyHistoryDesc: 'Required ON for explicit models (Neon / Carbon / Helium) and YouTube analysis; set auto-delete in Google Activity',
-      privacyAutoDeleteLink: 'Google Activity auto-delete ↗',
+      privacyAutoDeleteCopy: 'Copy Activity URL',
+      privacyAutoDeleteCopied: 'Copied Activity URL — paste in your browser',
       privacyOn: 'On',
       privacyOff: 'Off',
       privacyUnknown: 'Unknown',
@@ -308,8 +312,10 @@
   const toolsList = document.getElementById('tools-list');
   const viewTabs = document.getElementById('view-tabs');
   const tabConfig = document.getElementById('tab-config');
+  const tabPrivacy = document.getElementById('tab-privacy');
   const tabCache = document.getElementById('tab-cache');
   const panelConfig = document.getElementById('panel-config');
+  const panelPrivacy = document.getElementById('panel-privacy');
   const panelCache = document.getElementById('panel-cache');
   const lruViewport = document.getElementById('lru-viewport');
   const lruSpacer = document.getElementById('lru-spacer');
@@ -329,6 +335,7 @@
   cacheMaxToggle?.setAttribute('aria-label', words.presetsLabel);
   setText('page-title', words.title);
   setText('tab-config', words.tabConfig);
+  setText('tab-privacy', words.tabPrivacy);
   setText('tab-cache', words.tabCache);
   setText('model-heading', words.modelHeading);
   setText('model-label', words.modelLabel);
@@ -344,7 +351,7 @@
   setText('page-port-desc', words.pagePortDesc);
   setText('privacy-heading', words.privacyHeading);
   setText('privacy-refresh', words.privacyRefresh);
-  setText('privacy-autodelete-link', words.privacyAutoDeleteLink);
+  setText('privacy-autodelete-copy', words.privacyAutoDeleteCopy);
   setText('privacy-confirm-cancel', words.privacyCancel);
   setText('privacy-confirm-ok', words.privacyConfirmOk);
   setText('cache-heading', words.cacheHeading);
@@ -1053,26 +1060,48 @@
     };
   };
 
+  const resolvePrivacyUrl = () => {
+    const svc = typeof magpie?.service === 'string' ? magpie.service.trim() : '';
+    if (svc) return `${svc.replace(/\/+$/, '')}/api/privacy`;
+    if (isLocalPageServer) return '/api/privacy';
+    return '';
+  };
+
+  let triggerPrivacyLoad = () => {};
+
   const setActiveTab = (tab) => {
     if (tab === 'cache' && !resolveStreamUrl()) {
       location.replace(`http://127.0.0.1:${currentSettings.pagePort}/?tab=cache`);
       return;
     }
+    if (tab === 'privacy' && !resolvePrivacyUrl()) {
+      location.replace(`http://127.0.0.1:${currentSettings.pagePort}/?tab=privacy`);
+      return;
+    }
     activeTab = tab;
     const isConfig = tab === 'config';
+    const isPrivacy = tab === 'privacy';
+    const isCache = tab === 'cache';
     tabConfig?.classList.toggle('on', isConfig);
-    tabCache?.classList.toggle('on', !isConfig);
+    tabPrivacy?.classList.toggle('on', isPrivacy);
+    tabCache?.classList.toggle('on', isCache);
     tabConfig?.setAttribute('aria-selected', String(isConfig));
-    tabCache?.setAttribute('aria-selected', String(!isConfig));
+    tabPrivacy?.setAttribute('aria-selected', String(isPrivacy));
+    tabCache?.setAttribute('aria-selected', String(isCache));
     if (panelConfig) panelConfig.hidden = !isConfig;
-    if (panelCache) panelCache.hidden = isConfig;
-    if (!isConfig && currentEntries.length > 0) {
+    if (panelPrivacy) panelPrivacy.hidden = !isPrivacy;
+    if (panelCache) panelCache.hidden = !isCache;
+    if (isCache && currentEntries.length > 0) {
       renderVisibleTiles(true);
+    }
+    if (isPrivacy) {
+      triggerPrivacyLoad();
     }
     syncStream();
   };
 
   tabConfig?.addEventListener('click', () => { setActiveTab('config'); });
+  tabPrivacy?.addEventListener('click', () => { setActiveTab('privacy'); });
   tabCache?.addEventListener('click', () => { setActiveTab('cache'); });
 
   // Account privacy (Memory & History) panel controller — multi-account, explicit confirm only, never mutates automatically.
@@ -1091,13 +1120,8 @@
   let privacyBusy = false;
   let pendingPrivacyAction = null;
 
-  const resolvePrivacyUrl = () => {
-    const svc = typeof magpie?.service === 'string' ? magpie.service.trim() : '';
-    if (svc) return `${svc.replace(/\/+$/, '')}/api/privacy`;
-    if (isLocalPageServer) return '/api/privacy';
-    if (currentSettings?.pagePort) return `http://127.0.0.1:${currentSettings.pagePort}/api/privacy`;
-    return '';
-  };
+  const GOOGLE_ACTIVITY_URL = 'https://myactivity.google.com/product/gemini';
+  const privacyAutoDeleteCopyBtn = document.getElementById('privacy-autodelete-copy');
 
   const setPrivacyStatus = (text, tone = '') => {
     if (!privacyStatusEl) return;
@@ -1305,10 +1329,30 @@
     }
   });
 
-  if (new URLSearchParams(location.search).get('tab') === 'cache') {
+  triggerPrivacyLoad = () => {
+    if (!privacyBusy && !privacyState) {
+      void loadPrivacyStatus(false);
+    }
+  };
+
+  privacyAutoDeleteCopyBtn?.addEventListener('click', async () => {
+    try {
+      if (typeof magpie?.copy === 'function') {
+        await magpie.copy(GOOGLE_ACTIVITY_URL);
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(GOOGLE_ACTIVITY_URL);
+      }
+      setPrivacyStatus(words.privacyAutoDeleteCopied, 'ok');
+    } catch {
+      setPrivacyStatus(GOOGLE_ACTIVITY_URL, '');
+    }
+  });
+
+  const initialTab = new URLSearchParams(location.search).get('tab');
+  if (initialTab === 'cache') {
     setActiveTab('cache');
-  } else {
-    void loadPrivacyStatus(true);
+  } else if (initialTab === 'privacy') {
+    setActiveTab('privacy');
   }
 
   if (typeof magpie?.onVisibility === 'function') {

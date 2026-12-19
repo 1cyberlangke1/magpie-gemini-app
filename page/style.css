@@ -710,10 +710,6 @@ button.ghost-btn:hover {
 }
 
 /* Account privacy card */
-.privacy-card {
-  margin-top: 12px;
-}
-
 .privacy-head {
   display: flex;
   align-items: center;
@@ -854,11 +850,7 @@ button.ghost-btn:hover {
   flex-wrap: wrap;
 }
 
-.privacy-link {
-  color: var(--accent);
-  text-decoration: none;
-}
-
-.privacy-link:hover {
-  text-decoration: underline;
+.privacy-copy-btn {
+  flex: none;
+  white-space: nowrap;
 }
