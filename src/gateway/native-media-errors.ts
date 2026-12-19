@@ -1,4 +1,5 @@
 /** Shared error and plain-object helpers for native media generation modules (image, music, video). */
+import { canonicalModel } from '../openai-contract.ts';
 import { fault } from './oauth-client-defaults.ts';
 import type { FaultError } from './oauth-client-defaults.ts';
 import { plainObject as isPlainObject } from '../prompt-tool-schema.ts';
@@ -148,7 +149,7 @@ export function resolveMediaModelSpec<TSpec>(
   if (typeof rawModel !== 'string' || !rawModel.trim()) {
     rejectMediaError('UNSUPPORTED_MODEL', `Unsupported ${mediaLabel} generation model. Supported: ${supported.join(', ')}`);
   }
-  const key = rawModel.trim().toLowerCase();
+  const key = canonicalModel(rawModel.trim().toLowerCase());
   if (!Object.hasOwn(specs, key) || (!allowAutoModel && key === 'gemini-auto')) {
     const shown = trimErrorValue ? rawModel.trim() : rawModel;
     rejectMediaError('UNSUPPORTED_MODEL', `Unsupported ${mediaLabel} generation model "${shown}". Supported: ${supported.join(', ')}`);

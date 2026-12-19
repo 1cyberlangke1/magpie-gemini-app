@@ -8,6 +8,7 @@ import { decodeClientGenerateResponseFields } from '../../native-wire/robin-curr
 import { fault } from './oauth-client-defaults.ts';
 import { openDirectTurn as defaultOpenDirectTurn } from './native-transport.ts';
 import {
+  checkMediaTools,
   consumeNativeMediaTurn,
   DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
   DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
@@ -415,6 +416,7 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
   });
 
   let latestAssets: TAsset[] = [];
+  let requiresImage = false;
   let latestText = '';
   let attribution: string | null = null;
   let modelDisplayName: string | null = null;
@@ -422,6 +424,7 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
   let observedFrames = 0;
   let committed = false;
   const isCommitted = (): boolean => committed;
+  const hasRequiredImage = (): boolean => requiresImage;
   const hasMalformed = (): boolean => hadMalformedFrame;
   const getDisplayName = (): string | null => modelDisplayName;
   const getAttribution = (): string | null => attribution;
@@ -471,6 +474,9 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
         const displayName = extractModelDisplayName(fields);
         if (displayName) modelDisplayName = displayName;
         const decodedAssets = opts.decodeAssets(fields, latestAssets);
+        if (checkMediaTools(fields, opts.nativeToolMode, markCommitted, opts.nativeToolMode === 'image_generation' && decodedAssets.hasAsset)) {
+          requiresImage = true;
+        }
         if (decodedAssets.malformed) hadMalformedFrame = true;
         latestAssets = decodedAssets.assets;
         const cleanedText = latestText.replace(opts.placeholderRe, '').trim();
@@ -478,7 +484,7 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
           hasAsset: decodedAssets.hasAsset,
           assetSignature: decodedAssets.assetSignature,
           ...(sawTextField ? { hasTerminalText: cleanedText.length > 0 } : {}),
-          hasEvidence: decodedAssets.hasEvidence,
+          hasEvidence: requiresImage || decodedAssets.hasEvidence,
           modelCompleted,
           malformed: hadMalformedFrame,
         };
@@ -502,6 +508,9 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
   }
 
   if (!latestAssets.length) {
+    if (hasRequiredImage()) {
+      throw opts.ensureCommittedError(fault('UNSUPPORTED_NATIVE_TOOL_REPORT', 502));
+    }
     if (hasMalformed()) {
       rejectMediaError(
         opts.malformedErrorCode,

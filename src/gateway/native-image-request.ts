@@ -4,6 +4,7 @@
  */
 import { PROMPT_MAX_BYTES } from '../openai-contract.ts';
 import { clampPositiveSafeInt, isPlainObject, rejectMediaError as reject, resolveMediaModelSpec, type MediaGenModelSpec } from './native-media-errors.ts';
+import { autoMediaModel } from './native-media-turn.ts';
 import {
   MAX_IMAGE_GEN_REFERENCE_IMAGES,
   normalizeReferenceImages,
@@ -36,41 +37,11 @@ export const OPENAI_IMAGE_SIZE_TO_ASPECT = Object.freeze({
 });
 
 export const IMAGE_GEN_MODEL_SPECS = Object.freeze({
-  'nano-banana': Object.freeze({
-    id: 'nano-banana',
-    routingModel: 'gemini-hydrogen',
-    modeCategory: 1,
-    thinkingLevel: 0,
-    smartModelSelection: false,
-  }),
-  'nano-banana-3': Object.freeze({
-    id: 'nano-banana-3',
-    routingModel: 'gemini-hydrogen',
-    modeCategory: 1,
-    thinkingLevel: 0,
-    smartModelSelection: false,
-  }),
-  'gemini-hydrogen': Object.freeze({
-    id: 'gemini-hydrogen',
-    routingModel: 'gemini-hydrogen',
-    modeCategory: 1,
-    thinkingLevel: 0,
-    smartModelSelection: false,
-  }),
-  'gemini-neon': Object.freeze({
-    id: 'gemini-neon',
-    routingModel: 'gemini-neon',
-    modeCategory: 3,
-    thinkingLevel: 2,
-    smartModelSelection: false,
-  }),
-  'gemini-auto': Object.freeze({
-    id: 'gemini-auto',
-    routingModel: 'gemini-auto',
-    modeCategory: null,
-    thinkingLevel: null,
-    smartModelSelection: true,
-  }),
+  'nano-banana': autoMediaModel('nano-banana', 'gemini-helium'),
+  'nano-banana-3': autoMediaModel('nano-banana-3', 'gemini-helium'),
+  'gemini-helium': autoMediaModel('gemini-helium', 'gemini-helium'),
+  'gemini-neon': autoMediaModel('gemini-neon', 'gemini-neon'),
+  'gemini-auto': autoMediaModel('gemini-auto', 'gemini-auto'),
 });
 
 export const SUPPORTED_IMAGE_GEN_MODELS = Object.freeze(Object.keys(IMAGE_GEN_MODEL_SPECS));
@@ -97,6 +68,7 @@ export interface NormalizedImageGenerationRequest {
   model: string;
   modelSpec: ImageGenModelSpec;
   aspectRatio: string | null;
+  quality?: string | undefined;
   n: number;
   responseFormat: string;
   images: NormalizedReferenceImage[];

@@ -1,3 +1,4 @@
+import { autoMediaModel } from './native-media-turn.ts';
 /** Music-generation request normalization.
  * Split from native-music-generation.ts: model specs, format/filename
  * normalization and request validation.
@@ -17,27 +18,9 @@ export const MUSIC_GEN_FORMAT_TO_MIME = Object.freeze({
 });
 
 export const MUSIC_GEN_MODEL_SPECS = Object.freeze({
-  lyria: Object.freeze({
-    id: 'lyria',
-    routingModel: 'gemini-hydrogen',
-    modeCategory: 1,
-    thinkingLevel: 0,
-    smartModelSelection: false,
-  }),
-  'lyria-3.5': Object.freeze({
-    id: 'lyria-3.5',
-    routingModel: 'gemini-hydrogen',
-    modeCategory: 1,
-    thinkingLevel: 0,
-    smartModelSelection: false,
-  }),
-  'gemini-auto': Object.freeze({
-    id: 'gemini-auto',
-    routingModel: 'gemini-auto',
-    modeCategory: null,
-    thinkingLevel: null,
-    smartModelSelection: true,
-  }),
+  lyria: autoMediaModel('lyria', 'gemini-helium'),
+  'lyria-3.5': autoMediaModel('lyria-3.5', 'gemini-helium'),
+  'gemini-auto': autoMediaModel('gemini-auto', 'gemini-auto'),
 });
 
 export const SUPPORTED_MUSIC_GEN_MODELS = Object.freeze(Object.keys(MUSIC_GEN_MODEL_SPECS));

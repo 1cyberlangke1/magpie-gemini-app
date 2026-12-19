@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import type { parse } from '../../native-wire/protobuf.ts';
 import {
   decodeClientGenerateResponseFields,
+  inspectNativeToolReports,
   parseMessageStrict,
 } from '../../native-wire/robin-current.ts';
 import {
@@ -24,11 +25,8 @@ import { openDirectTurn as defaultOpenDirectTurn } from './native-transport.ts';
 import type { NativeTransportEvent } from './native-transport.ts';
 import { uploadNativeImages as defaultUploadNativeImages } from './image-upload.ts';
 import type { ImageBlobCache } from './image-upload.ts';
-import { isThoughtSummaryStatus, sanitizeUpstreamMessage } from './native-evidence.ts';
-import {
-  deleteNativeConversation as defaultDeleteNativeConversation,
-  isValidConversationId,
-} from './native-conversation-cleanup.ts';
+import { sanitizeUpstreamMessage } from './native-evidence.ts';
+import { isValidConversationId } from './native-conversation-cleanup.ts';
 import { downloadGeneratedImage } from './native-image-download.ts';
 import {
   classifyNativeTurnEnd,
@@ -46,7 +44,6 @@ import { errorField, rejectMediaError as reject, type MediaGenerationError } fro
 
 interface VideoGenerationError extends MediaGenerationError {
   cause?: unknown;
-  conversationId?: string;
 }
 import { DEFAULT_VIDEO_GEN_TIMEOUT_MS } from './native-video-request.ts';
 import type { NormalizedVideoGenerationRequest } from './native-video-request.ts';
@@ -58,7 +55,6 @@ export { MAX_VIDEO_GEN_REFERENCE_IMAGES, DEFAULT_VIDEO_GEN_TIMEOUT_MS, VIDEO_GEN
 export { downloadGeneratedGif, downloadGeneratedVideo } from './native-video-download.ts';
 export { pollNativeVideoTurn } from './native-video-poll.ts';
 
-const ALLOWED_VIDEO_TOOL_IDS = new Set(['video_generation', 'veo', 'veo_tool', 'generate_video']);
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 type ProtoFieldList = ReturnType<typeof parse>;
@@ -71,52 +67,6 @@ function decodeStrictUtf8(buf: Buffer | null | undefined): string | null {
   } catch {
     return null;
   }
-}
-
-/** Inspect ClientGenerateResponse typed native-tool status fields (6 = statusUpdate,
- * 8 = finalToolInvocations) to fail closed if upstream invoked a foreign native tool
- * (e.g. Workspace / Gmail / Drive / Google Search / YouTube) during a Veo turn.
- */
-export interface UnexpectedVideoToolCheck {
-  unexpected: boolean;
-  malformed: boolean;
-  toolId: string | null;
-}
-function inspectUnexpectedVideoTools(fields: ProtoFieldList): UnexpectedVideoToolCheck {
-  let count = 0;
-  for (const status of fields) {
-    if (status.number !== 6 && status.number !== 8) continue;
-    if (status.wire !== 2 || ++count > 256) {
-      return { unexpected: true, malformed: true, toolId: null };
-    }
-    const parsed = parseMessageStrict(status.payload);
-    if (parsed.malformed) {
-      return { unexpected: true, malformed: true, toolId: null };
-    }
-    const processing = parsed.fields.find((f) => f.number === 2);
-    if (!processing) {
-      if (status.number === 8 && !isThoughtSummaryStatus(parsed.fields)) {
-        return { unexpected: true, malformed: false, toolId: 'unknown' };
-      }
-      continue;
-    }
-    if (processing.wire !== 2) {
-      return { unexpected: true, malformed: true, toolId: null };
-    }
-    const toolParsed = parseMessageStrict(processing.payload);
-    if (toolParsed.malformed) {
-      return { unexpected: true, malformed: true, toolId: null };
-    }
-    const idField = toolParsed.fields.find((f) => f.number === 1 && f.wire === 2);
-    if (!idField || idField.payload.length > 128) {
-      return { unexpected: true, malformed: true, toolId: null };
-    }
-    const toolId = decodeStrictUtf8(idField.payload);
-    if (!toolId || !ALLOWED_VIDEO_TOOL_IDS.has(toolId)) {
-      return { unexpected: true, malformed: false, toolId: toolId || 'unknown' };
-    }
-  }
-  return { unexpected: false, malformed: false, toolId: null };
 }
 
 /** Independently parse ClientGenerateResponse turn identifiers (field 2 -> 1: convId, 2: reqId)
@@ -307,7 +257,7 @@ export async function startNativeVideoGeneration(
     modeCategory,
     thinkingLevel,
     smartModelSelection,
-    temporaryChat: false,
+    temporaryChat: true,
     allowNativeTools: true,
     nativeToolMode: 'video_generation',
     videoAspectRatio: normalizedRequest.aspectRatio,
@@ -323,7 +273,7 @@ export async function startNativeVideoGeneration(
   let requestId: string | null = null;
   let responseId: string | null = null;
   let conversationIdAmbiguous = false;
-  let unexpectedToolSeen: UnexpectedVideoToolCheck | null = null;
+  let unexpectedToolSeen = false;
   let endEvent: NativeTransportEvent | null = null;
   let hadMalformedFrame = false;
   let observedFrames = 0;
@@ -341,7 +291,6 @@ export async function startNativeVideoGeneration(
       bestEffort(() => { onGenerationCommitted(); });
     }
   };
-  const safeCleanupId = (): string | null => (!conversationIdAmbiguous && conversationId ? conversationId : null);
 
   try {
     for await (const ev of turn.events) {
@@ -384,10 +333,17 @@ export async function startNativeVideoGeneration(
         }
 
         // 2. Typed native-tool isolation: fail closed if upstream reported a foreign tool.
-        const toolCheck = inspectUnexpectedVideoTools(fields);
-        if (toolCheck.unexpected) {
-          unexpectedToolSeen = toolCheck;
-          hadMalformedFrame = hadMalformedFrame || toolCheck.malformed;
+        let frameUnexpectedTool = false;
+        try {
+          if (fields.some((f) => f.number === 7) || inspectNativeToolReports(fields, 'video_generation').unexpected > 0) {
+            frameUnexpectedTool = true;
+          }
+        } catch {
+          frameUnexpectedTool = true;
+        }
+        if (frameUnexpectedTool) {
+          unexpectedToolSeen = true;
+          markCommitted();
         }
 
         // 3. Best-effort attribution & model display metadata.
@@ -420,24 +376,16 @@ export async function startNativeVideoGeneration(
     }
   } catch (err) {
     evictStaleCachedBlobs(err);
-    const cid = safeCleanupId();
-    const outErr = isCommitted() ? ensureCommittedError(err) : err;
-    if (outErr && typeof outErr === 'object' && cid) {
-      (outErr as VideoGenerationError).conversationId = cid;
-    }
-    throw outErr;
+    throw isCommitted() ? ensureCommittedError(err) : err;
   } finally {
     bestEffort(() => { turn.cancel(); });
   }
 
-  const cid = safeCleanupId();
   const terminalError = classifyNativeTurnEnd(endEvent, { signal, mediaLabel: 'video' });
   if (terminalError) {
     evictStaleCachedBlobs(terminalError);
-    const terminalErrorWithId = terminalError as VideoGenerationError;
-    if (cid) terminalErrorWithId.conversationId = cid;
-    if (isCommitted()) terminalErrorWithId.generationCommitted = true;
-    throw terminalErrorWithId;
+    if (isCommitted()) terminalError.generationCommitted = true;
+    throw terminalError;
   }
 
   if (unexpectedToolSeen) {
@@ -445,10 +393,7 @@ export async function startNativeVideoGeneration(
       'NATIVE_VIDEO_UNEXPECTED_TOOL',
       'Upstream reported an unexpected non-video native tool invocation; response withheld for safety.',
       502,
-      {
-        ...(isCommitted() ? { generationCommitted: true } : {}),
-        ...(cid ? { conversationId: cid } : {}),
-      },
+      { ...(isCommitted() ? { generationCommitted: true } : {}) },
     );
   }
 
@@ -462,19 +407,11 @@ export async function startNativeVideoGeneration(
   }
 
   if (blockState.kind === 'error') {
-    try {
-      throwVideoBlockError(blockState.error);
-    } catch (err) {
-      if (cid && err && typeof err === 'object') (err as VideoGenerationError).conversationId = cid;
-      throw err;
-    }
+    throwVideoBlockError(blockState.error);
   }
 
   if (blockState.kind !== 'available' && blockState.kind !== 'pending') {
-    const errExtra = {
-      ...(isCommitted() ? { generationCommitted: true } : {}),
-      ...(cid ? { conversationId: cid } : {}),
-    };
+    const errExtra = { ...(isCommitted() ? { generationCommitted: true } : {}) };
     if (hadMalformedFrame) {
       reject(
         'NATIVE_VIDEO_RESPONSE_INVALID',
@@ -497,7 +434,7 @@ export async function startNativeVideoGeneration(
     model: normalizedRequest.model,
     attribution: formatMediaAttribution(attribution, modelDisplayName),
     modelDisplayName: modelDisplayName || null,
-    conversationId: cid,
+    conversationId,
     requestId,
     responseId,
     videos: blockState.kind === 'available' ? blockState.videos : [],
@@ -527,7 +464,6 @@ export interface RunNativeVideoGenerationOptions {
   downloadVideo?: typeof downloadGeneratedVideo | undefined;
   downloadGif?: typeof downloadGeneratedGif | undefined;
   downloadThumbnail?: typeof downloadGeneratedImage | undefined;
-  deleteConversation?: typeof defaultDeleteNativeConversation | undefined;
   onGenerationCommitted?: (() => void) | undefined;
   now?: (() => number) | undefined;
 }
@@ -536,7 +472,6 @@ export interface RunNativeVideoGenerationResult {
   model: string;
   attribution: string | null;
   modelDisplayName: string | null;
-  conversationCleanedUp: boolean | null;
   videos: Array<{
     data: Buffer;
     format: string;
@@ -569,7 +504,6 @@ export async function runNativeVideoGeneration(
     downloadVideo = downloadGeneratedVideo,
     downloadGif,
     downloadThumbnail = downloadGeneratedImage,
-    deleteConversation = defaultDeleteNativeConversation,
     onGenerationCommitted,
     now = Date.now,
   }: RunNativeVideoGenerationOptions = {},
@@ -584,44 +518,20 @@ export async function runNativeVideoGeneration(
     remainingMs,
     ensureCommittedError,
   });
-  let createdConversationId: string | null = null;
-  const runCleanupOnce = async (overrideId?: unknown): Promise<boolean | null> => {
-    const targetId = overrideId ?? createdConversationId;
-    if (!targetId || typeof deleteConversation !== 'function') return null;
-    if (overrideId === undefined) createdConversationId = null;
-    try {
-      const res = await deleteConversation(tokenRefresher.getToken(), targetId, { timeoutMs: 10_000 });
-      return res.ok;
-    } catch {
-      return false;
-    }
-  };
-
-  let started!: StartedNativeVideoGeneration;
-  try {
-    started = await startNativeVideoGeneration(tokenRefresher.getToken(), normalizedRequest, {
-      signal,
-      deadlineAt: effectiveDeadlineAt,
-      timeoutMs,
-      accountId,
-      blobCache,
-      uploadImages,
-      openTurn,
-      onGenerationCommitted,
-      now,
-    });
-    createdConversationId = started.conversationId || null;
-  } catch (err) {
-    const failedConvId = errorField(err, 'conversationId');
-    if (failedConvId) await runCleanupOnce(failedConvId);
-    throw err;
-  }
-
-  let conversationCleanedUp: boolean | null;
+  const started = await startNativeVideoGeneration(tokenRefresher.getToken(), normalizedRequest, {
+    signal,
+    deadlineAt: effectiveDeadlineAt,
+    timeoutMs,
+    accountId,
+    blobCache,
+    uploadImages,
+    openTurn,
+    onGenerationCommitted,
+    now,
+  });
 
   // Once Phase 1 returned video or pending, generation is irrevocably committed.
-  // Wrap both Phase 1b (polling) and Phase 2 (download) in one committed boundary
-  // and run best-effort DeleteConversation cleanup in `finally`.
+  // Wrap both Phase 1b (polling) and Phase 2 (download) in one committed boundary.
   try {
     let blockState: VideoBlockState = started.videos.length
       ? { kind: 'available', videos: started.videos, pending: [], error: null }
@@ -714,6 +624,9 @@ export async function runNativeVideoGeneration(
           throw ensureCommittedError(pollErr);
         }
 
+        if (polled.unexpectedTool) {
+          reject('NATIVE_VIDEO_UNEXPECTED_TOOL', 'Unexpected tool in video polling response.', 502, { generationCommitted: true });
+        }
         if (polled.attribution) attribution = polled.attribution;
         if (polled.modelDisplayName) modelDisplayName = polled.modelDisplayName;
 
@@ -791,9 +704,6 @@ export async function runNativeVideoGeneration(
       allowGgPath: true,
     });
 
-    // Run cleanup before returning so callers can observe `conversationCleanedUp: true | false | null`
-    // without ever discarding a successfully downloaded MP4.
-    conversationCleanedUp = await runCleanupOnce();
     const resolvedWidth = downloaded.width || selected.width;
     const resolvedHeight = downloaded.height || selected.height;
     const resolvedDurationMs = selected.durationMs;
@@ -803,7 +713,6 @@ export async function runNativeVideoGeneration(
       model: started.model,
       attribution: formatMediaAttribution(attribution, modelDisplayName),
       modelDisplayName: modelDisplayName || null,
-      conversationCleanedUp,
       videos: [
         {
           data: downloaded.data,
@@ -833,9 +742,5 @@ export async function runNativeVideoGeneration(
     };
   } catch (err) {
     throw ensureCommittedError(err);
-  } finally {
-    if (createdConversationId) {
-      await runCleanupOnce();
-    }
   }
 }

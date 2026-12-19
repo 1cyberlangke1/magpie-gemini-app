@@ -7,6 +7,7 @@
 import { lengthDelimited as message, varintField, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
 import {
   buildRequestMetadata,
+  inspectNativeToolReports,
   createStrictReader,
   decodeDurationMs,
   isPositiveSafeInt,
@@ -265,6 +266,7 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
  * into Veo video/GIF blocks + attribution/text metadata.
  */
 export interface DecodedConversationTurnVideos extends DecodedGeneratedVideos {
+  unexpectedTool?: boolean | undefined;
   attribution: string | null;
   modelDisplayName: string | null;
   text: string;
@@ -281,6 +283,15 @@ export function decodeConversationTurnVideosDetailed(bytes: Buffer): DecodedConv
   const resp = turn.length ? r.msg(turn, 4) : [];
   if (r.malformed) return empty(true);
   if (!resp.length) return empty(false);
+  // A saved response has different status tags than a live generation. Never
+  // release its text, download links or media after an unexpected invocation.
+  let unsafe: boolean;
+  try {
+    unsafe = inspectNativeToolReports(resp, 'video_generation', 256, { saved: true }).unexpected > 0;
+  } catch {
+    unsafe = true;
+  }
+  if (unsafe) return { ...empty(false), unexpectedTool: true };
   const detailed = decodeGeneratedVideosDetailed(resp);
   const attribution = optionalString(resp, 17);
   const modelDisplayName = optionalString(resp, 30);

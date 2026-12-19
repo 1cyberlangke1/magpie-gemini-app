@@ -13,6 +13,37 @@
  * - Emits safe numeric/enum phase diagnostics (zero prompt/image/URL/account data)
  */
 import { fault } from './oauth-client-defaults.ts';
+import { inspectNativeToolReports } from '../../native-wire/robin-current.ts';
+import type { ProtoField } from '../../native-wire/protobuf.ts';
+
+// The public image/music alias selects the product and pool tier, not a chat model.
+export function autoMediaModel(id: string, routingModel: string) {
+  return Object.freeze({ id, routingModel, modeCategory: null, thinkingLevel: null, smartModelSelection: true });
+}
+
+// Stop before releasing any media or terminal text. A rejected generation may
+// already have consumed quota, so never replay it on a different account.
+export function checkMediaTools(
+  fields: readonly ProtoField[],
+  mode: string,
+  markCommitted: () => void,
+  hasImage: boolean = false,
+): boolean {
+  try {
+    const reports = inspectNativeToolReports(fields, mode, 256, { hasImage });
+    if (!fields.some((f) => f.number === 7) && !reports.unexpected) {
+      // The only permitted typed image status is provisional analysis progress.
+      // It commits this attempt but never authorizes returning analysis text.
+      const requiresImage = mode === 'image_generation' && reports.events.length > 0;
+      if (requiresImage) markCommitted();
+      return requiresImage;
+    }
+  } catch {
+    // malformed tool evidence is not a valid asset
+  }
+  markCommitted();
+  throw fault('UNSUPPORTED_NATIVE_TOOL_REPORT', 502);
+}
 import { rejectMediaError } from './native-media-errors.ts';
 import { bestEffort } from '../best-effort.ts';
 

@@ -23,14 +23,14 @@ export const VIDEO_GEN_FORMATS: readonly string[] = Object.freeze(['mp4', 'gif']
 export const VIDEO_GEN_MODEL_SPECS = Object.freeze({
   veo: Object.freeze({
     id: 'veo',
-    routingModel: 'gemini-hydrogen',
+    routingModel: 'gemini-helium',
     modeCategory: 6,
     thinkingLevel: 1,
     smartModelSelection: true,
   }),
   'veo-3': Object.freeze({
     id: 'veo-3',
-    routingModel: 'gemini-hydrogen',
+    routingModel: 'gemini-helium',
     modeCategory: 6,
     thinkingLevel: 1,
     smartModelSelection: true,
