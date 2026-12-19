@@ -107,6 +107,8 @@
       privacyRefresh: '刷新',
       privacyMaskHide: '隐藏账号',
       privacyMaskShow: '显示账号',
+      privacyMaskOneShow: '显示此账号',
+      privacyMaskOneHide: '隐藏此账号',
       privacyMemoryLabel: 'Gemini 记忆',
       privacyMemoryDesc: '账号级个性化上下文记忆；建议关闭以配合请求级隔离',
       privacyHistoryLabel: 'Gemini 历史记录',
@@ -217,6 +219,8 @@
       privacyRefresh: 'Refresh',
       privacyMaskHide: 'Hide accounts',
       privacyMaskShow: 'Show accounts',
+      privacyMaskOneShow: 'Show this account',
+      privacyMaskOneHide: 'Hide this account',
       privacyMemoryLabel: 'Gemini Memory',
       privacyMemoryDesc: 'Account-level personal context memory; recommended OFF alongside per-request isolation',
       privacyHistoryLabel: 'Gemini History',
@@ -1145,6 +1149,43 @@
     return true;
   };
   let maskEmails = loadStoredMaskPref();
+  const accountMaskOverrides = new Map();
+  const isAccountMasked = (accountId) =>
+    (accountId && accountMaskOverrides.has(accountId) ? accountMaskOverrides.get(accountId) : maskEmails);
+  const createEyeIcon = (masked) => {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const paths = masked
+      ? ['M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0']
+      : [
+          'M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49',
+          'M14.084 14.158a3 3 0 0 1-4.242-4.242',
+          'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143',
+          'm2 2 20 20',
+        ];
+    for (const d of paths) {
+      const p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', d);
+      svg.append(p);
+    }
+    if (masked) {
+      const c = document.createElementNS(ns, 'circle');
+      c.setAttribute('cx', '12');
+      c.setAttribute('cy', '12');
+      c.setAttribute('r', '3');
+      svg.append(c);
+    }
+    return svg;
+  };
   const syncMaskToggleButton = () => {
     if (!privacyMaskToggleBtn) return;
     privacyMaskToggleBtn.textContent = maskEmails ? words.privacyMaskShow : words.privacyMaskHide;
@@ -1152,7 +1193,7 @@
   };
   const applyMaskToConfirm = () => {
     if (!privacyConfirmText || !pendingPrivacyAction) return;
-    const { accountLabel, target, enabled } = pendingPrivacyAction;
+    const { accountId, accountLabel, target, enabled } = pendingPrivacyAction;
     const full =
       target === 'memory'
         ? (enabled ? words.privacyConfirmMemoryOn(accountLabel) : words.privacyConfirmMemoryOff(accountLabel))
@@ -1166,7 +1207,7 @@
     const before = full.slice(0, idx);
     const after = full.slice(idx + accountLabel.length);
     const acctSpan = document.createElement('span');
-    acctSpan.className = maskEmails ? 'mono pii-blur' : 'mono';
+    acctSpan.className = isAccountMasked(accountId) ? 'mono pii-blur' : 'mono';
     acctSpan.textContent = accountLabel;
     privacyConfirmText.append(document.createTextNode(before), acctSpan, document.createTextNode(after));
   };
@@ -1254,11 +1295,28 @@
 
         const head = document.createElement('div');
         head.className = 'privacy-acct-head';
+        const acctMasked = isAccountMasked(acct.accountId);
+        const idWrap = document.createElement('div');
+        idWrap.className = 'privacy-acct-id';
         const email = document.createElement('span');
-        email.className = maskEmails ? 'privacy-acct-email pii-blur' : 'privacy-acct-email';
+        email.className = acctMasked ? 'privacy-acct-email pii-blur' : 'privacy-acct-email';
         email.textContent = acct.accountLabel || acct.accountId;
-        if (!maskEmails) email.title = acct.accountLabel || acct.accountId;
-        head.append(email);
+        if (!acctMasked) email.title = acct.accountLabel || acct.accountId;
+        const eyeBtn = document.createElement('button');
+        eyeBtn.type = 'button';
+        eyeBtn.className = 'privacy-eye-btn';
+        const eyeTip = acctMasked ? words.privacyMaskOneShow : words.privacyMaskOneHide;
+        eyeBtn.title = eyeTip;
+        eyeBtn.setAttribute('aria-label', eyeTip);
+        eyeBtn.setAttribute('aria-pressed', String(!acctMasked));
+        eyeBtn.append(createEyeIcon(acctMasked));
+        eyeBtn.addEventListener('click', () => {
+          accountMaskOverrides.set(acct.accountId, !acctMasked);
+          renderPrivacy();
+          applyMaskToConfirm();
+        });
+        idWrap.append(email, eyeBtn);
+        head.append(idWrap);
         if (acct.plan) {
           const plan = document.createElement('span');
           plan.className = 'privacy-plan';
@@ -1337,6 +1395,7 @@
   syncMaskToggleButton();
   privacyMaskToggleBtn?.addEventListener('click', () => {
     maskEmails = !maskEmails;
+    accountMaskOverrides.clear();
     try {
       localStorage.setItem('magpie.maskEmails', maskEmails ? '1' : '0');
     } catch {
@@ -1351,6 +1410,7 @@
       const nextMask = readHostMaskFlag(nextTheme);
       if (typeof nextMask === 'boolean' && nextMask !== maskEmails) {
         maskEmails = nextMask;
+        accountMaskOverrides.clear();
         syncMaskToggleButton();
         renderPrivacy();
         applyMaskToConfirm();
