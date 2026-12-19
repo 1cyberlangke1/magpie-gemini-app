@@ -102,6 +102,7 @@
       rankLabel: (rank, total) => `#${rank} · 队列位置 ${rank} / ${total}`,
       turnsUnit: (n) => `${n} 轮`,
       privacyHeading: '账号隐私',
+      privacyCount: (n) => `${n} 个账号`,
       privacyRefresh: '刷新',
       privacyMemoryLabel: 'Gemini 记忆',
       privacyMemoryDesc: '账号级个性化上下文记忆；建议关闭以配合请求级隔离',
@@ -111,8 +112,8 @@
       privacyOn: '已开启',
       privacyOff: '已关闭',
       privacyUnknown: '未知',
-      privacySignedOut: '未登录',
-      privacyUnavailable: '本地服务未就绪',
+      privacyUnavailable: '本地服务暂未连接，请确认插件已启动或点击右上角刷新',
+      privacyNoAccounts: '暂未检测到已登录的 Google 账号；若已在 Magpie 登录，请刷新一次用量或发起对话后再点刷新',
       privacyTurnOff: '关闭',
       privacyTurnOn: '开启',
       privacyCancel: '取消',
@@ -121,10 +122,10 @@
       privacyUpdating: '正在更新 Google 账号设置…',
       privacyUpdated: '已更新并验证',
       privacyFailed: (code) => `操作失败（${code}）`,
-      privacyConfirmMemoryOff: '确认关闭当前 Google 账号的 Gemini 记忆功能？',
-      privacyConfirmMemoryOn: '确认开启当前 Google 账号的 Gemini 记忆功能？',
-      privacyConfirmHistoryOff: '警告：关闭 Gemini 历史记录会导致 Neon / Carbon / Helium 与 YouTube 分析失败，确认关闭？',
-      privacyConfirmHistoryOn: '确认开启当前 Google 账号的 Gemini 历史记录？',
+      privacyConfirmMemoryOff: (acct) => `确认关闭 ${acct} 的 Gemini 记忆功能？`,
+      privacyConfirmMemoryOn: (acct) => `确认开启 ${acct} 的 Gemini 记忆功能？`,
+      privacyConfirmHistoryOff: (acct) => `警告：关闭 ${acct} 的 Gemini 历史记录会导致 Neon / Carbon / Helium 与 YouTube 分析失败，确认关闭？`,
+      privacyConfirmHistoryOn: (acct) => `确认开启 ${acct} 的 Gemini 历史记录？`,
     },
     en: {
       title: 'Gemini App',
@@ -207,6 +208,7 @@
       rankLabel: (rank, total) => `#${rank} · slot ${rank} / ${total}`,
       turnsUnit: (n) => String(n),
       privacyHeading: 'Account privacy',
+      privacyCount: (n) => `${n} ${n === 1 ? 'account' : 'accounts'}`,
       privacyRefresh: 'Refresh',
       privacyMemoryLabel: 'Gemini Memory',
       privacyMemoryDesc: 'Account-level personal context memory; recommended OFF alongside per-request isolation',
@@ -216,8 +218,8 @@
       privacyOn: 'On',
       privacyOff: 'Off',
       privacyUnknown: 'Unknown',
-      privacySignedOut: 'Signed out',
-      privacyUnavailable: 'Local service unavailable',
+      privacyUnavailable: 'Local service is not connected yet. Ensure the plugin is active or click Refresh.',
+      privacyNoAccounts: 'No signed-in Google accounts detected yet. Refresh usage or start a chat in Magpie, then click Refresh.',
       privacyTurnOff: 'Turn off',
       privacyTurnOn: 'Turn on',
       privacyCancel: 'Cancel',
@@ -226,10 +228,10 @@
       privacyUpdating: 'Updating Google account preference…',
       privacyUpdated: 'Updated and verified',
       privacyFailed: (code) => `Failed (${code})`,
-      privacyConfirmMemoryOff: 'Turn off Gemini Memory for the active Google account?',
-      privacyConfirmMemoryOn: 'Turn on Gemini Memory for the active Google account?',
-      privacyConfirmHistoryOff: 'Warning: turning off Gemini History breaks Neon, Carbon, Helium, and YouTube analysis. Continue?',
-      privacyConfirmHistoryOn: 'Turn on Gemini History for the active Google account?',
+      privacyConfirmMemoryOff: (acct) => `Turn off Gemini Memory for ${acct}?`,
+      privacyConfirmMemoryOn: (acct) => `Turn on Gemini Memory for ${acct}?`,
+      privacyConfirmHistoryOff: (acct) => `Warning: turning off Gemini History for ${acct} breaks Neon, Carbon, Helium, and YouTube analysis. Continue?`,
+      privacyConfirmHistoryOn: (acct) => `Turn on Gemini History for ${acct}?`,
     },
   };
 
@@ -342,10 +344,6 @@
   setText('page-port-desc', words.pagePortDesc);
   setText('privacy-heading', words.privacyHeading);
   setText('privacy-refresh', words.privacyRefresh);
-  setText('privacy-memory-label', words.privacyMemoryLabel);
-  setText('privacy-memory-desc', words.privacyMemoryDesc);
-  setText('privacy-history-label', words.privacyHistoryLabel);
-  setText('privacy-history-desc', words.privacyHistoryDesc);
   setText('privacy-autodelete-link', words.privacyAutoDeleteLink);
   setText('privacy-confirm-cancel', words.privacyCancel);
   setText('privacy-confirm-ok', words.privacyConfirmOk);
@@ -1077,13 +1075,11 @@
   tabConfig?.addEventListener('click', () => { setActiveTab('config'); });
   tabCache?.addEventListener('click', () => { setActiveTab('cache'); });
 
-  // Account privacy (Memory & History) panel controller — explicit confirm only, never mutates automatically.
-  const privacyAccountEl = document.getElementById('privacy-account');
+  // Account privacy (Memory & History) panel controller — multi-account, explicit confirm only, never mutates automatically.
+  const privacyCountEl = document.getElementById('privacy-count');
   const privacyRefreshBtn = document.getElementById('privacy-refresh');
-  const privacyMemoryBadge = document.getElementById('privacy-memory-badge');
-  const privacyMemoryBtn = document.getElementById('privacy-memory-btn');
-  const privacyHistoryBadge = document.getElementById('privacy-history-badge');
-  const privacyHistoryBtn = document.getElementById('privacy-history-btn');
+  const privacyAccountsEl = document.getElementById('privacy-accounts');
+  const privacyEmptyEl = document.getElementById('privacy-empty');
   const privacyConfirmBox = document.getElementById('privacy-confirm');
   const privacyConfirmText = document.getElementById('privacy-confirm-text');
   const privacyConfirmCancel = document.getElementById('privacy-confirm-cancel');
@@ -1091,6 +1087,7 @@
   const privacyStatusEl = document.getElementById('privacy-status');
 
   let privacyState = null;
+  let privacyLoadError = '';
   let privacyBusy = false;
   let pendingPrivacyAction = null;
 
@@ -1108,13 +1105,7 @@
     privacyStatusEl.className = tone ? `status ${tone}` : 'status';
   };
 
-  const setPrivacyBadge = (el, value, signedIn) => {
-    if (!el) return;
-    if (!signedIn) {
-      el.textContent = words.privacySignedOut;
-      el.className = 'badge';
-      return;
-    }
+  const applyPrivacyBadge = (el, value) => {
     if (value === true) {
       el.textContent = words.privacyOn;
       el.className = 'badge live';
@@ -1132,22 +1123,109 @@
     if (privacyConfirmBox) privacyConfirmBox.hidden = true;
   };
 
+  const promptPrivacyToggle = (acct, target) => {
+    if (!acct || privacyBusy) return;
+    const current = target === 'memory' ? acct.memory : acct.history;
+    const enabled = current === false;
+    const label = acct.accountLabel || acct.accountId;
+    pendingPrivacyAction = { accountId: acct.accountId, accountLabel: label, target, enabled };
+    if (privacyConfirmText) {
+      privacyConfirmText.textContent =
+        target === 'memory'
+          ? (enabled ? words.privacyConfirmMemoryOn(label) : words.privacyConfirmMemoryOff(label))
+          : (enabled ? words.privacyConfirmHistoryOn(label) : words.privacyConfirmHistoryOff(label));
+    }
+    if (privacyConfirmBox) privacyConfirmBox.hidden = false;
+  };
+
+  const buildPrivacyItem = (acct, target, labelText, descText, value, errCode) => {
+    const item = document.createElement('div');
+    item.className = 'privacy-item';
+
+    const info = document.createElement('div');
+    info.className = 'privacy-item-info';
+
+    const labelLine = document.createElement('div');
+    labelLine.className = 'privacy-label-line';
+
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = labelText;
+    const badge = document.createElement('span');
+    applyPrivacyBadge(badge, value);
+    labelLine.append(titleSpan, badge);
+
+    const descSpan = document.createElement('span');
+    descSpan.className = 'muted small';
+    descSpan.textContent = errCode ? `${descText} (${errCode})` : descText;
+
+    info.append(labelLine, descSpan);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ghost-btn privacy-action';
+    btn.textContent = value === false ? words.privacyTurnOn : words.privacyTurnOff;
+    btn.disabled = privacyBusy;
+    btn.addEventListener('click', () => { promptPrivacyToggle(acct, target); });
+
+    item.append(info, btn);
+    return item;
+  };
+
   const renderPrivacy = () => {
-    const signedIn = Boolean(privacyState && privacyState.signedIn);
-    if (privacyAccountEl) {
-      privacyAccountEl.textContent = signedIn && privacyState.accountLabel ? String(privacyState.accountLabel) : '';
+    const accounts = Array.isArray(privacyState?.accounts) ? privacyState.accounts : [];
+    if (privacyCountEl) {
+      privacyCountEl.textContent = accounts.length > 0 ? words.privacyCount(accounts.length) : '';
     }
-    setPrivacyBadge(privacyMemoryBadge, privacyState?.memory, signedIn);
-    setPrivacyBadge(privacyHistoryBadge, privacyState?.history, signedIn);
-    if (privacyMemoryBtn) {
-      const nextMemory = privacyState?.memory === false;
-      privacyMemoryBtn.textContent = nextMemory ? words.privacyTurnOn : words.privacyTurnOff;
-      privacyMemoryBtn.disabled = privacyBusy || !signedIn;
+    if (privacyAccountsEl) {
+      privacyAccountsEl.replaceChildren();
+      for (const acct of accounts) {
+        const card = document.createElement('div');
+        card.className = 'privacy-acct';
+
+        const head = document.createElement('div');
+        head.className = 'privacy-acct-head';
+        const email = document.createElement('span');
+        email.className = 'privacy-acct-email';
+        email.textContent = acct.accountLabel || acct.accountId;
+        email.title = acct.accountLabel || acct.accountId;
+        head.append(email);
+        if (acct.plan) {
+          const plan = document.createElement('span');
+          plan.className = 'privacy-plan';
+          plan.textContent = acct.plan;
+          head.append(plan);
+        }
+
+        const memItem = buildPrivacyItem(
+          acct,
+          'memory',
+          words.privacyMemoryLabel,
+          words.privacyMemoryDesc,
+          acct.memory,
+          acct.memoryError,
+        );
+        const histItem = buildPrivacyItem(
+          acct,
+          'history',
+          words.privacyHistoryLabel,
+          words.privacyHistoryDesc,
+          acct.history,
+          acct.historyError,
+        );
+
+        card.append(head, memItem, histItem);
+        privacyAccountsEl.append(card);
+      }
     }
-    if (privacyHistoryBtn) {
-      const nextHistory = privacyState?.history === false;
-      privacyHistoryBtn.textContent = nextHistory ? words.privacyTurnOn : words.privacyTurnOff;
-      privacyHistoryBtn.disabled = privacyBusy || !signedIn;
+    if (privacyEmptyEl) {
+      if (accounts.length > 0) {
+        privacyEmptyEl.hidden = true;
+      } else {
+        privacyEmptyEl.hidden = false;
+        privacyEmptyEl.textContent = privacyState
+          ? words.privacyNoAccounts
+          : (privacyLoadError || words.privacyUnavailable);
+      }
     }
     if (privacyRefreshBtn) privacyRefreshBtn.disabled = privacyBusy;
     if (privacyConfirmOk) privacyConfirmOk.disabled = privacyBusy;
@@ -1157,8 +1235,8 @@
     const url = resolvePrivacyUrl();
     if (!url) {
       privacyState = null;
+      privacyLoadError = words.privacyUnavailable;
       renderPrivacy();
-      if (!silent) setPrivacyStatus(words.privacyUnavailable, 'bad');
       return;
     }
     privacyBusy = true;
@@ -1168,41 +1246,28 @@
       const res = await fetch(url, { cache: 'no-store' });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || typeof data !== 'object') {
-        if (!silent) setPrivacyStatus(words.privacyFailed(data?.error || res.status), 'bad');
         privacyState = null;
+        privacyLoadError = words.privacyFailed(data?.error || res.status);
+        if (!silent) setPrivacyStatus(privacyLoadError, 'bad');
       } else {
         privacyState = data;
+        privacyLoadError = '';
         if (!silent) setPrivacyStatus('', '');
       }
     } catch {
       privacyState = null;
-      if (!silent) setPrivacyStatus(words.privacyUnavailable, 'bad');
+      privacyLoadError = words.privacyUnavailable;
+      if (!silent) setPrivacyStatus('', '');
     } finally {
       privacyBusy = false;
       renderPrivacy();
     }
   };
 
-  const promptPrivacyToggle = (target) => {
-    if (!privacyState || !privacyState.signedIn || privacyBusy) return;
-    const current = target === 'memory' ? privacyState.memory : privacyState.history;
-    const enabled = current === false;
-    pendingPrivacyAction = { target, enabled };
-    if (privacyConfirmText) {
-      privacyConfirmText.textContent =
-        target === 'memory'
-          ? (enabled ? words.privacyConfirmMemoryOn : words.privacyConfirmMemoryOff)
-          : (enabled ? words.privacyConfirmHistoryOn : words.privacyConfirmHistoryOff);
-    }
-    if (privacyConfirmBox) privacyConfirmBox.hidden = false;
-  };
-
   privacyRefreshBtn?.addEventListener('click', () => {
     hidePrivacyConfirm();
     void loadPrivacyStatus(false);
   });
-  privacyMemoryBtn?.addEventListener('click', () => { promptPrivacyToggle('memory'); });
-  privacyHistoryBtn?.addEventListener('click', () => { promptPrivacyToggle('history'); });
   privacyConfirmCancel?.addEventListener('click', hidePrivacyConfirm);
   privacyConfirmOk?.addEventListener('click', async () => {
     if (!pendingPrivacyAction || privacyBusy) return;
@@ -1216,13 +1281,19 @@
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target: action.target, enabled: action.enabled, confirm: true }),
+        body: JSON.stringify({
+          accountId: action.accountId,
+          target: action.target,
+          enabled: action.enabled,
+          confirm: true,
+        }),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || typeof data !== 'object') {
         setPrivacyStatus(words.privacyFailed(data?.error || res.status), 'bad');
       } else {
         privacyState = data;
+        privacyLoadError = '';
         hidePrivacyConfirm();
         setPrivacyStatus(words.privacyUpdated, 'ok');
       }

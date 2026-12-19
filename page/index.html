@@ -92,32 +92,12 @@
           <div class="privacy-head">
             <div class="privacy-title-wrap">
               <h2 id="privacy-heading">账号隐私</h2>
-              <span id="privacy-account" class="muted small mono"></span>
+              <span id="privacy-count" class="muted small"></span>
             </div>
             <button id="privacy-refresh" type="button" class="ghost-btn">刷新</button>
           </div>
-          <div class="rows">
-            <div class="row privacy-row">
-              <div class="row-text">
-                <div class="privacy-label-line">
-                  <span id="privacy-memory-label">Gemini 记忆</span>
-                  <span id="privacy-memory-badge" class="badge">—</span>
-                </div>
-                <span id="privacy-memory-desc" class="muted small">账号级个性化上下文记忆；建议关闭以配合请求级隔离</span>
-              </div>
-              <button id="privacy-memory-btn" type="button" class="ghost-btn" disabled>关闭</button>
-            </div>
-            <div class="row privacy-row">
-              <div class="row-text">
-                <div class="privacy-label-line">
-                  <span id="privacy-history-label">Gemini 历史记录</span>
-                  <span id="privacy-history-badge" class="badge">—</span>
-                </div>
-                <span id="privacy-history-desc" class="muted small">显式模型（Neon / Carbon / Helium）与 YouTube 分析要求开启；建议保持开启并设置自动删除</span>
-              </div>
-              <button id="privacy-history-btn" type="button" class="ghost-btn" disabled>关闭</button>
-            </div>
-          </div>
+          <div id="privacy-accounts" class="privacy-accounts"></div>
+          <div id="privacy-empty" class="privacy-empty muted small" hidden></div>
           <div id="privacy-confirm" class="privacy-confirm" hidden>
             <span id="privacy-confirm-text" class="small"></span>
             <div class="privacy-confirm-actions">

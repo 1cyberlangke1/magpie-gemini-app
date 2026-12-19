@@ -8,19 +8,25 @@ import { DEFAULT_PAGE_PORT } from './options.ts';
 
 // 输入：缓存实例、监听端口与页面目录；输出：绑定 127.0.0.1:<port> 的只读 SSE 页面服务。
 // 预期：Bun 下用原生 Bun.serve({ idleTimeout: 0 }) 彻底关闭空闲超时，Node 下用 http.createServer + closeAllConnections，无活跃订阅者时零推送开销。
-export interface PageAccountPrivacyStatus {
-  signedIn: boolean;
-  accountLabel?: string | null | undefined;
+export interface PageAccountPrivacyEntry {
+  accountId: string;
+  accountLabel: string;
+  plan?: string | null | undefined;
   history: boolean | null;
   memory: boolean | null;
   historyError?: string | null | undefined;
   memoryError?: string | null | undefined;
 }
 
+export interface PageAccountPrivacyStatus {
+  signedIn: boolean;
+  accounts: PageAccountPrivacyEntry[];
+}
+
 export interface PageAccountPrivacyAdapter {
   getStatus: () => Promise<PageAccountPrivacyStatus>;
-  setHistory: (enabled: boolean) => Promise<PageAccountPrivacyStatus>;
-  setMemory: (enabled: boolean) => Promise<PageAccountPrivacyStatus>;
+  setHistory: (enabled: boolean, accountId?: string) => Promise<PageAccountPrivacyStatus>;
+  setMemory: (enabled: boolean, accountId?: string) => Promise<PageAccountPrivacyStatus>;
 }
 
 export interface PageServerOptions {
@@ -156,7 +162,10 @@ const MAGPIE_BRIDGE_SHIM = `(() => {
 `;
 
 function isLoopbackOrigin(origin: string): boolean {
-  return /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin);
+  return (
+    /^https?:\/\/(?:127\.0\.0\.1|localhost|wails\.localhost)(?::\d{1,5})?$/.test(origin) ||
+    /^wails:\/\/(?:wails\.localhost|wails)(?::\d{1,5})?$/.test(origin)
+  );
 }
 
 function isAllowedOrigin(origin: string | undefined, selfOrigin: string, allowLoopback: boolean): boolean {
@@ -222,8 +231,7 @@ const TEXT_PLAIN_HEADERS: Readonly<Record<string, string>> = {
 const MAX_PRIVACY_BODY_BYTES = 1024;
 const DEFAULT_SIGNED_OUT_PRIVACY: PageAccountPrivacyStatus = {
   signedIn: false,
-  history: null,
-  memory: null,
+  accounts: [],
 };
 
 function readPrivacyErrorCode(err: unknown): string {
@@ -471,7 +479,12 @@ export async function startPageServer({
           body: JSON.stringify({ error: 'INVALID_PRIVACY_PAYLOAD' }),
         };
       }
-      const { target, enabled, confirm } = parsedBody as { target?: unknown; enabled?: unknown; confirm?: unknown };
+      const { target, enabled, confirm, accountId } = parsedBody as {
+        target?: unknown;
+        enabled?: unknown;
+        confirm?: unknown;
+        accountId?: unknown;
+      };
       if (confirm !== true) {
         return {
           kind: 'response',
@@ -488,10 +501,19 @@ export async function startPageServer({
           body: JSON.stringify({ error: 'INVALID_PRIVACY_TARGET' }),
         };
       }
+      if (accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim())) {
+        return {
+          kind: 'response',
+          status: 400,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: 'INVALID_PRIVACY_ACCOUNT' }),
+        };
+      }
+      const normalizedAccountId = typeof accountId === 'string' ? accountId.trim() : undefined;
       try {
         const status = target === 'memory'
-          ? await accountPrivacy.setMemory(enabled)
-          : await accountPrivacy.setHistory(enabled);
+          ? await accountPrivacy.setMemory(enabled, normalizedAccountId)
+          : await accountPrivacy.setHistory(enabled, normalizedAccountId);
         return { kind: 'response', status: 200, headers: jsonHeaders, body: JSON.stringify(status) };
       } catch (err) {
         return {

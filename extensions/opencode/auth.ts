@@ -77,6 +77,13 @@ export interface StoredAuthRecord {
 }
 export type GetAuthFunction = () => Promise<StoredAuthRecord | null | undefined>;
 
+export interface KnownAccountHandle {
+  readonly accountKey: string;
+  readonly accountLabel: string;
+  readonly subscriptionTier: string | null;
+  getAccessToken: (forceRefresh?: boolean) => Promise<string>;
+}
+
 // 输入：认证依赖函数集合；输出：各外部调用的本地类型视图；预期：运行时实现不变。
 export type StartLoopbackLoginFunction = (config: OAuthConfig) => Promise<LoopbackLoginSession>;
 export type RefreshNativeCredentialFunction = (
@@ -301,6 +308,94 @@ export function createOpenCodeAuthHook({
   // Advisory display-only tier for provider.models(); each loader maintains its own isolated { identity, tier }.
   let displayTierState: { identity: string | null; tier: string } = { identity: null, tier: 'unknown' };
   const knownAccountLabels = new Map<string, string>();
+  interface KnownAccountEntry {
+    accountKey: string;
+    accountLabel: string;
+    subscriptionTier: string | null;
+    refresh: string;
+    access: string;
+    expires: number;
+    getAuth?: GetAuthFunction | undefined;
+  }
+  const knownAccounts = new Map<string, KnownAccountEntry>();
+
+  const registerKnownAccount = (
+    record: {
+      refresh?: string | undefined;
+      access?: string | undefined;
+      expires?: number | undefined;
+      accountId?: string | undefined;
+      subscriptionTier?: string | undefined;
+    },
+    getAuth?: GetAuthFunction,
+  ): void => {
+    const refresh = typeof record.refresh === 'string' && record.refresh ? record.refresh : '';
+    if (!refresh) return;
+    const label = typeof record.accountId === 'string' && record.accountId.trim() ? record.accountId.trim() : undefined;
+    const identityKey = label ? `acct:${label.toLowerCase()}` : `ref:${refresh}`;
+    const accountKey = crypto.createHash('sha256').update(identityKey).digest('hex').slice(0, 24);
+    if (label) knownAccountLabels.set(accountKey, label);
+    const prev = knownAccounts.get(accountKey);
+    const nextTier =
+      typeof record.subscriptionTier === 'string' && record.subscriptionTier && record.subscriptionTier !== 'unknown'
+        ? record.subscriptionTier
+        : (prev?.subscriptionTier ?? null);
+    knownAccounts.set(accountKey, {
+      accountKey,
+      accountLabel: label || prev?.accountLabel || accountKey.slice(0, 8),
+      subscriptionTier: nextTier,
+      refresh,
+      access: typeof record.access === 'string' && record.access ? record.access : (prev?.access ?? ''),
+      expires: typeof record.expires === 'number' && Number.isFinite(record.expires) ? record.expires : (prev?.expires ?? 0),
+      getAuth: getAuth ?? prev?.getAuth,
+    });
+  };
+
+  const listKnownAccounts = (): KnownAccountHandle[] =>
+    [...knownAccounts.values()].map((entry) => ({
+      accountKey: entry.accountKey,
+      accountLabel: entry.accountLabel,
+      subscriptionTier: entry.subscriptionTier,
+      async getAccessToken(forceRefresh = false): Promise<string> {
+        let currentRefresh = entry.refresh;
+        let currentAccess = entry.access;
+        let currentExpires = entry.expires;
+        let latestRecord: StoredAuthRecord | null | undefined = null;
+        if (entry.getAuth) {
+          try {
+            latestRecord = await entry.getAuth();
+            if (latestRecord && latestRecord.type === 'oauth' && typeof latestRecord.refresh === 'string' && latestRecord.refresh) {
+              currentRefresh = latestRecord.refresh;
+              if (typeof latestRecord.access === 'string' && latestRecord.access) currentAccess = latestRecord.access;
+              if (typeof latestRecord.expires === 'number' && Number.isFinite(latestRecord.expires)) currentExpires = latestRecord.expires;
+              entry.refresh = currentRefresh;
+              entry.access = currentAccess;
+              entry.expires = currentExpires;
+            }
+          } catch {
+            // Fall back to cached in-memory credentials for this account.
+          }
+        }
+        if (!forceRefresh && currentAccess && currentExpires > now() + 5_000) {
+          return currentAccess;
+        }
+        const nextCred = await refreshTokens(currentRefresh);
+        entry.access = nextCred.access;
+        entry.refresh = nextCred.refresh;
+        entry.expires = nextCred.expires;
+        if (latestRecord && latestRecord.type === 'oauth' && latestRecord.refresh === currentRefresh) {
+          try {
+            await client?.auth?.set?.({
+              path: { id: PROVIDER_ID },
+              body: buildStoredOAuthRecord(latestRecord, nextCred),
+            });
+          } catch {
+            // Non-fatal: in-memory access token is already fresh.
+          }
+        }
+        return nextCred.access;
+      },
+    }));
 
   const detectSubscriptionTier = (accessToken: string, { signal }: { signal?: AbortSignal | undefined } = {}): Promise<string> =>
     probeSubscriptionTier(accessToken, subscriptionFetch, decodeSubscription, signal);
@@ -374,11 +469,19 @@ export function createOpenCodeAuthHook({
     ]);
     const refresh = scoped.refreshToken || tokens.refreshToken;
     displayTierState = { identity: refresh, tier };
+    const expires = computeExpiresAtMs(scoped.expiresInSeconds ?? tokens.expiresInSeconds, now);
+    registerKnownAccount({
+      refresh,
+      access: scoped.accessToken,
+      expires,
+      accountId,
+      subscriptionTier: tier,
+    });
     return {
       type: 'success',
       refresh,
       access: scoped.accessToken,
-      expires: computeExpiresAtMs(scoped.expiresInSeconds ?? tokens.expiresInSeconds, now),
+      expires,
       ...(accountId ? { accountId } : {}),
       ...(tier !== 'unknown' ? { subscriptionTier: tier, subscriptionRpc: 'GetUserStatus' } : {}),
     };
@@ -429,6 +532,7 @@ export function createOpenCodeAuthHook({
     if (!initial || initial.type !== 'oauth' || !initial.refresh) {
       return {};
     }
+    registerKnownAccount(initial, getAuth);
 
     // Track in-memory credential, tier, and accountEpoch strictly per-loader so concurrent loaders
     // or account switches/logouts never cross-contaminate tiers, reuse stale tokens, or write back old accounts.
@@ -581,6 +685,7 @@ export function createOpenCodeAuthHook({
         clearLiveSession();
         throw loggedOutError();
       }
+      registerKnownAccount(latest, getAuth);
 
       // Account switch detected: replace in-memory state immediately and bump accountEpoch.
       const isOwnInflightRotation =
@@ -663,7 +768,15 @@ export function createOpenCodeAuthHook({
           tierState = { identity: nextCred.refresh, tier };
           displayTierState = { identity: nextCred.refresh, tier };
         }
-        const { accountKey, accountLabel } = resolveAccountIdentity({ ...current, refresh: nextCred.refresh }, nextCred.refresh);
+        const updatedRecord = {
+          ...current,
+          refresh: nextCred.refresh,
+          access: nextCred.access,
+          expires: nextCred.expires,
+          ...(tier !== 'unknown' ? { subscriptionTier: tier } : {}),
+        };
+        registerKnownAccount(updatedRecord, getAuth);
+        const { accountKey, accountLabel } = resolveAccountIdentity(updatedRecord, nextCred.refresh);
         return {
           accessToken: nextCred.access,
           subscriptionTier: tier,
@@ -712,7 +825,10 @@ export function createOpenCodeAuthHook({
     if (!auth || auth.type !== 'oauth' || typeof auth.refresh !== 'string' || !auth.refresh) {
       throw oauthError('Google Gemini OAuth session is signed out. Sign in again.', 'OAUTH_LOGGED_OUT', { signIn: 'expired' });
     }
-    return refreshTokens(auth.refresh, { signIn: 'expired' });
+    registerKnownAccount(auth);
+    const refreshed = await refreshTokens(auth.refresh, { signIn: 'expired' });
+    registerKnownAccount({ ...auth, ...refreshed });
+    return refreshed;
   }
 
   async function usage(getAuth: GetAuthFunction) {
@@ -726,10 +842,12 @@ export function createOpenCodeAuthHook({
     if (!auth || auth.type !== 'oauth' || typeof auth.refresh !== 'string' || !auth.refresh) {
       return { error: 'Google Gemini OAuth session is signed out. Sign in again.', windows: [], signIn: 'expired' };
     }
+    registerKnownAccount(auth, getAuth);
     const expectedRefresh = auth.refresh;
     let refreshedInCall = false;
     const refreshUsageToken = async (): Promise<string> => {
       const nextCred = await refreshTokens(expectedRefresh);
+      registerKnownAccount({ ...auth, ...nextCred }, getAuth);
       try {
         const current = await getAuth();
         if (current && current.type === 'oauth' && current.refresh === expectedRefresh) {
@@ -826,5 +944,6 @@ export function createOpenCodeAuthHook({
     },
     getSubscriptionTier: () => displayTierState.tier,
     resolveAccountLabel: (accountKey: string) => knownAccountLabels.get(accountKey),
+    listKnownAccounts,
   };
 }

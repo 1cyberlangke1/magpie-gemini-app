@@ -1,5 +1,13 @@
+import crypto from 'node:crypto';
 import { PROVIDER_ID, mergeOpenCodeConfig, filterOpenCodeModels, type OpenCodeConfig } from './models.ts';
-import { createOpenCodeAuthHook, type OpenCodeAuthHookDeps, type OpenCodeAuthClient, type StoredAuthRecord } from './auth.ts';
+import {
+  createOpenCodeAuthHook,
+  formatSubscriptionPlan,
+  type KnownAccountHandle,
+  type OpenCodeAuthHookDeps,
+  type OpenCodeAuthClient,
+  type StoredAuthRecord,
+} from './auth.ts';
 import { parseMagpiePackageOptions } from './options.ts';
 import { createMagpieToolAuth, type MagpieToolAuthClient } from './tool-auth.ts';
 import { createMagpiePluginToolHook, type MagpieToolHandlerDeps } from './tool-hook.ts';
@@ -14,6 +22,7 @@ import {
 import {
   startPageServer,
   type PageAccountPrivacyAdapter,
+  type PageAccountPrivacyEntry,
   type PageAccountPrivacyStatus,
   type RunningPageServer,
 } from './page-server.ts';
@@ -46,61 +55,96 @@ function extractSafePrivacyErrorCode(err: unknown): string {
   return 'PRIVACY_RPC_FAILED';
 }
 
+interface PrivacyAccountTarget {
+  accountId: string;
+  accountLabel: string;
+  plan: string | null;
+  getAccessToken: (forceRefresh?: boolean) => Promise<string>;
+}
+
 function createDefaultPageAccountPrivacyAdapter(
   client: MagpieToolAuthClient | undefined,
   env: NodeJS.ProcessEnv | undefined,
-): PageAccountPrivacyAdapter | undefined {
-  if (!client) return undefined;
-  const authManager = createMagpieToolAuth(client, { env });
+  listKnownAccounts: () => KnownAccountHandle[],
+): PageAccountPrivacyAdapter {
+  const authManager = client ? createMagpieToolAuth(client, { env }) : null;
 
-  const withToken = async <T>(fn: (accessToken: string) => Promise<T>): Promise<T> => {
-    const cred = await authManager.getValidCredential();
+  const collectTargets = async (): Promise<PrivacyAccountTarget[]> => {
+    const byId = new Map<string, PrivacyAccountTarget>();
+    const seenLabels = new Set<string>();
+    for (const handle of listKnownAccounts()) {
+      const plan = formatSubscriptionPlan(handle.subscriptionTier) || null;
+      byId.set(handle.accountKey, {
+        accountId: handle.accountKey,
+        accountLabel: handle.accountLabel,
+        plan,
+        getAccessToken: handle.getAccessToken,
+      });
+      if (handle.accountLabel) {
+        seenLabels.add(handle.accountLabel.toLowerCase());
+      }
+    }
+    if (authManager) {
+      try {
+        const cred = await authManager.getValidCredential();
+        const rawLabel =
+          (typeof cred.accountId === 'string' && cred.accountId.trim()) ||
+          (typeof cred.accountEmail === 'string' && cred.accountEmail.trim()) ||
+          '';
+        const identityKey = rawLabel ? `acct:${rawLabel.toLowerCase()}` : `ref:${cred.refresh}`;
+        const accountId = crypto.createHash('sha256').update(identityKey).digest('hex').slice(0, 24);
+        const alreadyKnown = byId.has(accountId) || (rawLabel.length > 0 && seenLabels.has(rawLabel.toLowerCase()));
+        if (!alreadyKnown) {
+          const plan = formatSubscriptionPlan(cred.subscriptionTier) || null;
+          byId.set(accountId, {
+            accountId,
+            accountLabel: rawLabel || accountId.slice(0, 8),
+            plan,
+            async getAccessToken(forceRefresh = false): Promise<string> {
+              const resolved = await authManager.getValidCredential({ forceRefresh });
+              return resolved.access;
+            },
+          });
+        }
+      } catch (err) {
+        const code = extractSafePrivacyErrorCode(err);
+        if (code !== 'ACCOUNT_LOGIN_REQUIRED' && code !== 'NATIVE_CREDENTIAL_REQUIRED' && byId.size === 0) {
+          throw err;
+        }
+      }
+    }
+    return [...byId.values()];
+  };
+
+  const withTargetToken = async <T>(target: PrivacyAccountTarget, fn: (accessToken: string) => Promise<T>): Promise<T> => {
+    const token = await target.getAccessToken(false);
     try {
-      return await fn(cred.access);
+      return await fn(token);
     } catch (err) {
       if (!isAuthRetryableError(err)) throw err;
-      const refreshed = await authManager.getValidCredential({ forceRefresh: true });
-      return fn(refreshed.access);
+      const refreshed = await target.getAccessToken(true);
+      return fn(refreshed);
     }
   };
 
-  const getStatus = async (): Promise<PageAccountPrivacyStatus> => {
-    let cred: Awaited<ReturnType<typeof authManager.getValidCredential>>;
-    try {
-      cred = await authManager.getValidCredential();
-    } catch (err) {
-      const code = extractSafePrivacyErrorCode(err);
-      if (code === 'ACCOUNT_LOGIN_REQUIRED' || code === 'NATIVE_CREDENTIAL_REQUIRED') {
-        return { signedIn: false, history: null, memory: null };
-      }
-      throw err;
-    }
-
+  const readAccountEntry = async (target: PrivacyAccountTarget): Promise<PageAccountPrivacyEntry> => {
     const readOne = async (
       reader: (token: string) => Promise<boolean | null>,
     ): Promise<{ value: boolean | null; error: string | null }> => {
       try {
-        return { value: await reader(cred.access), error: null };
+        return { value: await withTargetToken(target, reader), error: null };
       } catch (err) {
-        if (isAuthRetryableError(err)) {
-          try {
-            const refreshed = await authManager.getValidCredential({ forceRefresh: true });
-            return { value: await reader(refreshed.access), error: null };
-          } catch (retryErr) {
-            return { value: null, error: extractSafePrivacyErrorCode(retryErr) };
-          }
-        }
         return { value: null, error: extractSafePrivacyErrorCode(err) };
       }
     };
-
     const [historyRes, memoryRes] = await Promise.all([
       readOne((token) => fetchGoogleHistory(token)),
       readOne((token) => fetchGoogleMemory(token)),
     ]);
     return {
-      signedIn: true,
-      ...(cred.accountId ? { accountLabel: cred.accountId } : {}),
+      accountId: target.accountId,
+      accountLabel: target.accountLabel,
+      ...(target.plan ? { plan: target.plan } : {}),
       history: historyRes.value,
       memory: memoryRes.value,
       ...(historyRes.error ? { historyError: historyRes.error } : {}),
@@ -108,14 +152,46 @@ function createDefaultPageAccountPrivacyAdapter(
     };
   };
 
+  const getStatus = async (): Promise<PageAccountPrivacyStatus> => {
+    const targets = await collectTargets();
+    if (targets.length === 0) {
+      return { signedIn: false, accounts: [] };
+    }
+    const accounts = await Promise.all(targets.map((target) => readAccountEntry(target)));
+    return { signedIn: true, accounts };
+  };
+
+  const resolveWriteTarget = async (accountId?: string): Promise<PrivacyAccountTarget> => {
+    const targets = await collectTargets();
+    if (targets.length === 0) {
+      throw Object.assign(new Error('No signed-in Google account'), { code: 'ACCOUNT_LOGIN_REQUIRED', status: 401 });
+    }
+    if (accountId) {
+      const matched = targets.find((t) => t.accountId === accountId);
+      if (!matched) {
+        throw Object.assign(new Error('Account not found'), { code: 'ACCOUNT_NOT_FOUND', status: 404 });
+      }
+      return matched;
+    }
+    if (targets.length === 1) {
+      return targets[0] as PrivacyAccountTarget;
+    }
+    throw Object.assign(new Error('Multiple accounts are signed in; accountId is required'), {
+      code: 'ACCOUNT_ID_REQUIRED',
+      status: 400,
+    });
+  };
+
   return {
     getStatus,
-    async setHistory(enabled: boolean): Promise<PageAccountPrivacyStatus> {
-      await withToken((token) => updateGoogleHistory(token, enabled));
+    async setHistory(enabled: boolean, accountId?: string): Promise<PageAccountPrivacyStatus> {
+      const target = await resolveWriteTarget(accountId);
+      await withTargetToken(target, (token) => updateGoogleHistory(token, enabled));
       return getStatus();
     },
-    async setMemory(enabled: boolean): Promise<PageAccountPrivacyStatus> {
-      await withToken((token) => updateGoogleMemory(token, enabled));
+    async setMemory(enabled: boolean, accountId?: string): Promise<PageAccountPrivacyStatus> {
+      const target = await resolveWriteTarget(accountId);
+      await withTargetToken(target, (token) => updateGoogleMemory(token, enabled));
       return getStatus();
     },
   };
@@ -157,7 +233,7 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
       startPageServerOpt === true ||
       (startPageServerOpt !== false && !isInTestRunner());
 
-    const { auth, getSubscriptionTier, resolveAccountLabel } = createOpenCodeAuthHook({
+    const { auth, getSubscriptionTier, resolveAccountLabel, listKnownAccounts } = createOpenCodeAuthHook({
       client: input?.client,
       ...authDeps,
       acceptTerms: authDeps.acceptTerms ?? parsedOptions.acceptTerms,
@@ -179,12 +255,12 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
         const launchPageServer = async (): Promise<void> => {
           try {
             const accountPrivacy =
-              accountPrivacyOpt ?? createDefaultPageAccountPrivacyAdapter(input?.client, authDeps.env);
+              accountPrivacyOpt ?? createDefaultPageAccountPrivacyAdapter(input?.client, authDeps.env, listKnownAccounts);
             const server = await startPageServer({
               cache: sharedCache,
               isPrefixCacheEnabled: () => effectivePrefixCache,
               resolveAccountLabel,
-              ...(accountPrivacy ? { accountPrivacy } : {}),
+              accountPrivacy,
               port: pagePort ?? parsedOptions.pagePort,
               ...(pageDir ? { pageDir } : {}),
             });

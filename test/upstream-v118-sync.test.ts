@@ -28,6 +28,7 @@ import {
   updateGoogleMemory,
 } from '../src/gateway/subscription.ts';
 import { startPageServer } from '../extensions/opencode/page-server.ts';
+import { createOpenCodeAuthHook } from '../extensions/opencode/auth.ts';
 import { frameGrpcMessage } from '../native-wire/robin-current.ts';
 import { decodePassiveQuota } from '../src/gateway/quota.ts';
 import { ContinuationCache } from '../src/gateway/continuation-cache.ts';
@@ -370,36 +371,44 @@ void test('v1.18.0 account privacy RPCs: fetch/update Google History (field 5) a
   );
 });
 
-void test('v1.18.0 page-server /api/privacy enforces explicit confirmation, loopback origin, and verified toggles', async (t) => {
-  const state = {
-    signedIn: true,
-    accountLabel: 'user@example.com',
-    history: true as boolean | null,
-    memory: true as boolean | null,
-  };
+void test('v1.18.0 page-server /api/privacy supports multi-account targeting, Wails origins, and explicit confirmation', async (t) => {
+  const accounts = [
+    { accountId: 'acct-1', accountLabel: 'alpha@example.com', plan: 'Pro', history: true as boolean | null, memory: true as boolean | null },
+    { accountId: 'acct-2', accountLabel: 'beta@example.com', plan: 'Pro', history: true as boolean | null, memory: true as boolean | null },
+  ];
+  const snapshot = () => ({ signedIn: true, accounts: accounts.map((a) => ({ ...a })) });
   const cache = new ContinuationCache({ maxEntries: 16 });
   const server = await startPageServer({
     cache,
     isPrefixCacheEnabled: () => true,
     port: 0,
     accountPrivacy: {
-      getStatus: () => Promise.resolve({ ...state }),
-      setHistory: (enabled) => {
-        state.history = enabled;
-        return Promise.resolve({ ...state });
+      getStatus: () => Promise.resolve(snapshot()),
+      setHistory: (enabled, accountId) => {
+        const target = accounts.find((a) => a.accountId === accountId);
+        if (!target) return Promise.reject(Object.assign(new Error('Account required'), { code: 'ACCOUNT_ID_REQUIRED', status: 400 }));
+        target.history = enabled;
+        return Promise.resolve(snapshot());
       },
-      setMemory: (enabled) => {
-        state.memory = enabled;
-        return Promise.resolve({ ...state });
+      setMemory: (enabled, accountId) => {
+        const target = accounts.find((a) => a.accountId === accountId);
+        if (!target) return Promise.reject(Object.assign(new Error('Account required'), { code: 'ACCOUNT_ID_REQUIRED', status: 400 }));
+        target.memory = enabled;
+        return Promise.resolve(snapshot());
       },
     },
   });
   t.after(() => server.close());
 
-  // 1. GET /api/privacy returns current status
-  const getRes = await fetch(`${server.baseUrl}/api/privacy`);
-  assert.equal(getRes.status, 200);
-  assert.deepEqual(await getRes.json(), state);
+  // 1. GET /api/privacy allows Wails iframe origins (http://wails.localhost and wails://wails.localhost)
+  for (const wailsOrigin of ['http://wails.localhost:34115', 'wails://wails.localhost']) {
+    const getRes = await fetch(`${server.baseUrl}/api/privacy`, {
+      headers: { Origin: wailsOrigin },
+    });
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.headers.get('access-control-allow-origin'), wailsOrigin);
+    assert.deepEqual(await getRes.json(), snapshot());
+  }
 
   // 2. Cross-origin request is rejected with 403
   const badOrigin = await fetch(`${server.baseUrl}/api/privacy`, {
@@ -410,24 +419,72 @@ void test('v1.18.0 page-server /api/privacy enforces explicit confirmation, loop
   // 3. POST without confirm: true is rejected with 400 and never mutates state
   const unconfirmed = await fetch(`${server.baseUrl}/api/privacy`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ target: 'memory', enabled: false }),
+    headers: { 'content-type': 'application/json', Origin: 'http://wails.localhost:34115' },
+    body: JSON.stringify({ accountId: 'acct-2', target: 'memory', enabled: false }),
   });
   assert.equal(unconfirmed.status, 400);
-  assert.equal(state.memory, true);
+  assert.equal(accounts[1]?.memory, true);
 
-  // 4. Confirmed POST toggles memory OFF and returns verified status
+  // 4. Confirmed POST toggles memory OFF for acct-2 only and leaves acct-1 untouched
   const confirmed = await fetch(`${server.baseUrl}/api/privacy`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ target: 'memory', enabled: false, confirm: true }),
+    headers: { 'content-type': 'application/json', Origin: 'http://wails.localhost:34115' },
+    body: JSON.stringify({ accountId: 'acct-2', target: 'memory', enabled: false, confirm: true }),
   });
   assert.equal(confirmed.status, 200);
-  const updated = (await confirmed.json()) as typeof state;
-  assert.equal(updated.memory, false);
-  assert.equal(state.memory, false);
+  assert.equal(confirmed.headers.get('access-control-allow-origin'), 'http://wails.localhost:34115');
+  const updated = (await confirmed.json()) as { signedIn: boolean; accounts: typeof accounts };
+  assert.equal(updated.accounts[0]?.memory, true);
+  assert.equal(updated.accounts[1]?.memory, false);
 
-  // 5. Non-privacy endpoints still reject POST with 405
+  // 5. Empty or non-string accountId is rejected with 400
+  const badAccount = await fetch(`${server.baseUrl}/api/privacy`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ accountId: '   ', target: 'memory', enabled: false, confirm: true }),
+  });
+  assert.equal(badAccount.status, 400);
+
+  // 6. Non-privacy endpoints still reject POST with 405
   const methodNotAllowed = await fetch(`${server.baseUrl}/api/cache/health`, { method: 'POST' });
   assert.equal(methodNotAllowed.status, 405);
+});
+
+void test('v1.18.0 createOpenCodeAuthHook tracks multiple accounts across usage() calls', async () => {
+  const hook = createOpenCodeAuthHook({
+    fetchUsageInfo: () => Promise.resolve({ payload: new Uint8Array() }),
+    decodeUsageInfo: () => ({ usageRows: [] }),
+    now: () => 1_700_000_000_000,
+  });
+  await hook.auth.usage(() =>
+    Promise.resolve({
+      type: 'oauth',
+      refresh: 'ref-a',
+      access: 'ya29.a',
+      expires: 1_700_003_600_000,
+      accountId: 'first@example.com',
+      subscriptionTier: 'pro',
+    }),
+  );
+  await hook.auth.usage(() =>
+    Promise.resolve({
+      type: 'oauth',
+      refresh: 'ref-b',
+      access: 'ya29.b',
+      expires: 1_700_003_600_000,
+      accountId: 'second@example.com',
+      subscriptionTier: 'ultra',
+    }),
+  );
+  const known = hook.listKnownAccounts();
+  assert.equal(known.length, 2);
+  assert.deepEqual(
+    known.map((a) => ({ label: a.accountLabel, tier: a.subscriptionTier })),
+    [
+      { label: 'first@example.com', tier: 'pro' },
+      { label: 'second@example.com', tier: 'ultra' },
+    ],
+  );
+  assert.equal(await known[0]?.getAccessToken(), 'ya29.a');
+  assert.equal(await known[1]?.getAccessToken(), 'ya29.b');
 });
