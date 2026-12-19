@@ -101,6 +101,30 @@
       daysAgo: (n) => `${n} 天前`,
       rankLabel: (rank, total) => `#${rank} · 队列位置 ${rank} / ${total}`,
       turnsUnit: (n) => `${n} 轮`,
+      privacyHeading: '账号隐私',
+      privacyRefresh: '刷新',
+      privacyMemoryLabel: 'Gemini 记忆',
+      privacyMemoryDesc: '账号级个性化上下文记忆；建议关闭以配合请求级隔离',
+      privacyHistoryLabel: 'Gemini 历史记录',
+      privacyHistoryDesc: '显式模型（Neon / Carbon / Helium）与 YouTube 分析要求开启；建议保持开启并设置自动删除',
+      privacyAutoDeleteLink: 'Google 活动记录自动删除 ↗',
+      privacyOn: '已开启',
+      privacyOff: '已关闭',
+      privacyUnknown: '未知',
+      privacySignedOut: '未登录',
+      privacyUnavailable: '本地服务未就绪',
+      privacyTurnOff: '关闭',
+      privacyTurnOn: '开启',
+      privacyCancel: '取消',
+      privacyConfirmOk: '确认',
+      privacyLoading: '正在读取账号隐私状态…',
+      privacyUpdating: '正在更新 Google 账号设置…',
+      privacyUpdated: '已更新并验证',
+      privacyFailed: (code) => `操作失败（${code}）`,
+      privacyConfirmMemoryOff: '确认关闭当前 Google 账号的 Gemini 记忆功能？',
+      privacyConfirmMemoryOn: '确认开启当前 Google 账号的 Gemini 记忆功能？',
+      privacyConfirmHistoryOff: '警告：关闭 Gemini 历史记录会导致 Neon / Carbon / Helium 与 YouTube 分析失败，确认关闭？',
+      privacyConfirmHistoryOn: '确认开启当前 Google 账号的 Gemini 历史记录？',
     },
     en: {
       title: 'Gemini App',
@@ -182,6 +206,30 @@
       daysAgo: (n) => `${n}d ago`,
       rankLabel: (rank, total) => `#${rank} · slot ${rank} / ${total}`,
       turnsUnit: (n) => String(n),
+      privacyHeading: 'Account privacy',
+      privacyRefresh: 'Refresh',
+      privacyMemoryLabel: 'Gemini Memory',
+      privacyMemoryDesc: 'Account-level personal context memory; recommended OFF alongside per-request isolation',
+      privacyHistoryLabel: 'Gemini History',
+      privacyHistoryDesc: 'Required ON for explicit models (Neon / Carbon / Helium) and YouTube analysis; set auto-delete in Google Activity',
+      privacyAutoDeleteLink: 'Google Activity auto-delete ↗',
+      privacyOn: 'On',
+      privacyOff: 'Off',
+      privacyUnknown: 'Unknown',
+      privacySignedOut: 'Signed out',
+      privacyUnavailable: 'Local service unavailable',
+      privacyTurnOff: 'Turn off',
+      privacyTurnOn: 'Turn on',
+      privacyCancel: 'Cancel',
+      privacyConfirmOk: 'Confirm',
+      privacyLoading: 'Checking account privacy status…',
+      privacyUpdating: 'Updating Google account preference…',
+      privacyUpdated: 'Updated and verified',
+      privacyFailed: (code) => `Failed (${code})`,
+      privacyConfirmMemoryOff: 'Turn off Gemini Memory for the active Google account?',
+      privacyConfirmMemoryOn: 'Turn on Gemini Memory for the active Google account?',
+      privacyConfirmHistoryOff: 'Warning: turning off Gemini History breaks Neon, Carbon, Helium, and YouTube analysis. Continue?',
+      privacyConfirmHistoryOn: 'Turn on Gemini History for the active Google account?',
     },
   };
 
@@ -292,6 +340,15 @@
   setText('prefix-cache-max-desc', words.prefixCacheMaxDesc);
   setText('page-port-label', words.pagePortLabel);
   setText('page-port-desc', words.pagePortDesc);
+  setText('privacy-heading', words.privacyHeading);
+  setText('privacy-refresh', words.privacyRefresh);
+  setText('privacy-memory-label', words.privacyMemoryLabel);
+  setText('privacy-memory-desc', words.privacyMemoryDesc);
+  setText('privacy-history-label', words.privacyHistoryLabel);
+  setText('privacy-history-desc', words.privacyHistoryDesc);
+  setText('privacy-autodelete-link', words.privacyAutoDeleteLink);
+  setText('privacy-confirm-cancel', words.privacyCancel);
+  setText('privacy-confirm-ok', words.privacyConfirmOk);
   setText('cache-heading', words.cacheHeading);
   setText('stat-hits-label', words.statHits);
   setText('stat-seeds-label', words.statSeeds);
@@ -1020,8 +1077,167 @@
   tabConfig?.addEventListener('click', () => { setActiveTab('config'); });
   tabCache?.addEventListener('click', () => { setActiveTab('cache'); });
 
+  // Account privacy (Memory & History) panel controller — explicit confirm only, never mutates automatically.
+  const privacyAccountEl = document.getElementById('privacy-account');
+  const privacyRefreshBtn = document.getElementById('privacy-refresh');
+  const privacyMemoryBadge = document.getElementById('privacy-memory-badge');
+  const privacyMemoryBtn = document.getElementById('privacy-memory-btn');
+  const privacyHistoryBadge = document.getElementById('privacy-history-badge');
+  const privacyHistoryBtn = document.getElementById('privacy-history-btn');
+  const privacyConfirmBox = document.getElementById('privacy-confirm');
+  const privacyConfirmText = document.getElementById('privacy-confirm-text');
+  const privacyConfirmCancel = document.getElementById('privacy-confirm-cancel');
+  const privacyConfirmOk = document.getElementById('privacy-confirm-ok');
+  const privacyStatusEl = document.getElementById('privacy-status');
+
+  let privacyState = null;
+  let privacyBusy = false;
+  let pendingPrivacyAction = null;
+
+  const resolvePrivacyUrl = () => {
+    const svc = typeof magpie?.service === 'string' ? magpie.service.trim() : '';
+    if (svc) return `${svc.replace(/\/+$/, '')}/api/privacy`;
+    if (isLocalPageServer) return '/api/privacy';
+    if (currentSettings?.pagePort) return `http://127.0.0.1:${currentSettings.pagePort}/api/privacy`;
+    return '';
+  };
+
+  const setPrivacyStatus = (text, tone = '') => {
+    if (!privacyStatusEl) return;
+    privacyStatusEl.textContent = text;
+    privacyStatusEl.className = tone ? `status ${tone}` : 'status';
+  };
+
+  const setPrivacyBadge = (el, value, signedIn) => {
+    if (!el) return;
+    if (!signedIn) {
+      el.textContent = words.privacySignedOut;
+      el.className = 'badge';
+      return;
+    }
+    if (value === true) {
+      el.textContent = words.privacyOn;
+      el.className = 'badge live';
+    } else if (value === false) {
+      el.textContent = words.privacyOff;
+      el.className = 'badge';
+    } else {
+      el.textContent = words.privacyUnknown;
+      el.className = 'badge warn';
+    }
+  };
+
+  const hidePrivacyConfirm = () => {
+    pendingPrivacyAction = null;
+    if (privacyConfirmBox) privacyConfirmBox.hidden = true;
+  };
+
+  const renderPrivacy = () => {
+    const signedIn = Boolean(privacyState && privacyState.signedIn);
+    if (privacyAccountEl) {
+      privacyAccountEl.textContent = signedIn && privacyState.accountLabel ? String(privacyState.accountLabel) : '';
+    }
+    setPrivacyBadge(privacyMemoryBadge, privacyState?.memory, signedIn);
+    setPrivacyBadge(privacyHistoryBadge, privacyState?.history, signedIn);
+    if (privacyMemoryBtn) {
+      const nextMemory = privacyState?.memory === false;
+      privacyMemoryBtn.textContent = nextMemory ? words.privacyTurnOn : words.privacyTurnOff;
+      privacyMemoryBtn.disabled = privacyBusy || !signedIn;
+    }
+    if (privacyHistoryBtn) {
+      const nextHistory = privacyState?.history === false;
+      privacyHistoryBtn.textContent = nextHistory ? words.privacyTurnOn : words.privacyTurnOff;
+      privacyHistoryBtn.disabled = privacyBusy || !signedIn;
+    }
+    if (privacyRefreshBtn) privacyRefreshBtn.disabled = privacyBusy;
+    if (privacyConfirmOk) privacyConfirmOk.disabled = privacyBusy;
+  };
+
+  const loadPrivacyStatus = async (silent = false) => {
+    const url = resolvePrivacyUrl();
+    if (!url) {
+      privacyState = null;
+      renderPrivacy();
+      if (!silent) setPrivacyStatus(words.privacyUnavailable, 'bad');
+      return;
+    }
+    privacyBusy = true;
+    renderPrivacy();
+    if (!silent) setPrivacyStatus(words.privacyLoading, '');
+    try {
+      const res = await fetch(url, { cache: 'no-store' });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || typeof data !== 'object') {
+        if (!silent) setPrivacyStatus(words.privacyFailed(data?.error || res.status), 'bad');
+        privacyState = null;
+      } else {
+        privacyState = data;
+        if (!silent) setPrivacyStatus('', '');
+      }
+    } catch {
+      privacyState = null;
+      if (!silent) setPrivacyStatus(words.privacyUnavailable, 'bad');
+    } finally {
+      privacyBusy = false;
+      renderPrivacy();
+    }
+  };
+
+  const promptPrivacyToggle = (target) => {
+    if (!privacyState || !privacyState.signedIn || privacyBusy) return;
+    const current = target === 'memory' ? privacyState.memory : privacyState.history;
+    const enabled = current === false;
+    pendingPrivacyAction = { target, enabled };
+    if (privacyConfirmText) {
+      privacyConfirmText.textContent =
+        target === 'memory'
+          ? (enabled ? words.privacyConfirmMemoryOn : words.privacyConfirmMemoryOff)
+          : (enabled ? words.privacyConfirmHistoryOn : words.privacyConfirmHistoryOff);
+    }
+    if (privacyConfirmBox) privacyConfirmBox.hidden = false;
+  };
+
+  privacyRefreshBtn?.addEventListener('click', () => {
+    hidePrivacyConfirm();
+    void loadPrivacyStatus(false);
+  });
+  privacyMemoryBtn?.addEventListener('click', () => { promptPrivacyToggle('memory'); });
+  privacyHistoryBtn?.addEventListener('click', () => { promptPrivacyToggle('history'); });
+  privacyConfirmCancel?.addEventListener('click', hidePrivacyConfirm);
+  privacyConfirmOk?.addEventListener('click', async () => {
+    if (!pendingPrivacyAction || privacyBusy) return;
+    const action = pendingPrivacyAction;
+    const url = resolvePrivacyUrl();
+    if (!url) return;
+    privacyBusy = true;
+    renderPrivacy();
+    setPrivacyStatus(words.privacyUpdating, '');
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: action.target, enabled: action.enabled, confirm: true }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || typeof data !== 'object') {
+        setPrivacyStatus(words.privacyFailed(data?.error || res.status), 'bad');
+      } else {
+        privacyState = data;
+        hidePrivacyConfirm();
+        setPrivacyStatus(words.privacyUpdated, 'ok');
+      }
+    } catch {
+      setPrivacyStatus(words.privacyUnavailable, 'bad');
+    } finally {
+      privacyBusy = false;
+      renderPrivacy();
+    }
+  });
+
   if (new URLSearchParams(location.search).get('tab') === 'cache') {
     setActiveTab('cache');
+  } else {
+    void loadPrivacyStatus(true);
   }
 
   if (typeof magpie?.onVisibility === 'function') {

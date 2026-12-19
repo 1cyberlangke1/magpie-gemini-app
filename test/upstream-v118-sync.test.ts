@@ -18,7 +18,17 @@ import {
   hasFastAttribution,
   temporaryChatForMode,
 } from '../src/openai-models.ts';
-import { decodeSubscription } from '../src/gateway/subscription.ts';
+import http2 from 'node:http2';
+import type { AddressInfo } from 'node:net';
+import {
+  decodeSubscription,
+  fetchGoogleHistory,
+  fetchGoogleMemory,
+  updateGoogleHistory,
+  updateGoogleMemory,
+} from '../src/gateway/subscription.ts';
+import { startPageServer } from '../extensions/opencode/page-server.ts';
+import { frameGrpcMessage } from '../native-wire/robin-current.ts';
 import { decodePassiveQuota } from '../src/gateway/quota.ts';
 import { ContinuationCache } from '../src/gateway/continuation-cache.ts';
 import { downloadGeneratedImage } from '../src/gateway/native-image-download.ts';
@@ -306,4 +316,118 @@ void test('v1.18.0 ContinuationCache: clear() returns removed count and snapshot
   );
   assert.equal(cache.clear(), 1);
   assert.equal(cache.clear(), 0);
+});
+
+void test('v1.18.0 account privacy RPCs: fetch/update Google History (field 5) and Memory (field 78)', async (t) => {
+  const seenCalls: Array<{ path: string; body: Buffer }> = [];
+  let nextResponsePayload: Buffer = Buffer.alloc(0);
+
+  const server = http2.createServer();
+  server.on('stream', (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders) => {
+    const rpcPath = typeof headers[':path'] === 'string' ? headers[':path'] : '';
+    const reader = new GrpcMessageReader();
+    const frames: Buffer[] = [];
+    stream.on('data', (chunk: Buffer) => frames.push(...reader.push(chunk)));
+    stream.on('end', () => {
+      reader.finish();
+      seenCalls.push({ path: rpcPath, body: frames[0] ?? Buffer.alloc(0) });
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      stream.on('wantTrailers', () => { stream.sendTrailers({ 'grpc-status': '0' }); });
+      stream.end(frameGrpcMessage(nextResponsePayload));
+    });
+  });
+  await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', () => { resolve(); }); });
+  t.after(() => new Promise<void>((resolve) => { server.close(() => { resolve(); }); }));
+  const port = (server.address() as AddressInfo).port;
+  const connect = () => http2.connect(`http://127.0.0.1:${String(port)}`);
+
+  // 1. Read History = true (field 5 = 1)
+  nextResponsePayload = m(1, v(5, 1));
+  assert.equal(await fetchGoogleHistory('ya29.test', { connect }), true);
+  assert.equal(seenCalls.at(-1)?.path, '/assistant.mobile.robin.RobinService/ReadUserPreferences');
+
+  // 2. Read Memory = false (field 78 = 0)
+  nextResponsePayload = m(1, v(78, 0));
+  assert.equal(await fetchGoogleMemory('ya29.test', { connect }), false);
+
+  // 3. Absent flag returns null (never treated as opt-out)
+  nextResponsePayload = m(1, Buffer.alloc(0));
+  assert.equal(await fetchGoogleMemory('ya29.test', { connect }), null);
+
+  // 4. Update Memory = false succeeds when updateResult === 1
+  nextResponsePayload = v(1, 1);
+  await updateGoogleMemory('ya29.test', false, { connect });
+  assert.equal(seenCalls.at(-1)?.path, '/assistant.mobile.robin.RobinService/UpdateUserPreferences');
+  const memReqFields = parse(seenCalls.at(-1)?.body ?? Buffer.alloc(0));
+  const memPrefs = parse(must(memReqFields.find((f) => f.number === 1 && f.wire === 2)).payload);
+  assert.equal(must(memPrefs.find((f) => f.number === 78 && f.wire === 0)).payload[0], 0);
+
+  // 5. Update History fails closed when updateResult !== 1
+  nextResponsePayload = v(1, 2);
+  await assert.rejects(
+    () => updateGoogleHistory('ya29.test', false, { connect }),
+    (err: unknown) => (err as { code?: unknown }).code === 'HISTORY_UPDATE_UNCONFIRMED',
+  );
+});
+
+void test('v1.18.0 page-server /api/privacy enforces explicit confirmation, loopback origin, and verified toggles', async (t) => {
+  const state = {
+    signedIn: true,
+    accountLabel: 'user@example.com',
+    history: true as boolean | null,
+    memory: true as boolean | null,
+  };
+  const cache = new ContinuationCache({ maxEntries: 16 });
+  const server = await startPageServer({
+    cache,
+    isPrefixCacheEnabled: () => true,
+    port: 0,
+    accountPrivacy: {
+      getStatus: () => Promise.resolve({ ...state }),
+      setHistory: (enabled) => {
+        state.history = enabled;
+        return Promise.resolve({ ...state });
+      },
+      setMemory: (enabled) => {
+        state.memory = enabled;
+        return Promise.resolve({ ...state });
+      },
+    },
+  });
+  t.after(() => server.close());
+
+  // 1. GET /api/privacy returns current status
+  const getRes = await fetch(`${server.baseUrl}/api/privacy`);
+  assert.equal(getRes.status, 200);
+  assert.deepEqual(await getRes.json(), state);
+
+  // 2. Cross-origin request is rejected with 403
+  const badOrigin = await fetch(`${server.baseUrl}/api/privacy`, {
+    headers: { Origin: 'https://evil.example' },
+  });
+  assert.equal(badOrigin.status, 403);
+
+  // 3. POST without confirm: true is rejected with 400 and never mutates state
+  const unconfirmed = await fetch(`${server.baseUrl}/api/privacy`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ target: 'memory', enabled: false }),
+  });
+  assert.equal(unconfirmed.status, 400);
+  assert.equal(state.memory, true);
+
+  // 4. Confirmed POST toggles memory OFF and returns verified status
+  const confirmed = await fetch(`${server.baseUrl}/api/privacy`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ target: 'memory', enabled: false, confirm: true }),
+  });
+  assert.equal(confirmed.status, 200);
+  const updated = (await confirmed.json()) as typeof state;
+  assert.equal(updated.memory, false);
+  assert.equal(state.memory, false);
+
+  // 5. Non-privacy endpoints still reject POST with 405
+  const methodNotAllowed = await fetch(`${server.baseUrl}/api/cache/health`, { method: 'POST' });
+  assert.equal(methodNotAllowed.status, 405);
 });

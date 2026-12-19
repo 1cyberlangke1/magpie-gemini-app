@@ -3,8 +3,8 @@ import type { UnaryGrpcCallOptions, UnaryGrpcError, UnaryGrpcResult } from './un
 // GetUserStatusResponse.user_subscription_tier (wire field 21) uses the native UserSubscriptionTier enum.
 // Requires RequestMetadata.clientCapabilities (field 6.2) with CapabilityType.ENABLE_USER_SUBSCRIPTION_TIER (529).
 // GetUsageInfo.user_tier (field 2) is unreliable on upstream (reports TIER1 even for Free accounts).
-import { decodeBoundedVarint, findUniqueField, parse, lengthDelimited } from '../../native-wire/protobuf.ts';
-import { buildRequestMetadata } from '../../native-wire/robin-current.ts';
+import { decodeBoundedVarint, findUniqueField, parse, lengthDelimited, varintField } from '../../native-wire/protobuf.ts';
+import { buildRequestMetadata, NATIVE_VERSION } from '../../native-wire/robin-current.ts';
 import { canonicalModel } from '../openai-models.ts';
 import { fault } from './oauth-client-defaults.ts';
 export const SUBSCRIPTION_FIELDS = Object.freeze({ nativeTier: 21, isForced: 29, nativePromo: 33 });
@@ -100,4 +100,126 @@ export function fetchGoogleSubscription(
     timeoutMs,
     connect,
   });
+}
+
+const READ_PREFERENCES_RPC = '/assistant.mobile.robin.RobinService/ReadUserPreferences';
+const UPDATE_PREFERENCES_RPC = '/assistant.mobile.robin.RobinService/UpdateUserPreferences';
+
+// Robin UserPreferences:
+// - field 5 (bard_activity_enabled): Gemini Apps Activity / History (read + explicit confirmed write).
+// - field 78 (enable_personal_context_gemini): Gemini App Settings -> Personal Intelligence -> Memory (read + explicit confirmed write).
+interface RobinPreferenceSpec {
+  readonly field: number;
+  readonly path: string;
+  readonly code: 'HISTORY' | 'MEMORY';
+}
+const HISTORY_PREF: RobinPreferenceSpec = { field: 5, path: 'bard_activity_enabled', code: 'HISTORY' };
+const MEMORY_PREF: RobinPreferenceSpec = { field: 78, path: 'enable_personal_context_gemini', code: 'MEMORY' };
+
+const preferenceMask = (pref: RobinPreferenceSpec): Buffer => lengthDelimited(1, Buffer.from(pref.path));
+const preferenceMetadata = (): Buffer =>
+  buildRequestMetadata({
+    clientType: 21,
+    clientVersion: NATIVE_VERSION,
+    uiSource: 1,
+    languageCode: 'en',
+    interfaceLanguageCode: 'en',
+  });
+
+async function readUserPreference(
+  accessToken: string,
+  pref: RobinPreferenceSpec,
+  { signal, timeoutMs = 10000, connect }: FetchGoogleSubscriptionOptions = {},
+): Promise<boolean | null> {
+  const { payload } = await callUnaryGrpc({
+    origin: SUBSCRIPTION_ORIGIN,
+    rpcPath: READ_PREFERENCES_RPC,
+    accessToken,
+    errorPrefix: pref.code,
+    requestPayload: () => Buffer.concat([lengthDelimited(1, preferenceMask(pref)), lengthDelimited(2, preferenceMetadata())]),
+    signal,
+    timeoutMs,
+    connect,
+  });
+  try {
+    const preferences = parse(payload).filter((f) => f.number === 1);
+    if (!preferences.length) return null;
+    const first = preferences[0];
+    if (preferences.length !== 1 || !first || first.wire !== 2) throw new Error();
+    const flags = parse(first.payload).filter((f) => f.number === pref.field);
+    if (!flags.length) return null; // Absence is not evidence of an explicit opt-out.
+    const flag = flags[0];
+    if (flags.length !== 1 || !flag || flag.wire !== 0 || flag.payload.length !== 1 || (flag.payload[0] ?? 2) > 1) {
+      throw new Error();
+    }
+    return flag.payload[0] === 1;
+  } catch {
+    throw fault(`INVALID_${pref.code}_PREFERENCE`, 502);
+  }
+}
+
+async function writeUserPreference(
+  accessToken: string,
+  pref: RobinPreferenceSpec,
+  enabled: boolean,
+  { signal, timeoutMs = 10000, connect }: FetchGoogleSubscriptionOptions = {},
+): Promise<void> {
+  if (typeof enabled !== 'boolean') throw fault(`INVALID_${pref.code}_SETTING`, 400);
+  // Single-field write only. Never send back a fetched preferences object. Explicitly encode false as 0.
+  const { payload } = await callUnaryGrpc({
+    origin: SUBSCRIPTION_ORIGIN,
+    rpcPath: UPDATE_PREFERENCES_RPC,
+    accessToken,
+    errorPrefix: pref.code,
+    requestPayload: () =>
+      Buffer.concat([
+        lengthDelimited(1, varintField(pref.field, Number(enabled))),
+        lengthDelimited(2, preferenceMask(pref)),
+        lengthDelimited(3, preferenceMetadata()),
+      ]),
+    signal,
+    timeoutMs,
+    connect,
+  });
+  // updateResult: UNKNOWN=0, SUCCESS=1, FAILURE=2. Never expose displayMessage.
+  let results;
+  try {
+    results = parse(payload).filter((f) => f.number === 1);
+  } catch {
+    throw fault(`${pref.code}_UPDATE_UNCONFIRMED`, 502);
+  }
+  const first = results[0];
+  if (results.length !== 1 || !first || first.wire !== 0 || !first.payload.equals(Buffer.from([1]))) {
+    throw fault(`${pref.code}_UPDATE_UNCONFIRMED`, 502);
+  }
+}
+
+export function fetchGoogleHistory(
+  accessToken: string,
+  options?: FetchGoogleSubscriptionOptions,
+): Promise<boolean | null> {
+  return readUserPreference(accessToken, HISTORY_PREF, options);
+}
+
+export function updateGoogleHistory(
+  accessToken: string,
+  enabled: boolean,
+  options?: FetchGoogleSubscriptionOptions,
+): Promise<void> {
+  return writeUserPreference(accessToken, HISTORY_PREF, enabled, options);
+}
+
+export function fetchGoogleMemory(
+  accessToken: string,
+  options?: FetchGoogleSubscriptionOptions,
+): Promise<boolean | null> {
+  return readUserPreference(accessToken, MEMORY_PREF, options);
+}
+
+export function updateGoogleMemory(
+  accessToken: string,
+  enabled: boolean,
+  options?: FetchGoogleSubscriptionOptions,
+): Promise<void> {
+  return writeUserPreference(accessToken, MEMORY_PREF, enabled, options);
 }

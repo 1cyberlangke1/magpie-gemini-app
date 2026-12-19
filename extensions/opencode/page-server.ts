@@ -8,10 +8,26 @@ import { DEFAULT_PAGE_PORT } from './options.ts';
 
 // 输入：缓存实例、监听端口与页面目录；输出：绑定 127.0.0.1:<port> 的只读 SSE 页面服务。
 // 预期：Bun 下用原生 Bun.serve({ idleTimeout: 0 }) 彻底关闭空闲超时，Node 下用 http.createServer + closeAllConnections，无活跃订阅者时零推送开销。
+export interface PageAccountPrivacyStatus {
+  signedIn: boolean;
+  accountLabel?: string | null | undefined;
+  history: boolean | null;
+  memory: boolean | null;
+  historyError?: string | null | undefined;
+  memoryError?: string | null | undefined;
+}
+
+export interface PageAccountPrivacyAdapter {
+  getStatus: () => Promise<PageAccountPrivacyStatus>;
+  setHistory: (enabled: boolean) => Promise<PageAccountPrivacyStatus>;
+  setMemory: (enabled: boolean) => Promise<PageAccountPrivacyStatus>;
+}
+
 export interface PageServerOptions {
   cache: ContinuationCache;
   isPrefixCacheEnabled: () => boolean;
   resolveAccountLabel?: ((accountId: string) => string | undefined) | undefined;
+  accountPrivacy?: PageAccountPrivacyAdapter | undefined;
   port?: number | undefined;
   pageDir?: string | undefined;
   coalesceMs?: number | undefined;
@@ -203,10 +219,64 @@ const TEXT_PLAIN_HEADERS: Readonly<Record<string, string>> = {
   'Content-Type': 'text/plain; charset=utf-8',
 };
 
+const MAX_PRIVACY_BODY_BYTES = 1024;
+const DEFAULT_SIGNED_OUT_PRIVACY: PageAccountPrivacyStatus = {
+  signedIn: false,
+  history: null,
+  memory: null,
+};
+
+function readPrivacyErrorCode(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' && /^[A-Z0-9_]{1,80}$/.test(code)) return code;
+  }
+  return 'PRIVACY_REQUEST_FAILED';
+}
+
+function readPrivacyErrorStatus(err: unknown): number {
+  if (err && typeof err === 'object') {
+    const status = (err as { status?: unknown }).status;
+    if (typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599) return status;
+  }
+  return 502;
+}
+
+function readNodeBodyBounded(req: http.IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    req.on('data', (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        settled = true;
+        reject(Object.assign(new Error('Request body too large'), { code: 'PAYLOAD_TOO_LARGE', status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, total).toString('utf8'));
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
 export async function startPageServer({
   cache,
   isPrefixCacheEnabled,
   resolveAccountLabel,
+  accountPrivacy,
   port = DEFAULT_PAGE_PORT,
   pageDir = DEFAULT_PAGE_DIR,
   coalesceMs = 150,
@@ -338,6 +408,7 @@ export async function startPageServer({
     rawUrl: string,
     rawMethod: string | undefined,
     origin: string | undefined,
+    readBody?: () => Promise<string>,
   ): Promise<ResolvedRoute> => {
     let url: URL;
     try {
@@ -346,14 +417,116 @@ export async function startPageServer({
       return { kind: 'response', status: 400, headers: { ...TEXT_PLAIN_HEADERS }, body: 'Bad request' };
     }
     const isHealth = url.pathname === '/api/cache/health';
-    if (!isAllowedOrigin(origin, selfOrigin, isHealth)) {
+    const isPrivacy = url.pathname === '/api/privacy';
+    if (!isAllowedOrigin(origin, selfOrigin, isHealth || isPrivacy)) {
       return { kind: 'response', status: 403, headers: { ...TEXT_PLAIN_HEADERS }, body: 'Forbidden origin' };
     }
     const method = rawMethod || 'GET';
+    const corsOriginHeaders = origin ? { 'Access-Control-Allow-Origin': origin } : {};
+    if (isPrivacy && method === 'OPTIONS') {
+      return {
+        kind: 'response',
+        status: 204,
+        headers: {
+          ...baseHeaders,
+          ...corsOriginHeaders,
+          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type',
+        },
+        body: null,
+      };
+    }
+    if (isPrivacy && method === 'POST') {
+      const jsonHeaders = {
+        ...baseHeaders,
+        ...corsOriginHeaders,
+        'Content-Type': 'application/json; charset=utf-8',
+      };
+      if (!accountPrivacy) {
+        return {
+          kind: 'response',
+          status: 503,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: 'ACCOUNT_PRIVACY_UNAVAILABLE' }),
+        };
+      }
+      let parsedBody: unknown;
+      try {
+        const rawBody = readBody ? await readBody() : '';
+        parsedBody = JSON.parse(rawBody);
+      } catch (err) {
+        const status = readPrivacyErrorStatus(err);
+        return {
+          kind: 'response',
+          status: status === 413 ? 413 : 400,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: status === 413 ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON_BODY' }),
+        };
+      }
+      if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+        return {
+          kind: 'response',
+          status: 400,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: 'INVALID_PRIVACY_PAYLOAD' }),
+        };
+      }
+      const { target, enabled, confirm } = parsedBody as { target?: unknown; enabled?: unknown; confirm?: unknown };
+      if (confirm !== true) {
+        return {
+          kind: 'response',
+          status: 400,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: 'EXPLICIT_CONFIRMATION_REQUIRED' }),
+        };
+      }
+      if ((target !== 'memory' && target !== 'history') || typeof enabled !== 'boolean') {
+        return {
+          kind: 'response',
+          status: 400,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: 'INVALID_PRIVACY_TARGET' }),
+        };
+      }
+      try {
+        const status = target === 'memory'
+          ? await accountPrivacy.setMemory(enabled)
+          : await accountPrivacy.setHistory(enabled);
+        return { kind: 'response', status: 200, headers: jsonHeaders, body: JSON.stringify(status) };
+      } catch (err) {
+        return {
+          kind: 'response',
+          status: readPrivacyErrorStatus(err),
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: readPrivacyErrorCode(err) }),
+        };
+      }
+    }
     if (method !== 'GET' && method !== 'HEAD') {
       return { kind: 'response', status: 405, headers: { ...TEXT_PLAIN_HEADERS }, body: 'Method not allowed' };
     }
     const isHead = method === 'HEAD';
+    if (isPrivacy) {
+      const jsonHeaders = {
+        ...baseHeaders,
+        ...corsOriginHeaders,
+        'Content-Type': 'application/json; charset=utf-8',
+      };
+      if (isHead) {
+        return { kind: 'response', status: 200, headers: jsonHeaders, body: null };
+      }
+      try {
+        const status = accountPrivacy ? await accountPrivacy.getStatus() : DEFAULT_SIGNED_OUT_PRIVACY;
+        return { kind: 'response', status: 200, headers: jsonHeaders, body: JSON.stringify(status) };
+      } catch (err) {
+        return {
+          kind: 'response',
+          status: readPrivacyErrorStatus(err),
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: readPrivacyErrorCode(err) }),
+        };
+      }
+    }
 
     if (url.pathname === '/_magpie/bridge.js') {
       return {
@@ -412,7 +585,14 @@ export async function startPageServer({
   if (bun) {
     const fetchHandler = async (req: Request): Promise<Response> => {
       const origin = req.headers.get('origin') ?? undefined;
-      const resolved = await resolveRequest(req.url, req.method, origin);
+      const readBunBody = async (): Promise<string> => {
+        const buf = Buffer.from(await req.arrayBuffer());
+        if (buf.length > MAX_PRIVACY_BODY_BYTES) {
+          throw Object.assign(new Error('Request body too large'), { code: 'PAYLOAD_TOO_LARGE', status: 413 });
+        }
+        return buf.toString('utf8');
+      };
+      const resolved = await resolveRequest(req.url, req.method, origin, readBunBody);
       if (resolved.kind === 'response') {
         return new Response(resolved.body, { status: resolved.status, headers: resolved.headers });
       }
@@ -482,7 +662,7 @@ export async function startPageServer({
 
   const server = http.createServer((req, res) => {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    void resolveRequest(req.url || '/', req.method, origin)
+    void resolveRequest(req.url || '/', req.method, origin, () => readNodeBodyBounded(req, MAX_PRIVACY_BODY_BYTES))
       .then((resolved) => {
         if (res.destroyed || res.writableEnded) return;
         if (resolved.kind === 'response') {

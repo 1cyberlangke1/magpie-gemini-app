@@ -86,6 +86,51 @@
           <button id="save" type="button" class="primary">保存</button>
         </footer>
       </form>
+
+      <div id="privacy-card" class="card privacy-card">
+        <section class="section">
+          <div class="privacy-head">
+            <div class="privacy-title-wrap">
+              <h2 id="privacy-heading">账号隐私</h2>
+              <span id="privacy-account" class="muted small mono"></span>
+            </div>
+            <button id="privacy-refresh" type="button" class="ghost-btn">刷新</button>
+          </div>
+          <div class="rows">
+            <div class="row privacy-row">
+              <div class="row-text">
+                <div class="privacy-label-line">
+                  <span id="privacy-memory-label">Gemini 记忆</span>
+                  <span id="privacy-memory-badge" class="badge">—</span>
+                </div>
+                <span id="privacy-memory-desc" class="muted small">账号级个性化上下文记忆；建议关闭以配合请求级隔离</span>
+              </div>
+              <button id="privacy-memory-btn" type="button" class="ghost-btn" disabled>关闭</button>
+            </div>
+            <div class="row privacy-row">
+              <div class="row-text">
+                <div class="privacy-label-line">
+                  <span id="privacy-history-label">Gemini 历史记录</span>
+                  <span id="privacy-history-badge" class="badge">—</span>
+                </div>
+                <span id="privacy-history-desc" class="muted small">显式模型（Neon / Carbon / Helium）与 YouTube 分析要求开启；建议保持开启并设置自动删除</span>
+              </div>
+              <button id="privacy-history-btn" type="button" class="ghost-btn" disabled>关闭</button>
+            </div>
+          </div>
+          <div id="privacy-confirm" class="privacy-confirm" hidden>
+            <span id="privacy-confirm-text" class="small"></span>
+            <div class="privacy-confirm-actions">
+              <button id="privacy-confirm-cancel" type="button" class="ghost-btn">取消</button>
+              <button id="privacy-confirm-ok" type="button" class="primary">确认</button>
+            </div>
+          </div>
+          <div class="privacy-foot">
+            <span id="privacy-status" class="status" role="status" aria-live="polite"></span>
+            <a id="privacy-autodelete-link" class="privacy-link small" href="https://myactivity.google.com/product/gemini" target="_blank" rel="noopener noreferrer">Google 活动记录自动删除 ↗</a>
+          </div>
+        </section>
+      </div>
     </section>
 
     <section id="panel-cache" role="tabpanel" aria-labelledby="tab-cache" hidden>
