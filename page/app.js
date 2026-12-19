@@ -105,6 +105,8 @@
       privacyHeading: '账号隐私',
       privacyCount: (n) => `${n} 个账号`,
       privacyRefresh: '刷新',
+      privacyMaskHide: '隐藏账号',
+      privacyMaskShow: '显示账号',
       privacyMemoryLabel: 'Gemini 记忆',
       privacyMemoryDesc: '账号级个性化上下文记忆；建议关闭以配合请求级隔离',
       privacyHistoryLabel: 'Gemini 历史记录',
@@ -213,6 +215,8 @@
       privacyHeading: 'Account privacy',
       privacyCount: (n) => `${n} ${n === 1 ? 'account' : 'accounts'}`,
       privacyRefresh: 'Refresh',
+      privacyMaskHide: 'Hide accounts',
+      privacyMaskShow: 'Show accounts',
       privacyMemoryLabel: 'Gemini Memory',
       privacyMemoryDesc: 'Account-level personal context memory; recommended OFF alongside per-request isolation',
       privacyHistoryLabel: 'Gemini History',
@@ -259,10 +263,19 @@
     (location.pathname === '/' || location.pathname === '/index.html');
 
   let lang = 'zh';
+  let hostMaskEmails = null;
+  const readHostMaskFlag = (obj) => {
+    if (!obj || typeof obj !== 'object') return null;
+    for (const key of ['maskEmails', 'hideAccounts', 'hide_accounts', 'maskAccounts', 'privacyMask']) {
+      if (typeof obj[key] === 'boolean') return obj[key];
+    }
+    return null;
+  };
   try {
     const ready = await magpie.ready;
     const rawLang = String(ready?.lang || document.documentElement.lang || navigator.language || 'zh').toLowerCase();
     lang = rawLang.startsWith('zh') ? 'zh' : 'en';
+    hostMaskEmails = readHostMaskFlag(ready) ?? readHostMaskFlag(magpie?.context);
   } catch {
     lang = String(navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
   }
@@ -1106,6 +1119,7 @@
 
   // Account privacy (Memory & History) panel controller — multi-account, explicit confirm only, never mutates automatically.
   const privacyCountEl = document.getElementById('privacy-count');
+  const privacyMaskToggleBtn = document.getElementById('privacy-mask-toggle');
   const privacyRefreshBtn = document.getElementById('privacy-refresh');
   const privacyAccountsEl = document.getElementById('privacy-accounts');
   const privacyEmptyEl = document.getElementById('privacy-empty');
@@ -1119,6 +1133,43 @@
   let privacyLoadError = '';
   let privacyBusy = false;
   let pendingPrivacyAction = null;
+  const loadStoredMaskPref = () => {
+    if (typeof hostMaskEmails === 'boolean') return hostMaskEmails;
+    try {
+      const stored = localStorage.getItem('magpie.maskEmails');
+      if (stored === '0' || stored === 'false') return false;
+      if (stored === '1' || stored === 'true') return true;
+    } catch {
+      // Ignore storage restrictions inside sandbox.
+    }
+    return true;
+  };
+  let maskEmails = loadStoredMaskPref();
+  const syncMaskToggleButton = () => {
+    if (!privacyMaskToggleBtn) return;
+    privacyMaskToggleBtn.textContent = maskEmails ? words.privacyMaskShow : words.privacyMaskHide;
+    privacyMaskToggleBtn.setAttribute('aria-pressed', String(maskEmails));
+  };
+  const applyMaskToConfirm = () => {
+    if (!privacyConfirmText || !pendingPrivacyAction) return;
+    const { accountLabel, target, enabled } = pendingPrivacyAction;
+    const full =
+      target === 'memory'
+        ? (enabled ? words.privacyConfirmMemoryOn(accountLabel) : words.privacyConfirmMemoryOff(accountLabel))
+        : (enabled ? words.privacyConfirmHistoryOn(accountLabel) : words.privacyConfirmHistoryOff(accountLabel));
+    privacyConfirmText.replaceChildren();
+    const idx = accountLabel ? full.indexOf(accountLabel) : -1;
+    if (idx < 0) {
+      privacyConfirmText.textContent = full;
+      return;
+    }
+    const before = full.slice(0, idx);
+    const after = full.slice(idx + accountLabel.length);
+    const acctSpan = document.createElement('span');
+    acctSpan.className = maskEmails ? 'mono pii-blur' : 'mono';
+    acctSpan.textContent = accountLabel;
+    privacyConfirmText.append(document.createTextNode(before), acctSpan, document.createTextNode(after));
+  };
 
   const GOOGLE_ACTIVITY_URL = 'https://myactivity.google.com/product/gemini';
   const privacyAutoDeleteCopyBtn = document.getElementById('privacy-autodelete-copy');
@@ -1153,12 +1204,7 @@
     const enabled = current === false;
     const label = acct.accountLabel || acct.accountId;
     pendingPrivacyAction = { accountId: acct.accountId, accountLabel: label, target, enabled };
-    if (privacyConfirmText) {
-      privacyConfirmText.textContent =
-        target === 'memory'
-          ? (enabled ? words.privacyConfirmMemoryOn(label) : words.privacyConfirmMemoryOff(label))
-          : (enabled ? words.privacyConfirmHistoryOn(label) : words.privacyConfirmHistoryOff(label));
-    }
+    applyMaskToConfirm();
     if (privacyConfirmBox) privacyConfirmBox.hidden = false;
   };
 
@@ -1209,9 +1255,9 @@
         const head = document.createElement('div');
         head.className = 'privacy-acct-head';
         const email = document.createElement('span');
-        email.className = 'privacy-acct-email';
+        email.className = maskEmails ? 'privacy-acct-email pii-blur' : 'privacy-acct-email';
         email.textContent = acct.accountLabel || acct.accountId;
-        email.title = acct.accountLabel || acct.accountId;
+        if (!maskEmails) email.title = acct.accountLabel || acct.accountId;
         head.append(email);
         if (acct.plan) {
           const plan = document.createElement('span');
@@ -1288,6 +1334,29 @@
     }
   };
 
+  syncMaskToggleButton();
+  privacyMaskToggleBtn?.addEventListener('click', () => {
+    maskEmails = !maskEmails;
+    try {
+      localStorage.setItem('magpie.maskEmails', maskEmails ? '1' : '0');
+    } catch {
+      // Ignore storage restrictions.
+    }
+    syncMaskToggleButton();
+    renderPrivacy();
+    applyMaskToConfirm();
+  });
+  if (typeof magpie?.onTheme === 'function') {
+    magpie.onTheme((nextTheme) => {
+      const nextMask = readHostMaskFlag(nextTheme);
+      if (typeof nextMask === 'boolean' && nextMask !== maskEmails) {
+        maskEmails = nextMask;
+        syncMaskToggleButton();
+        renderPrivacy();
+        applyMaskToConfirm();
+      }
+    });
+  }
   privacyRefreshBtn?.addEventListener('click', () => {
     hidePrivacyConfirm();
     void loadPrivacyStatus(false);

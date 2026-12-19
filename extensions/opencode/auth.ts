@@ -945,5 +945,6 @@ export function createOpenCodeAuthHook({
     getSubscriptionTier: () => displayTierState.tier,
     resolveAccountLabel: (accountKey: string) => knownAccountLabels.get(accountKey),
     listKnownAccounts,
+    registerKnownAccount,
   };
 }

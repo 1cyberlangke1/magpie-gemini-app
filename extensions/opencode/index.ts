@@ -1,8 +1,14 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { refreshNativeCredential as defaultRefreshNativeCredential } from '../../native-wire/oauth-loopback.ts';
 import { PROVIDER_ID, mergeOpenCodeConfig, filterOpenCodeModels, type OpenCodeConfig } from './models.ts';
 import {
+  computeExpiresAtMs,
   createOpenCodeAuthHook,
   formatSubscriptionPlan,
+  resolveOAuthConfig,
   type KnownAccountHandle,
   type OpenCodeAuthHookDeps,
   type OpenCodeAuthClient,
@@ -62,27 +68,113 @@ interface PrivacyAccountTarget {
   getAccessToken: (forceRefresh?: boolean) => Promise<string>;
 }
 
+function resolveMagpiePluginAuthPath(env: NodeJS.ProcessEnv | undefined): string | null {
+  const explicit = env?.MAGPIE_PLUGIN_AUTH_PATH?.trim();
+  if (explicit) return explicit;
+  if (isInTestRunner()) return null;
+  const xdg = env?.XDG_CONFIG_HOME?.trim() || process.env.XDG_CONFIG_HOME?.trim();
+  if (xdg) {
+    const candidate = path.join(xdg, 'magpie', 'plugin-auth.json');
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  const home = os.homedir();
+  if (home) {
+    const candidate = path.join(home, '.config', 'magpie', 'plugin-auth.json');
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function readMagpiePluginAuthRecords(env?: NodeJS.ProcessEnv): StoredAuthRecord[] {
+  const filePath = resolveMagpiePluginAuthPath(env);
+  if (!filePath) return [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+    const records: StoredAuthRecord[] = [];
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (key !== PROVIDER_ID && !key.startsWith(`${PROVIDER_ID}#`)) continue;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const rec = value as StoredAuthRecord;
+      if (rec.type === 'oauth' && typeof rec.refresh === 'string' && rec.refresh) {
+        records.push(rec);
+      }
+    }
+    return records;
+  } catch {
+    return [];
+  }
+}
+
 function createDefaultPageAccountPrivacyAdapter(
   client: MagpieToolAuthClient | undefined,
   env: NodeJS.ProcessEnv | undefined,
   listKnownAccounts: () => KnownAccountHandle[],
 ): PageAccountPrivacyAdapter {
   const authManager = client ? createMagpieToolAuth(client, { env }) : null;
+  const diskTokenCache = new Map<string, { access: string; refresh: string; expires: number }>();
 
   const collectTargets = async (): Promise<PrivacyAccountTarget[]> => {
     const byId = new Map<string, PrivacyAccountTarget>();
     const seenLabels = new Set<string>();
+    const addTarget = (target: PrivacyAccountTarget): void => {
+      if (byId.has(target.accountId)) return;
+      if (target.accountLabel && seenLabels.has(target.accountLabel.toLowerCase())) return;
+      byId.set(target.accountId, target);
+      if (target.accountLabel) {
+        seenLabels.add(target.accountLabel.toLowerCase());
+      }
+    };
+
     for (const handle of listKnownAccounts()) {
       const plan = formatSubscriptionPlan(handle.subscriptionTier) || null;
-      byId.set(handle.accountKey, {
+      addTarget({
         accountId: handle.accountKey,
         accountLabel: handle.accountLabel,
         plan,
         getAccessToken: handle.getAccessToken,
       });
-      if (handle.accountLabel) {
-        seenLabels.add(handle.accountLabel.toLowerCase());
-      }
+    }
+
+    for (const rec of readMagpiePluginAuthRecords(env)) {
+      const refresh = typeof rec.refresh === 'string' ? rec.refresh : '';
+      if (!refresh) continue;
+      const rawLabel =
+        (typeof rec.accountId === 'string' && rec.accountId.trim()) ||
+        (typeof (rec as { accountEmail?: unknown }).accountEmail === 'string' &&
+          String((rec as { accountEmail?: unknown }).accountEmail).trim()) ||
+        '';
+      const identityKey = rawLabel ? `acct:${rawLabel.toLowerCase()}` : `ref:${refresh}`;
+      const accountId = crypto.createHash('sha256').update(identityKey).digest('hex').slice(0, 24);
+      const plan = formatSubscriptionPlan(rec.subscriptionTier) || null;
+      const initialAccess = typeof rec.access === 'string' ? rec.access : '';
+      const initialExpires = typeof rec.expires === 'number' && Number.isFinite(rec.expires) ? rec.expires : 0;
+      addTarget({
+        accountId,
+        accountLabel: rawLabel || accountId.slice(0, 8),
+        plan,
+        async getAccessToken(forceRefresh = false): Promise<string> {
+          const cached = diskTokenCache.get(accountId);
+          const curAccess = cached?.access || initialAccess;
+          const curRefresh = cached?.refresh || refresh;
+          const curExpires = cached ? cached.expires : initialExpires;
+          if (!forceRefresh && curAccess && curExpires > Date.now() + 5_000) {
+            return curAccess;
+          }
+          const config = resolveOAuthConfig({ env });
+          const refreshed = await defaultRefreshNativeCredential(config, curRefresh);
+          if (!refreshed.accessToken) {
+            throw Object.assign(new Error('OAuth refresh failed'), { code: 'OAUTH_REFRESH_FAILED', status: 401 });
+          }
+          const next = {
+            access: refreshed.accessToken,
+            refresh: refreshed.refreshToken || curRefresh,
+            expires: computeExpiresAtMs(refreshed.expiresInSeconds),
+          };
+          diskTokenCache.set(accountId, next);
+          return next.access;
+        },
+      });
     }
     if (authManager) {
       try {
@@ -233,7 +325,7 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
       startPageServerOpt === true ||
       (startPageServerOpt !== false && !isInTestRunner());
 
-    const { auth, getSubscriptionTier, resolveAccountLabel, listKnownAccounts } = createOpenCodeAuthHook({
+    const { auth, getSubscriptionTier, resolveAccountLabel, listKnownAccounts, registerKnownAccount } = createOpenCodeAuthHook({
       client: input?.client,
       ...authDeps,
       acceptTerms: authDeps.acceptTerms ?? parsedOptions.acceptTerms,
@@ -293,6 +385,9 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
           provider: { models?: Record<string, unknown> | undefined } | null | undefined,
           { auth }: { auth?: StoredAuthRecord | undefined } = {},
         ) {
+          if (auth && auth.type === 'oauth' && typeof auth.refresh === 'string' && auth.refresh) {
+            registerKnownAccount(auth);
+          }
           // Magpie scopes provider.models per account, so prefer that account's stored
           // subscriptionTier; OpenCode calls without auth and keeps the advisory tier.
           const tier = typeof auth?.subscriptionTier === 'string' && auth.subscriptionTier

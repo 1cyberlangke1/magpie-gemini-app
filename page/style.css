@@ -729,6 +729,19 @@ button.ghost-btn:hover {
   margin: 0;
 }
 
+.privacy-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.pii-blur {
+  filter: blur(4.5px);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 .privacy-accounts {
   display: flex;
   flex-direction: column;
