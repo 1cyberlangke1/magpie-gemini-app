@@ -1,6 +1,6 @@
 import { parse, findUniqueField } from '../native-wire/protobuf.ts';
 import type { ProtoField } from '../native-wire/protobuf.ts';
-import { decodeClientGenerateResponseFields, decodeContinuationResponse } from '../native-wire/robin-current.ts';
+import { decodeClientGenerateResponseFields, decodeContinuationResponse, inspectNativeToolReports } from '../native-wire/robin-current.ts';
 import type { DecodedClientGenerateResponse } from '../native-wire/robin-current.ts';
 import { inspectNativeOutput } from './gateway/output-recovery.ts';
 import type { NativeOutputInspection } from './gateway/output-recovery.ts';
@@ -40,7 +40,7 @@ export interface NativeFrameInfo extends DecodedClientGenerateResponse {
 }
 export function frameInfo(
   bytes: unknown,
-  { includeThoughts = false, preferWrappedThought = false }: { includeThoughts?: boolean | undefined; preferWrappedThought?: boolean | undefined } = {},
+  { includeThoughts = false, preferWrappedThought = false, nativeToolTurn = false }: { includeThoughts?: boolean | undefined; preferWrappedThought?: boolean | undefined; nativeToolTurn?: boolean | undefined } = {},
 ): NativeFrameInfo | null {
   if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) fail('INVALID_NATIVE_RESPONSE');
   const wrapper = one(safeParse(bytes as Buffer), 1003);
@@ -76,6 +76,13 @@ export function frameInfo(
     fail('INVALID_NATIVE_RESPONSE');
   }
   if (info.hasToolOperations) fail('UNSUPPORTED_NATIVE_TOOL_EVENT');
+  // Search/YouTube inspect typed reports in their buffered wrapper. Ordinary
+  // turns permit no native invocations, including when using caller functions.
+  if (!nativeToolTurn && fields.some(f => f.number === 6 || f.number === 8)) {
+    let unexpected: boolean;
+    try { unexpected = inspectNativeToolReports(fields).unexpected > 0; } catch { unexpected = true; }
+    if (unexpected) fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
+  }
   if (flag9 && (flag9.payload.length !== 1 || (flag9.payload[0] ?? 0) > 1)) fail('INVALID_NATIVE_RESPONSE');
   if (flag11 && (flag11.payload.length !== 1 || (flag11.payload[0] ?? 0) > 1)) fail('INVALID_NATIVE_RESPONSE');
   info.text = null;

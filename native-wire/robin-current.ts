@@ -3,9 +3,10 @@
  */
 import { lengthDelimited as message, varintField, packedVarintField, parse, decodeVarint, decodeSafeUint, findUniqueField, MAX_MESSAGE_BYTES, type ProtoField } from './protobuf.ts';
 import { TextDecoder } from 'node:util';
-import { hasControlChars } from '../src/text-guards.ts';
+import zlib from 'node:zlib';
+import { hasControlChars, hasNonWhitespaceControlChars } from '../src/text-guards.ts';
 
-export const NATIVE_VERSION = '1.135.1.1291';
+export const NATIVE_VERSION = '1.159.4.1815';
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 export function stringField(number: number, value: unknown, checkWellFormed = false): Buffer {
   if (typeof value !== 'string') throw new TypeError('Expected string');
@@ -218,10 +219,143 @@ export function buildClientGenerate({ userText, userTextBytes, images = [], syst
   // Temporary chat keeps the turn out of the account's saved conversation history.
   if (temporaryChat) fields.push(varintField(31, 1));
   if (videoCompanionIds !== null) fields.push(message(35, packedVarintField(1, videoCompanionIds)));
+  // Request-scoped protection, independent of temporary chat, tools and account preferences.
+  fields.push(varintField(39, 1)); // isPersonalContextDisabled
   fields.push(varintField(55, 0), varintField(56, smartModelSelection ? 1 : 0));
   const output = Buffer.concat(fields);
   if (output.length > MAX_MESSAGE_BYTES) throw new RangeError('Message exceeds budget');
   return output;
+}
+
+const MAX_THOUGHT_SUMMARY_BYTES = 16384;
+// Gemini 4 Neon emits non-tool thought-summary entries on field 6/8 when answering
+// without invoking a tool: strictly { 1: <utf8 text>, 6: { 1: <identical utf8 text> } }
+// with no field-2 ToolInvocation. Recognize only that exact benign shape where supported.
+function isThoughtSummaryStatus(statusFields: readonly ProtoField[]): boolean {
+  if (statusFields.length !== 2) return false;
+  const label = statusFields.find((f) => f.number === 1 && f.wire === 2);
+  const wrapper = statusFields.find((f) => f.number === 6 && f.wire === 2);
+  if (
+    !label ||
+    label.payload.length === 0 ||
+    label.payload.length > MAX_THOUGHT_SUMMARY_BYTES ||
+    !wrapper ||
+    wrapper.payload.length > label.payload.length + 16
+  ) {
+    return false;
+  }
+  try {
+    const text = utf8.decode(label.payload);
+    if (
+      !text.trim() ||
+      !Buffer.from(text, 'utf8').equals(label.payload) ||
+      hasNonWhitespaceControlChars(text) ||
+      !/[^\s\p{Cf}]/u.test(text)
+    ) {
+      return false;
+    }
+    const wrapped = parse(wrapper.payload);
+    const wrappedField = wrapped[0];
+    return (
+      wrapped.length === 1 &&
+      wrappedField !== undefined &&
+      wrappedField.number === 1 &&
+      wrappedField.wire === 2 &&
+      wrappedField.payload.equals(label.payload)
+    );
+  } catch {
+    return false;
+  }
+}
+
+// ClientGenerateResponse uses 6/8. SavedGenerateResponse (Veo polling) uses repeated 5/6.
+// No permission is inferred from the requested model, mode or a human-readable label.
+const VIDEO_TOOL_IDS = new Set(['video_generation', 'veo', 'veo_tool', 'generate_video']);
+function expectedInvocation(mode: string | null, toolId: string, final: boolean): boolean {
+  switch (mode) {
+    case 'google':
+    case 'youtube_tool':
+      return toolId === mode;
+    case 'video_generation':
+      return VIDEO_TOOL_IDS.has(toolId);
+    case 'music_generation':
+      return toolId === 'music_gen';
+    // Nano Banana 3 reports data_analysis_tool progress, not a final invocation.
+    // A validated generated image is still required; never accept a final analysis call.
+    case 'image_generation':
+      return !final && toolId === 'data_analysis_tool';
+    default:
+      return false;
+  }
+}
+
+export interface NativeToolReportEvent {
+  channel: 'statusUpdate' | 'finalToolInvocations';
+  stateEnum: number | null;
+}
+
+export interface InspectedNativeToolReports {
+  count: number;
+  unexpected: number;
+  events: NativeToolReportEvent[];
+}
+
+export function inspectNativeToolReports(
+  fields: readonly ProtoField[],
+  mode: string | null = null,
+  remaining = 256,
+  { saved = false, hasImage = false }: { saved?: boolean; hasImage?: boolean } = {},
+): InspectedNativeToolReports {
+  const progressField = saved ? 5 : 6;
+  const finalField = saved ? 6 : 8;
+  const events: NativeToolReportEvent[] = [];
+  let count = 0;
+  let unexpected = 0;
+  const invalid = (): never => {
+    throw Object.assign(new Error(), { code: 'INVALID_NATIVE_RESPONSE' });
+  };
+  const unique = (list: readonly ProtoField[], n: number, wire = 2): ProtoField | undefined =>
+    findUniqueField(list, n, invalid, wire);
+  if (!saved) unique(fields, progressField);
+  for (const status of fields) {
+    if (status.number !== progressField && status.number !== finalField) continue;
+    if (++count > remaining) throw Object.assign(new Error(), { code: 'NATIVE_TOOL_STATUS_LIMIT' });
+    if (status.wire !== 2) invalid();
+    const final = status.number === finalField;
+    const parts = parse(status.payload);
+    const mutation = unique(parts, 4, 0); // LAMDAStatusUpdateResponse.mutatingOpStarted
+    if (mutation && (mutation.payload.length !== 1 || mutation.payload[0] !== 0)) unexpected++;
+    const invocation = unique(parts, 2);
+    if (!invocation) {
+      // Nano Banana 3 ends its asset frame with an empty text marker (8.1).
+      // No tool identity or other status field can be hidden in this exact shape.
+      const firstPart = parts[0];
+      const imageEnd =
+        mode === 'image_generation' &&
+        hasImage &&
+        parts.length === 1 &&
+        firstPart !== undefined &&
+        firstPart.number === 1 &&
+        firstPart.wire === 2 &&
+        firstPart.payload.length === 0;
+      if (final && !imageEnd && (mode === 'youtube_tool' || !isThoughtSummaryStatus(parts))) unexpected++;
+      continue;
+    }
+    const tool = parse(invocation.payload);
+    const id = unique(tool, 1);
+    const state = unique(tool, 3, 0);
+    if (id && id.payload.length > 128) invalid();
+    const toolId = id ? utf8.decode(id.payload) : null;
+    if (!toolId || !id || !Buffer.from(toolId, 'utf8').equals(id.payload) || !expectedInvocation(mode, toolId, final)) {
+      unexpected++;
+      continue;
+    }
+    const rawState = state ? decodeVarint(state.payload) : null;
+    const stateEnum = rawState === null ? null : typeof rawState === 'bigint' ? Number(rawState) : rawState;
+    if (state && (stateEnum === null || !Number.isSafeInteger(stateEnum) || stateEnum > 0x7fffffff)) invalid();
+    events.push({ channel: final ? 'finalToolInvocations' : 'statusUpdate', stateEnum });
+  }
+  return { count, unexpected, events };
 }
 
 export interface DecodedModelResponse {
@@ -390,8 +524,17 @@ export function firstMessageFieldsStrict(fields: readonly ProtoField[], number: 
  * -> MessageNode (field 1) -> ImageGenerationBlock (field 21) -> GeneratedImage (field 1).
  * Distinguishes absent fields from malformed nested protobuf payloads.
  */
+export interface GeneratedImageSize {
+  width: number;
+  height: number;
+}
+
 export interface GeneratedImage {
   url: string;
+  imageSize?: GeneratedImageSize | undefined;
+  displaySize?: GeneratedImageSize | undefined;
+  downloadSize?: GeneratedImageSize | undefined;
+  distinctDownloadUrl?: boolean | undefined;
   mimeType?: string | undefined;
   imageId?: string | undefined;
   generator?: string | undefined;
@@ -491,6 +634,27 @@ export interface DecodedGeneratedImages {
   hasGeneratedImageEvidence: boolean;
 }
 
+function generatedImageSize(fields: readonly ProtoField[], ...path: number[]): GeneratedImageSize | null {
+  let current: readonly ProtoField[] = fields;
+  for (const n of path) {
+    const found = current.find(f => f.number === n && f.wire === 2);
+    if (!found) return null;
+    const parsed = parseMessageStrict(found.payload);
+    if (parsed.malformed) return null;
+    current = parsed.fields;
+  }
+  const width = optionalScalar(current, 1);
+  const height = optionalScalar(current, 2);
+  return width !== null && height !== null && width > 0 && height > 0 && width <= 65535 && height <= 65535
+    ? { width, height }
+    : null;
+}
+
+// Opaque, turn-local Google download tickets must not end up in public assets,
+// telemetry or serialized error objects. Only retain a bounded copy of field 3.
+const imageDownloadTickets = new WeakMap<GeneratedImage, Buffer>();
+export const imageDownloadTicket = (asset: GeneratedImage): Buffer | undefined => imageDownloadTickets.get(asset);
+
 export function decodeGeneratedImagesDetailed(fields: readonly ProtoField[]): DecodedGeneratedImages {
   const images: GeneratedImage[] = [];
   const seenUrls = new Set<string>();
@@ -531,15 +695,28 @@ export function decodeGeneratedImagesDetailed(fields: readonly ProtoField[]): De
         }
         if (!url || seenUrls.has(url)) return;
         seenUrls.add(url);
-        images.push({
+        const imageSize = generatedImageSize(img, 14);
+        const displaySize = generatedImageSize(fileMeta8, 16);
+        const downloadSize = generatedImageSize(img, 9, 16);
+        const entry: GeneratedImage = {
           url,
+          ...(imageSize ? { imageSize } : {}),
+          ...(displaySize ? { displaySize } : {}),
+          ...(downloadSize ? { downloadSize } : {}),
+          ...(altDownloadUrl && altDownloadUrl !== url ? { distinctDownloadUrl: true } : {}),
           ...(mimeType ? { mimeType } : {}),
           ...(imageId ? { imageId } : {}),
           ...(generator ? { generator } : {}),
           ...(isPositiveSafeInt(width) ? { width } : {}),
           ...(isPositiveSafeInt(height) ? { height } : {}),
           ...(isPositiveSafeInt(fileSize) ? { fileSize } : {}),
-        });
+        };
+        images.push(entry);
+        const tickets = img.filter(f => f.number === 3);
+        const ticket = tickets[0];
+        if (tickets.length === 1 && ticket && ticket.wire === 2 && ticket.payload.length > 0 && ticket.payload.length <= 128 * 1024) {
+          imageDownloadTickets.set(entry, Buffer.from(ticket.payload));
+        }
       }, false);
     }, false);
   });
@@ -695,19 +872,24 @@ export function frameGrpcMessage(bytes: Buffer): Buffer {
 /** Portable streaming frame reader. No network, token, App or IPC dependencies. */
 export class GrpcMessageReader {
   maxBytes: number;
+  maxDecodedBytes: number;
   header: Buffer;
   headerBytes: number;
   expectedLength: number | null;
+  expectedCompressed: boolean;
   payloadBuf: Buffer | null;
   payloadBytes: number;
   closed: boolean;
 
-  constructor({ maxBytes = MAX_MESSAGE_BYTES }: { maxBytes?: number | undefined } = {}) {
+  constructor({ maxBytes = MAX_MESSAGE_BYTES, maxDecodedBytes = maxBytes }: { maxBytes?: number | undefined; maxDecodedBytes?: number | undefined } = {}) {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_MESSAGE_BYTES) throw new RangeError('Invalid frame budget');
+    if (!Number.isSafeInteger(maxDecodedBytes) || maxDecodedBytes < 1 || maxDecodedBytes > MAX_MESSAGE_BYTES) throw new RangeError('Invalid decoded frame budget');
     this.maxBytes = maxBytes;
+    this.maxDecodedBytes = maxDecodedBytes;
     this.header = Buffer.allocUnsafe(5);
     this.headerBytes = 0;
     this.expectedLength = null;
+    this.expectedCompressed = false;
     this.payloadBuf = null;
     this.payloadBytes = 0;
     this.closed = false;
@@ -716,6 +898,12 @@ export class GrpcMessageReader {
     if (this.closed) throw new Error('Reader already closed');
     if (!Buffer.isBuffer(bytes)) throw new TypeError('Expected Buffer');
     const frames: Buffer[] = [];
+    let decodedBytes = 0;
+    const decode = (payload: Buffer): Buffer => {
+      const out = this.#decodeFrame(payload, this.maxDecodedBytes - decodedBytes);
+      if (this.expectedCompressed) decodedBytes += out.length;
+      return out;
+    };
     let offset = 0;
     while (offset < bytes.length) {
       if (this.expectedLength === null) {
@@ -724,12 +912,15 @@ export class GrpcMessageReader {
         this.headerBytes += take;
         offset += take;
         if (this.headerBytes < 5) continue;
-        if (this.header[0] !== 0) throw new Error('Compressed gRPC messages not supported');
+        const flag = this.header[0];
+        if (flag !== 0 && flag !== 1) throw new Error('Invalid gRPC frame flag');
+        this.expectedCompressed = flag === 1;
         const length = this.header.readUInt32BE(1);
         if (length > this.maxBytes) throw new RangeError('gRPC frame exceeds budget');
         if (length === 0) {
-          frames.push(Buffer.alloc(0));
+          frames.push(decode(Buffer.alloc(0)));
           this.headerBytes = 0;
+          this.expectedCompressed = false;
           continue;
         }
         this.expectedLength = length;
@@ -741,9 +932,10 @@ export class GrpcMessageReader {
         const owned = Buffer.allocUnsafe(take);
         bytes.copy(owned, 0, offset, offset + take);
         offset += take;
-        frames.push(owned);
+        frames.push(decode(owned));
         this.headerBytes = 0;
         this.expectedLength = null;
+        this.expectedCompressed = false;
         this.payloadBytes = 0;
         continue;
       }
@@ -754,14 +946,22 @@ export class GrpcMessageReader {
       offset += take;
       this.payloadBytes += take;
       if (this.payloadBytes === this.expectedLength) {
-        frames.push(this.payloadBuf);
+        frames.push(decode(this.payloadBuf));
         this.payloadBuf = null;
         this.headerBytes = 0;
         this.expectedLength = null;
+        this.expectedCompressed = false;
         this.payloadBytes = 0;
       }
     }
     return frames;
+  }
+  /** gzip-compressed gRPC message payloads stay bounded per frame and per push() output budget. */
+  #decodeFrame(payload: Buffer, remainingBytes: number): Buffer {
+    if (!this.expectedCompressed) return payload;
+    if (payload.length === 0) throw new Error('Compressed gRPC frame is empty');
+    if (remainingBytes < 1) throw new RangeError('gRPC decoded frame budget exceeded');
+    return zlib.gunzipSync(payload, { maxOutputLength: remainingBytes });
   }
   finish(): void {
     this.closed = true;

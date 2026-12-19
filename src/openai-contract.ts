@@ -11,8 +11,8 @@ import { MAX_IMAGES, createValidatedImageCache, resolveMaxImages } from './image
 import type { ValidatedImageCache } from './image-input.ts';
 import { PROMPT_TOOL_LIMITS, resolvePromptToolLimits } from './prompt-tool-schema.ts';
 import type { PromptToolLimits, PromptToolLimitsInput } from './prompt-tool-schema.ts';
-import { isNativeSearchModeAllowed, isNativeYoutubeModeAllowed } from './openai-models.ts';
-import { fail, keys, requestBudget, content, settings, compatibility, validateInertOpenAIFields, validateToolCallExtraContent, MAX_MESSAGES, validBoundedChars, strippedText, validateReplayAnnotations, id } from './openai-request-validation.ts';
+import { isNativeSearchModeAllowed, isNativeYoutubeModeAllowed, ignoresThinkingInput } from './openai-models.ts';
+import { fail, keys, requestBudget, content, requestedModel, settings, compatibility, validateInertOpenAIFields, validateToolCallExtraContent, MAX_MESSAGES, validBoundedChars, strippedText, validateReplayAnnotations, id } from './openai-request-validation.ts';
 import { hasControlChars } from './text-guards.ts';
 import { stripToolAnnotations, buildCanonicalPrompt } from './openai-canonical-prompt.ts';
 import { CANONICAL_BUILT } from './openai-canonical-types.ts';
@@ -20,7 +20,7 @@ import type { CanonicalBody, CanonicalMessage, CanonicalToolCall, ChatRequestPay
 
 export { CANONICAL_BUILT } from './openai-canonical-types.ts';
 export type { RequestRecord, ChatRequestPayload, UrlCitationAnnotation, CanonicalContentPart, CanonicalToolCall, CanonicalMessage, CanonicalBuilt, CanonicalBody, ProviderResult, ResponseWriterLike } from './openai-canonical-types.ts';
-export { NATIVE_MODELS, MODEL_ALIASES, MODEL_MODES, NATIVE_SEARCH_THINKING_LEVELS, NATIVE_YOUTUBE_THINKING_LEVELS, isNativeSearchModeAllowed, isNativeYoutubeModeAllowed, isNativeToolThinkingPromotionAllowed, extractPublicYouTubeVideoId, hasPublicYouTubeUrl, MODEL_SPECS, canonicalModel, REASONING_EFFORT_LEVELS } from './openai-models.ts';
+export { NATIVE_MODELS, MODEL_ALIASES, MODEL_MODES, hasFastAttribution, temporaryChatForMode, MODEL_ATTRIBUTION, ATTRIBUTION_TESTS, requiresAttribution, hasExpectedAttribution, fixedThinkingLevelFor, ignoresThinkingInput, FREE_TIER_MODELS, FREE_TIER_DEFAULT_MODEL, freeTierEffectiveModel, NATIVE_SEARCH_THINKING_LEVELS, NATIVE_YOUTUBE_THINKING_LEVELS, isNativeSearchModeAllowed, isNativeYoutubeModeAllowed, isNativeToolThinkingPromotionAllowed, extractPublicYouTubeVideoId, hasPublicYouTubeUrl, MODEL_SPECS, canonicalModel, REASONING_EFFORT_LEVELS } from './openai-models.ts';
 export type { ModelSpec } from './openai-models.ts';
 export { PROMPT_MAX_BYTES, DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES, NATIVE_YOUTUBE_PROMPT_MAX_BYTES, resolveNativeSearchMaxPromptBytes, MAX_STRIPPED_REASONING_BYTES, MAX_MESSAGES } from './openai-request-validation.ts';
 export { buildToolTailReminder, buildCanonicalPrompt } from './openai-canonical-prompt.ts';
@@ -33,7 +33,9 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
   keys(payload, ['model', 'messages', 'tools', 'tool_choice', 'thinking_level', 'reasoning_effort', 'stream', 'stream_options', 'store', 'parallel_tool_calls', 'reasoning', 'include', 'prompt_cache_key', 'client_metadata', 'native_search', 'native_youtube', 'max_tokens', 'max_completion_tokens', 'temperature', 'top_p', 'presence_penalty', 'frequency_penalty', 'seed', 'logprobs', 'top_logprobs', 'response_format', 'user', 'metadata', 'stop', 'n', 'service_tier', 'logit_bias', 'verbosity', 'modalities']);
   requestBudget(payload, { maxImages: imageLimit });
   validateInertOpenAIFields(payload);
-  const compat = compatibility(payload);
+  const requested = requestedModel(payload);
+  const ignoreEffort = typeof requested.alias === 'string' && ignoresThinkingInput(requested.alias, { nativeTool: requested.nativeTool });
+  const compat = compatibility(payload, { ignoreEffort });
   const resolved = settings(payload, { allowAutoModel });
   const response_format = _responseFormat !== undefined ? _responseFormat : normalizeChatResponseFormat(payload.response_format);
   if (resolved.native_search && resolved.native_youtube) fail('NATIVE_TOOL_CONFLICT');
@@ -43,6 +45,9 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
       ? isNativeYoutubeModeAllowed(resolved.model, resolved.thinking_level)
       : isNativeSearchModeAllowed(resolved.model, resolved.thinking_level);
     if (!modeAllowed) fail(`UNSUPPORTED_${prefix}_MODE`);
+    // Search runs in a temporary chat, where upstream answers with Auto whatever
+    // model was named. Run it as Auto so the answer is returned and labelled Auto.
+    if (resolved.native_search) resolved.model = 'gemini-auto';
     if (response_format) fail(`${prefix}_RESPONSE_FORMAT_CONFLICT`);
     if ((payload.tools !== undefined && (!Array.isArray(payload.tools) || payload.tools.length)) || (payload.tool_choice !== undefined && payload.tool_choice !== 'auto') || payload.parallel_tool_calls !== undefined) fail(`${prefix}_TOOL_CONFLICT`);
     if (Array.isArray(payload.messages) && (payload.messages as unknown[]).some((messageRaw: unknown) => { const message = messageRaw as Record<string, unknown> | null; return message?.role === 'tool' || message?.tool_calls !== undefined || message?.tool_call_id !== undefined; })) fail(`${prefix}_TOOL_HISTORY_UNSUPPORTED`);

@@ -19,6 +19,8 @@ export { NATIVE_MODELS, normalizeChatRequest, writeChatResponse };
 export type { NativeTurnEvent, NativeTurnHandle, OpenTurnFunction, AuthManagerLike, NativeTurnContext, NativeTurnResult } from './native-turn-types.ts';
 
 export const EXECUTE_NATIVE_TURN = Symbol('executeNativeTurn');
+// Only the internal Search/YouTube transport wrapper owns report classification.
+export const INSPECTED_TOOL_REPORTS = Symbol('inspectedToolReports');
 const NOOP_DELTA: NativeDeltaHandler = (): void => {};
 
 export interface NativeDirectProviderOptions {

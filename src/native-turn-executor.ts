@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion, errorCode, plainObject } from './tool-protocol.ts';
 import type { SplitterEvent, SplitterToolCall, ToolCallSplitter } from './tool-protocol.ts';
-import { MODEL_MODES, PROMPT_MAX_BYTES, CANONICAL_BUILT, buildCanonicalPrompt } from './openai-contract.ts';
+import { MODEL_ATTRIBUTION, MODEL_MODES, ATTRIBUTION_TESTS, PROMPT_MAX_BYTES, CANONICAL_BUILT, requiresAttribution, temporaryChatForMode, buildCanonicalPrompt } from './openai-contract.ts';
 import type { CanonicalBody } from './openai-contract.ts';
 import { safeNativeEvidence } from './gateway/native-evidence.ts';
 import { mergeQuotaObservation } from './gateway/quota.ts';
@@ -22,6 +22,7 @@ import { safeFailure, failWithEvidence, commonPrefixBytes } from './native-error
 import { errorField } from './gateway/native-media-errors.ts';
 import { resolveNativeImageAttachments } from './gateway/image-upload.ts';
 import type { NativeTurnContext, NativeDeltaHandler, NativeTurnResult, NativeTurnEvent, NativeTurnHandle } from './native-turn-types.ts';
+import { INSPECTED_TOOL_REPORTS } from './native-provider.ts';
 import type { NativeDirectProvider } from './native-provider.ts';
 
 const fail = (code: string, status: number = 502): never => { throw protocolError(code, status); };
@@ -31,9 +32,7 @@ function clearErrorField(error: unknown, key: string): void {
   if (error === null || typeof error !== 'object') return;
   Reflect.deleteProperty(error, key);
 }
-const HYDROGEN_ATTRIBUTION = /\bhydrogen\b/i;
-const NEON_ATTRIBUTION = /\bneon\b/i;
-const CARBON_ATTRIBUTION = /\bcarbon\b/i;
+
 const ASYNC_DEEP_THINK_PLACEHOLDER_RE = /^\s*I'm on it\.\s*Responses with Deep Think can take some time, so check back in a bit\.\s*https?:\/\/googleusercontent\.com\/agentic_processing_chip\/\d+\s*$/i;
 const ASYNC_DEEP_THINK_MAX_LENGTH = 256;
 const NON_WHITESPACE_RE = /\S/;
@@ -140,7 +139,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   } else {
     messages = appendRecovery(messages);
   }
-  const isAutoModel = provider.allowAutoModel && body.model === 'gemini-auto';
+  const autoSearch = Boolean(body.native_search) && body.model === 'gemini-auto';
+  const isAutoModel = (provider.allowAutoModel || autoSearch) && body.model === 'gemini-auto';
   const modeCategory: number | undefined | null = isAutoModel ? null : MODEL_MODES[body.model as string];
   const modeMatches = (mode: number | bigint | null | undefined): boolean => isAutoModel
     ? (mode === null || (Number.isSafeInteger(mode) && (mode as number) >= 0 && (mode as number) <= 64))
@@ -166,9 +166,10 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   const timer = setTimeout(() => { stop(protocolError('NATIVE_TURN_TIMEOUT', 504)); }, timeoutMs);
   const isControllerAborted = (): boolean => controller.signal.aborted;
   const bounded = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, deadline]);
-  const requiresHydrogen = body.model === 'gemini-hydrogen';
-  const requiresNeon = body.model === 'gemini-neon';
-  const requiresCarbon = body.model === 'gemini-carbon';
+  // Attribution requirements are declared once in openai-contract (mode-1 Helium and its
+  // level-pinned gemini-helium-low variant share the same FAST attribution check).
+  const attributionKind = requiresAttribution(body.model) ? MODEL_ATTRIBUTION[body.model as string] : undefined;
+  const requiredAttribution = attributionKind !== undefined ? ATTRIBUTION_TESTS[attributionKind] : null;
   let rawText = '', lastRawLf = -1, lastCallerMarkerIdx = 0, hasNonWhitespaceRawText = false, frames = 0, received = 0;
   let observedMode: number | bigint | null = null, observedThinking: number | null = null;
   let modelComplete = false, modelCompleteAt: number | null = null, lastTextProgressAt: number | null = null, lastGenerationProgressAt: number | null = null, ended = false, grpc: number | null = null, httpStatus: number | null = null, downgrade = false, phase = 'auth';
@@ -176,7 +177,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   const includeThoughts = context.includeThoughts === true && !body.native_search && !body.native_youtube;
   let reasoningContent = '', thoughtSnapshot = '', reasoningBytes = 0, sentReasoningLength = 0, thoughtEmissionDisabled = false, thoughtWrapped12_1_1 = false;
   let observedFallback: number | bigint | null = null, downgradeReason: number | bigint | null = null, observedAttribution: string | null = null;
-  const attributionMatches = (value: string | null | undefined): boolean => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));
+  const attributionMatches = (value: string | null | undefined): boolean => requiredAttribution === null || requiredAttribution(value);
   const attributionVerified = (): boolean => attributionMatches(observedAttribution);
   const isModeVerified = (): boolean => !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
   let snapshotId: string | null = null, revisionCount = 0, quotaObservation: SafeQuota | null = null, quotaFrames = 0;
@@ -407,7 +408,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       phase = 'open';
       const opened = bestEffortValue(() => context.timing?.openStart?.());
       const markHeaders = typeof opened === 'function' ? (opened as () => void) : null;
-      turn = openTurn(token, { messages, images: attachments, temporaryChat: true,
+      turn = openTurn(token, { messages, images: attachments, temporaryChat: temporaryChatForMode(modeCategory),
         ...(continuationRequest ? { continuation: continuationRequest.bytes } : {}),
         modeCategory: isAutoModel ? null : modeCategory,
         thinkingLevel: isAutoModel ? null : body.thinking_level,
@@ -630,7 +631,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
             capturedContinuation = ext1014;
           }
         }
-        const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1 });
+        const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1, nativeToolTurn: turn[INSPECTED_TOOL_REPORTS] === true });
         if (info?.thoughtWrapped) thoughtWrapped12_1_1 = true;
         if (captureContinuation && info?.conversationId) {
           verifyContinuationConvId(info.conversationId);
@@ -663,8 +664,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         }
         // Final generate evidence must name the requested mode unless auto selection is enabled.
         // Prior proven rejection is sticky; an unresolved zero is not a proven downgrade.
-        if (!isAutoModel) {
-          if (observedMode !== null && observedMode !== 0 && observedMode !== modeCategory) downgrade = true;
+        if (!isAutoModel || autoSearch) {
+          if (!isAutoModel && observedMode !== null && observedMode !== 0 && observedMode !== modeCategory) downgrade = true;
           if (info.fallback === 1 || (info.downgradeReason !== null && info.downgradeReason !== 0)) downgrade = true;
         }
         if (info.thinkingLevel !== null) {
@@ -1032,7 +1033,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     return result;
   } catch (caughtError) {
     let error: unknown = caughtError;
-    const modeVerified = isModeVerified();
+    const errCode = errorCode(error);
+    const toolRejected = errCode === 'UNSUPPORTED_NATIVE_TOOL_REPORT' || errCode === 'UNSUPPORTED_NATIVE_TOOL_EVENT';
+    const modeVerified = !toolRejected && isModeVerified();
     // Only an accepted snapshot may authorize releasing held tool calls; a rejected
     // frame (wrong identity or failed rebase) must never promote old draft calls.
     const snapshotAccepted = !REJECTED_SNAPSHOT_CODES.has(errorCode(error) ?? '');

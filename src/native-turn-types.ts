@@ -14,6 +14,7 @@ export interface NativeTurnHandle {
   events: AsyncIterable<NativeTurnEvent>;
   cancel?: (() => void) | undefined;
   getSafeStatus?: (() => Record<string, unknown>) | undefined;
+  [key: symbol]: unknown;
 }
 export type OpenTurnFunction = (token: string, request: Record<string, unknown>) => NativeTurnHandle;
 export type WireMessageRenderer = (images: readonly { kind?: unknown; mimeType?: unknown }[]) => Array<{ role: string; content: string }>;

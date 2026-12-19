@@ -1,6 +1,7 @@
 import { callUnaryGrpc, ROBIN_ORIGIN } from './unary-grpc-transport.ts';
 import type { UnaryGrpcCallOptions, UnaryGrpcError, UnaryGrpcEvidence, UnaryGrpcResult } from './unary-grpc-transport.ts';
 import { decodeBoundedVarint, findUniqueField, parse } from "../../native-wire/protobuf.ts";
+import { canonicalModel } from "../openai-models.ts";
 
 const MAX = 1024 * 1024;
 const text = new TextDecoder("utf-8", { fatal: true });
@@ -186,7 +187,7 @@ export function decodePassiveQuota(clientBytes: unknown, observedModel: unknown,
     boundedArray(budgets, 32); boundedArray(refills, 32);
     if (!budgets.length && !refills.length) return null;
     const observedAt = new Date().toISOString();
-    return { source: "official", status: "ok", updatedAt: observedAt, budgetsUpdatedAt: budgets.length ? observedAt : null, refillsUpdatedAt: refills.length ? observedAt : null, usageUpdatedAt: null, lastAttemptAt: null, errorCode: null, budgets, refills, usageRows: [], provider: "google-robin", ...(observedModel ? { observedModel: observedModel as string } : {}) };
+    return { source: "official", status: "ok", updatedAt: observedAt, budgetsUpdatedAt: budgets.length ? observedAt : null, refillsUpdatedAt: refills.length ? observedAt : null, usageUpdatedAt: null, lastAttemptAt: null, errorCode: null, budgets, refills, usageRows: [], provider: "google-robin", ...(typeof observedModel === "string" && observedModel ? { observedModel: canonicalModel(observedModel) } : {}) };
   } catch { return { source: "unknown", status: "error", updatedAt: null, lastAttemptAt: null, errorCode: "INVALID_QUOTA_METADATA", budgets: [], refills: [], usageRows: [], provider: "google-robin" }; }
 }
 

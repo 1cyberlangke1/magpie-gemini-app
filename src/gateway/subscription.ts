@@ -5,16 +5,23 @@ import type { UnaryGrpcCallOptions, UnaryGrpcError, UnaryGrpcResult } from './un
 // GetUsageInfo.user_tier (field 2) is unreliable on upstream (reports TIER1 even for Free accounts).
 import { decodeBoundedVarint, findUniqueField, parse, lengthDelimited } from '../../native-wire/protobuf.ts';
 import { buildRequestMetadata } from '../../native-wire/robin-current.ts';
+import { canonicalModel } from '../openai-models.ts';
 import { fault } from './oauth-client-defaults.ts';
-export const SUBSCRIPTION_FIELDS = Object.freeze({ nativeTier: 21, isForced: 29 });
+export const SUBSCRIPTION_FIELDS = Object.freeze({ nativeTier: 21, isForced: 29, nativePromo: 33 });
 const TIERS: Readonly<Record<number, string>> = Object.freeze({ 1: 'free', 2: 'pro', 3: 'ultra', 4: 'plus', 5: 'ultra_neon' });
+const PROMOS: Readonly<Record<number, string>> = Object.freeze({ 1: 'student', 2: 'jio' });
 // Confirmed Free and Plus accounts are excluded from Neon and Carbon by default;
 // Pro and Ultra accounts are eligible (actual entitlement is still verified upstream per account).
 const EXCLUDED_PREMIUM_TIERS = new Set(['free', 'plus']);
-export const isModelExcludedForTier = (model: unknown, tier: unknown): boolean =>
-  (model === 'gemini-neon' || model === 'gemini-carbon') &&
-  typeof tier === 'string' &&
-  EXCLUDED_PREMIUM_TIERS.has(tier);
+// Confirmed Free accounts cannot run full 256k/thinking-2 Helium (they use gemini-helium-low instead).
+const EXCLUDED_HELIUM_TIERS = new Set(['free']);
+export const isModelExcludedForTier = (model: unknown, tier: unknown): boolean => {
+  if (typeof tier !== 'string') return false;
+  const resolved = canonicalModel(model);
+  if (resolved === 'gemini-neon' || resolved === 'gemini-carbon') return EXCLUDED_PREMIUM_TIERS.has(tier);
+  if (resolved === 'gemini-helium') return EXCLUDED_HELIUM_TIERS.has(tier);
+  return false;
+};
 const NAMES: Readonly<Record<number, string>> = Object.freeze({ 0: 'TIER_UNSPECIFIED', 1: 'BASIC_USER', 2: 'TIER1', 3: 'TIER2', 4: 'LITE_USER', 5: 'TIER_NEON' });
 // Read-only GetUserStatus request with RequestMetadata (field 1) advertising ENABLE_USER_SUBSCRIPTION_TIER (529).
 /** 输入：无；输出：GetUserStatus 请求体；行为：元数据声明订阅档位能力。 */
@@ -40,6 +47,8 @@ export interface SafeSubscription {
   nativeState: null;
   membershipStatus: string;
   isForced: boolean | null;
+  nativePromo: number | null;
+  promo: string | null;
   updatedAt: string | null;
   lastAttemptAt: string | null;
   errorCode: string | null;
@@ -52,14 +61,18 @@ export function decodeSubscription(payload: unknown): SafeSubscription {
     const reject = (): never => { throw Error(); };
     const foundField = findUniqueField(fields, SUBSCRIPTION_FIELDS.nativeTier, reject, 0);
     const forcedField = findUniqueField(fields, SUBSCRIPTION_FIELDS.isForced, reject, 0);
+    const promoField = findUniqueField(fields, SUBSCRIPTION_FIELDS.nativePromo, reject, 0);
     const nativeTier = foundField ? decodeBoundedVarint(foundField.payload) : null;
     const isForced = forcedField ? decodeBoundedVarint(forcedField.payload, 1n) === 1 : null;
+    const nativePromo = promoField ? decodeBoundedVarint(promoField.payload) : null;
+    const promo = nativePromo !== null && nativePromo !== 0 ? (PROMOS[nativePromo] ?? 'unknown') : null;
     const tier = (nativeTier !== null ? TIERS[nativeTier] : undefined) ?? 'unknown';
     return {
       source: 'official', provider: 'google-robin', rpc: 'GetUserStatus',
       status: tier !== 'unknown' ? 'ok' : 'missing', tier, nativeTier,
       nativeTierName: nativeTier === null ? null : (NAMES[nativeTier] ?? 'UNRECOGNIZED'),
       nativeState: null, membershipStatus: 'unknown', isForced,
+      nativePromo, promo,
       updatedAt: null, lastAttemptAt: null, errorCode: null,
     };
   } catch { throw fault('INVALID_SUBSCRIPTION_METADATA', 502); }

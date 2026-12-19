@@ -1,8 +1,7 @@
 // Bounded admin diagnostics. Upstream error headers are text, never executable HTML.
 import { NATIVE_RESPONSE_LIMITS } from './native-response-limits.ts';
 import { bestEffortValue } from '../best-effort.ts';
-import { hasNonWhitespaceControlChars, stripControlChars } from '../text-guards.ts';
-import { parse as parseProto } from '../../native-wire/protobuf.ts';
+import { stripControlChars } from '../text-guards.ts';
 /** 输入：任意值与数值区间；输出：区间内整数或 null；行为：不做类型强制转换。 */
 export const bounded = (value: unknown, min: number, max: number): number | null =>
   Number.isSafeInteger(value) && typeof value === 'number' && value >= min && value <= max ? value : null;
@@ -190,46 +189,4 @@ export function safeNativeEvidence(value: unknown): SafeNativeEvidence | null {
   if (typeof value.http2GoawayReason === 'string' && KNOWN_GOAWAY_REASONS.has(value.http2GoawayReason)) out.http2GoawayReason = value.http2GoawayReason;
   if (value.http2FailureScope === 'session' || value.http2FailureScope === 'stream' || value.http2FailureScope === 'connection') out.http2FailureScope = value.http2FailureScope;
   return out;
-}
-const MAX_THOUGHT_SUMMARY_BYTES = 16384;
-const strictThoughtUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
-// Gemini 4 Neon emits non-tool thought-summary entries on field 6/8 when answering
-// without invoking a tool: strictly { 1: <utf8 text>, 6: { 1: <identical utf8 text> } }
-// with no field-2 ToolInvocation. Recognize only that exact benign shape.
-export function isThoughtSummaryStatus(statusFields: readonly ReturnType<typeof parseProto>[number][]): boolean {
-  if (statusFields.length !== 2) return false;
-  const label = statusFields.find((field) => field.number === 1 && field.wire === 2);
-  const wrapper = statusFields.find((field) => field.number === 6 && field.wire === 2);
-  if (
-    !label ||
-    !wrapper ||
-    label.payload.length === 0 ||
-    label.payload.length > MAX_THOUGHT_SUMMARY_BYTES ||
-    wrapper.payload.length > label.payload.length + 16 ||
-    (label.payload.length >= 3 && label.payload[0] === 0xef && label.payload[1] === 0xbb && label.payload[2] === 0xbf)
-  ) {
-    return false;
-  }
-  try {
-    const text = strictThoughtUtf8.decode(label.payload);
-    if (
-      !text.trim() ||
-      hasNonWhitespaceControlChars(text) ||
-      !/[^\s\p{Cf}]/u.test(text)
-    ) {
-      return false;
-    }
-    const wrapped = parseProto(wrapper.payload);
-    const wrappedField = wrapped[0];
-    return (
-      wrapped.length === 1 &&
-      wrappedField !== undefined &&
-      wrappedField.number === 1 &&
-      wrappedField.wire === 2 &&
-      wrappedField.payload.equals(label.payload)
-    );
-  } catch {
-    return false;
-  }
 }

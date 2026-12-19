@@ -14,7 +14,7 @@ export { DEFAULT_HTTP2_PING_INTERVAL_MS, DEFAULT_HTTP2_PING_TIMEOUT_MS, MAX_HTTP
 import { fault } from "./oauth-client-defaults.ts";
 import type { ConsumerToolInitialOptions } from "../../native-wire/consumer-tool-codec.ts";
 import type tls from "node:tls";
-import { PROMPT_MAX_BYTES } from "../openai-contract.ts";
+import { PROMPT_MAX_BYTES, temporaryChatForMode } from "../openai-contract.ts";
 import { bestEffort, observeNative } from '../best-effort.ts';
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './native-response-limits.ts';
 import { NativeTurnEventQueue } from './native-transport-queue.ts';
@@ -83,7 +83,7 @@ export function openDirectTurn(
     modeCategory = 3,
     thinkingLevel = 2,
     smartModelSelection = false,
-    temporaryChat = true,
+    temporaryChat = temporaryChatForMode(modeCategory),
     continuation,
     timeoutMs = 180000,
     pingIntervalMs,
@@ -162,7 +162,7 @@ export function openDirectTurn(
     received = 0;
   const transportStartedAt = Date.now();
   let pingWatchdog: NativePingWatchdog | null = null;
-  const reader = new GrpcMessageReader({ maxBytes: RESPONSE_LIMITS.frameBytes });
+  const reader = new GrpcMessageReader({ maxBytes: RESPONSE_LIMITS.frameBytes, maxDecodedBytes: RESPONSE_LIMITS.queuedBytes });
   const queue = new NativeTurnEventQueue(RESPONSE_LIMITS.queuedBytes, { onReturn: () => { cancel(); } });
   const detachSocketListeners = (): void => {
     const current = socket;

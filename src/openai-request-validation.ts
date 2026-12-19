@@ -2,7 +2,7 @@ import { codePointLength } from './prompt-tool-schema.ts';
 import { plainObject, protocolError } from './tool-protocol.ts';
 import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, normalizeImageUrl, normalizeAudioInput, normalizeVideoUrl, normalizeDocumentFile, resolveMaxImages } from './image-input.ts';
 import type { ValidatedImageCache } from './image-input.ts';
-import { NATIVE_MODELS, canonicalModel, REASONING_EFFORT_LEVELS } from './openai-models.ts';
+import { NATIVE_MODELS, canonicalModel, fixedThinkingLevelFor, ignoresThinkingInput, REASONING_EFFORT_LEVELS } from './openai-models.ts';
 import type { CanonicalContentPart, RequestRecord } from './openai-canonical-types.ts';
 import { isSafeWebUrl } from './image-url.ts';
 
@@ -266,18 +266,31 @@ export interface CanonicalSettings {
   native_youtube?: true | undefined;
   [key: string]: unknown;
 }
+export function requestedModel(body: RequestRecord): { search: boolean; nativeTool: boolean; model: unknown; alias: unknown } {
+  const search = body.native_search === true || body.native_search === 'auto';
+  const model = body.model === undefined ? (search ? 'gemini-auto' : 'gemini-neon') : body.model;
+  return {
+    search,
+    nativeTool: search || body.native_youtube === true,
+    model,
+    alias: typeof model === 'string' ? canonicalModel(model) : model,
+  };
+}
 export function settings(body: RequestRecord, { allowAutoModel = false }: { allowAutoModel?: boolean } = {}): CanonicalSettings {
-  const model = body.model === undefined ? 'gemini-neon' : body.model;
+  const { search, nativeTool, model, alias } = requestedModel(body);
   if (typeof model !== 'string') fail('UNSUPPORTED_MODEL', 400, 'model');
-  const alias = canonicalModel(model);
-  const allowedModels: readonly string[] = allowAutoModel ? [...NATIVE_MODELS, 'gemini-auto'] : NATIVE_MODELS;
-  if (!allowedModels.includes(alias)) fail('UNSUPPORTED_MODEL', 400, 'model');
-  const thinking = thinkingSettings(body);
+  const aliasStr = alias as string;
+  const allowedModels: readonly string[] = allowAutoModel || search ? [...NATIVE_MODELS, 'gemini-auto'] : NATIVE_MODELS;
+  if (!allowedModels.includes(aliasStr)) fail('UNSUPPORTED_MODEL', 400, 'model');
+  // A fixed-level model (or Auto smart selection) carries a fixed/absent wire level, so caller
+  // thinking hints are ignored rather than rejected. Native tool modes keep strict validation.
+  const fixedLevel = fixedThinkingLevelFor(aliasStr);
+  const thinking = fixedLevel ?? (ignoresThinkingInput(aliasStr, { nativeTool }) ? 2 : thinkingSettings(body));
   if (body.stream !== undefined && typeof body.stream !== 'boolean') fail('INVALID_STREAM', 400, 'stream');
   if (body.native_search !== undefined && typeof body.native_search !== 'boolean' && body.native_search !== 'auto') fail('INVALID_NATIVE_SEARCH', 400, 'native_search');
   if (body.native_youtube !== undefined && typeof body.native_youtube !== 'boolean') fail('INVALID_NATIVE_YOUTUBE', 400, 'native_youtube');
   return {
-    model: alias,
+    model: aliasStr,
     thinking_level: thinking,
     stream: (body.stream as boolean | undefined) ?? false,
     ...(body.native_search === true || body.native_search === 'auto' ? { native_search: body.native_search } : {}),
@@ -286,7 +299,7 @@ export function settings(body: RequestRecord, { allowAutoModel = false }: { allo
 }
 // Known sampling/format hints are inert and deliberately omitted from the
 // canonical body, prompt and native request. Token hints remain disclosed below.
-export function compatibility(payload: RequestRecord): Record<string, unknown> {
+export function compatibility(payload: RequestRecord, { ignoreEffort = false }: { ignoreEffort?: boolean } = {}): Record<string, unknown> {
   if (payload.store !== undefined && payload.store !== false && payload.store !== null) fail('UNSUPPORTED_STORE', 400, 'store');
   if (payload.parallel_tool_calls !== undefined && typeof payload.parallel_tool_calls !== 'boolean') fail('INVALID_PARALLEL_TOOL_CALLS', 400, 'parallel_tool_calls');
   let reasoning: Record<string, unknown> | undefined;
@@ -294,7 +307,7 @@ export function compatibility(payload: RequestRecord): Record<string, unknown> {
     keys(payload.reasoning, ['summary', 'effort'], 'reasoning');
     const reasoningRecord = payload.reasoning as Record<string, unknown>;
     if (reasoningRecord.summary !== undefined && reasoningRecord.summary !== 'none') fail('UNSUPPORTED_REASONING');
-    reasoning = { ...(reasoningRecord.summary === undefined ? {} : {summary:'none'}), ...(reasoningRecord.effort === undefined ? {} : {effort:reasoningRecord.effort}) };
+    reasoning = { ...(reasoningRecord.summary === undefined ? {} : {summary:'none'}), ...(reasoningRecord.effort === undefined || ignoreEffort ? {} : {effort:reasoningRecord.effort}) };
   }
   if (payload.include !== undefined) fail('UNSUPPORTED_INCLUDE');
   let prompt_cache_key: string | undefined;
@@ -316,7 +329,7 @@ export function compatibility(payload: RequestRecord): Record<string, unknown> {
     // Only retain that a hint was supplied, never its ignored value.
     tokenHints[key] = true;
   }
-  return { ...tokenHints, ...(payload.store === false ? { store: false } : {}), ...(payload.parallel_tool_calls === undefined ? {} : { parallel_tool_calls: payload.parallel_tool_calls }), ...(payload.reasoning_effort === undefined ? {} : {reasoning_effort:payload.reasoning_effort}), ...(reasoning ? { reasoning } : {}), ...(prompt_cache_key !== undefined ? { prompt_cache_key } : {}), ...(client_metadata ? { client_metadata } : {}) };
+  return { ...tokenHints, ...(payload.store === false ? { store: false } : {}), ...(payload.parallel_tool_calls === undefined ? {} : { parallel_tool_calls: payload.parallel_tool_calls }), ...(payload.reasoning_effort === undefined || ignoreEffort ? {} : {reasoning_effort:payload.reasoning_effort}), ...(reasoning ? { reasoning } : {}), ...(prompt_cache_key !== undefined ? { prompt_cache_key } : {}), ...(client_metadata ? { client_metadata } : {}) };
 }
 
 const SERVICE_TIERS = new Set(['auto', 'default', 'flex', 'priority', 'scale']);
