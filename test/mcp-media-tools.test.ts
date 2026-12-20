@@ -260,6 +260,7 @@ void test('gemini_generate_video happy path polls turn, saves video + thumbnail,
         width: 1,
         height: 1,
       })),
+    deleteConversation: () => runAsync(() => ({ ok: true })),
   }));
 
   const res = await handlers.callTool('gemini_generate_video', {
@@ -271,7 +272,7 @@ void test('gemini_generate_video happy path polls turn, saves video + thumbnail,
 
   assert.equal(res.isError, undefined, firstText(res));
   assert.equal(pollCalls, 1);
-  assert.equal(seenTemporaryChat, true);
+  assert.equal(seenTemporaryChat, false);
   assert.deepEqual(fs.readFileSync(videoPath), FAKE_MP4);
   assert.deepEqual(fs.readFileSync(thumbPath), TINY_PNG);
   assert.equal(res.content.length, 2);

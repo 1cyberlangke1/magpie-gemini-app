@@ -232,7 +232,7 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
     },
     {
       name: 'gemini_generate_video',
-      description: 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; temporary chat).',
+      description: 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; auto-deleted after completion).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,

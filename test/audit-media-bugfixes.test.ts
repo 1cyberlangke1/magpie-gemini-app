@@ -183,9 +183,10 @@ void describe('audit media generation and attachment bugfixes', () => {
     );
   });
 
-  void it('3. runNativeVideoGeneration uses temporaryChat and preserves commit metadata when openTurn throws a primitive after commit', async () => {
+  void it('3. runNativeVideoGeneration disables temporaryChat for polling, cleans up, and preserves commit metadata when openTurn throws a primitive after commit', async () => {
     const req = normalizeVideoGenerationRequest({ prompt: 'a cat riding a skateboard' });
     let seenTemporaryChat: boolean | undefined;
+    const deletedIds: string[] = [];
 
     const openTurn = (_token: string, options: { temporaryChat?: boolean }) => {
       seenTemporaryChat = options.temporaryChat;
@@ -202,13 +203,18 @@ void describe('audit media generation and attachment bugfixes', () => {
       () =>
         runNativeVideoGeneration('ya29.test-token', req, {
           openTurn: openTurn as unknown as RunNativeVideoGenerationOptions['openTurn'],
+          deleteConversation: (_tok, convId) => {
+            deletedIds.push(String(convId));
+            return Promise.resolve({ ok: true, httpStatus: 200, grpcStatus: 0 });
+          },
         }),
       (err: unknown) => {
         assert.equal((err as { generationCommitted?: unknown }).generationCommitted, true);
         return true;
       },
     );
-    assert.equal(seenTemporaryChat, true);
+    assert.equal(seenTemporaryChat, false);
+    assert.deepEqual(deletedIds, ['c_prim_throw_1']);
   });
 
   void it('4. runNativeMusicGeneration preserves committed music track when cover auth refresh throws NATIVE_TURN_TIMEOUT', async () => {

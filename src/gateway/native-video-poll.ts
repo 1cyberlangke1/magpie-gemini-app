@@ -73,7 +73,7 @@ export async function pollNativeVideoTurn(
       videoGenerationCapabilities: true,
     },
     generateMessageTree: true,
-    temporaryChat: true,
+    temporaryChat: false,
   });
 
   const outcome = await sendUnaryGrpcRaw({

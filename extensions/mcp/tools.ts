@@ -708,6 +708,7 @@ export function createMcpToolHandlers({
         pollTurn: pollVideoTurn as never,
         downloadVideo: downloadGeneratedVideo as never,
         downloadThumbnail: downloadGeneratedImage as never,
+        ...(deleteConversation ? { deleteConversation: deleteConversation as never } : {}),
       }),
     );
 

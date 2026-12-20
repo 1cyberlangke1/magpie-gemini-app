@@ -26,7 +26,10 @@ import type { NativeTransportEvent } from './native-transport.ts';
 import { uploadNativeImages as defaultUploadNativeImages } from './image-upload.ts';
 import type { ImageBlobCache } from './image-upload.ts';
 import { sanitizeUpstreamMessage } from './native-evidence.ts';
-import { isValidConversationId } from './native-conversation-cleanup.ts';
+import {
+  deleteNativeConversation as defaultDeleteNativeConversation,
+  isValidConversationId,
+} from './native-conversation-cleanup.ts';
 import { downloadGeneratedImage } from './native-image-download.ts';
 import {
   classifyNativeTurnEnd,
@@ -44,6 +47,7 @@ import { errorField, rejectMediaError as reject, type MediaGenerationError } fro
 
 interface VideoGenerationError extends MediaGenerationError {
   cause?: unknown;
+  conversationId?: string;
 }
 import { DEFAULT_VIDEO_GEN_TIMEOUT_MS } from './native-video-request.ts';
 import type { NormalizedVideoGenerationRequest } from './native-video-request.ts';
@@ -257,7 +261,7 @@ export async function startNativeVideoGeneration(
     modeCategory,
     thinkingLevel,
     smartModelSelection,
-    temporaryChat: true,
+    temporaryChat: false,
     allowNativeTools: true,
     nativeToolMode: 'video_generation',
     videoAspectRatio: normalizedRequest.aspectRatio,
@@ -291,6 +295,7 @@ export async function startNativeVideoGeneration(
       bestEffort(() => { onGenerationCommitted(); });
     }
   };
+  const safeCleanupId = (): string | null => (!conversationIdAmbiguous && conversationId ? conversationId : null);
 
   try {
     for await (const ev of turn.events) {
@@ -376,16 +381,24 @@ export async function startNativeVideoGeneration(
     }
   } catch (err) {
     evictStaleCachedBlobs(err);
-    throw isCommitted() ? ensureCommittedError(err) : err;
+    const cid = safeCleanupId();
+    const outErr = isCommitted() ? ensureCommittedError(err) : err;
+    if (outErr && typeof outErr === 'object' && cid) {
+      (outErr as VideoGenerationError).conversationId = cid;
+    }
+    throw outErr;
   } finally {
     bestEffort(() => { turn.cancel(); });
   }
 
+  const cid = safeCleanupId();
   const terminalError = classifyNativeTurnEnd(endEvent, { signal, mediaLabel: 'video' });
   if (terminalError) {
     evictStaleCachedBlobs(terminalError);
-    if (isCommitted()) terminalError.generationCommitted = true;
-    throw terminalError;
+    const terminalErrorWithId = terminalError as VideoGenerationError;
+    if (cid) terminalErrorWithId.conversationId = cid;
+    if (isCommitted()) terminalErrorWithId.generationCommitted = true;
+    throw terminalErrorWithId;
   }
 
   if (unexpectedToolSeen) {
@@ -393,7 +406,10 @@ export async function startNativeVideoGeneration(
       'NATIVE_VIDEO_UNEXPECTED_TOOL',
       'Upstream reported an unexpected non-video native tool invocation; response withheld for safety.',
       502,
-      { ...(isCommitted() ? { generationCommitted: true } : {}) },
+      {
+        ...(isCommitted() ? { generationCommitted: true } : {}),
+        ...(cid ? { conversationId: cid } : {}),
+      },
     );
   }
 
@@ -407,11 +423,19 @@ export async function startNativeVideoGeneration(
   }
 
   if (blockState.kind === 'error') {
-    throwVideoBlockError(blockState.error);
+    try {
+      throwVideoBlockError(blockState.error);
+    } catch (err) {
+      if (cid && err && typeof err === 'object') (err as VideoGenerationError).conversationId = cid;
+      throw err;
+    }
   }
 
   if (blockState.kind !== 'available' && blockState.kind !== 'pending') {
-    const errExtra = { ...(isCommitted() ? { generationCommitted: true } : {}) };
+    const errExtra = {
+      ...(isCommitted() ? { generationCommitted: true } : {}),
+      ...(cid ? { conversationId: cid } : {}),
+    };
     if (hadMalformedFrame) {
       reject(
         'NATIVE_VIDEO_RESPONSE_INVALID',
@@ -434,7 +458,7 @@ export async function startNativeVideoGeneration(
     model: normalizedRequest.model,
     attribution: formatMediaAttribution(attribution, modelDisplayName),
     modelDisplayName: modelDisplayName || null,
-    conversationId,
+    conversationId: cid,
     requestId,
     responseId,
     videos: blockState.kind === 'available' ? blockState.videos : [],
@@ -464,6 +488,7 @@ export interface RunNativeVideoGenerationOptions {
   downloadVideo?: typeof downloadGeneratedVideo | undefined;
   downloadGif?: typeof downloadGeneratedGif | undefined;
   downloadThumbnail?: typeof downloadGeneratedImage | undefined;
+  deleteConversation?: typeof defaultDeleteNativeConversation | undefined;
   onGenerationCommitted?: (() => void) | undefined;
   now?: (() => number) | undefined;
 }
@@ -472,6 +497,7 @@ export interface RunNativeVideoGenerationResult {
   model: string;
   attribution: string | null;
   modelDisplayName: string | null;
+  conversationCleanedUp: boolean | null;
   videos: Array<{
     data: Buffer;
     format: string;
@@ -504,6 +530,7 @@ export async function runNativeVideoGeneration(
     downloadVideo = downloadGeneratedVideo,
     downloadGif,
     downloadThumbnail = downloadGeneratedImage,
+    deleteConversation = defaultDeleteNativeConversation,
     onGenerationCommitted,
     now = Date.now,
   }: RunNativeVideoGenerationOptions = {},
@@ -518,20 +545,44 @@ export async function runNativeVideoGeneration(
     remainingMs,
     ensureCommittedError,
   });
-  const started = await startNativeVideoGeneration(tokenRefresher.getToken(), normalizedRequest, {
-    signal,
-    deadlineAt: effectiveDeadlineAt,
-    timeoutMs,
-    accountId,
-    blobCache,
-    uploadImages,
-    openTurn,
-    onGenerationCommitted,
-    now,
-  });
+  let createdConversationId: string | null = null;
+  const runCleanupOnce = async (overrideId?: unknown): Promise<boolean | null> => {
+    const targetId = overrideId ?? createdConversationId;
+    if (!targetId || typeof deleteConversation !== 'function') return null;
+    if (overrideId === undefined) createdConversationId = null;
+    try {
+      const res = await deleteConversation(tokenRefresher.getToken(), targetId, { timeoutMs: 10_000 });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  };
+
+  let started!: StartedNativeVideoGeneration;
+  try {
+    started = await startNativeVideoGeneration(tokenRefresher.getToken(), normalizedRequest, {
+      signal,
+      deadlineAt: effectiveDeadlineAt,
+      timeoutMs,
+      accountId,
+      blobCache,
+      uploadImages,
+      openTurn,
+      onGenerationCommitted,
+      now,
+    });
+    createdConversationId = started.conversationId || null;
+  } catch (err) {
+    const failedConvId = errorField(err, 'conversationId');
+    if (failedConvId) await runCleanupOnce(failedConvId);
+    throw err;
+  }
+
+  let conversationCleanedUp: boolean | null;
 
   // Once Phase 1 returned video or pending, generation is irrevocably committed.
-  // Wrap both Phase 1b (polling) and Phase 2 (download) in one committed boundary.
+  // Wrap both Phase 1b (polling) and Phase 2 (download) in one committed boundary
+  // and run best-effort DeleteConversation cleanup in `finally`.
   try {
     let blockState: VideoBlockState = started.videos.length
       ? { kind: 'available', videos: started.videos, pending: [], error: null }
@@ -704,6 +755,9 @@ export async function runNativeVideoGeneration(
       allowGgPath: true,
     });
 
+    // Run cleanup before returning so callers can observe `conversationCleanedUp: true | false | null`
+    // without ever discarding a successfully downloaded MP4.
+    conversationCleanedUp = await runCleanupOnce();
     const resolvedWidth = downloaded.width || selected.width;
     const resolvedHeight = downloaded.height || selected.height;
     const resolvedDurationMs = selected.durationMs;
@@ -713,6 +767,7 @@ export async function runNativeVideoGeneration(
       model: started.model,
       attribution: formatMediaAttribution(attribution, modelDisplayName),
       modelDisplayName: modelDisplayName || null,
+      conversationCleanedUp,
       videos: [
         {
           data: downloaded.data,
@@ -742,5 +797,9 @@ export async function runNativeVideoGeneration(
     };
   } catch (err) {
     throw ensureCommittedError(err);
+  } finally {
+    if (createdConversationId) {
+      await runCleanupOnce();
+    }
   }
 }
