@@ -586,7 +586,7 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
     openTurn: provider.openTurn,
     query: firstBuiltMessage.content as string,
     model: body.model,
-    thinkingLevel: body.thinking_level,
+    thinkingLevel: body.thinking_level ?? undefined,
     toolMode: isYoutube ? "youtube_tool" : "google",
     maxPromptBytes: effectiveMaxPromptBytes,
     ...(provider.deleteConversation ? { deleteConversation: provider.deleteConversation } : {}),
@@ -679,7 +679,7 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
     calls: [],
     ...(annotations.length ? { annotations } : {}),
     thinkingLevel: report.thinkingLevel,
-    requestedThinkingLevel: body.thinking_level,
+    requestedThinkingLevel: body.thinking_level ?? undefined,
     continued: false,
     ...(isYoutube
       ? {

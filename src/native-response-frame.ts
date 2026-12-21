@@ -1,6 +1,6 @@
 import { parse, findUniqueField } from '../native-wire/protobuf.ts';
 import type { ProtoField } from '../native-wire/protobuf.ts';
-import { decodeClientGenerateResponseFields, decodeContinuationResponse, inspectNativeToolReports } from '../native-wire/robin-current.ts';
+import { decodeClientGenerateResponseFields, decodeContinuationResponse, inspectNativeToolReports, MAX_NATIVE_TOOL_STATUS_REPORTS } from '../native-wire/robin-current.ts';
 import type { DecodedClientGenerateResponse } from '../native-wire/robin-current.ts';
 import { inspectNativeOutput } from './gateway/output-recovery.ts';
 import type { NativeOutputInspection } from './gateway/output-recovery.ts';
@@ -37,10 +37,22 @@ export interface NativeFrameInfo extends DecodedClientGenerateResponse {
   thoughtWrapped?: boolean | undefined;
   outputShape: NativeOutputInspection;
   quotaObservation: PassiveQuotaObservation | null;
+  toolStatusCount?: number | undefined;
+  implicitGoogleReports?: number | undefined;
 }
 export function frameInfo(
   bytes: unknown,
-  { includeThoughts = false, preferWrappedThought = false, nativeToolTurn = false }: { includeThoughts?: boolean | undefined; preferWrappedThought?: boolean | undefined; nativeToolTurn?: boolean | undefined } = {},
+  {
+    includeThoughts = false,
+    preferWrappedThought = false,
+    nativeToolTurn = false,
+    toolStatusRemaining = MAX_NATIVE_TOOL_STATUS_REPORTS,
+  }: {
+    includeThoughts?: boolean | undefined;
+    preferWrappedThought?: boolean | undefined;
+    nativeToolTurn?: boolean | undefined;
+    toolStatusRemaining?: number | undefined;
+  } = {},
 ): NativeFrameInfo | null {
   if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) fail('INVALID_NATIVE_RESPONSE');
   const wrapper = one(safeParse(bytes as Buffer), 1003);
@@ -76,13 +88,22 @@ export function frameInfo(
     fail('INVALID_NATIVE_RESPONSE');
   }
   if (info.hasToolOperations) fail('UNSUPPORTED_NATIVE_TOOL_EVENT');
-  // Search/YouTube inspect typed reports in their buffered wrapper. Ordinary
-  // turns permit no native invocations, including when using caller functions.
+  // Search/YouTube inspect typed reports in their buffered wrapper. Ordinary turns
+  // still request disableNativeTools (field 15=1) and isPersonalContextDisabled
+  // (field 39=1), but tolerate typed `google` grounding reports with no observed
+  // mutation or field-7 tool operations while rejecting all other native tools.
+  let toolStatusCount = 0;
+  let implicitGoogleReports = 0;
   if (!nativeToolTurn && fields.some(f => f.number === 6 || f.number === 8)) {
-    let unexpected: boolean;
-    try { unexpected = inspectNativeToolReports(fields).unexpected > 0; } catch { unexpected = true; }
-    if (unexpected) fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
+    let reports: ReturnType<typeof inspectNativeToolReports> | null = null;
+    try { reports = inspectNativeToolReports(fields, 'google', toolStatusRemaining); }
+    catch { fail('UNSUPPORTED_NATIVE_TOOL_REPORT'); }
+    if (!reports || reports.unexpected > 0) return fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
+    toolStatusCount = reports.count;
+    implicitGoogleReports = reports.events.length;
   }
+  info.toolStatusCount = toolStatusCount;
+  info.implicitGoogleReports = implicitGoogleReports;
   if (flag9 && (flag9.payload.length !== 1 || (flag9.payload[0] ?? 0) > 1)) fail('INVALID_NATIVE_RESPONSE');
   if (flag11 && (flag11.payload.length !== 1 || (flag11.payload[0] ?? 0) > 1)) fail('INVALID_NATIVE_RESPONSE');
   info.text = null;

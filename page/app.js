@@ -63,6 +63,14 @@
       prefixCacheDesc: '复用多轮对话前缀，仅发送新增内容以节省额度',
       prefixCacheMaxLabel: 'LRU 容量上限',
       prefixCacheMaxDesc: '超出上限时优先淘汰最久未命中的会话句柄（16–4096）',
+      maxTurnsEnabledLabel: '单会话轮数上限踢出',
+      maxTurnsEnabledDesc: '默认开启；单会话达到设定轮数后立即踢出缓存，避免过长会话退化',
+      maxTurnsLabel: '单会话最大轮数',
+      maxTurnsDesc: '单条缓存会话最多复用多少轮后踢出（1–512，默认 72）',
+      autoDeleteIdleLabel: '闲置自动删除会话',
+      autoDeleteIdleDesc: '默认关闭；开启后，超过超时未命中或达到轮数上限淘汰的会话会自动从 Google 删除',
+      autoDeleteIdleHoursLabel: '闲置删除超时（小时）',
+      autoDeleteIdleHoursDesc: '连续未命中超过此小时数后自动淘汰并删除（1–720 小时，默认 48）',
       pagePortLabel: '缓存页端口',
       pagePortDesc: '本机缓存实时视图服务端口（1024–65535），端口冲突时可修改',
       save: '保存',
@@ -132,6 +140,19 @@
       privacyConfirmMemoryOn: (acct) => `确认开启 ${acct} 的 Gemini 记忆功能？`,
       privacyConfirmHistoryOff: (acct) => `警告：关闭 ${acct} 的 Gemini 历史记录会导致 Neon / Carbon / Helium 与 YouTube 分析失败，确认关闭？`,
       privacyConfirmHistoryOn: (acct) => `确认开启 ${acct} 的 Gemini 历史记录？`,
+      privacyClearAllLabel: '全部 Gemini 会话',
+      privacyClearAllDesc: '拉取当前账号在 Google 服务端的所有会话标题，确认后一键永久清空',
+      privacyClearAllBtn: '清空全部会话',
+      clearModalTitle: '清空全部会话',
+      clearModalClose: '关闭',
+      clearModalLoading: '正在拉取当前账号的所有会话标题…',
+      clearModalEmpty: '当前账号没有可删除的会话',
+      clearModalCount: (n, truncated) => (truncated ? `共拉取到 ${n} 条会话（已达单次上限）` : `共 ${n} 条会话`),
+      clearModalUntitled: '无标题会话',
+      clearModalWarn: '此操作不可撤销，将永久删除以上全部会话（正在活跃续接中的缓存会话会自动跳过）。',
+      clearModalConfirm: (n) => `确认删除全部 (${n})`,
+      clearModalDeleting: '正在永久删除全部会话…',
+      clearModalDone: (deleted, failed, skipped) => `已删除 ${deleted} 条会话（失败 ${failed}，跳过活跃 ${skipped}）`,
     },
     en: {
       title: 'Gemini App',
@@ -175,6 +196,14 @@
       prefixCacheDesc: 'Reuse multi-turn prefixes and send only new content',
       prefixCacheMaxLabel: 'LRU capacity',
       prefixCacheMaxDesc: 'Least recently used handles are evicted first when full (16–4096)',
+      maxTurnsEnabledLabel: 'Evict after max turns',
+      maxTurnsEnabledDesc: 'Default on; immediately retires cached conversations after reaching the turn cap',
+      maxTurnsLabel: 'Max turns per conversation',
+      maxTurnsDesc: 'Maximum turns before retiring a cached conversation (1–512, default 72)',
+      autoDeleteIdleLabel: 'Auto-delete idle conversations',
+      autoDeleteIdleDesc: 'Default off; when enabled, deletes conversations from Google after the idle timeout or max-turn retirement',
+      autoDeleteIdleHoursLabel: 'Idle delete timeout (hours)',
+      autoDeleteIdleHoursDesc: 'Retire and delete after this many hours without a cache hit (1–720, default 48)',
       pagePortLabel: 'Cache page port',
       pagePortDesc: 'Local port for the live cache view (1024–65535); change if occupied',
       save: 'Save',
@@ -244,6 +273,19 @@
       privacyConfirmMemoryOn: (acct) => `Turn on Gemini Memory for ${acct}?`,
       privacyConfirmHistoryOff: (acct) => `Warning: turning off Gemini History for ${acct} breaks Neon, Carbon, Helium, and YouTube analysis. Continue?`,
       privacyConfirmHistoryOn: (acct) => `Turn on Gemini History for ${acct}?`,
+      privacyClearAllLabel: 'All Gemini conversations',
+      privacyClearAllDesc: 'List all conversations saved on Google for this account and permanently clear them',
+      privacyClearAllBtn: 'Clear all',
+      clearModalTitle: 'Clear all conversations',
+      clearModalClose: 'Close',
+      clearModalLoading: 'Loading all conversation titles for this account…',
+      clearModalEmpty: 'No conversations found for this account',
+      clearModalCount: (n, truncated) => (truncated ? `Loaded ${n} conversations (page limit reached)` : `${n} conversations`),
+      clearModalUntitled: 'Untitled conversation',
+      clearModalWarn: 'This cannot be undone and permanently deletes all conversations listed above (active leased sessions are skipped).',
+      clearModalConfirm: (n) => `Delete all (${n})`,
+      clearModalDeleting: 'Deleting all conversations…',
+      clearModalDone: (deleted, failed, skipped) => `Deleted ${deleted} conversations (failed ${failed}, skipped active ${skipped})`,
     },
   };
 
@@ -343,6 +385,10 @@
     }
     const maxRaw = Number(src.prefixCacheMaxEntries);
     const prefixCacheMaxEntries = Number.isInteger(maxRaw) && maxRaw >= 16 && maxRaw <= 4096 ? maxRaw : 512;
+    const maxTurnsRaw = Number(src.maxTurnsPerConversation);
+    const maxTurnsPerConversation = Number.isInteger(maxTurnsRaw) && maxTurnsRaw >= 1 && maxTurnsRaw <= 512 ? maxTurnsRaw : 72;
+    const idleHoursRaw = Number(src.autoDeleteIdleHours);
+    const autoDeleteIdleHours = Number.isInteger(idleHoursRaw) && idleHoursRaw >= 1 && idleHoursRaw <= 720 ? idleHoursRaw : 48;
     const portRaw = Number(src.pagePort);
     const pagePort = Number.isInteger(portRaw) && portRaw >= 1024 && portRaw <= 65535 ? portRaw : DEFAULT_PAGE_PORT;
     const extra = {};
@@ -360,6 +406,10 @@
       acceptTerms: typeof src.acceptTerms === 'boolean' ? src.acceptTerms : true,
       prefixCache: typeof src.prefixCache === 'boolean' ? src.prefixCache : true,
       prefixCacheMaxEntries,
+      maxTurnsEnabled: typeof src.maxTurnsEnabled === 'boolean' ? src.maxTurnsEnabled : true,
+      maxTurnsPerConversation,
+      autoDeleteIdleEnabled: typeof src.autoDeleteIdleEnabled === 'boolean' ? src.autoDeleteIdleEnabled : false,
+      autoDeleteIdleHours,
       pagePort,
       tools,
       ...extra,
@@ -374,6 +424,12 @@
   const cacheMaxInput = document.getElementById('prefix-cache-max');
   const cacheMaxToggle = document.getElementById('prefix-cache-max-toggle');
   const cacheMaxMenu = document.getElementById('prefix-cache-max-menu');
+  const maxTurnsEnabledInput = document.getElementById('max-turns-enabled');
+  const maxTurnsRow = document.getElementById('max-turns-row');
+  const maxTurnsInput = document.getElementById('max-turns');
+  const autoDeleteIdleInput = document.getElementById('auto-delete-idle');
+  const autoDeleteIdleHoursRow = document.getElementById('auto-delete-idle-hours-row');
+  const autoDeleteIdleHoursInput = document.getElementById('auto-delete-idle-hours');
   const pagePortInput = document.getElementById('page-port');
   const toolsList = document.getElementById('tools-list');
   const viewTabs = document.getElementById('view-tabs');
@@ -413,6 +469,14 @@
   setText('prefix-cache-desc', words.prefixCacheDesc);
   setText('prefix-cache-max-label', words.prefixCacheMaxLabel);
   setText('prefix-cache-max-desc', words.prefixCacheMaxDesc);
+  setText('max-turns-enabled-label', words.maxTurnsEnabledLabel);
+  setText('max-turns-enabled-desc', words.maxTurnsEnabledDesc);
+  setText('max-turns-label', words.maxTurnsLabel);
+  setText('max-turns-desc', words.maxTurnsDesc);
+  setText('auto-delete-idle-label', words.autoDeleteIdleLabel);
+  setText('auto-delete-idle-desc', words.autoDeleteIdleDesc);
+  setText('auto-delete-idle-hours-label', words.autoDeleteIdleHoursLabel);
+  setText('auto-delete-idle-hours-desc', words.autoDeleteIdleHoursDesc);
   setText('page-port-label', words.pagePortLabel);
   setText('page-port-desc', words.pagePortDesc);
   setText('privacy-heading', words.privacyHeading);
@@ -517,6 +581,12 @@
     setChecked('accept-terms', settings.acceptTerms);
     setChecked('prefix-cache', settings.prefixCache);
     if (cacheMaxInput) cacheMaxInput.value = String(settings.prefixCacheMaxEntries);
+    setChecked('max-turns-enabled', settings.maxTurnsEnabled);
+    if (maxTurnsInput) maxTurnsInput.value = String(settings.maxTurnsPerConversation);
+    maxTurnsRow?.classList.toggle('is-dimmed', !settings.maxTurnsEnabled);
+    setChecked('auto-delete-idle', settings.autoDeleteIdleEnabled);
+    if (autoDeleteIdleHoursInput) autoDeleteIdleHoursInput.value = String(settings.autoDeleteIdleHours);
+    autoDeleteIdleHoursRow?.classList.toggle('is-dimmed', !settings.autoDeleteIdleEnabled);
     if (pagePortInput) pagePortInput.value = String(settings.pagePort);
     syncComboSelected();
     for (const name of TOOL_NAMES) {
@@ -533,6 +603,14 @@
     const prefixCacheMaxEntries = Number.isFinite(parsedMax) && parsedMax > 0
       ? Math.min(4096, Math.max(16, parsedMax))
       : 512;
+    const parsedMaxTurns = maxTurnsInput ? Math.round(Number(maxTurnsInput.value)) : 72;
+    const maxTurnsPerConversation = Number.isFinite(parsedMaxTurns) && parsedMaxTurns >= 1 && parsedMaxTurns <= 512
+      ? parsedMaxTurns
+      : 72;
+    const parsedIdleHours = autoDeleteIdleHoursInput ? Math.round(Number(autoDeleteIdleHoursInput.value)) : 48;
+    const autoDeleteIdleHours = Number.isFinite(parsedIdleHours) && parsedIdleHours >= 1 && parsedIdleHours <= 720
+      ? parsedIdleHours
+      : 48;
     const parsedPort = pagePortInput ? Math.round(Number(pagePortInput.value)) : DEFAULT_PAGE_PORT;
     const pagePort = Number.isFinite(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535
       ? parsedPort
@@ -542,6 +620,10 @@
       acceptTerms: isChecked('accept-terms'),
       prefixCache: isChecked('prefix-cache'),
       prefixCacheMaxEntries,
+      maxTurnsEnabled: isChecked('max-turns-enabled'),
+      maxTurnsPerConversation,
+      autoDeleteIdleEnabled: isChecked('auto-delete-idle'),
+      autoDeleteIdleHours,
       pagePort,
       tools,
     };
@@ -622,6 +704,12 @@
       if (saveButton) saveButton.disabled = false;
     }
   };
+  maxTurnsEnabledInput?.addEventListener('change', () => {
+    maxTurnsRow?.classList.toggle('is-dimmed', !isChecked('max-turns-enabled'));
+  });
+  autoDeleteIdleInput?.addEventListener('change', () => {
+    autoDeleteIdleHoursRow?.classList.toggle('is-dimmed', !isChecked('auto-delete-idle'));
+  });
   saveButton?.addEventListener('click', handleSave);
   form?.addEventListener('submit', handleSave);
 
@@ -1361,7 +1449,28 @@
           acct.historyError,
         );
 
-        card.append(head, memItem, histItem);
+        const clearRow = document.createElement('div');
+        clearRow.className = 'privacy-item';
+        const clearInfo = document.createElement('div');
+        clearInfo.className = 'privacy-item-info';
+        const clearLabelLine = document.createElement('div');
+        clearLabelLine.className = 'privacy-label-line';
+        const clearTitleSpan = document.createElement('span');
+        clearTitleSpan.textContent = words.privacyClearAllLabel;
+        clearLabelLine.append(clearTitleSpan);
+        const clearDescSpan = document.createElement('span');
+        clearDescSpan.className = 'muted small';
+        clearDescSpan.textContent = words.privacyClearAllDesc;
+        clearInfo.append(clearLabelLine, clearDescSpan);
+        const clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'ghost-btn ghost-danger privacy-action';
+        clearBtn.textContent = words.privacyClearAllBtn;
+        clearBtn.disabled = privacyBusy;
+        clearBtn.addEventListener('click', () => { void openClearConversationsModal(acct); });
+        clearRow.append(clearInfo, clearBtn);
+
+        card.append(head, memItem, histItem, clearRow);
         privacyAccountsEl.append(card);
       }
     }
@@ -1482,6 +1591,175 @@
     } finally {
       privacyBusy = false;
       renderPrivacy();
+    }
+  });
+
+  const clearModal = document.getElementById('clear-conv-modal');
+  const clearModalTitle = document.getElementById('clear-conv-title');
+  const clearModalAccount = document.getElementById('clear-conv-account');
+  const clearModalClose = document.getElementById('clear-conv-close');
+  const clearModalSummary = document.getElementById('clear-conv-summary');
+  const clearModalState = document.getElementById('clear-conv-state');
+  const clearModalList = document.getElementById('clear-conv-list');
+  const clearModalWarn = document.getElementById('clear-conv-warn');
+  const clearModalCancel = document.getElementById('clear-conv-cancel');
+  const clearModalConfirm = document.getElementById('clear-conv-confirm');
+  if (clearModalTitle) clearModalTitle.textContent = words.clearModalTitle;
+  if (clearModalClose) clearModalClose.textContent = words.clearModalClose;
+  if (clearModalCancel) clearModalCancel.textContent = words.privacyCancel;
+
+  let clearModalTarget = null;
+  let clearModalBusy = false;
+
+  const closeClearModal = () => {
+    if (clearModalBusy) return;
+    clearModalTarget = null;
+    if (clearModal) clearModal.hidden = true;
+  };
+
+  const renderClearModalAccount = () => {
+    if (!clearModalAccount || !clearModalTarget) return;
+    const label = clearModalTarget.accountLabel || clearModalTarget.accountId;
+    clearModalAccount.textContent = label;
+    clearModalAccount.className = isAccountMasked(clearModalTarget.accountId)
+      ? 'modal-acct mono pii-blur'
+      : 'modal-acct mono';
+  };
+
+  const openClearConversationsModal = async (acct) => {
+    if (!acct || privacyBusy || clearModalBusy) return;
+    const privacyUrl = resolvePrivacyUrl();
+    if (!privacyUrl) {
+      setPrivacyStatus(words.privacyUnavailable, 'bad');
+      return;
+    }
+    clearModalTarget = acct;
+    renderClearModalAccount();
+    if (clearModalSummary) clearModalSummary.textContent = '';
+    if (clearModalState) {
+      clearModalState.textContent = words.clearModalLoading;
+      clearModalState.hidden = false;
+    }
+    if (clearModalList) {
+      clearModalList.replaceChildren();
+      clearModalList.hidden = true;
+    }
+    if (clearModalWarn) clearModalWarn.hidden = true;
+    if (clearModalConfirm) {
+      clearModalConfirm.disabled = true;
+      clearModalConfirm.textContent = words.clearModalConfirm(0);
+    }
+    if (clearModal) clearModal.hidden = false;
+
+    try {
+      const listUrl = `${privacyUrl}/conversations?accountId=${encodeURIComponent(acct.accountId)}`;
+      const res = await fetch(listUrl, { cache: 'no-store' });
+      const data = await res.json().catch(() => null);
+      if (clearModalTarget?.accountId !== acct.accountId) return;
+      if (!res.ok || !data || !Array.isArray(data.conversations)) {
+        if (clearModalState) {
+          clearModalState.textContent = words.privacyFailed(data?.error || res.status);
+          clearModalState.hidden = false;
+        }
+        return;
+      }
+      const items = data.conversations;
+      if (clearModalSummary) {
+        clearModalSummary.textContent = words.clearModalCount(items.length, Boolean(data.truncated));
+      }
+      if (items.length === 0) {
+        if (clearModalState) {
+          clearModalState.textContent = words.clearModalEmpty;
+          clearModalState.hidden = false;
+        }
+        return;
+      }
+      if (clearModalState) clearModalState.hidden = true;
+      if (clearModalList) {
+        clearModalList.replaceChildren();
+        for (const item of items) {
+          const li = document.createElement('li');
+          li.className = 'conv-item';
+          const titleEl = document.createElement('span');
+          titleEl.className = 'conv-title';
+          const titleText = typeof item.title === 'string' && item.title.trim()
+            ? item.title.trim()
+            : words.clearModalUntitled;
+          titleEl.textContent = titleText;
+          titleEl.title = titleText;
+          const metaEl = document.createElement('span');
+          metaEl.className = 'conv-meta mono';
+          const shortId = typeof item.conversationId === 'string'
+            ? (item.conversationId.length > 10 ? item.conversationId.slice(-8) : item.conversationId)
+            : '';
+          metaEl.textContent = item.updatedAtMs
+            ? `${formatRelative(item.updatedAtMs)} · ${shortId}`
+            : shortId;
+          li.append(titleEl, metaEl);
+          clearModalList.append(li);
+        }
+        clearModalList.hidden = false;
+      }
+      if (clearModalWarn) {
+        clearModalWarn.textContent = words.clearModalWarn;
+        clearModalWarn.hidden = false;
+      }
+      if (clearModalConfirm) {
+        clearModalConfirm.textContent = words.clearModalConfirm(items.length);
+        clearModalConfirm.disabled = false;
+      }
+    } catch {
+      if (clearModalState) {
+        clearModalState.textContent = words.privacyUnavailable;
+        clearModalState.hidden = false;
+      }
+    }
+  };
+
+  clearModalClose?.addEventListener('click', closeClearModal);
+  clearModalCancel?.addEventListener('click', closeClearModal);
+  clearModal?.addEventListener('click', (ev) => {
+    if (ev.target === clearModal) closeClearModal();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && clearModal && !clearModal.hidden) {
+      closeClearModal();
+    }
+  });
+  clearModalConfirm?.addEventListener('click', async () => {
+    if (!clearModalTarget || clearModalBusy) return;
+    const privacyUrl = resolvePrivacyUrl();
+    if (!privacyUrl) return;
+    const target = clearModalTarget;
+    clearModalBusy = true;
+    if (clearModalConfirm) {
+      clearModalConfirm.disabled = true;
+      clearModalConfirm.textContent = words.clearModalDeleting;
+    }
+    if (clearModalCancel) clearModalCancel.disabled = true;
+    if (clearModalClose) clearModalClose.disabled = true;
+    try {
+      const res = await fetch(`${privacyUrl}/conversations/clear`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: target.accountId, confirm: true }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || typeof data !== 'object') {
+        setPrivacyStatus(words.privacyFailed(data?.error || res.status), 'bad');
+      } else {
+        setPrivacyStatus(
+          words.clearModalDone(data.deleted ?? 0, data.failed ?? 0, data.skippedActive ?? 0),
+          data.ok ? 'ok' : 'bad',
+        );
+      }
+    } catch {
+      setPrivacyStatus(words.privacyUnavailable, 'bad');
+    } finally {
+      clearModalBusy = false;
+      if (clearModalCancel) clearModalCancel.disabled = false;
+      if (clearModalClose) clearModalClose.disabled = false;
+      closeClearModal();
     }
   });
 

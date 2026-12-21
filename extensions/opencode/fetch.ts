@@ -7,6 +7,7 @@ import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.
 import { measurePromptImagePayload, estimateUsage } from '../../src/openai-usage.ts';
 import { CANONICAL_BUILT, freeTierEffectiveModel, ignoresThinkingInput, normalizeChatRequest, toChatAnnotations } from '../../src/openai-contract.ts';
 import { ContinuationCache, buildContinuationPlan } from '../../src/gateway/continuation-cache.ts';
+import type { AutoCleanupTokenProvider, ConversationAutoCleanup } from '../../src/gateway/conversation-auto-cleanup.ts';
 import type { ContinuationBodyView, ContinuationGuard, ContinuationPlan } from '../../src/gateway/continuation-cache.ts';
 import { resolveContinuationStore, type ContinuationStore } from '../../src/gateway/continuation-store.ts';
 import { PrefixCacheAttempt } from '../../src/gateway/app-prefix-cache.ts';
@@ -82,6 +83,8 @@ export interface OpenCodeFetchDeps {
   prefixCacheStore?: ContinuationStore | null | undefined;
   prefixCachePersist?: boolean | string | null | undefined;
   continuationCache?: ContinuationCache | undefined;
+  conversationAutoCleanup?: ConversationAutoCleanup | undefined;
+  getCleanupAccessToken?: AutoCleanupTokenProvider | undefined;
 }
 
 const SSE_TEXT_ENCODER = new TextEncoder();
@@ -134,6 +137,8 @@ export function createOpenCodeFetch({
   prefixCacheStore,
   prefixCachePersist,
   continuationCache: sharedContinuationCache,
+  conversationAutoCleanup,
+  getCleanupAccessToken,
 }: OpenCodeFetchDeps = {} as OpenCodeFetchDeps) {
   if (typeof resolveAccessToken !== 'function') {
     throw new TypeError('resolveAccessToken is required');
@@ -155,6 +160,15 @@ export function createOpenCodeFetch({
       ? prefixCacheEnabledOption()
       : (prefixCacheEnabledOption ?? resolvePrefixCacheEnabled())
   );
+  const triggerAutoCleanupSweep = (): void => {
+    if (!conversationAutoCleanup) return;
+    const tokenProvider: AutoCleanupTokenProvider = getCleanupAccessToken ?? (async (_accountId, opts) => {
+      const resolved = await resolveAccessToken({ forceRefresh: opts?.forceRefresh });
+      if (typeof resolved === 'string') return resolved;
+      return resolved?.accessToken ?? null;
+    });
+    void conversationAutoCleanup.triggerSweep({ getAccessToken: tokenProvider });
+  };
 
   // 输入：原始请求体与增量回调；输出：直接轮次结果；预期：账号 epoch 固定后才允许重试，prefix cache 在首字输出前可回退完整重播。
   async function runWithRetry({ rawBody, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved, cachePartition, prefixCacheEnabled, onPrefixCacheHeader, onCachedPromptChars }: {
@@ -284,6 +298,8 @@ export function createOpenCodeFetch({
       }
 
       if (!prefixAttempt) {
+        continuationCache.purgeExpired();
+        triggerAutoCleanupSweep();
         const requestGuard: ContinuationGuard = continuationCache.captureGuard();
         prefixPlan = prefixCacheEnabled ? buildContinuationPlan(canonicalBody as ContinuationBodyView) : null;
         prefixAttempt = new PrefixCacheAttempt({
@@ -346,6 +362,7 @@ export function createOpenCodeFetch({
             attempt.markDeltaSuccess(savedBytes);
             attempt.finish(deltaResult, accountCacheId, prefixCacheEnabled && resolvePrefixCache(), currentAccountLabel);
             publishPrefixHeader();
+            triggerAutoCleanupSweep();
             return deltaResult;
           } catch (deltaError) {
             const replayBlocked = isOutputCommitted(getOutputCommitState());
@@ -372,6 +389,7 @@ export function createOpenCodeFetch({
         });
         attempt.finish(turnResult, accountCacheId, prefixCacheEnabled && resolvePrefixCache(), currentAccountLabel);
         publishPrefixHeader();
+        triggerAutoCleanupSweep();
         return turnResult;
       } catch (err) {
         attempt.cleanup();

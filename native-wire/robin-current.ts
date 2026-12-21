@@ -300,10 +300,12 @@ export interface InspectedNativeToolReports {
   events: NativeToolReportEvent[];
 }
 
+export const MAX_NATIVE_TOOL_STATUS_REPORTS = 256;
+
 export function inspectNativeToolReports(
   fields: readonly ProtoField[],
   mode: string | null = null,
-  remaining = 256,
+  remaining = MAX_NATIVE_TOOL_STATUS_REPORTS,
   { saved = false, hasImage = false }: { saved?: boolean; hasImage?: boolean } = {},
 ): InspectedNativeToolReports {
   const progressField = saved ? 5 : 6;

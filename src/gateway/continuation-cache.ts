@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from "./native-response-limits.ts";
 import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, formatCallerToolResult, buildToolInstruction } from "../tool-protocol.ts";
-import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.ts";
+import { NATIVE_MODELS, MODEL_MODES, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder, temporaryChatForMode } from "../openai-contract.ts";
 import { formatAttachmentMarker } from "../image-input.ts";
 import type { ContinuationStore, PersistedContinuationEntry, PersistedContinuationState, PersistedContinuationStats } from "./continuation-store.ts";
 
@@ -11,7 +11,7 @@ export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 256;
 // default to pure LRU eviction (no wall-clock expiry) while keeping explicit TTL options supported.
 export const DEFAULT_CONTINUATION_IDLE_TTL_MS = Number.POSITIVE_INFINITY;
 export const DEFAULT_CONTINUATION_MAX_AGE_MS = Number.POSITIVE_INFINITY;
-export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 512;
+export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 72;
 export type PrefixCacheBypassReason =
   | "invalid_request"
   | "native_search"
@@ -250,7 +250,7 @@ export function buildContinuationPlan(
   if (body.native_youtube) return makeIneligible("native_youtube");
   if (body.response_format) return makeIneligible("response_format");
   const resolvedModel = canonicalModel(body.model);
-  if (resolvedModel === "gemini-auto" || !NATIVE_MODEL_IDS.includes(resolvedModel)) return makeIneligible("unsupported_model");
+  if (!NATIVE_MODEL_IDS.includes(resolvedModel)) return makeIneligible("unsupported_model");
   if (!Array.isArray(body.messages) || body.messages.length === 0) return makeIneligible("invalid_request");
   const built = body[CANONICAL_BUILT] ?? null;
   const prevalidatedArgs = built !== null;
@@ -291,6 +291,7 @@ export function buildContinuationPlan(
   const policyHash = crypto.createHash("sha256")
     .update(JSON.stringify({
       model: resolvedModel,
+      temporaryChat: temporaryChatForMode(resolvedModel === "gemini-auto" ? null : MODEL_MODES[resolvedModel]),
       thinkingLevel: body.thinking_level ?? null,
       parallelToolCalls: body.parallel_tool_calls ?? true,
       toolChoice: policy.choice,
@@ -454,6 +455,21 @@ export interface ContinuationLease {
   releaseWithoutCommit: () => void;
 }
 
+export type ContinuationRetireReason =
+  | "expired"
+  | "evicted"
+  | "replaced"
+  | "invalidated"
+  | "account_evicted"
+  | "owner_evicted"
+  | "clear";
+
+export interface ContinuationRetireEvent {
+  accountId: string;
+  conversationId: string;
+  reason: ContinuationRetireReason;
+}
+
 export interface ContinuationCacheOptions {
   maxEntries?: number | undefined;
   maxEntriesPerOwner?: number | undefined;
@@ -462,6 +478,7 @@ export interface ContinuationCacheOptions {
   maxTurnsPerConversation?: number | undefined;
   now?: (() => number) | undefined;
   store?: ContinuationStore | null | undefined;
+  onRetire?: ((event: ContinuationRetireEvent) => void) | null | undefined;
 }
 
 type ContinuationEntryMetadata = Omit<PersistedContinuationEntry, "contBytes">;
@@ -534,6 +551,7 @@ export class ContinuationCache {
   #savedWireBytes = 0;
   #leasedCount = 0;
   #listeners = new Set<() => void>();
+  #onRetire: ((event: ContinuationRetireEvent) => void) | null = null;
 
   constructor({
     maxEntries = DEFAULT_MAX_CONTINUATION_ENTRIES,
@@ -543,6 +561,7 @@ export class ContinuationCache {
     maxTurnsPerConversation = DEFAULT_MAX_TURNS_PER_CONVERSATION,
     now = Date.now,
     store = null,
+    onRetire = null,
   }: ContinuationCacheOptions = {}) {
     this.maxEntries = maxEntries;
     this.maxEntriesPerOwner = maxEntriesPerOwner;
@@ -551,6 +570,7 @@ export class ContinuationCache {
     this.maxTurnsPerConversation = maxTurnsPerConversation;
     this.now = now;
     this.#store = store ?? null;
+    this.#onRetire = typeof onRetire === "function" ? onRetire : null;
     if (this.#store) {
       this.#hydrateFromStore();
     }
@@ -755,50 +775,115 @@ export class ContinuationCache {
     this.#leasedCount = Math.max(0, this.#leasedCount - 1);
   }
 
-  #deleteEntry(entry: ContinuationEntry, countEviction = false): void {
+  #notifyRetire(accountId: string, conversationId: string, reason: ContinuationRetireReason): void {
+    if (!this.#onRetire || !accountId || !conversationId) return;
+    if (this.#byConvId.has(conversationId)) return;
+    try {
+      this.#onRetire({ accountId, conversationId, reason });
+    } catch {
+      // Best-effort retire hook must never disrupt cache state transitions.
+    }
+  }
+
+  #deleteEntry(
+    entry: ContinuationEntry,
+    countEviction = false,
+    reason: ContinuationRetireReason | null = null,
+    { suppressRetire = false }: { suppressRetire?: boolean } = {},
+  ): void {
     const existed = this.#byKey.get(entry.key) === entry;
     if (existed) { this.#byKey.delete(entry.key); this.#byCreatedAt.delete(entry); }
-    if (this.#byConvId.get(entry.convId) === entry) this.#byConvId.delete(entry.convId);
+    const removedConvId = this.#byConvId.get(entry.convId) === entry;
+    if (removedConvId) this.#byConvId.delete(entry.convId);
     if (existed) {
       this.#releaseLease(entry);
       this.#deleteOwnerEntry(entry);
       if (countEviction) this.#evictions++;
     }
     entry.alive = false;
+    if (removedConvId && !suppressRetire && reason) {
+      this.#notifyRetire(entry.accountId, entry.convId, reason);
+    }
   }
 
-  #purgeExpired(now: number = this.now()): void {
-    if (this.idleTtlMs === Number.POSITIVE_INFINITY && this.maxAgeMs === Number.POSITIVE_INFINITY) return;
+  #purgeExpired(now: number = this.now()): number {
+    if (this.idleTtlMs === Number.POSITIVE_INFINITY && this.maxAgeMs === Number.POSITIVE_INFINITY) return 0;
+    let purged = 0;
     if (this.#byKeyOrderDirty || this.#byCreatedAtOrderDirty) {
-      for (const entry of this.#byKey.values()) {
+      for (const entry of [...this.#byKey.values()]) {
         if (!entry.leased && this.#isExpired(entry, now)) {
-          this.#deleteEntry(entry, true);
+          this.#deleteEntry(entry, true, "expired");
+          purged++;
         }
       }
-      return;
+      return purged;
     }
     if (this.idleTtlMs !== Number.POSITIVE_INFINITY) {
-      for (const entry of this.#byKey.values()) {
+      for (const entry of [...this.#byKey.values()]) {
         if (now - entry.lastUsedAt <= this.idleTtlMs) break;
-        if (!entry.leased) this.#deleteEntry(entry, true);
+        if (!entry.leased) {
+          this.#deleteEntry(entry, true, "expired");
+          purged++;
+        }
       }
     }
     if (this.maxAgeMs !== Number.POSITIVE_INFINITY) {
-      for (const entry of this.#byCreatedAt.values()) {
+      for (const entry of [...this.#byCreatedAt.values()]) {
         if (now - entry.createdAt <= this.maxAgeMs) break;
-        if (!entry.leased) this.#deleteEntry(entry, true);
+        if (!entry.leased) {
+          this.#deleteEntry(entry, true, "expired");
+          purged++;
+        }
       }
     }
+    return purged;
   }
 
   #evictOldest(owner: string | null = null): boolean {
     const iter = owner === null ? this.#byKey.values() : (this.#byOwner.get(owner)?.values() ?? []);
     for (const entry of iter) {
       if (entry.leased) continue;
-      this.#deleteEntry(entry, false);
+      this.#deleteEntry(entry, false, "evicted", { suppressRetire: true });
       return true;
     }
     return false;
+  }
+
+  purgeExpired(now: number = this.now()): number {
+    const purged = this.#purgeExpired(now);
+    if (purged > 0) this.#schedulePersist();
+    return purged;
+  }
+
+  hasActiveConversation(accountId: string | null | undefined, convId: string): boolean {
+    if (typeof convId !== "string" || !convId) return false;
+    const entry = this.#byConvId.get(convId);
+    if (!entry || !entry.alive) return false;
+    if (accountId !== undefined && accountId !== null && entry.accountId !== accountId) return false;
+    if (entry.leased) return true;
+    return !this.#isExpired(entry);
+  }
+
+  getLeasedConversationIds(accountId?: string | null): string[] {
+    const ids: string[] = [];
+    for (const entry of this.#byConvId.values()) {
+      if (!entry.alive || !entry.leased) continue;
+      if (accountId && entry.accountId !== accountId) continue;
+      ids.push(entry.convId);
+    }
+    return ids;
+  }
+
+  evictAccount(accountId: string, { notifyRetire = true }: { notifyRetire?: boolean } = {}): number {
+    let removed = 0;
+    for (const entry of [...this.#byKey.values()]) {
+      if (entry.accountId === accountId && !entry.leased) {
+        this.#deleteEntry(entry, true, "account_evicted", { suppressRetire: !notifyRetire });
+        removed++;
+      }
+    }
+    if (removed > 0) this.#schedulePersist();
+    return removed;
   }
 
   /**
@@ -831,7 +916,7 @@ export class ContinuationCache {
     if (!entry) return miss();
     if (entry.leased) return miss();
     if (this.#isExpired(entry, now)) {
-      this.#deleteEntry(entry, true);
+      this.#deleteEntry(entry, true, "expired");
       return miss();
     }
     if (availableAccountIds && !availableAccountIds.has(entry.accountId)) return miss();
@@ -863,7 +948,7 @@ export class ContinuationCache {
           nextConvId !== entry.convId
         ) {
           if (entry.alive && entry.generation === generation) {
-            this.#deleteEntry(entry, false);
+            this.#deleteEntry(entry, false, "invalidated");
             this.#schedulePersist();
           }
           return false;
@@ -876,14 +961,14 @@ export class ContinuationCache {
           this.#savedWireBytes += Math.floor(savedWireBytes);
         }
         if (commitNow - entry.createdAt > this.maxAgeMs || nextTurns >= this.maxTurnsPerConversation) {
-          this.#deleteEntry(entry, true);
+          this.#deleteEntry(entry, true, "expired");
           this.#schedulePersist();
           return false;
         }
         const nextKey = this.#hmac(owner, partition, nextPrefixHash);
         const collision = this.#byKey.get(nextKey);
         if (collision && collision !== entry) {
-          this.#deleteEntry(collision, true);
+          this.#deleteEntry(collision, true, "replaced");
         }
         this.#byKey.delete(entry.key);
         entry.key = nextKey;
@@ -906,7 +991,7 @@ export class ContinuationCache {
         if (finished) return;
         finished = true;
         if (entry.alive && entry.generation === generation) {
-          this.#deleteEntry(entry, false);
+          this.#deleteEntry(entry, false, "invalidated");
           this.#schedulePersist();
         }
       },
@@ -977,10 +1062,14 @@ export class ContinuationCache {
     }
 
     for (const entry of replaced) {
-      this.#deleteEntry(entry, false);
+      if (entry === existingConv) {
+        this.#deleteEntry(entry, false, null, { suppressRetire: true });
+      } else {
+        this.#deleteEntry(entry, false, "replaced");
+      }
     }
     for (const entry of toEvict) {
-      this.#deleteEntry(entry, true);
+      this.#deleteEntry(entry, true, "evicted");
     }
 
     const normalizedLabel = normalizeAccountLabel(accountLabel);
@@ -1017,9 +1106,12 @@ export class ContinuationCache {
     this.#schedulePersist();
   }
 
-  clear({ persist = true }: { persist?: boolean } = {}): number {
+  clear({ persist = true, notifyRetire = true }: { persist?: boolean; notifyRetire?: boolean } = {}): number {
     const removed = this.#byKey.size;
     const hadEntries = removed > 0 || this.#leasedCount > 0;
+    const retired = notifyRetire
+      ? [...this.#byConvId.values()].map((entry) => ({ accountId: entry.accountId, convId: entry.convId }))
+      : [];
     this.#epoch++;
     for (const entry of this.#byKey.values()) {
       entry.alive = false;
@@ -1034,6 +1126,9 @@ export class ContinuationCache {
     this.#byCreatedAtOrderDirty = false;
     this.#lastKeyTs = Number.NEGATIVE_INFINITY;
     this.#lastCreatedTs = Number.NEGATIVE_INFINITY;
+    for (const item of retired) {
+      this.#notifyRetire(item.accountId, item.convId, "clear");
+    }
     if (persist) this.#schedulePersist();
     else if (hadEntries) this.#notify();
     return removed;

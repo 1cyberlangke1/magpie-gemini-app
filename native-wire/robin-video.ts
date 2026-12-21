@@ -121,9 +121,40 @@ export interface DecodedGeneratedVideos {
   malformed: boolean;
   sawVideoBlock: boolean;
   hasGeneratedVideoEvidence: boolean;
+  hasCommittedVideoEvidence: boolean;
+  hasTerminalVideoEvidence: boolean;
 }
 
-export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): DecodedGeneratedVideos {
+const VIDEO_TOOL_IDS = new Set(['video_generation', 'veo', 'veo_tool', 'generate_video']);
+
+function hasVideoToolQuotaLimit(fields: readonly ProtoField[], { saved = false }: { saved?: boolean } = {}): boolean {
+  const reportFieldNumber = saved ? 6 : 8;
+  const r = createStrictReader();
+  for (const repField of fields) {
+    if (repField.number !== reportFieldNumber || repField.wire !== 2) continue;
+    const repFields = r.parse(repField.payload);
+    if (!repFields) continue;
+    for (const inner of repFields) {
+      if (inner.number !== 2 || inner.wire !== 2) continue;
+      const innerFields = r.parse(inner.payload);
+      if (!innerFields) continue;
+      const toolId = optionalString(innerFields, 1);
+      if (!toolId || !VIDEO_TOOL_IDS.has(toolId)) continue;
+      const toolStatus = optionalScalar(innerFields, 3);
+      if (toolStatus !== 4) continue;
+      const f4 = r.msg(innerFields, 4);
+      const f42 = r.msg(f4, 2);
+      const f429 = r.msg(f42, 9);
+      if (optionalScalar(f429, 1) === 1) return true;
+    }
+  }
+  return false;
+}
+
+export function decodeGeneratedVideosDetailed(
+  fields: readonly ProtoField[],
+  { saved = false }: { saved?: boolean } = {},
+): DecodedGeneratedVideos {
   const videos: GeneratedVideo[] = [];
   const gifs: GeneratedGif[] = [];
   const pending: PendingVideo[] = [];
@@ -133,6 +164,8 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
   const r = createStrictReader();
   let sawVideoBlock = false;
   let hasGeneratedVideoEvidence = false;
+  let hasCommittedVideoEvidence = false;
+  let hasTerminalVideoEvidence = false;
 
   r.nodes(fields, (nodeFields) => {
     for (const blockField of nodeFields) {
@@ -161,6 +194,8 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
           if (!isGifArtifact) return;
           sawVideoBlock = true;
           hasGeneratedVideoEvidence = true;
+          hasCommittedVideoEvidence = true;
+          hasTerminalVideoEvidence = true;
           const gifUrl = download || att8Url || att1324Url || preview;
           if (!gifUrl || seenGifUrls.has(gifUrl)) return;
           seenGifUrls.add(gifUrl);
@@ -179,12 +214,20 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
       }
       if (blockField.number !== 38) continue;
       sawVideoBlock = true;
-      if (blockField.wire !== 2) { r.malformed = true; continue; }
+      if (blockField.wire !== 2) { r.malformed = true; hasCommittedVideoEvidence = true; hasTerminalVideoEvidence = true; continue; }
       const blockFields = r.parse(blockField.payload);
-      if (!blockFields) continue;
-      r.sub(blockFields, 1, (vidFields) => {
+      if (!blockFields) { hasCommittedVideoEvidence = true; hasTerminalVideoEvidence = true; continue; }
+      let sawRecognizedStateInBlock = false;
+      for (const vidField of blockFields) {
+        if (vidField.number !== 1) continue;
+        if (vidField.wire !== 2) { r.malformed = true; hasCommittedVideoEvidence = true; hasTerminalVideoEvidence = true; continue; }
+        const vidFields = r.parse(vidField.payload);
+        if (!vidFields) { hasCommittedVideoEvidence = true; hasTerminalVideoEvidence = true; continue; }
         for (const stateField of vidFields) {
           if (stateField.number === 1) {
+            sawRecognizedStateInBlock = true;
+            hasCommittedVideoEvidence = true;
+            hasTerminalVideoEvidence = true;
             if (stateField.wire !== 2) { r.malformed = true; continue; }
             const av = r.parse(stateField.payload);
             if (!av) continue;
@@ -235,31 +278,62 @@ export function decodeGeneratedVideosDetailed(fields: readonly ProtoField[]): De
               ...(isPositiveSafeInt(veoMode) ? { veoMode } : {}),
             });
           } else if (stateField.number === 2) {
+            sawRecognizedStateInBlock = true;
+            hasCommittedVideoEvidence = true;
             if (stateField.wire !== 2) { r.malformed = true; continue; }
             hasGeneratedVideoEvidence = true;
             const pendFields = r.parse(stateField.payload);
             pending.push({ statusMessage: pendFields ? r.str(pendFields, 1) || null : null });
           } else if (stateField.number === 3) {
-            if (stateField.wire !== 2) { r.malformed = true; continue; }
+            sawRecognizedStateInBlock = true;
+            if (stateField.wire !== 2) { r.malformed = true; hasCommittedVideoEvidence = true; hasTerminalVideoEvidence = true; continue; }
             hasGeneratedVideoEvidence = true;
             const errFields = r.parse(stateField.payload);
             if (!errFields) {
+              hasCommittedVideoEvidence = true;
+              hasTerminalVideoEvidence = true;
               errors.push({ errorType: 0, errorName: 'UNSPECIFIED', userMessage: null });
             } else {
               const errorType = optionalScalar(errFields, 1) ?? 0;
+              const prevMalformed = r.malformed;
+              const msg = r.str(errFields, 2);
+              if (r.malformed && !prevMalformed) {
+                hasCommittedVideoEvidence = true;
+                hasTerminalVideoEvidence = true;
+              }
+              const errorName = VIDEO_ERROR_TYPES[errorType] || 'UNSPECIFIED';
+              if (errorName !== 'OUT_OF_QUOTA') {
+                hasCommittedVideoEvidence = true;
+                hasTerminalVideoEvidence = true;
+              }
               errors.push({
                 errorType,
-                errorName: VIDEO_ERROR_TYPES[errorType] || 'UNSPECIFIED',
-                userMessage: r.str(errFields, 2) || null,
+                errorName,
+                userMessage: msg || null,
               });
             }
+          } else {
+            hasCommittedVideoEvidence = true;
+            hasTerminalVideoEvidence = true;
           }
         }
-      });
+      }
+      if (!sawRecognizedStateInBlock) {
+        hasCommittedVideoEvidence = true;
+        hasTerminalVideoEvidence = true;
+      }
     }
   });
 
-  return { videos, gifs, pending, errors, malformed: r.malformed, sawVideoBlock, hasGeneratedVideoEvidence };
+  if (errors.length === 0 && videos.length === 0 && gifs.length === 0 && pending.length === 0 && hasVideoToolQuotaLimit(fields, { saved })) {
+    errors.push({
+      errorType: 5,
+      errorName: 'OUT_OF_QUOTA',
+      userMessage: 'Google Gemini video generation quota is temporarily exhausted.',
+    });
+  }
+
+  return { videos, gifs, pending, errors, malformed: r.malformed, sawVideoBlock, hasGeneratedVideoEvidence, hasCommittedVideoEvidence, hasTerminalVideoEvidence };
 }
 
 /** Decode ClientGetConversationTurnResponse (field 1 = ConversationTurn -> field 4 = response)
@@ -274,7 +348,7 @@ export interface DecodedConversationTurnVideos extends DecodedGeneratedVideos {
 
 export function decodeConversationTurnVideosDetailed(bytes: Buffer): DecodedConversationTurnVideos {
   const empty = (malformed: boolean): DecodedConversationTurnVideos => ({
-    videos: [], gifs: [], pending: [], errors: [], malformed, sawVideoBlock: false, hasGeneratedVideoEvidence: false, attribution: null, modelDisplayName: null, text: '',
+    videos: [], gifs: [], pending: [], errors: [], malformed, sawVideoBlock: false, hasGeneratedVideoEvidence: false, hasCommittedVideoEvidence: false, hasTerminalVideoEvidence: false, attribution: null, modelDisplayName: null, text: '',
   });
   const r = createStrictReader();
   const top = r.parse(bytes);
@@ -292,7 +366,7 @@ export function decodeConversationTurnVideosDetailed(bytes: Buffer): DecodedConv
     unsafe = true;
   }
   if (unsafe) return { ...empty(false), unexpectedTool: true };
-  const detailed = decodeGeneratedVideosDetailed(resp);
+  const detailed = decodeGeneratedVideosDetailed(resp, { saved: true });
   const attribution = optionalString(resp, 17);
   const modelDisplayName = optionalString(resp, 30);
   const textReader = createStrictReader();

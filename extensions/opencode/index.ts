@@ -17,7 +17,9 @@ import {
 import { parseMagpiePackageOptions } from './options.ts';
 import { createMagpieToolAuth, type MagpieToolAuthClient } from './tool-auth.ts';
 import { createMagpiePluginToolHook, type MagpieToolHandlerDeps } from './tool-hook.ts';
-import { ContinuationCache } from '../../src/gateway/continuation-cache.ts';
+import { ContinuationCache, DEFAULT_CONTINUATION_IDLE_TTL_MS } from '../../src/gateway/continuation-cache.ts';
+import { createConversationAutoCleanup, type AutoCleanupTokenProvider, type ConversationAutoCleanup } from '../../src/gateway/conversation-auto-cleanup.ts';
+import { clearAllNativeConversations, listAllNativeConversations } from '../../src/gateway/native-conversation-cleanup.ts';
 import { isInTestRunner, resolveContinuationStore } from '../../src/gateway/continuation-store.ts';
 import {
   fetchGoogleHistory,
@@ -27,9 +29,11 @@ import {
 } from '../../src/gateway/subscription.ts';
 import {
   startPageServer,
+  type PageAccountConversationsResult,
   type PageAccountPrivacyAdapter,
   type PageAccountPrivacyEntry,
   type PageAccountPrivacyStatus,
+  type PageClearConversationsResult,
   type RunningPageServer,
 } from './page-server.ts';
 
@@ -110,7 +114,9 @@ function createDefaultPageAccountPrivacyAdapter(
   client: MagpieToolAuthClient | undefined,
   env: NodeJS.ProcessEnv | undefined,
   listKnownAccounts: () => KnownAccountHandle[],
-): PageAccountPrivacyAdapter {
+  sharedCache: ContinuationCache,
+  conversationAutoCleanup?: ConversationAutoCleanup,
+): PageAccountPrivacyAdapter & { getAccessTokenByAccountId: AutoCleanupTokenProvider } {
   const authManager = client ? createMagpieToolAuth(client, { env }) : null;
   const diskTokenCache = new Map<string, { access: string; refresh: string; expires: number }>();
 
@@ -274,8 +280,20 @@ function createDefaultPageAccountPrivacyAdapter(
     });
   };
 
+  const getAccessTokenByAccountId: AutoCleanupTokenProvider = async (accountId, opts) => {
+    const targets = await collectTargets();
+    const matched = targets.find((t) => t.accountId === accountId) ?? (targets.length === 1 ? targets[0] : undefined);
+    if (!matched) return null;
+    try {
+      return await matched.getAccessToken(Boolean(opts?.forceRefresh));
+    } catch {
+      return null;
+    }
+  };
+
   return {
     getStatus,
+    getAccessTokenByAccountId,
     async setHistory(enabled: boolean, accountId?: string): Promise<PageAccountPrivacyStatus> {
       const target = await resolveWriteTarget(accountId);
       await withTargetToken(target, (token) => updateGoogleHistory(token, enabled));
@@ -285,6 +303,43 @@ function createDefaultPageAccountPrivacyAdapter(
       const target = await resolveWriteTarget(accountId);
       await withTargetToken(target, (token) => updateGoogleMemory(token, enabled));
       return getStatus();
+    },
+    async listConversations(accountId?: string): Promise<PageAccountConversationsResult> {
+      const target = await resolveWriteTarget(accountId);
+      let token = await target.getAccessToken(false);
+      let listed = await listAllNativeConversations(token);
+      if (!listed.ok && listed.code === 'CLEANUP_AUTH_REJECTED') {
+        token = await target.getAccessToken(true);
+        listed = await listAllNativeConversations(token);
+      }
+      if (!listed.ok) {
+        throw Object.assign(new Error(listed.code || 'LIST_CONVERSATIONS_FAILED'), {
+          code: listed.code || 'LIST_CONVERSATIONS_FAILED',
+          status: listed.code === 'CLEANUP_AUTH_REJECTED' ? 401 : 502,
+        });
+      }
+      return {
+        accountId: target.accountId,
+        accountLabel: target.accountLabel,
+        conversations: listed.conversations,
+        truncated: listed.truncated,
+      };
+    },
+    async clearAllConversations(accountId?: string): Promise<PageClearConversationsResult> {
+      const target = await resolveWriteTarget(accountId);
+      const excludeIds = sharedCache.getLeasedConversationIds(target.accountId);
+      // Evict idle cached handles and cancel pending auto-cleanup for this account upfront
+      // so concurrent requests cannot hit a conversation being deleted and no duplicate delete RPCs fire.
+      sharedCache.evictAccount(target.accountId, { notifyRetire: false });
+      conversationAutoCleanup?.removeAccount(target.accountId);
+      const result = await clearAllNativeConversations({
+        getAccessToken: (forceRefresh) => target.getAccessToken(Boolean(forceRefresh)),
+        excludeIds,
+      });
+      return {
+        ...result,
+        accountId: target.accountId,
+      };
     },
   };
 }
@@ -309,22 +364,45 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
       parsedOptions.defaultModel !== 'auto' ? parsedOptions.defaultModel : toolDeps?.defaultModel;
     const effectivePrefixCache = authDeps.prefixCache ?? parsedOptions.prefixCache;
     const effectiveMaxEntries = authDeps.prefixCacheMaxEntries ?? parsedOptions.prefixCacheMaxEntries;
+    const effectiveMaxTurnsEnabled = authDeps.maxTurnsEnabled ?? parsedOptions.maxTurnsEnabled;
+    const effectiveMaxTurnsPerConversation = effectiveMaxTurnsEnabled
+      ? (authDeps.maxTurnsPerConversation ?? parsedOptions.maxTurnsPerConversation)
+      : Number.POSITIVE_INFINITY;
+    const effectiveAutoDeleteIdle = authDeps.autoDeleteIdleEnabled ?? parsedOptions.autoDeleteIdleEnabled;
+    const effectiveAutoDeleteIdleHours = authDeps.autoDeleteIdleHours ?? parsedOptions.autoDeleteIdleHours;
+    const effectiveIdleTtlMs = effectiveAutoDeleteIdle
+      ? effectiveAutoDeleteIdleHours * 60 * 60 * 1000
+      : DEFAULT_CONTINUATION_IDLE_TTL_MS;
     const sharedStore = resolveContinuationStore({
       continuationCache: authDeps.continuationCache,
       prefixCacheStore: authDeps.prefixCacheStore,
       prefixCachePersist: authDeps.prefixCachePersist,
       env: authDeps.env,
     });
+    let sharedCacheRef: ContinuationCache | null = authDeps.continuationCache ?? null;
+    const conversationAutoCleanup = authDeps.conversationAutoCleanup ?? createConversationAutoCleanup({
+      enabled: effectiveAutoDeleteIdle,
+      isActiveConvId: (accountId, convId) => sharedCacheRef?.hasActiveConversation(accountId, convId) ?? false,
+    });
     const sharedCache = authDeps.continuationCache ?? new ContinuationCache({
       maxEntries: effectiveMaxEntries,
       maxEntriesPerOwner: effectiveMaxEntries,
+      idleTtlMs: effectiveIdleTtlMs,
+      maxTurnsPerConversation: effectiveMaxTurnsPerConversation,
       ...(sharedStore ? { store: sharedStore } : {}),
+      onRetire: ({ accountId, conversationId }) => {
+        if (effectiveAutoDeleteIdle) {
+          conversationAutoCleanup.enqueue(accountId, conversationId);
+        }
+      },
     });
+    sharedCacheRef = sharedCache;
 
     const shouldStartPageServer =
       startPageServerOpt === true ||
       (startPageServerOpt !== false && !isInTestRunner());
 
+    let resolveCleanupToken: AutoCleanupTokenProvider = authDeps.getCleanupAccessToken ?? (() => Promise.resolve(null));
     const { auth, getSubscriptionTier, resolveAccountLabel, listKnownAccounts, registerKnownAccount } = createOpenCodeAuthHook({
       client: input?.client,
       ...authDeps,
@@ -332,9 +410,23 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
       prefixCache: effectivePrefixCache,
       prefixCacheMaxEntries: effectiveMaxEntries,
       continuationCache: sharedCache,
+      conversationAutoCleanup,
+      getCleanupAccessToken: (accountId, opts) => (
+        resolveCleanupToken(accountId, opts)
+      ),
       streamThoughts: authDeps.streamThoughts ?? parsedOptions.streamThoughts,
       timeoutMs: authDeps.timeoutMs ?? parsedOptions.timeoutMs,
     });
+    const defaultPrivacyAdapter = createDefaultPageAccountPrivacyAdapter(
+      input?.client,
+      authDeps.env,
+      listKnownAccounts,
+      sharedCache,
+      conversationAutoCleanup,
+    );
+    if (!authDeps.getCleanupAccessToken) {
+      resolveCleanupToken = defaultPrivacyAdapter.getAccessTokenByAccountId;
+    }
     const tool = createMagpiePluginToolHook({
       client: input?.client,
       deps: toolDeps,
@@ -346,8 +438,7 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
       if (shouldStartPageServer) {
         const launchPageServer = async (): Promise<void> => {
           try {
-            const accountPrivacy =
-              accountPrivacyOpt ?? createDefaultPageAccountPrivacyAdapter(input?.client, authDeps.env, listKnownAccounts);
+            const accountPrivacy = accountPrivacyOpt ?? defaultPrivacyAdapter;
             const server = await startPageServer({
               cache: sharedCache,
               isPrefixCacheEnabled: () => effectivePrefixCache,
@@ -359,6 +450,11 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
             onPageServerReady?.(server);
             if (!isInTestRunner()) {
               process.stdin.once('end', () => {
+                void conversationAutoCleanup.flush({
+                  getAccessToken: (accountId, opts) => (
+                    resolveCleanupToken(accountId, opts)
+                  ),
+                });
                 void server.close();
               });
             }

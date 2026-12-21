@@ -40,7 +40,7 @@ export interface CanonicalBuilt {
 }
 export type CanonicalBody = {
   model?: string | undefined;
-  thinking_level?: number | undefined;
+  thinking_level?: number | null | undefined;
   stream?: boolean | undefined;
   native_search?: boolean | 'auto' | undefined;
   native_youtube?: boolean | undefined;
@@ -60,7 +60,7 @@ export interface ProviderResult {
   model: string;
   created?: number | undefined;
   thinkingLevel?: number | null | undefined;
-  requestedThinkingLevel?: number | undefined;
+  requestedThinkingLevel?: number | null | undefined;
   requestedReasoningEffort?: string | undefined;
   ignoredTokenParameters?: readonly string[] | undefined;
   incomplete?: boolean | undefined;

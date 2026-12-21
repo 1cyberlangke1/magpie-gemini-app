@@ -556,7 +556,7 @@ void test("native-search diagnostic supports gemini-hydrogen across thinking lev
 
   // Unsupported model/level pairs and prototype keys are rejected before transport.
   for (const [toolMode, badModel, badLevel] of [
-    ["google", "gemini-flash-lite", 2],
+    ["youtube_tool", "gemini-flash-lite", 2],
     ["google", "gemini-carbon", 2],
     ["google", "gemini-hydrogen", 4],
     ["google", "gemini-neon", 4],

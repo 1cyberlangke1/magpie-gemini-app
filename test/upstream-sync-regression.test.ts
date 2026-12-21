@@ -40,11 +40,10 @@ function buildThoughtFrame({ text, thought, complete = true }: { text?: string; 
   );
 }
 
-void test('advisory contextWindow defaults to 256k for gemini-neon, gemini-carbon, and gemini-helium (128k for gemini-helium-low)', () => {
+void test('advisory contextWindow defaults to 256k for gemini-neon, gemini-carbon, and gemini-helium', () => {
   assert.equal(MODEL_SPECS['gemini-neon']?.contextWindow, 256000);
   assert.equal(MODEL_SPECS['gemini-carbon']?.contextWindow, 256000);
   assert.equal(MODEL_SPECS['gemini-helium']?.contextWindow, 256000);
-  assert.equal(MODEL_SPECS['gemini-helium-low']?.contextWindow, 128000);
 });
 
 void test('decodeThoughtPayload preserves direct UTF-8 plaintext and unwraps 12.1.1 protobuf wrapper safely', () => {

@@ -11,7 +11,7 @@ for (const stream of [false, true]) {
     const { client } = sdkFixture();
     const create = async (body: Record<string, unknown>) => (stream ? client.chat.completions.stream(body as never).finalChatCompletion() : client.chat.completions.create(body as never)) as Promise<{ model: string; choices: Array<{ message: { content: string | null; tool_calls?: Array<{ id: string }> }; finish_reason: string }> }>;
     const plain = await create({ model: 'gemini-flash-lite', messages: [user] });
-    assert.equal(plain.model, 'gemini-flash-lite'); assert.equal(must(plain.choices[0]).message.content, 'Hello 世界');
+    assert.equal(plain.model, 'gemini-auto'); assert.equal(must(plain.choices[0]).message.content, 'Hello 世界');
     const asked = await create({ model: 'gemini-argon', messages: [user], tools: [tool], tool_choice: 'required' });
     assert.equal(must(asked.choices[0]).finish_reason, 'tool_calls');
     const assistant = must(asked.choices[0]).message, toolCall = must(must(assistant.tool_calls)[0]);

@@ -51,6 +51,8 @@ export interface LoopbackLoginSession {
 interface CodedError extends Error {
   code: string;
   status?: number;
+  httpStatus?: number;
+  upstreamHttpStatus?: number;
   description?: string;
 }
 
@@ -93,18 +95,131 @@ function validateConfig(config: LoopbackLoginConfig): asserts config is Loopback
   if (nativeLoopback !== undefined && typeof nativeLoopback !== 'boolean') throw new Error('Invalid native mode');
   if (loginTimeoutMs !== undefined && (!Number.isSafeInteger(loginTimeoutMs) || loginTimeoutMs < 1 || loginTimeoutMs > 2_147_483_647)) throw new Error('Invalid login timeout');
 }
+function boundedHttpStatus(status: unknown): number | null {
+  return typeof status === 'number' && Number.isSafeInteger(status) && status >= 100 && status <= 599 ? status : null;
+}
+
+function classifyTokenFetchError(err: unknown, callerSignal?: AbortSignal, boundedSignal?: AbortSignal): CodedError {
+  if (callerSignal?.aborted) {
+    return Object.assign(new Error('OAuth token exchange aborted'), { name: 'AbortError', code: 'LOGIN_ABORTED' });
+  }
+  const rec = typeof err === 'object' && err !== null ? err as { name?: unknown; message?: unknown; code?: unknown; cause?: { code?: unknown } } : {};
+  const msg = typeof rec.message === 'string' ? rec.message : '';
+  const causeCode = typeof rec.cause?.code === 'string' ? rec.cause.code : typeof rec.code === 'string' ? rec.code : '';
+  if (
+    rec.name === 'TimeoutError' ||
+    (boundedSignal?.aborted && !callerSignal?.aborted) ||
+    msg === 'PROXY_CONNECT_TIMEOUT' ||
+    causeCode === 'UND_ERR_CONNECT_TIMEOUT' ||
+    causeCode === 'ETIMEDOUT'
+  ) {
+    return Object.assign(new Error('OAuth token exchange timed out'), {
+      code: 'OAUTH_TIMEOUT',
+      httpStatus: 504,
+    });
+  }
+  if (
+    msg.startsWith('PROXY_CONNECT_') ||
+    msg === 'PROXY_SOCKET_CLOSED' ||
+    msg === 'PROXY_TUNNEL_CLOSED' ||
+    msg === 'PROXY_TUNNEL_DESTROYED'
+  ) {
+    return Object.assign(new Error('OAuth token exchange failed via proxy'), {
+      code: 'OAUTH_PROXY_ERROR',
+      httpStatus: 502,
+    });
+  }
+  return Object.assign(new Error('OAuth token exchange failed due to a network error'), {
+    code: 'OAUTH_NETWORK_ERROR',
+    httpStatus: 502,
+  });
+}
+
+function loopbackTokenFailureResponse(error: unknown, detail: string): { status: number; body: string } {
+  const rec = typeof error === 'object' && error !== null ? error as { code?: unknown; upstreamHttpStatus?: unknown; status?: unknown } : {};
+  const upstream = boundedHttpStatus(rec.upstreamHttpStatus ?? rec.status);
+  switch (rec.code) {
+    case 'OAUTH_TIMEOUT':
+      return {
+        status: 504,
+        body: 'Token exchange timed out; check your network or proxy settings (e.g. HTTPS_PROXY) and try again. No credentials were saved.',
+      };
+    case 'OAUTH_PROXY_ERROR':
+      return {
+        status: 502,
+        body: 'Token exchange failed through the configured proxy; check your proxy settings and try again. No credentials were saved.',
+      };
+    case 'OAUTH_NETWORK_ERROR':
+      return {
+        status: 502,
+        body: 'Could not reach Google to complete token exchange; check your network or proxy settings and try again. No credentials were saved.',
+      };
+    case 'OAUTH_INVALID_RESPONSE':
+      return {
+        status: 502,
+        body: `Google returned an invalid token response${upstream !== null ? ` (HTTP ${String(upstream)})` : ''}; no credentials were saved.`,
+      };
+    default:
+      return {
+        status: 400,
+        body: `Token exchange was rejected (${detail}); no credentials were saved.`,
+      };
+  }
+}
+
 async function tokenRequest(body: URLSearchParams, config: LoopbackLoginConfig, { fetchImpl = fetchWithProxy, timeoutMs = 12_000, signal }: LoopbackLoginDependencies = {}): Promise<OAuthTokens> {
   const boundedSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
-  const response = await fetchImpl(config.nativeLoopback ? NATIVE_TOKEN : TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body, redirect: 'error', signal: boundedSignal });
+  let response: Response;
+  try {
+    response = await fetchImpl(config.nativeLoopback ? NATIVE_TOKEN : TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body, redirect: 'error', signal: boundedSignal });
+  } catch (err) {
+    throw classifyTokenFetchError(err, signal, boundedSignal);
+  }
+  const upstreamHttpStatus = boundedHttpStatus(response.status);
+  const makeInvalidResponseError = (): CodedError =>
+    Object.assign(new Error(`OAuth token response invalid (HTTP ${String(response.status)})`), {
+      code: 'OAUTH_INVALID_RESPONSE',
+      httpStatus: 502,
+      ...(upstreamHttpStatus !== null ? { upstreamHttpStatus } : {}),
+    });
   let data: unknown;
-  try { data = await response.json(); } catch { throw new Error(`OAuth token response invalid (HTTP ${String(response.status)})`); }
-  const dataRecord: Readonly<Record<string, unknown>> = typeof data === 'object' && data !== null ? data as Readonly<Record<string, unknown>> : {};
+  if (typeof response.text === 'function') {
+    let rawText: string;
+    try {
+      rawText = await response.text();
+    } catch (err) {
+      throw classifyTokenFetchError(err, signal, boundedSignal);
+    }
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      throw makeInvalidResponseError();
+    }
+  } else {
+    try {
+      data = await response.json();
+    } catch (err) {
+      if (signal?.aborted || boundedSignal.aborted || !(err instanceof SyntaxError)) {
+        throw classifyTokenFetchError(err, signal, boundedSignal);
+      }
+      throw makeInvalidResponseError();
+    }
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw makeInvalidResponseError();
+  }
+  const dataRecord: Readonly<Record<string, unknown>> = data as Readonly<Record<string, unknown>>;
   const accessToken: unknown = dataRecord.access_token;
+  if (response.ok && typeof accessToken !== 'string' && typeof dataRecord.error !== 'string') {
+    throw makeInvalidResponseError();
+  }
   if (!response.ok || typeof accessToken !== 'string') {
     // Never echo token endpoint bodies: they can contain credentials or account data.
     const errorCode: unknown = dataRecord.error;
     const failure: CodedError = codedError(`OAuth exchange rejected (HTTP ${String(response.status)})`, typeof errorCode === 'string' && ALLOWED_OAUTH_ERRORS.has(errorCode) ? errorCode : 'OAUTH_REJECTED');
     failure.status = response.status;
+    failure.httpStatus = 400;
+    if (upstreamHttpStatus !== null) failure.upstreamHttpStatus = upstreamHttpStatus;
     const description = safeErrorDescription(dataRecord.error_description);
     if (description) failure.description = description;
     throw failure;
@@ -179,7 +294,12 @@ export async function startLoopbackLogin(config: LoopbackLoginConfig, dependenci
       } catch (error) {
         const detail = oauthFailureDetail(error);
         console.error(`[gemini-app] OAuth token exchange failed: ${detail}`);
-        if (!res.destroyed) { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' }); res.end(`Token exchange was rejected (${detail}); no credentials were saved.`); } rejectDone(error);
+        if (!res.destroyed) {
+          const failure = loopbackTokenFailureResponse(error, detail);
+          res.writeHead(failure.status, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
+          res.end(failure.body);
+        }
+        rejectDone(error);
       } finally {
         stopServer(req.socket, res.destroyed || req.socket.destroyed || res.writableFinished || !res.writableEnded);
       }

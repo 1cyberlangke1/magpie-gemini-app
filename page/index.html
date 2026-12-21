@@ -72,6 +72,34 @@
                 </div>
               </div>
             </div>
+            <label class="row switch-row" for="max-turns-enabled">
+              <span class="row-text">
+                <span id="max-turns-enabled-label">单会话轮数上限踢出</span>
+                <span id="max-turns-enabled-desc" class="muted small">默认开启；单会话达到设定轮数后立即踢出缓存，避免过长会话退化</span>
+              </span>
+              <input id="max-turns-enabled" type="checkbox" role="switch" checked>
+            </label>
+            <label class="row" id="max-turns-row" for="max-turns">
+              <span class="row-text">
+                <span id="max-turns-label">单会话最大轮数</span>
+                <span id="max-turns-desc" class="muted small">单条缓存会话最多复用多少轮后踢出（1–512，默认 72）</span>
+              </span>
+              <input id="max-turns" class="num-input" name="maxTurnsPerConversation" type="number" min="1" max="512" step="1" inputmode="numeric" value="72" autocomplete="off">
+            </label>
+            <label class="row switch-row" for="auto-delete-idle">
+              <span class="row-text">
+                <span id="auto-delete-idle-label">闲置自动删除会话</span>
+                <span id="auto-delete-idle-desc" class="muted small">默认关闭；开启后，超过超时未命中或达到轮数上限淘汰的会话会自动从 Google 删除</span>
+              </span>
+              <input id="auto-delete-idle" type="checkbox" role="switch">
+            </label>
+            <label class="row" id="auto-delete-idle-hours-row" for="auto-delete-idle-hours">
+              <span class="row-text">
+                <span id="auto-delete-idle-hours-label">闲置删除超时（小时）</span>
+                <span id="auto-delete-idle-hours-desc" class="muted small">连续未命中超过此小时数后自动淘汰并删除（1–720 小时，默认 48）</span>
+              </span>
+              <input id="auto-delete-idle-hours" class="num-input" name="autoDeleteIdleHours" type="number" min="1" max="720" step="1" inputmode="numeric" value="48" autocomplete="off">
+            </label>
             <label class="row" for="page-port">
               <span class="row-text">
                 <span id="page-port-label">缓存页端口</span>
@@ -181,5 +209,25 @@
       </div>
     </section>
   </main>
+
+  <div id="clear-conv-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="clear-conv-title" hidden>
+    <div class="modal-card card">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <h2 id="clear-conv-title">清空全部会话</h2>
+          <span id="clear-conv-account" class="modal-acct mono"></span>
+        </div>
+        <button id="clear-conv-close" type="button" class="ghost-btn">关闭</button>
+      </div>
+      <div id="clear-conv-summary" class="modal-summary muted small"></div>
+      <div id="clear-conv-state" class="modal-state muted small" hidden></div>
+      <ul id="clear-conv-list" class="conv-list" hidden></ul>
+      <div id="clear-conv-warn" class="modal-warn small" hidden></div>
+      <div class="modal-foot">
+        <button id="clear-conv-cancel" type="button" class="ghost-btn">取消</button>
+        <button id="clear-conv-confirm" type="button" class="danger-btn" disabled>确认删除全部</button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

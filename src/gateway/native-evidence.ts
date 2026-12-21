@@ -1,5 +1,6 @@
 // Bounded admin diagnostics. Upstream error headers are text, never executable HTML.
 import { NATIVE_RESPONSE_LIMITS } from './native-response-limits.ts';
+import { MAX_NATIVE_TOOL_STATUS_REPORTS } from '../../native-wire/robin-current.ts';
 import { bestEffortValue } from '../best-effort.ts';
 import { stripControlChars } from '../text-guards.ts';
 /** 输入：任意值与数值区间；输出：区间内整数或 null；行为：不做类型强制转换。 */
@@ -62,6 +63,7 @@ export interface SafeNativeEvidence {
   nativeShareableTextBytes?: number;
   nativeThoughtBytes?: number;
   nativeResponseRevisions?: number;
+  implicitGoogleReports?: number;
   nativeResponseIdentityVerified?: boolean;
   nonMonotonicSite?: string;
   sameResponseIdentity?: boolean;
@@ -133,6 +135,7 @@ const OPTIONAL_BOUNDED_EVIDENCE: ReadonlyArray<readonly [keyof SafeNativeEvidenc
   ['nativeShareableTextBytes', 0, 8 * 1024 * 1024],
   ['nativeThoughtBytes', 0, 8 * 1024 * 1024],
   ['nativeResponseRevisions', 0, 4096],
+  ['implicitGoogleReports', 1, MAX_NATIVE_TOOL_STATUS_REPORTS],
   ['snapshotPriorBytes', 0, 8 * 1024 * 1024],
   ['snapshotNextBytes', 0, 8 * 1024 * 1024],
   ['snapshotCommonPrefixBytes', 0, 8 * 1024 * 1024],

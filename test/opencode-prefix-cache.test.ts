@@ -227,14 +227,13 @@ void test('prefix cache reuses cursors for store:false requests, exposes bypass 
   assert.equal(hit.headers.get('x-gemini-prefix-cache-reason'), null);
   assert.ok(Buffer.isBuffer(seen[1]?.continuation));
 
-  const bypassed = await request(fetchFn, {
+  const autoSeeded = await request(fetchFn, {
     model: 'gemini-auto',
     stream: false,
-    messages: [{ role: 'user', content: 'auto bypass' }],
+    messages: [{ role: 'user', content: 'auto seed' }],
   });
-  assert.equal(bypassed.status, 200);
-  assert.equal(bypassed.headers.get('x-gemini-prefix-cache'), 'bypass');
-  assert.equal(bypassed.headers.get('x-gemini-prefix-cache-reason'), 'unsupported_model');
+  assert.equal(autoSeeded.status, 200);
+  assert.equal(autoSeeded.headers.get('x-gemini-prefix-cache'), 'seed');
 
   const disabledSeen: TurnOpts[] = [];
   const disabledFetch = makeFetch((_token, opts) => {

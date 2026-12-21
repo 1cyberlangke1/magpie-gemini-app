@@ -1,16 +1,20 @@
 
-export const NATIVE_MODELS: readonly string[] = Object.freeze(['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite']);
-// Resolve retired IDs before routing, caching and verification. One published ID per wire mode,
-// plus level-pinned variants that share a mode but declare their own fixed thinking level.
-export const MODEL_ALIASES: Readonly<Record<string, string>> = Object.freeze({ 'gemini-argon': 'gemini-neon', 'gemini-hydrogen': 'gemini-helium' });
-// Native ModeCategory wire values: PRO=3 (Gemini 4 Neon), ULTRA=8 (Gemini 4 Carbon, eligible Google AI Pro / Ultra accounts), FAST=1 (Hydrogen/Helium; gemini-helium-low is the same FAST wire request pinned to thinking level 1), 6 is the legacy Flash Lite ID, currently also used for Auto.
-export const MODEL_MODES: Readonly<Record<string, number>> = Object.freeze({ 'gemini-neon': 3, 'gemini-carbon': 8, 'gemini-helium': 1, 'gemini-helium-low': 1, 'gemini-flash-lite': 6 });
+export const NATIVE_MODELS: readonly string[] = Object.freeze(['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto']);
+// Resolve retired IDs before routing, caching and verification. One published ID per wire mode.
+export const MODEL_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  'gemini-argon': 'gemini-neon',
+  'gemini-hydrogen': 'gemini-helium',
+  'gemini-helium-low': 'gemini-auto',
+  'gemini-flash-lite': 'gemini-auto',
+});
+// Native ModeCategory wire values: PRO=3 (Gemini 4 Neon), ULTRA=8 (Gemini 4 Carbon, eligible Google AI Pro / Ultra accounts), FAST=1 (Hydrogen/Helium); 6 is the wire Auto mode.
+export const MODEL_MODES: Readonly<Record<string, number>> = Object.freeze({ 'gemini-neon': 3, 'gemini-carbon': 8, 'gemini-helium': 1 });
 // FAST (mode 1) has shipped under both identities during the Helium rollout.
 export const hasFastAttribution = (value: unknown): boolean => typeof value === 'string' && /\b(?:hydrogen|helium)\b/i.test(value);
 // Robin `ClientGenerateRequest` field 31 (`isTemporaryChat = 1`) makes upstream resolve every turn
 // as Auto (mode category 6) and ignore the requested mode, so temporary chat is only valid for
 // Auto-equivalent requests (omitted/smart-selected mode or mode 6). Explicit modes must persist.
-const TEMPORARY_CHAT_MODES: readonly number[] = Object.freeze([MODEL_MODES['gemini-flash-lite'] as number]);
+const TEMPORARY_CHAT_MODES: readonly number[] = Object.freeze([6]);
 export function temporaryChatForMode(modeCategory: number | null | undefined): boolean {
   return modeCategory === null || modeCategory === undefined || TEMPORARY_CHAT_MODES.includes(modeCategory);
 }
@@ -89,10 +93,6 @@ export const MODEL_SPECS: Readonly<Record<string, ModelSpec>> = Object.freeze({
   // Same advisory window as Neon (same app path); not measured with a needle test for Carbon.
   'gemini-carbon': Object.freeze({ name: 'Gemini Carbon', contextWindow: 256000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
   'gemini-helium': Object.freeze({ name: 'Gemini Helium', contextWindow: 256000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
-  // FAST variant pinned to thinking level 1: identical wire request to Helium at level 1, no
-  // caller-facing thinking control, and it shares Helium's per-account verification record.
-  'gemini-helium-low': Object.freeze({ name: 'Gemini Helium Low', contextWindow: 128000, maxTokens: 16384, reasoning: false, advertiseContextWindow: true, fixedThinkingLevel: 1, providerStateKey: 'gemini-helium' }),
-  'gemini-flash-lite': Object.freeze({ name: 'Gemini Mode 6 (Auto-compatible)', contextWindow: 128000, maxTokens: 8192, reasoning: true, advertiseContextWindow: false }),
   'gemini-auto': Object.freeze({ name: 'Gemini Auto', contextWindow: 128000, maxTokens: 8192, reasoning: false, advertiseContextWindow: false }),
 });
 export function canonicalModel(model: unknown): string {
@@ -105,7 +105,6 @@ export const MODEL_ATTRIBUTION: Readonly<Record<string, AttributionKind>> = Obje
   'gemini-neon': 'neon',
   'gemini-carbon': 'carbon',
   'gemini-helium': 'fast',
-  'gemini-helium-low': 'fast',
 });
 export const ATTRIBUTION_TESTS: Readonly<Record<AttributionKind, (value: unknown) => boolean>> = Object.freeze({
   neon: (value: unknown): boolean => typeof value === 'string' && /\bneon\b/i.test(value),
@@ -129,7 +128,7 @@ export function ignoresThinkingInput(model: unknown, { nativeTool = false }: { n
   return fixedThinkingLevelFor(model) !== null || (model === 'gemini-auto' && !nativeTool);
 }
 // Free-tier accounts may select only these published IDs; other free requests resolve to the default.
-export const FREE_TIER_MODELS: readonly string[] = Object.freeze(['gemini-auto', 'gemini-helium-low']);
+export const FREE_TIER_MODELS: readonly string[] = Object.freeze(['gemini-auto']);
 export const FREE_TIER_DEFAULT_MODEL = 'gemini-auto';
 export function freeTierEffectiveModel(model: unknown): string {
   return typeof model === 'string' && FREE_TIER_MODELS.includes(model) ? model : FREE_TIER_DEFAULT_MODEL;

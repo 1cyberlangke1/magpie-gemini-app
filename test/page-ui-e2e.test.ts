@@ -28,6 +28,10 @@ interface SavedOptionsView {
   acceptTerms?: boolean;
   prefixCache?: boolean;
   prefixCacheMaxEntries?: number;
+  maxTurnsEnabled?: boolean;
+  maxTurnsPerConversation?: number;
+  autoDeleteIdleEnabled?: boolean;
+  autoDeleteIdleHours?: number;
   pagePort?: number;
   streamThoughts?: boolean;
   timeoutMs?: number;
@@ -163,6 +167,10 @@ async function startMockMagpieHost(initialPagePort: number): Promise<MockMagpieH
       acceptTerms: true,
       prefixCache: true,
       prefixCacheMaxEntries: 512,
+      maxTurnsEnabled: true,
+      maxTurnsPerConversation: 72,
+      autoDeleteIdleEnabled: false,
+      autoDeleteIdleHours: 48,
       pagePort: currentPagePort,
       tools: {
         ask_gemini: true,
@@ -446,7 +454,11 @@ void describe(
         assert.equal(saved.pagePort, 9180);
         assert.deepEqual(Object.keys(saved).sort(), [
           'acceptTerms',
+          'autoDeleteIdleEnabled',
+          'autoDeleteIdleHours',
           'defaultModel',
+          'maxTurnsEnabled',
+          'maxTurnsPerConversation',
           'pagePort',
           'prefixCache',
           'prefixCacheMaxEntries',

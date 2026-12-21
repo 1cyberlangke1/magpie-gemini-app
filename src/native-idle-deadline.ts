@@ -22,6 +22,32 @@ export interface IdleDeadlineSelection {
   kind: string | null;
   ms: number | null;
 }
+export const DEFAULT_POST_COMPLETE_GRACE_MS = 2_000;
+export const DEFAULT_MEDIA_CONTINUATION_POST_COMPLETE_GRACE_MS = 6_000;
+
+export function resolvePostCompleteGraceMs({
+  configuredGraceMs = DEFAULT_POST_COMPLETE_GRACE_MS,
+  hasContextOverride = false,
+  hasImages = false,
+  captureContinuation = false,
+}: {
+  configuredGraceMs?: number | null | undefined;
+  hasContextOverride?: boolean | undefined;
+  hasImages?: boolean | undefined;
+  captureContinuation?: boolean | undefined;
+} = {}): number | null {
+  if (
+    configuredGraceMs !== null &&
+    hasImages &&
+    captureContinuation &&
+    !hasContextOverride &&
+    configuredGraceMs === DEFAULT_POST_COMPLETE_GRACE_MS
+  ) {
+    return DEFAULT_MEDIA_CONTINUATION_POST_COMPLETE_GRACE_MS;
+  }
+  return configuredGraceMs;
+}
+
 export function selectIdleDeadline(facts: IdleDeadlineFacts | null | undefined, now: number = Date.now()): IdleDeadlineSelection {
   if (!facts?.verified) return { kind: null, ms: null };
   const remaining = (budgetMs: number | null | undefined, anchor: number | null | undefined): number | null =>

@@ -3,7 +3,7 @@ import type { ProviderResult, ResponseWriterLike, UrlCitationAnnotation } from '
 
 const thinkingHeaders = (result: ProviderResult): Record<string, string> => ({
   'X-Thinking-Level': String(result.thinkingLevel ?? ''),
-  ...(result.requestedThinkingLevel === undefined ? {} : {'X-Requested-Thinking-Level': String(result.requestedThinkingLevel)}),
+  ...(result.requestedThinkingLevel == null ? {} : {'X-Requested-Thinking-Level': String(result.requestedThinkingLevel)}),
   ...(result.requestedReasoningEffort === undefined ? {} : {'X-Reasoning-Effort': result.requestedReasoningEffort}),
   ...(result.ignoredTokenParameters?.length ? { 'X-Gemini-Token-Limit': 'not-enforced', 'X-Gemini-Ignored-Parameters': result.ignoredTokenParameters.join(', ') } : {}),
 });

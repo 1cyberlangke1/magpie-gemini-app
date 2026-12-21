@@ -262,7 +262,7 @@ void test('MCP tool definitions expose only the retained plugin tools with opt-i
 
 void test('MCP ask_gemini offers gemini-carbon in the direct schema, sends native mode 8 on Ultra, and still routes Free to gemini-auto', async () => {
   const direct = (asParam<{ properties: { model: { enum: string[] } } }>(must(MCP_TOOL_DEFINITIONS.find((x) => x.name === 'ask_gemini')).inputSchema)).properties.model.enum;
-  assert.deepEqual(direct, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto']);
+  assert.deepEqual(direct, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto']);
   // The handlers expose the same direct enum (the standalone extension is direct native HTTP/2 only).
   const handlerEnum = must((asParam<McpHandlersLike>(createMcpToolHandlers(asParam<Parameters<typeof createMcpToolHandlers>[0]>({ authManager: {} })))).tools.find((x) => x.name === 'ask_gemini')).inputSchema.properties.model.enum;
   assert.deepEqual(handlerEnum, direct);

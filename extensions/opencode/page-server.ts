@@ -23,10 +23,39 @@ export interface PageAccountPrivacyStatus {
   accounts: PageAccountPrivacyEntry[];
 }
 
+export interface PageAccountConversationItem {
+  conversationId: string;
+  title: string | null;
+  updatedAtMs: number | null;
+}
+
+export interface PageAccountConversationsResult {
+  accountId: string;
+  accountLabel: string;
+  conversations: PageAccountConversationItem[];
+  truncated: boolean;
+}
+
+export interface PageClearConversationsResult {
+  ok: boolean;
+  accountId: string;
+  discovered: number;
+  skippedActive: number;
+  attempted: number;
+  deleted: number;
+  failed: number;
+  remaining: number;
+  verified: boolean;
+  truncated: boolean;
+  code?: string | null | undefined;
+}
+
 export interface PageAccountPrivacyAdapter {
   getStatus: () => Promise<PageAccountPrivacyStatus>;
   setHistory: (enabled: boolean, accountId?: string) => Promise<PageAccountPrivacyStatus>;
   setMemory: (enabled: boolean, accountId?: string) => Promise<PageAccountPrivacyStatus>;
+  listConversations?: ((accountId?: string) => Promise<PageAccountConversationsResult>) | undefined;
+  clearAllConversations?: ((accountId?: string) => Promise<PageClearConversationsResult>) | undefined;
 }
 
 export interface PageServerOptions {
@@ -293,6 +322,7 @@ export async function startPageServer({
 }: PageServerOptions): Promise<RunningPageServer> {
   const maxBindAttempts = Math.max(1, bindRetryAttempts ?? (port === 0 ? 1 : 25));
   const subscribers = new Set<Subscriber>();
+  const clearingAccounts = new Set<string>();
   const encoder = new TextEncoder();
   const staticAssetCache = new Map<string, Promise<Buffer | null>>();
   let unsubscribeCache: (() => void) | null = null;
@@ -426,12 +456,15 @@ export async function startPageServer({
     }
     const isHealth = url.pathname === '/api/cache/health';
     const isPrivacy = url.pathname === '/api/privacy';
-    if (!isAllowedOrigin(origin, selfOrigin, isHealth || isPrivacy)) {
+    const isPrivacyConversations = url.pathname === '/api/privacy/conversations';
+    const isPrivacyClearConversations = url.pathname === '/api/privacy/conversations/clear';
+    const isPrivacyRoute = isPrivacy || isPrivacyConversations || isPrivacyClearConversations;
+    if (!isAllowedOrigin(origin, selfOrigin, isHealth || isPrivacyRoute)) {
       return { kind: 'response', status: 403, headers: { ...TEXT_PLAIN_HEADERS }, body: 'Forbidden origin' };
     }
     const method = rawMethod || 'GET';
     const corsOriginHeaders = origin ? { 'Access-Control-Allow-Origin': origin } : {};
-    if (isPrivacy && method === 'OPTIONS') {
+    if (isPrivacyRoute && method === 'OPTIONS') {
       return {
         kind: 'response',
         status: 204,
@@ -524,6 +557,83 @@ export async function startPageServer({
         };
       }
     }
+    if (isPrivacyClearConversations && method === 'POST') {
+      const jsonHeaders = {
+        ...baseHeaders,
+        ...corsOriginHeaders,
+        'Content-Type': 'application/json; charset=utf-8',
+      };
+      if (!accountPrivacy?.clearAllConversations) {
+        return {
+          kind: 'response',
+          status: 503,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: 'ACCOUNT_PRIVACY_UNAVAILABLE' }),
+        };
+      }
+      let parsedBody: unknown;
+      try {
+        const rawBody = readBody ? await readBody() : '';
+        parsedBody = JSON.parse(rawBody);
+      } catch (err) {
+        const status = readPrivacyErrorStatus(err);
+        return {
+          kind: 'response',
+          status: status === 413 ? 413 : 400,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: status === 413 ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON_BODY' }),
+        };
+      }
+      if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+        return {
+          kind: 'response',
+          status: 400,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: 'INVALID_PRIVACY_PAYLOAD' }),
+        };
+      }
+      const { confirm, accountId } = parsedBody as { confirm?: unknown; accountId?: unknown };
+      if (confirm !== true) {
+        return {
+          kind: 'response',
+          status: 400,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: 'EXPLICIT_CONFIRMATION_REQUIRED' }),
+        };
+      }
+      if (accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim())) {
+        return {
+          kind: 'response',
+          status: 400,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: 'INVALID_PRIVACY_ACCOUNT' }),
+        };
+      }
+      const normalizedAccountId = typeof accountId === 'string' ? accountId.trim() : undefined;
+      const lockKey = normalizedAccountId ?? '__default__';
+      if (clearingAccounts.has(lockKey)) {
+        return {
+          kind: 'response',
+          status: 409,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: 'CLEAR_ALREADY_IN_PROGRESS' }),
+        };
+      }
+      clearingAccounts.add(lockKey);
+      try {
+        const result = await accountPrivacy.clearAllConversations(normalizedAccountId);
+        return { kind: 'response', status: 200, headers: jsonHeaders, body: JSON.stringify(result) };
+      } catch (err) {
+        return {
+          kind: 'response',
+          status: readPrivacyErrorStatus(err),
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: readPrivacyErrorCode(err) }),
+        };
+      } finally {
+        clearingAccounts.delete(lockKey);
+      }
+    }
     if (method !== 'GET' && method !== 'HEAD') {
       return { kind: 'response', status: 405, headers: { ...TEXT_PLAIN_HEADERS }, body: 'Method not allowed' };
     }
@@ -540,6 +650,38 @@ export async function startPageServer({
       try {
         const status = accountPrivacy ? await accountPrivacy.getStatus() : DEFAULT_SIGNED_OUT_PRIVACY;
         return { kind: 'response', status: 200, headers: jsonHeaders, body: JSON.stringify(status) };
+      } catch (err) {
+        return {
+          kind: 'response',
+          status: readPrivacyErrorStatus(err),
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: readPrivacyErrorCode(err) }),
+        };
+      }
+    }
+
+    if (isPrivacyConversations) {
+      const jsonHeaders = {
+        ...baseHeaders,
+        ...corsOriginHeaders,
+        'Content-Type': 'application/json; charset=utf-8',
+      };
+      if (isHead) {
+        return { kind: 'response', status: 200, headers: jsonHeaders, body: null };
+      }
+      if (!accountPrivacy?.listConversations) {
+        return {
+          kind: 'response',
+          status: 503,
+          headers: jsonHeaders,
+          body: JSON.stringify({ error: 'ACCOUNT_PRIVACY_UNAVAILABLE' }),
+        };
+      }
+      const rawAccountId = url.searchParams.get('accountId');
+      const normalizedAccountId = rawAccountId && rawAccountId.trim() ? rawAccountId.trim() : undefined;
+      try {
+        const listed = await accountPrivacy.listConversations(normalizedAccountId);
+        return { kind: 'response', status: 200, headers: jsonHeaders, body: JSON.stringify(listed) };
       } catch (err) {
         return {
           kind: 'response',

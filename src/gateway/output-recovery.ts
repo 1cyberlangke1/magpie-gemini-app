@@ -152,10 +152,10 @@ export function isExpectedObservedMode(mode: unknown, expected: number | undefin
 export function hasNoFallbackOrDowngrade(e: NativeEvidenceView): boolean {
   return (e.fallback === undefined || e.fallback === 0) && (e.downgradeReason === undefined || e.downgradeReason === 0);
 }
-export function isVerifiedEmptyResponse(error: CodedErrorView | null | undefined, model: unknown, { allowAutoModel = false }: { allowAutoModel?: boolean | undefined } = {}): boolean {
+export function isVerifiedEmptyResponse(error: CodedErrorView | null | undefined, model: unknown, { allowAutoModel = true }: { allowAutoModel?: boolean | undefined } = {}): boolean {
   const resolvedModel = canonicalModel(model);
   const e = error?.nativeEvidence;
-  const isAuto = allowAutoModel && resolvedModel === 'gemini-auto';
+  const isAuto = allowAutoModel ? resolvedModel === 'gemini-auto' : resolvedModel === 'gemini-auto';
   const expected = Object.hasOwn(MODEL_MODE_BY_ID, resolvedModel) ? MODEL_MODE_BY_ID[resolvedModel] : undefined;
   return error?.status === 502 && error.code === 'EMPTY_NATIVE_RESPONSE' &&
     e?.phase === 'validate' && e.upstreamHttpStatus === 200 && e.grpcStatus === 0 &&

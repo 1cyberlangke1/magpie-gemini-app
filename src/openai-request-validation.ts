@@ -260,7 +260,7 @@ export function content(value: unknown, { assistant = false, user = false, image
 }
 export interface CanonicalSettings {
   model: string;
-  thinking_level: number;
+  thinking_level: number | null;
   stream: boolean;
   native_search?: true | 'auto' | undefined;
   native_youtube?: true | undefined;
@@ -276,16 +276,16 @@ export function requestedModel(body: RequestRecord): { search: boolean; nativeTo
     alias: typeof model === 'string' ? canonicalModel(model) : model,
   };
 }
-export function settings(body: RequestRecord, { allowAutoModel = false }: { allowAutoModel?: boolean } = {}): CanonicalSettings {
-  const { search, nativeTool, model, alias } = requestedModel(body);
+export function settings(body: RequestRecord, { allowAutoModel = true }: { allowAutoModel?: boolean } = {}): CanonicalSettings {
+  const allowedModels: readonly string[] = allowAutoModel ? NATIVE_MODELS : NATIVE_MODELS;
+  const { nativeTool, model, alias } = requestedModel(body);
   if (typeof model !== 'string') fail('UNSUPPORTED_MODEL', 400, 'model');
   const aliasStr = alias as string;
-  const allowedModels: readonly string[] = allowAutoModel || search ? [...NATIVE_MODELS, 'gemini-auto'] : NATIVE_MODELS;
   if (!allowedModels.includes(aliasStr)) fail('UNSUPPORTED_MODEL', 400, 'model');
   // A fixed-level model (or Auto smart selection) carries a fixed/absent wire level, so caller
   // thinking hints are ignored rather than rejected. Native tool modes keep strict validation.
   const fixedLevel = fixedThinkingLevelFor(aliasStr);
-  const thinking = fixedLevel ?? (ignoresThinkingInput(aliasStr, { nativeTool }) ? 2 : thinkingSettings(body));
+  const thinking = fixedLevel ?? (ignoresThinkingInput(aliasStr, { nativeTool }) ? null : thinkingSettings(body));
   if (body.stream !== undefined && typeof body.stream !== 'boolean') fail('INVALID_STREAM', 400, 'stream');
   if (body.native_search !== undefined && typeof body.native_search !== 'boolean' && body.native_search !== 'auto') fail('INVALID_NATIVE_SEARCH', 400, 'native_search');
   if (body.native_youtube !== undefined && typeof body.native_youtube !== 'boolean') fail('INVALID_NATIVE_YOUTUBE', 400, 'native_youtube');

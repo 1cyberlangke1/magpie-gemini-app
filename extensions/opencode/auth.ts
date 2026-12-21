@@ -19,6 +19,7 @@ import { bestEffort } from '../../src/best-effort.ts';
 import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
 import type { ContinuationStore } from '../../src/gateway/continuation-store.ts';
 import type { ContinuationCache } from '../../src/gateway/continuation-cache.ts';
+import type { AutoCleanupTokenProvider, ConversationAutoCleanup } from '../../src/gateway/conversation-auto-cleanup.ts';
 import {
   parseOpenCodeTimeoutMs,
   resolveOpenCodeAcceptTerms,
@@ -129,11 +130,17 @@ export interface OpenCodeAuthHookDeps {
   acceptTerms?: boolean | undefined;
   prefixCache?: boolean | undefined;
   prefixCacheMaxEntries?: number | undefined;
+  maxTurnsEnabled?: boolean | undefined;
+  maxTurnsPerConversation?: number | undefined;
+  autoDeleteIdleEnabled?: boolean | undefined;
+  autoDeleteIdleHours?: number | undefined;
   streamThoughts?: boolean | undefined;
   timeoutMs?: number | string | undefined;
   prefixCacheStore?: ContinuationStore | null | undefined;
   prefixCachePersist?: boolean | string | null | undefined;
   continuationCache?: ContinuationCache | undefined;
+  conversationAutoCleanup?: ConversationAutoCleanup | undefined;
+  getCleanupAccessToken?: AutoCleanupTokenProvider | undefined;
   startLoopbackLogin?: StartLoopbackLoginFunction | undefined;
   refreshNativeCredential?: RefreshNativeCredentialFunction | undefined;
   acceptGoogleMainTerms?: AcceptGoogleMainTermsFunction | undefined;
@@ -286,6 +293,8 @@ export function createOpenCodeAuthHook({
   prefixCacheStore,
   prefixCachePersist,
   continuationCache,
+  conversationAutoCleanup,
+  getCleanupAccessToken,
   startLoopbackLogin = defaultStartLoopbackLogin,
   refreshNativeCredential = defaultRefreshNativeCredential,
   acceptGoogleMainTerms = defaultAcceptGoogleMainTerms,
@@ -812,6 +821,8 @@ export function createOpenCodeAuthHook({
         timeoutMs: effectiveTimeoutMs,
         ...(prefixCacheMaxEntries !== undefined ? { prefixCacheMaxEntries } : {}),
         ...(continuationCache ? { continuationCache } : {}),
+        ...(conversationAutoCleanup ? { conversationAutoCleanup } : {}),
+        ...(getCleanupAccessToken ? { getCleanupAccessToken } : {}),
         ...(prefixCacheStore !== undefined ? { prefixCacheStore } : {}),
         ...(prefixCachePersist !== undefined ? { prefixCachePersist } : {}),
         ...(openTurn ? { openTurn } : {}),

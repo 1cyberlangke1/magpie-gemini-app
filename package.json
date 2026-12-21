@@ -95,6 +95,10 @@
       "acceptTerms": true,
       "prefixCache": true,
       "prefixCacheMaxEntries": 512,
+      "maxTurnsEnabled": true,
+      "maxTurnsPerConversation": 72,
+      "autoDeleteIdleEnabled": false,
+      "autoDeleteIdleHours": 48,
       "pagePort": 9178,
       "tools": {
         "ask_gemini": true,

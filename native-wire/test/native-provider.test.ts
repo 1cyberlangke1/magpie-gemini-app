@@ -102,25 +102,24 @@ function asyncFromSync(events: Iterable<NativeTurnEvent>): AsyncIterable<NativeT
   };
 }
 
-void test('advertised models are exact modes 3/8/1/6, selected model labels, gemini-argon alias, and unique result ids', async () => {
-  assert.deepEqual(NATIVE_MODELS, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite']);
+void test('advertised models are exact modes 3/8/1/auto, selected model labels, aliases, and unique result ids', async () => {
+  assert.deepEqual(NATIVE_MODELS, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto']);
   const ids = new Set();
   for (const [model, mode, expectTemp, expectThinking] of [
     ['gemini-neon', 3, false, 2],
     ['gemini-carbon', 8, false, 2],
     ['gemini-helium', 1, false, 2],
-    ['gemini-helium-low', 1, false, 1],
-    ['gemini-flash-lite', 6, true, 2],
-  ] as Array<[string, number, boolean, number]>) {
-    const { p, state } = fixture([event(frame('ok', { mode, thinking: expectThinking })), end()]);
+    ['gemini-auto', null, true, null],
+  ] as Array<[string, number | null, boolean, number | null]>) {
+    const { p, state } = fixture([event(frame('ok', { mode: mode ?? 1, thinking: expectThinking ?? 1 })), end()]);
     const result = await p.runTurn('a', request({ model: 'models/' + model }));
     assert.equal(result.model, model); assert.equal(result.content, 'ok');
     assert.match(result.id, /^chatcmpl-/); ids.add(result.id);
     assert.equal(firstOptions(state).modeCategory, mode);
     assert.equal(Object.hasOwn(firstOptions(state), 'generationLedgerPath'), false);
-    assert.equal(result.resolvedModeCategory, mode);
+    assert.equal(result.resolvedModeCategory, mode ?? 1);
     assert.equal(firstOptions(state).temporaryChat, expectTemp);
-    assert.equal(firstOptions(state).thinkingLevel, expectThinking);
+    assert.equal(firstOptions(state).thinkingLevel ?? null, expectThinking);
     assert.equal(state.cancelled, 1);
     assert.equal(result.raw, undefined); assert.equal(result.continuation, undefined);
   }

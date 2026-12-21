@@ -808,7 +808,8 @@ void test('hashCanonicalJson clean-string fast path matches JSON.stringify SHA-2
   const policy = compileToolPolicy([], 'auto');
   const policyHash = crypto.createHash('sha256')
     .update(JSON.stringify({
-      model: 'gemini-flash-lite',
+      model: 'gemini-auto',
+      temporaryChat: true,
       thinkingLevel: null,
       parallelToolCalls: true,
       toolChoice: policy.choice,

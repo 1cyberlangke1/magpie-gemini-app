@@ -13,7 +13,7 @@ const PROMOS: Readonly<Record<number, string>> = Object.freeze({ 1: 'student', 2
 // Confirmed Free and Plus accounts are excluded from Neon and Carbon by default;
 // Pro and Ultra accounts are eligible (actual entitlement is still verified upstream per account).
 const EXCLUDED_PREMIUM_TIERS = new Set(['free', 'plus']);
-// Confirmed Free accounts cannot run full 256k/thinking-2 Helium (they use gemini-helium-low instead).
+// Confirmed Free accounts never route the published gemini-helium ID (they use gemini-auto instead).
 const EXCLUDED_HELIUM_TIERS = new Set(['free']);
 export const isModelExcludedForTier = (model: unknown, tier: unknown): boolean => {
   if (typeof tier !== 'string') return false;

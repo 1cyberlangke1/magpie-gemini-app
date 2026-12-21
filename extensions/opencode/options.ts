@@ -19,6 +19,14 @@ export function resolveOpenCodeStreamThoughts(env: NodeJS.ProcessEnv | null | un
   return parseEnvBool(env, 'GEMINI_OPENCODE_STREAM_THOUGHTS', false);
 }
 
+export function resolveAutoDeleteIdleEnabled(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
+  return parseEnvBool(env, 'GATEWAY_AUTO_DELETE_IDLE', false);
+}
+
+export function resolveMaxTurnsEnabled(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
+  return parseEnvBool(env, 'GATEWAY_MAX_TURNS_ENABLED', true);
+}
+
 export const DEFAULT_OPENCODE_TIMEOUT_MS = 300_000;
 export const MIN_OPENCODE_TIMEOUT_MS = 10_000;
 export const MAX_OPENCODE_TIMEOUT_MS = 600_000;
@@ -29,6 +37,14 @@ export const MAX_PREFIX_CACHE_MAX_ENTRIES = 4096;
 export const DEFAULT_PAGE_PORT = 9178;
 export const MIN_PAGE_PORT = 1024;
 export const MAX_PAGE_PORT = 65535;
+export const DEFAULT_AUTO_DELETE_IDLE_HOURS = 48;
+export const MIN_AUTO_DELETE_IDLE_HOURS = 1;
+export const MAX_AUTO_DELETE_IDLE_HOURS = 720;
+export const AUTO_DELETE_IDLE_HOURS_ENV = 'GATEWAY_AUTO_DELETE_IDLE_HOURS';
+export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 72;
+export const MIN_MAX_TURNS_PER_CONVERSATION = 1;
+export const MAX_MAX_TURNS_PER_CONVERSATION = 512;
+export const MAX_TURNS_PER_CONVERSATION_ENV = 'GATEWAY_MAX_TURNS_PER_CONVERSATION';
 
 // 输入：原始值与闭区间上下界；输出：合法范围内的安全整数，非法返回 undefined。
 function parseIntInRange(raw: unknown, min: number, max: number): number | undefined {
@@ -68,6 +84,26 @@ export function resolveOpenCodeTimeoutMs(env: NodeJS.ProcessEnv | null | undefin
   return parseOpenCodeTimeoutMs(env?.[OPENCODE_TIMEOUT_MS_ENV]) ?? DEFAULT_OPENCODE_TIMEOUT_MS;
 }
 
+// 输入：原始闲置删除小时数；输出：1-720 范围内的整数，非法返回 undefined。
+export function parseAutoDeleteIdleHours(raw: unknown): number | undefined {
+  return parseIntInRange(raw, MIN_AUTO_DELETE_IDLE_HOURS, MAX_AUTO_DELETE_IDLE_HOURS);
+}
+
+// 输入：环境变量；输出：闲置自动删除超时小时数；预期：非法或未设置时回落默认 48 小时。
+export function resolveAutoDeleteIdleHours(env: NodeJS.ProcessEnv | null | undefined = process.env): number {
+  return parseAutoDeleteIdleHours(env?.[AUTO_DELETE_IDLE_HOURS_ENV]) ?? DEFAULT_AUTO_DELETE_IDLE_HOURS;
+}
+
+// 输入：原始单会话轮数上限；输出：1-512 范围内的整数，非法返回 undefined。
+export function parseMaxTurnsPerConversation(raw: unknown): number | undefined {
+  return parseIntInRange(raw, MIN_MAX_TURNS_PER_CONVERSATION, MAX_MAX_TURNS_PER_CONVERSATION);
+}
+
+// 输入：环境变量；输出：单会话最大轮数；预期：非法或未设置时回落默认 72 轮。
+export function resolveMaxTurnsPerConversation(env: NodeJS.ProcessEnv | null | undefined = process.env): number {
+  return parseMaxTurnsPerConversation(env?.[MAX_TURNS_PER_CONVERSATION_ENV]) ?? DEFAULT_MAX_TURNS_PER_CONVERSATION;
+}
+
 export const DEFAULT_PACKAGE_DEFAULT_MODEL = 'auto';
 export const ALLOWED_DEFAULT_MODELS = Object.freeze([
   DEFAULT_PACKAGE_DEFAULT_MODEL,
@@ -92,13 +128,30 @@ export interface MagpiePackageOptions {
   acceptTerms: boolean;
   prefixCache: boolean;
   prefixCacheMaxEntries: number;
+  maxTurnsEnabled: boolean;
+  maxTurnsPerConversation: number;
+  autoDeleteIdleEnabled: boolean;
+  autoDeleteIdleHours: number;
   pagePort: number;
   streamThoughts: boolean;
   timeoutMs: number;
   tools: Record<MagpieToolName, boolean>;
 }
 
-const KNOWN_PACKAGE_OPTIONS = new Set(['defaultModel', 'acceptTerms', 'prefixCache', 'prefixCacheMaxEntries', 'pagePort', 'streamThoughts', 'timeoutMs', 'tools']);
+const KNOWN_PACKAGE_OPTIONS = new Set([
+  'defaultModel',
+  'acceptTerms',
+  'prefixCache',
+  'prefixCacheMaxEntries',
+  'maxTurnsEnabled',
+  'maxTurnsPerConversation',
+  'autoDeleteIdleEnabled',
+  'autoDeleteIdleHours',
+  'pagePort',
+  'streamThoughts',
+  'timeoutMs',
+  'tools',
+]);
 const KNOWN_TOOL_NAMES: ReadonlySet<string> = new Set(MAGPIE_TOOL_NAMES);
 
 // 输入：任意字符串；输出：是否为插件保留工具名；预期：用于安全收窄工具开关键。
@@ -132,7 +185,7 @@ function parseTools(raw: unknown): Record<MagpieToolName, boolean> {
 // 输入：已校验键的记录、布尔选项键与回落值；输出：布尔设置；预期：缺省用回落，非布尔抛错。
 function parseBooleanOption(
   record: Record<string, unknown>,
-  key: 'acceptTerms' | 'prefixCache' | 'streamThoughts',
+  key: 'acceptTerms' | 'prefixCache' | 'maxTurnsEnabled' | 'autoDeleteIdleEnabled' | 'streamThoughts',
   fallback: boolean,
 ): boolean {
   if (!Object.hasOwn(record, key) || record[key] === undefined) return fallback;
@@ -146,7 +199,7 @@ function parseBooleanOption(
 // 输入：已校验键的记录、整数选项键、回落值与解析范围；输出：整数设置；预期：缺省用回落，越界抛错。
 function parseIntOption(
   record: Record<string, unknown>,
-  key: 'timeoutMs' | 'prefixCacheMaxEntries' | 'pagePort',
+  key: 'timeoutMs' | 'prefixCacheMaxEntries' | 'maxTurnsPerConversation' | 'autoDeleteIdleHours' | 'pagePort',
   fallback: number,
   parse: (value: unknown) => number | undefined,
   min: number,
@@ -171,6 +224,10 @@ export function parseMagpiePackageOptions(
     acceptTerms: resolveOpenCodeAcceptTerms(env),
     prefixCache: resolvePrefixCacheEnabled(env),
     prefixCacheMaxEntries: DEFAULT_PREFIX_CACHE_MAX_ENTRIES,
+    maxTurnsEnabled: resolveMaxTurnsEnabled(env),
+    maxTurnsPerConversation: resolveMaxTurnsPerConversation(env),
+    autoDeleteIdleEnabled: resolveAutoDeleteIdleEnabled(env),
+    autoDeleteIdleHours: resolveAutoDeleteIdleHours(env),
     pagePort: DEFAULT_PAGE_PORT,
     streamThoughts: resolveOpenCodeStreamThoughts(env),
     timeoutMs: resolveOpenCodeTimeoutMs(env),
@@ -210,6 +267,24 @@ export function parseMagpiePackageOptions(
       parsePrefixCacheMaxEntries,
       MIN_PREFIX_CACHE_MAX_ENTRIES,
       MAX_PREFIX_CACHE_MAX_ENTRIES,
+    ),
+    maxTurnsEnabled: parseBooleanOption(record, 'maxTurnsEnabled', defaults.maxTurnsEnabled),
+    maxTurnsPerConversation: parseIntOption(
+      record,
+      'maxTurnsPerConversation',
+      defaults.maxTurnsPerConversation,
+      parseMaxTurnsPerConversation,
+      MIN_MAX_TURNS_PER_CONVERSATION,
+      MAX_MAX_TURNS_PER_CONVERSATION,
+    ),
+    autoDeleteIdleEnabled: parseBooleanOption(record, 'autoDeleteIdleEnabled', defaults.autoDeleteIdleEnabled),
+    autoDeleteIdleHours: parseIntOption(
+      record,
+      'autoDeleteIdleHours',
+      defaults.autoDeleteIdleHours,
+      parseAutoDeleteIdleHours,
+      MIN_AUTO_DELETE_IDLE_HOURS,
+      MAX_AUTO_DELETE_IDLE_HOURS,
     ),
     pagePort: parseIntOption(record, 'pagePort', defaults.pagePort, parsePagePort, MIN_PAGE_PORT, MAX_PAGE_PORT),
     streamThoughts: parseBooleanOption(record, 'streamThoughts', defaults.streamThoughts),

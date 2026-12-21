@@ -100,10 +100,10 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
             type: 'string',
             enum: [...models],
             description:
-              'Model ID (omit to use default): gemini-neon (256k), gemini-carbon (Pro/Ultra, 256k), gemini-helium (fast, 256k), gemini-helium-low (fast, 128k, fixed low thinking, ignores thinking_level), gemini-flash-lite (128k)' +
+              'Model ID (omit to use default): gemini-neon (256k), gemini-carbon (Pro/Ultra, 256k), gemini-helium (fast, 256k), gemini-auto (128k)' +
               (models.includes('gemini-auto') ? ', gemini-auto (Free/dynamic).' : '.'),
           },
-          thinking_level: thinkingLevelSchema('Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2). Ignored by models without a thinking control (gemini-helium-low, gemini-auto).'),
+          thinking_level: thinkingLevelSchema('Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2). Ignored by models without a thinking control (gemini-auto).'),
           images: attachmentArraySchema(
             MAX_MCP_TOOL_IMAGES,
             `Optional PNG/JPEG/WebP/GIF files or data URLs (max ${String(MAX_MCP_TOOL_IMAGES)} combined with documents).`,

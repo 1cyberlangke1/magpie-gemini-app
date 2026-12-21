@@ -17,7 +17,8 @@ import type { ImageBlobCacheEntry } from './gateway/image-upload.ts';
 import type { NativeOutputInspection } from './gateway/output-recovery.ts';
 import { frameInfo, extractContinuationHandle } from './native-response-frame.ts';
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './gateway/native-response-limits.ts';
-import { selectIdleDeadline, validateIdleMs } from './native-idle-deadline.ts';
+import { resolvePostCompleteGraceMs, selectIdleDeadline, validateIdleMs } from './native-idle-deadline.ts';
+import { MAX_NATIVE_TOOL_STATUS_REPORTS } from '../native-wire/robin-current.ts';
 import { safeFailure, failWithEvidence, commonPrefixBytes } from './native-error-recovery.ts';
 import { errorField } from './gateway/native-media-errors.ts';
 import { resolveNativeImageAttachments } from './gateway/image-upload.ts';
@@ -139,9 +140,16 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   } else {
     messages = appendRecovery(messages);
   }
+  const effectivePostCompleteGraceMs = resolvePostCompleteGraceMs({
+    configuredGraceMs: postCompleteGraceMs,
+    hasContextOverride: context.postCompleteGraceMs !== undefined,
+    hasImages: images.length > 0,
+    captureContinuation,
+  });
   const autoSearch = Boolean(body.native_search) && body.model === 'gemini-auto';
-  const isAutoModel = (provider.allowAutoModel || autoSearch) && body.model === 'gemini-auto';
+  const isAutoModel = body.model === 'gemini-auto';
   const modeCategory: number | undefined | null = isAutoModel ? null : MODEL_MODES[body.model as string];
+  const isNonTemporaryTurn = !temporaryChatForMode(modeCategory);
   const modeMatches = (mode: number | bigint | null | undefined): boolean => isAutoModel
     ? (mode === null || (Number.isSafeInteger(mode) && (mode as number) >= 0 && (mode as number) <= 64))
     : mode === modeCategory;
@@ -181,13 +189,24 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   const attributionVerified = (): boolean => attributionMatches(observedAttribution);
   const isModeVerified = (): boolean => !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
   let snapshotId: string | null = null, revisionCount = 0, quotaObservation: SafeQuota | null = null, quotaFrames = 0;
+  let implicitGoogleReports = 0;
   let capturedContinuation: { conversationId: string; bytes: Buffer } | null = null, observed1003ConvId: string | null = null, convIdConflict = false;
+  const observedConvState: { id: string | null } = { id: null };
   let continuationVerified = !continuationRequest;
+  const recordObservedConversationId = (incomingId: string | null | undefined): void => {
+    if (!isNonTemporaryTurn || !incomingId || convIdConflict) return;
+    if (observedConvState.id && observedConvState.id !== incomingId) {
+      convIdConflict = true;
+      observedConvState.id = null;
+      return;
+    }
+    observedConvState.id = incomingId;
+  };
   let emptyResponseReason: string | null = null, outputObserved = false, responseLimitReason: string | null = null, outputFailureReason: string | null = null;
   let firstVerifiedTextMarked = false;
   const outputShape: NativeOutputInspection = { nativeShareableTextBytes: 0, nativeThoughtsPresent: false, nativeThoughtBytes: 0, nativeStructuredOutputPresent: false, nativeRefusalPresent: false };
   const incremental = context.incrementalOutput === true && !body.response_format;
-  const identity: { id: string; created: number; model: string; requestedThinkingLevel: number | undefined; ignoredTokenParameters: string[]; requestedReasoningEffort?: string | undefined; [key: string]: unknown } = { id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now() / 1000), model: body.model as string,
+  const identity: { id: string; created: number; model: string; requestedThinkingLevel: number | null | undefined; ignoredTokenParameters: string[]; requestedReasoningEffort?: string | undefined; [key: string]: unknown } = { id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now() / 1000), model: body.model as string,
     requestedThinkingLevel: body.thinking_level, ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter((key: string) => body[key] !== undefined),
     ...((body.reasoning_effort ?? body.reasoning?.effort) === undefined ? {} : { requestedReasoningEffort: (body.reasoning_effort ?? body.reasoning?.effort) as string }) };
   let cachedResponseMetaThinking: number | null = observedThinking;
@@ -405,6 +424,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     if (controller.signal.aborted) await deadline;
     // The product injects its independent transport; historical research ledgers are untouched.
     for (let blobAttempt = 0; ; blobAttempt++) {
+      let toolStatusCount = 0;
+      implicitGoogleReports = 0;
       phase = 'open';
       const opened = bestEffortValue(() => context.timing?.openStart?.());
       const markHeaders = typeof opened === 'function' ? (opened as () => void) : null;
@@ -539,7 +560,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         lastTextProgressAt,
         lastGenerationProgressAt,
         modelCompleteAt,
-        postCompleteGraceMs,
+        postCompleteGraceMs: effectivePostCompleteGraceMs,
         postToolIdleMs,
         postOutputIdleMs,
         postOutputToolIdleMs,
@@ -623,21 +644,36 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           }
           continuationVerified = true;
         };
-        if (captureContinuation) {
+        if (captureContinuation || isNonTemporaryTurn) {
           const ext1014 = extractContinuationHandle(event.bytes);
-          if (ext1014) {
+          if (captureContinuation && ext1014) {
             verifyContinuationConvId(ext1014.conversationId);
-            if (capturedContinuation && capturedContinuation.conversationId !== ext1014.conversationId) convIdConflict = true;
+            if (capturedContinuation && capturedContinuation.conversationId !== ext1014.conversationId) {
+              convIdConflict = true;
+              observedConvState.id = null;
+            }
             capturedContinuation = ext1014;
           }
+          recordObservedConversationId(ext1014?.conversationId);
         }
-        const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1, nativeToolTurn: turn[INSPECTED_TOOL_REPORTS] === true });
+        const info = frameInfo(event.bytes, {
+          includeThoughts,
+          preferWrappedThought: thoughtWrapped12_1_1,
+          nativeToolTurn: turn[INSPECTED_TOOL_REPORTS] === true,
+          toolStatusRemaining: MAX_NATIVE_TOOL_STATUS_REPORTS - toolStatusCount,
+        });
+        if (info?.toolStatusCount) toolStatusCount += info.toolStatusCount;
+        if (info?.implicitGoogleReports) implicitGoogleReports += info.implicitGoogleReports;
         if (info?.thoughtWrapped) thoughtWrapped12_1_1 = true;
         if (captureContinuation && info?.conversationId) {
           verifyContinuationConvId(info.conversationId);
-          if (observed1003ConvId && observed1003ConvId !== info.conversationId) convIdConflict = true;
+          if (observed1003ConvId && observed1003ConvId !== info.conversationId) {
+            convIdConflict = true;
+            observedConvState.id = null;
+          }
           observed1003ConvId = info.conversationId;
         }
+        recordObservedConversationId(info?.conversationId);
         if (continuationRequest && !continuationVerified && info && ((info.text !== null && info.text.length > 0) || info.completed)) {
           bestEffort(() => { turn?.cancel?.(); });
           fail('CONTINUATION_STALE_HANDLE', 502);
@@ -1019,17 +1055,21 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     };
     if (quotaObservation) result.quotaObservation = { ...quotaObservation, observedModel: body.model as string };
     if (snapshotId !== null) { result.revisionCount = revisionCount; result.textSnapshotPolicy = 'same-id-whole-text-replacement'; }
+    if (!convIdConflict && observedConvState.id) {
+      Object.defineProperty(result, 'conversationId', { value: observedConvState.id, enumerable: false, configurable: true });
+    }
     result.nativeEvidence = safeNativeEvidence({ phase: 'validate', upstreamHttpStatus: httpStatus, grpcStatus: grpc,
-      wireEnded: ended, modelCompleted: modelComplete, frameCount: frames, receivedBytes: received,
+      wireEnded: readExit === 'wire_end', modelCompleted: modelComplete, frameCount: frames, receivedBytes: received,
       observedMode, observedThinking, fallback: observedFallback, downgradeReason,
       nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,
+      ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}),
       nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
     phase = 'output';
     if (!incremental && includeThoughts && reasoningContent && context.incrementalOutput === true) {
       await deliver({ reasoning_content: reasoningContent, response: getResponseMeta() });
     }
     if (!incremental) await deliverNonIncremental(items, content, calls, { includeMeta: context.incrementalOutput === true || calls.length > 0 });
-    note('provider_success');
+    note('provider_success', implicitGoogleReports > 0 ? { implicitGoogleReports } : undefined);
     return result;
   } catch (caughtError) {
     let error: unknown = caughtError;
@@ -1091,7 +1131,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       connectionEndObserved: transport.connectionEndObserved,
       streamCloseCode: transport.streamCloseCode,
       upstreamMessage: transport.grpcMessage,
-      wireEnded: transport.ended ?? ended, modelCompleted: modelComplete,
+      wireEnded: transport.ended ?? (readExit === 'wire_end'), modelCompleted: modelComplete,
       frameCount: frames, receivedBytes: transport.receivedBytes ?? received,
       observedMode, observedThinking,
       fallback: observedFallback, downgradeReason,
@@ -1102,12 +1142,16 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       ...(responseLimitReason ? { nativeResponseLimitReason: responseLimitReason } : {}),
       ...(outputFailureReason ? { outputFailureReason, outputFailureSource: 'exact_text_signature', outputToolCalls: 0 } : {}),
       ...(emptyResponseReason ? { emptyResponseReason } : {}),
+      ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}),
     });
     const partial = (incremental && modeVerified && (publishedContent.length || publishedCalls))
       ? { content: publishedContent, calls: liveCalls.slice(0, publishedCalls) }
       : nonIncrementalDelivered;
     if (partial) safe.partialResult = { ...identity, content: partial.content, calls: partial.calls,
       thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };
+    if (!convIdConflict && observedConvState.id) {
+      Object.defineProperty(safe, 'conversationId', { value: observedConvState.id, enumerable: false, configurable: true });
+    }
     throw safe;
   }
   finally {

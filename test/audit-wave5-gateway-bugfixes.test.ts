@@ -91,9 +91,9 @@ void describe('Bug 1: stale prefixAttempt/prefixPlan across auth-refresh retry',
     });
 
     assert.equal(first.status, 200);
-    assert.equal(first.headers.get('x-gemini-prefix-cache'), 'bypass');
+    assert.equal(first.headers.get('x-gemini-prefix-cache'), 'seed');
 
-    // Follow-up pro request must NOT hit a continuation seeded by the gemini-auto retry.
+    // Follow-up pro request (gemini-neon) must NOT hit a continuation seeded by the gemini-auto retry.
     const second = await fetchFn(`${VIRTUAL_BASE_URL}/chat/completions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-magpie-session': 'sess-downgrade' },

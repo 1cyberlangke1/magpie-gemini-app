@@ -10,7 +10,7 @@ import type { CanonicalBody, ChatRequestPayload, ResponseWriterLike } from './op
 import { uploadNativeImages, createImageBlobCache } from './gateway/image-upload.ts';
 import type { ImageBlobCache } from './gateway/image-upload.ts';
 import { downloadRemoteImages } from './gateway/image-download.ts';
-import { validateIdleMs } from './native-idle-deadline.ts';
+import { DEFAULT_POST_COMPLETE_GRACE_MS, validateIdleMs } from './native-idle-deadline.ts';
 import { safeFailure } from './native-error-recovery.ts';
 import { executeNativeTurn } from './native-turn-executor.ts';
 import type { AuthManagerLike, NativeTurnContext, NativeDeltaHandler, NativeTurnResult, NativeDeleteConversation, NativeToolRunner, OpenTurnFunction } from './native-turn-types.ts';
@@ -60,7 +60,7 @@ export class NativeDirectProvider {
   allowAutoModel: boolean;
   modelAlias: string;
 
-  constructor(authManager: AuthManagerLike, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation, nativeToolRunner, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs, maxPostOutputThoughtHoldMs, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false }: NativeDirectProviderOptions = {} as NativeDirectProviderOptions) {
+  constructor(authManager: AuthManagerLike, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation, nativeToolRunner, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = DEFAULT_POST_COMPLETE_GRACE_MS, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs, maxPostOutputThoughtHoldMs, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false }: NativeDirectProviderOptions = {} as NativeDirectProviderOptions) {
     if (typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
@@ -72,8 +72,7 @@ export class NativeDirectProvider {
     if (typeof allowAutoModel !== 'boolean') throw new TypeError('invalid auto model policy');
     if (typeof allowTextSnapshotReplacement !== 'boolean') throw new TypeError('invalid snapshot policy');
     const resolvedAlias = canonicalModel(modelAlias);
-    const allowedModels = allowAutoModel ? [...NATIVE_MODELS, 'gemini-auto'] : NATIVE_MODELS;
-    if (!allowedModels.includes(resolvedAlias)) throw protocolError('UNSUPPORTED_MODEL', 400);
+    if (!NATIVE_MODELS.includes(resolvedAlias)) throw protocolError('UNSUPPORTED_MODEL', 400);
     this.authManager = authManager; this.openTurn = openTurn; this.uploadImages = uploadImages; this.timeoutMs = timeoutMs;
     this.postCompleteGraceMs = validateIdleMs(postCompleteGraceMs, 'postCompleteGraceMs');
     this.postToolIdleMs = validateIdleMs(postToolIdleMs, 'postToolIdleMs');

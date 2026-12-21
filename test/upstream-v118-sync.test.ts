@@ -46,29 +46,27 @@ const TINY_PNG = Buffer.from(
   'base64',
 );
 
-void test('v1.18.0 models: gemini-helium, gemini-helium-low, Free tier routing, compat alias, Jio promo, and quota canonicalModel', async () => {
+void test('v1.18.0+v1.19.0 models: gemini-helium, gemini-helium-low->gemini-auto alias, Free tier routing, Jio promo, and quota canonicalModel', async () => {
   assert.equal(MODEL_ALIASES['gemini-hydrogen'], 'gemini-helium');
+  assert.equal(MODEL_ALIASES['gemini-helium-low'], 'gemini-auto');
+  assert.equal(MODEL_ALIASES['gemini-flash-lite'], 'gemini-auto');
   const heliumSpec = must(MODEL_SPECS['gemini-helium']);
-  const heliumLowSpec = must(MODEL_SPECS['gemini-helium-low']);
   assert.equal(heliumSpec.contextWindow, 256000);
   assert.equal(heliumSpec.reasoning, true);
-  assert.equal(heliumLowSpec.contextWindow, 128000);
-  assert.equal(heliumLowSpec.reasoning, false);
-  assert.equal(heliumLowSpec.fixedThinkingLevel, 1);
-  assert.deepEqual(FREE_TIER_MODELS, ['gemini-auto', 'gemini-helium-low']);
+  assert.deepEqual(FREE_TIER_MODELS, ['gemini-auto']);
 
   assert.equal(hasFastAttribution('Used 4 Helium High model'), true);
   assert.equal(hasFastAttribution('Used 4 Hydrogen model'), true);
   assert.equal(hasFastAttribution('Used 4 Neon High model'), false);
 
-  // gemini-helium-low pins thinking_level to 1 and ignores caller reasoning_effort
+  // gemini-helium-low aliases to gemini-auto and ignores caller reasoning_effort
   const lowReq = normalizeChatRequest({
     model: 'gemini-helium-low',
     reasoning_effort: 'high',
     messages: [{ role: 'user', content: 'hi' }],
   });
-  assert.equal(lowReq.model, 'gemini-helium-low');
-  assert.equal(lowReq.thinking_level, 1);
+  assert.equal(lowReq.model, 'gemini-auto');
+  assert.equal(lowReq.thinking_level, null);
 
   // Free tier preserves gemini-helium-low (mode 1, thinking 1) and routes gemini-helium to gemini-auto
   const runFree = async (requestedModel: string) => {
@@ -110,8 +108,7 @@ void test('v1.18.0 models: gemini-helium, gemini-helium-low, Free tier routing, 
 
   const freeLow = await runFree('gemini-helium-low');
   assert.equal(freeLow.res.status, 200);
-  assert.equal((freeLow.seenOpts as { modeCategory?: number | null } | null)?.modeCategory, 1);
-  assert.equal((freeLow.seenOpts as { thinkingLevel?: number | null } | null)?.thinkingLevel, 1);
+  assert.equal((freeLow.seenOpts as { smartModelSelection?: boolean } | null)?.smartModelSelection, true);
 
   const freeHelium = await runFree('gemini-helium');
   assert.equal(freeHelium.res.status, 200);

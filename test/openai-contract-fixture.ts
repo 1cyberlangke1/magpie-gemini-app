@@ -58,10 +58,10 @@ export function sdkFixture() {
   const records: Array<{ instructions?: string; [key: string]: unknown }> = [];
   let canonical: CanonicalBody = { messages: [] };
   const provider = asParam<{ runTurn: (account: string, body: unknown) => Promise<Record<string, unknown>> }>(new NativeDirectProvider(asParam<ConstructorParameters<typeof NativeDirectProvider>[0]>({ getValidAccessToken: () => runAsync(() => 'fixture') }), asParam<ConstructorParameters<typeof NativeDirectProvider>[1]>({
-    openTurn: (_token: string, options: { modeCategory?: number; thinkingLevel?: number }) => {
+    openTurn: (_token: string, options: { modeCategory?: number | null; thinkingLevel?: number | null }) => {
       const hasResult = must(canonical.messages.at(-1)).role === 'tool';
       const output = hasResult ? 'Based on caller: ' + textValue(must(canonical.messages.at(-1)).content) : must(canonical.tools).length ? '```tool_call\n{"name":"lookup","arguments":{"key":"fixture"}}\n```' : 'Hello 世界';
-      const bytes = m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from(output)))), ...(options.modeCategory === 1 ? [m(30, Buffer.from('Used 4 Hydrogen High model'))] : options.modeCategory === 3 ? [m(30, Buffer.from('Used 4 Neon High model'))] : options.modeCategory === 8 ? [m(30, Buffer.from('Used 4 Carbon High model'))] : []), v(41, must(options.modeCategory)), v(42, must(options.thinkingLevel)), v(9, 1)])));
+      const bytes = m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from(output)))), ...(options.modeCategory === 1 ? [m(30, Buffer.from('Used 4 Hydrogen High model'))] : options.modeCategory === 3 ? [m(30, Buffer.from('Used 4 Neon High model'))] : options.modeCategory === 8 ? [m(30, Buffer.from('Used 4 Carbon High model'))] : []), ...(options.modeCategory != null ? [v(41, options.modeCategory)] : []), ...(options.thinkingLevel != null ? [v(42, options.thinkingLevel)] : []), v(9, 1)])));
       return { events: { [Symbol.asyncIterator]() { return asyncFromSync((function* () { yield { type: 'frame', bytes }; yield { type: 'end', httpStatus: 200, grpcStatus: 0 }; })()); } }, cancel() {} };
     },
   })));

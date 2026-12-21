@@ -61,7 +61,7 @@ export function automaticRecoveryKind(
   const resolvedModel = canonicalModel(model);
   if (isExplicitQuotaFailure(error)) return 'quota';
   if (isVerifiedEmptyResponse(error, resolvedModel, { allowAutoModel })) return 'empty_response';
-  const isAuto = allowAutoModel && resolvedModel === 'gemini-auto';
+  const isAuto = resolvedModel === 'gemini-auto';
   const expected = Object.hasOwn(MODEL_MODE_BY_ID, resolvedModel) ? MODEL_MODE_BY_ID[resolvedModel] : undefined;
   if (!isAuto && expected === undefined) return null;
   const modeOk = (mode: unknown): boolean => isExpectedObservedMode(mode, expected, isAuto);

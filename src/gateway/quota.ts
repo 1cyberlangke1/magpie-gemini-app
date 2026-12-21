@@ -144,7 +144,7 @@ export function decodeUsageInfo(payload: unknown): { usageRows: QuotaUsageRow[] 
       });
     });
     boundedArray(usageRows, 32);
-    return { usageRows };
+    return { usageRows: sortQuotaUsageRows(usageRows) };
   } catch { return fail(); }
 }
 
@@ -189,6 +189,26 @@ export function decodePassiveQuota(clientBytes: unknown, observedModel: unknown,
     const observedAt = new Date().toISOString();
     return { source: "official", status: "ok", updatedAt: observedAt, budgetsUpdatedAt: budgets.length ? observedAt : null, refillsUpdatedAt: refills.length ? observedAt : null, usageUpdatedAt: null, lastAttemptAt: null, errorCode: null, budgets, refills, usageRows: [], provider: "google-robin", ...(typeof observedModel === "string" && observedModel ? { observedModel: canonicalModel(observedModel) } : {}) };
   } catch { return { source: "unknown", status: "error", updatedAt: null, lastAttemptAt: null, errorCode: "INVALID_QUOTA_METADATA", budgets: [], refills: [], usageRows: [], provider: "google-robin" }; }
+}
+
+function quotaUsageRowRank(row: { label?: unknown } | null | undefined): number {
+  const label = typeof row?.label === "string"
+    ? row.label.normalize("NFKC").trim().toLowerCase().replace(/[\s_-]+/g, " ")
+    : "";
+  if (label === "current usage") return 0;
+  if (label === "weekly limit") return 1;
+  return 2;
+}
+
+/** Deterministically order Google GetUsageInfo usageRows:
+ * Current usage first, Weekly limit second, any other rows in original relative order.
+ */
+function sortQuotaUsageRows<T extends { label?: unknown }>(rows: readonly T[]): T[] {
+  if (rows.length <= 1) return [...rows];
+  return rows
+    .map((row, index) => ({ row, index, rank: quotaUsageRowRank(row) }))
+    .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
+    .map((entry) => entry.row);
 }
 
 const EMPTY_SAFE_QUOTA: SafeQuota = {
