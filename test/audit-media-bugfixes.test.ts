@@ -217,6 +217,35 @@ void describe('audit media generation and attachment bugfixes', () => {
     assert.deepEqual(deletedIds, ['c_prim_throw_1']);
   });
 
+  void it('3b. runNativeVideoGeneration retries DeleteConversation once after auth refresh on CLEANUP_AUTH_REJECTED', async () => {
+    const req = normalizeVideoGenerationRequest({ prompt: 'a cat riding a skateboard' });
+    const seenTokens: string[] = [];
+
+    const openTurn = () =>
+      makeTurn([
+        { type: 'frame', bytes: buildVideoPendingFrame('c_cleanup_auth_1', 'r_cleanup_auth_1') },
+        { type: 'end', httpStatus: 200, grpcStatus: 0 },
+      ]);
+
+    await assert.rejects(
+      () =>
+        runNativeVideoGeneration('ya29.stale-token', req, {
+          openTurn: openTurn as unknown as RunNativeVideoGenerationOptions['openTurn'],
+          pollIntervalMs: 0,
+          pollTurn: () => Promise.reject(makeCodeError('NATIVE_VIDEO_RESPONSE_INVALID', 'bad poll', 502)),
+          refreshAccessToken: () => Promise.resolve('ya29.fresh-token'),
+          deleteConversation: (tok) => {
+            seenTokens.push(String(tok));
+            if (seenTokens.length === 1) {
+              return Promise.resolve({ ok: false, code: 'CLEANUP_AUTH_REJECTED' });
+            }
+            return Promise.resolve({ ok: true });
+          },
+        }),
+    );
+    assert.deepEqual(seenTokens, ['ya29.stale-token', 'ya29.fresh-token']);
+  });
+
   void it('4. runNativeMusicGeneration preserves committed music track when cover auth refresh throws NATIVE_TURN_TIMEOUT', async () => {
     const req = normalizeMusicGenerationRequest({ prompt: 'lo-fi chill beats', include_cover: true });
     const fakeTrackBytes = Buffer.from('ID3fake-mp3-data');

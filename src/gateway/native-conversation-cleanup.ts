@@ -67,5 +67,13 @@ export async function deleteNativeConversation(
   if (!outcome.invalidStatus && outcome.httpStatus === 200 && outcome.grpcStatus === 0) {
     return { ok: true };
   }
+  if (
+    outcome.httpStatus === 401 ||
+    outcome.httpStatus === 403 ||
+    outcome.grpcStatus === 7 ||
+    outcome.grpcStatus === 16
+  ) {
+    return { ok: false, code: "CLEANUP_AUTH_REJECTED" };
+  }
   return { ok: false, code: "CLEANUP_REJECTED" };
 }

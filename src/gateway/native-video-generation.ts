@@ -546,16 +546,44 @@ export async function runNativeVideoGeneration(
     ensureCommittedError,
   });
   let createdConversationId: string | null = null;
+  const isRetryableCleanupFailure = (code: unknown): boolean =>
+    code === 'CLEANUP_TIMEOUT' ||
+    code === 'CLEANUP_CONNECTION_FAILED' ||
+    code === 'CLEANUP_STREAM_RESET' ||
+    code === 'CLEANUP_STREAM_FAILED' ||
+    code === 'CLEANUP_CLOSED_EARLY';
+
   const runCleanupOnce = async (overrideId?: unknown): Promise<boolean | null> => {
     const targetId = overrideId ?? createdConversationId;
     if (!targetId || typeof deleteConversation !== 'function') return null;
     if (overrideId === undefined) createdConversationId = null;
-    try {
-      const res = await deleteConversation(tokenRefresher.getToken(), targetId, { timeoutMs: 10_000 });
-      return res.ok;
-    } catch {
+    const callDelete = async (tok: unknown): Promise<{ ok: boolean; code?: string | undefined }> => {
+      try {
+        const res = await deleteConversation(tok, targetId, { timeoutMs: 10_000 });
+        return res;
+      } catch {
+        return { ok: false, code: 'CLEANUP_THREW' };
+      }
+    };
+    const firstRes = await callDelete(tokenRefresher.getToken());
+    if (firstRes.ok) return true;
+    if (firstRes.code === 'CLEANUP_AUTH_REJECTED' && tokenRefresher.canRefresh()) {
+      try {
+        const freshToken = await tokenRefresher.refreshOnce();
+        if (freshToken) {
+          const retried = await callDelete(freshToken);
+          return retried.ok;
+        }
+      } catch {
+        return false;
+      }
       return false;
     }
+    if (isRetryableCleanupFailure(firstRes.code)) {
+      const retried = await callDelete(tokenRefresher.getToken());
+      return retried.ok;
+    }
+    return false;
   };
 
   let started!: StartedNativeVideoGeneration;

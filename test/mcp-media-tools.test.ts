@@ -283,6 +283,7 @@ void test('gemini_generate_video happy path polls turn, saves video + thumbnail,
   assert.equal(meta.format, 'mp4');
   assert.equal(meta.width, 1280);
   assert.equal(meta.height, 720);
+  assert.equal(meta.conversationCleanedUp, true);
 });
 
 void test('gemini_youtube returns FEATURE_DISABLED when disabled and succeeds when enabled', async () => {
