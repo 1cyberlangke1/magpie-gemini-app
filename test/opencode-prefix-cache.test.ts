@@ -901,3 +901,67 @@ void test('prefix cache survives multi-turn tool loops and isolates client sessi
   const otherBody = parseJson<ChatBody>(await otherSession.text());
   assert.equal(must(must(otherBody.choices)[0]).message?.content, 'Other session reply');
 });
+
+void test('prefix cache hit reports cached_tokens strictly below prompt_tokens when a new turn adds text or images', async () => {
+  let turn = 0;
+  const fetchFn = makeFetch(() => {
+    turn++;
+    const reply = turn === 1 ? 'First reply' : 'Second reply';
+    return {
+      cancel() {},
+      events: asyncFromSync((function* () {
+        yield { type: 'frame', bytes: contFrame('conv-usage-acc', `tok_${String(turn)}`) };
+        yield { type: 'frame', bytes: makeFrame(reply, { convId: 'conv-usage-acc' }) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })()),
+    };
+  });
+
+  const system = { role: 'system', content: 'You are a helpful coding assistant.' };
+  const user1 = {
+    role: 'user',
+    content: [
+      { type: 'text', text: 'Inspect this screenshot carefully.' },
+      { type: 'image_url', image_url: { url: TINY_PNG_URL } },
+    ],
+  };
+
+  const first = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    messages: [system, user1],
+  }, 'sess-usage-accuracy');
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-gemini-prefix-cache'), 'seed');
+
+  // Very short follow-up text ("ok") previously caused cached_tokens === prompt_tokens (100%)
+  // because wire-rendered fullPromptChars included template framing not in measurePromptChars.
+  const second = await request(fetchFn, {
+    model: 'gemini-neon',
+    stream: false,
+    messages: [
+      system,
+      user1,
+      { role: 'assistant', content: 'First reply' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'ok' },
+          { type: 'image_url', image_url: { url: TINY_GIF_URL } },
+        ],
+      },
+    ],
+  }, 'sess-usage-accuracy');
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-gemini-prefix-cache'), 'hit');
+  const secondBody = parseJson<ChatBody & { usage?: { prompt_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } } }>(
+    await second.text(),
+  );
+  const promptTokens = secondBody.usage?.prompt_tokens ?? 0;
+  const cachedTokens = secondBody.usage?.prompt_tokens_details?.cached_tokens ?? 0;
+  assert.ok(cachedTokens > 258, `expected cached_tokens (${String(cachedTokens)}) to include turn-1 image + prefix text`);
+  assert.ok(
+    promptTokens - cachedTokens >= 259,
+    `expected uncached tokens (${String(promptTokens - cachedTokens)}) to cover new image (258) + new text ("ok" >= 1)`,
+  );
+});

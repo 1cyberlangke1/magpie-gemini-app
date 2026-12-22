@@ -462,8 +462,10 @@ void describe(
           'pagePort',
           'prefixCache',
           'prefixCacheMaxEntries',
+          'streamThoughts',
           'tools',
         ]);
+        assert.equal(saved.streamThoughts, true);
         assert.equal(await frame.getAttribute('#view-tabs', 'aria-label'), '视图');
         assert.equal(await frame.getAttribute('#prefix-cache-max-toggle', 'aria-label'), '预设');
         assert.deepEqual(pageErrors, []);

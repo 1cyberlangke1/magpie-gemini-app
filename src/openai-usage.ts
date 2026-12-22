@@ -8,6 +8,7 @@ export interface EstimateUsageInput {
   imageCount?: number;
   outputBytes?: number;
   cachedPromptChars?: number;
+  cachedImageCount?: number;
 }
 export type EstimateUsage = {
   prompt_tokens: number;
@@ -39,14 +40,31 @@ export function measurePromptImagePayload(body: unknown): { imageCount: number; 
   return { imageCount, imageUrlChars };
 }
 
-export function estimateUsage({ promptChars = 0, imageCount = 0, outputBytes = 0, cachedPromptChars = 0 }: EstimateUsageInput = {}): EstimateUsage {
+export function estimateUsage({
+  promptChars = 0,
+  imageCount = 0,
+  outputBytes = 0,
+  cachedPromptChars = 0,
+  cachedImageCount = 0,
+}: EstimateUsageInput = {}): EstimateUsage {
   const safePrompt = Number.isFinite(promptChars) && promptChars > 0 ? promptChars : 0;
   const safeImages = Number.isInteger(imageCount) && imageCount > 0 ? imageCount : 0;
   const safeOutput = Number.isFinite(outputBytes) && outputBytes > 0 ? outputBytes : 0;
-  const safeCached = Number.isFinite(cachedPromptChars) && cachedPromptChars > 0 ? cachedPromptChars : 0;
-  const prompt = Math.ceil(safePrompt / CHARS_PER_TOKEN) + safeImages * TOKENS_PER_IMAGE;
+  const safeCached = Number.isFinite(cachedPromptChars) && cachedPromptChars > 0
+    ? Math.min(safePrompt, cachedPromptChars)
+    : 0;
+  const safeCachedImages = Number.isInteger(cachedImageCount) && cachedImageCount > 0
+    ? Math.min(safeImages, cachedImageCount)
+    : 0;
+  const promptTextTokens = Math.ceil(safePrompt / CHARS_PER_TOKEN);
+  const prompt = promptTextTokens + safeImages * TOKENS_PER_IMAGE;
   const completion = Math.ceil(safeOutput / CHARS_PER_TOKEN);
-  const cachedTokens = safeCached > 0 ? Math.min(prompt, Math.floor(safeCached / CHARS_PER_TOKEN)) : 0;
+  const uncachedChars = Math.max(0, safePrompt - safeCached);
+  const uncachedTextTokens = uncachedChars > 0 ? Math.ceil(uncachedChars / CHARS_PER_TOKEN) : 0;
+  const cachedTextTokens = safeCached > 0
+    ? Math.min(Math.floor(safeCached / CHARS_PER_TOKEN), Math.max(0, promptTextTokens - uncachedTextTokens))
+    : 0;
+  const cachedTokens = Math.min(prompt, cachedTextTokens + safeCachedImages * TOKENS_PER_IMAGE);
   return {
     prompt_tokens: prompt,
     completion_tokens: completion,

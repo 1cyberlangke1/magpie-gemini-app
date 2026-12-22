@@ -16,7 +16,7 @@ import { runNativeToolTurn } from '../../src/gateway/native-search-diagnostic.ts
 import { bestEffort } from '../../src/best-effort.ts';
 import { normalizeOpenCodeModelId } from './models.ts';
 import { DEFAULT_OPENCODE_TIMEOUT_MS, resolvePrefixCacheEnabled } from './options.ts';
-import { codedErrorView, getRequestHeader, getRequestSignal, getRequestUrl, jsonErrorResponse, measurePromptChars, readRequestJson } from './fetch-request.ts';
+import { codedErrorView, getRequestHeader, getRequestSignal, getRequestUrl, jsonErrorResponse, measureCachedPromptChars, measurePromptChars, readRequestJson } from './fetch-request.ts';
 import type { ChatBodyRecord } from './fetch-request.ts';
 
 interface DirectToolCall {
@@ -131,7 +131,7 @@ export function createOpenCodeFetch({
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
   sseHighWaterBytes = DEFAULT_SSE_HIGH_WATER_BYTES,
   sseMaxBufferedBytes = DEFAULT_SSE_MAX_BUFFERED_BYTES,
-  streamThoughts = false,
+  streamThoughts = true,
   prefixCacheEnabled: prefixCacheEnabledOption,
   prefixCacheMaxEntries,
   prefixCacheStore,
@@ -170,8 +170,26 @@ export function createOpenCodeFetch({
     void conversationAutoCleanup.triggerSweep({ getAccessToken: tokenProvider });
   };
 
+  type RetryDiag = {
+    startedAt: number;
+    attempts: number;
+    lastRecoveryCode: string | null;
+  };
+  const enrichTimeoutError = (err: unknown, diag: RetryDiag, cacheHeader: string | null): unknown => {
+    const view = codedErrorView(err);
+    if (view.code !== 'NATIVE_TURN_TIMEOUT') return err;
+    const elapsedSec = ((Date.now() - diag.startedAt) / 1000).toFixed(1);
+    const details = [`attempt ${String(Math.max(1, diag.attempts))}`];
+    if (diag.lastRecoveryCode) details.push(`last retry: ${diag.lastRecoveryCode}`);
+    if (cacheHeader) details.push(`cache: ${cacheHeader}`);
+    return Object.assign(
+      new Error(`[NATIVE_TURN_TIMEOUT] Request timed out after ${elapsedSec}s (${details.join(', ')}).`),
+      { code: 'NATIVE_TURN_TIMEOUT', status: 504 },
+    );
+  };
+
   // 输入：原始请求体与增量回调；输出：直接轮次结果；预期：账号 epoch 固定后才允许重试，prefix cache 在首字输出前可回退完整重播。
-  async function runWithRetry({ rawBody, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved, cachePartition, prefixCacheEnabled, onPrefixCacheHeader, onCachedPromptChars }: {
+  async function runWithRetry({ rawBody, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved, cachePartition, prefixCacheEnabled, onPrefixCacheHeader, onCachedPromptUsage, retryDiag }: {
     rawBody: ChatBodyRecord;
     requestedModel: string;
     signal?: AbortSignal | undefined;
@@ -181,7 +199,8 @@ export function createOpenCodeFetch({
     cachePartition: string;
     prefixCacheEnabled: boolean;
     onPrefixCacheHeader?: ((value: string, bypassReason?: string | null) => void) | undefined;
-    onCachedPromptChars?: ((chars: number) => void) | undefined;
+    onCachedPromptUsage?: ((usage: { chars: number; images: number }) => void) | undefined;
+    retryDiag?: RetryDiag | undefined;
   }): Promise<NativeTurnResult> {
     let attempts = 0;
     let recoveryCode: string | undefined;
@@ -199,6 +218,7 @@ export function createOpenCodeFetch({
     };
 
     for (;;) {
+      if (retryDiag) retryDiag.attempts += 1;
       let currentToken: string | undefined;
       let currentTier: string | undefined;
       let currentEpoch: number | undefined;
@@ -344,12 +364,14 @@ export function createOpenCodeFetch({
           const fullContent = built?.messages[0]?.content;
           const fullWireStr = typeof fullContent === 'string' ? fullContent : '';
           const deltaPrompt = prefixPlan.deltaPrompt ?? '';
-          const savedChars = Math.max(0, prefixPlan.fullPromptChars - prefixPlan.deltaPromptChars);
           const savedBytes = Math.max(
             0,
             Buffer.byteLength(fullWireStr, 'utf8') - Buffer.byteLength(deltaPrompt, 'utf8'),
           );
-          onCachedPromptChars?.(savedChars);
+          onCachedPromptUsage?.({
+            chars: measureCachedPromptChars(rawBody, prefixPlan.lastAssistantIdx),
+            images: Math.max(0, prefixPlan.deltaImageOffset),
+          });
           try {
             const deltaResult = await provider.runTurn(accountCacheId, canonicalBody, onDelta, {
               ...baseContext,
@@ -374,7 +396,7 @@ export function createOpenCodeFetch({
             } else {
               attempt.releaseAfterTransientFailure();
             }
-            onCachedPromptChars?.(0);
+            onCachedPromptUsage?.({ chars: 0, images: 0 });
             if (!canFallbackInPlace) throw deltaError;
             attempt.markFallback();
             publishPrefixHeader();
@@ -382,7 +404,7 @@ export function createOpenCodeFetch({
         }
 
         attempt.markFullReplay(attemptSeedGuard, shouldCaptureSeed);
-        onCachedPromptChars?.(0);
+        onCachedPromptUsage?.({ chars: 0, images: 0 });
         const turnResult = await provider.runTurn(accountCacheId, canonicalBody, onDelta, {
           ...baseContext,
           captureContinuation: shouldCaptureSeed,
@@ -405,6 +427,7 @@ export function createOpenCodeFetch({
           if (kind && kind !== 'quota' && attempts < maxRetries) {
             attempts++;
             recoveryCode = errView.code as string;
+            if (retryDiag) retryDiag.lastRecoveryCode = recoveryCode;
             recoveryReason = errView.toolProtocolReason ?? errView.nativeEvidence?.toolProtocolReason ?? null;
             continue;
           }
@@ -450,6 +473,7 @@ export function createOpenCodeFetch({
     let prefixCacheHeader: string | null = null;
     let prefixCacheBypassReason: string | null = null;
     let cachedPromptChars = 0;
+    let cachedImageCount = 0;
     const onPrefixCacheHeader = (value: string, bypassReason: string | null = null): void => {
       prefixCacheHeader = value;
       prefixCacheBypassReason = value === 'bypass' ? bypassReason : null;
@@ -460,7 +484,11 @@ export function createOpenCodeFetch({
         ? { 'x-gemini-prefix-cache-reason': prefixCacheBypassReason }
         : {}),
     });
-    const onCachedPromptChars = (chars: number): void => { cachedPromptChars = chars; };
+    const onCachedPromptUsage = (usage: { chars: number; images: number }): void => {
+      cachedPromptChars = usage.chars;
+      cachedImageCount = usage.images;
+    };
+    const retryDiag: RetryDiag = { startedAt: Date.now(), attempts: 0, lastRecoveryCode: null };
 
     const stream = Boolean(rawBody.stream);
     const includeUsage = Boolean((rawBody.stream_options as { include_usage?: unknown } | undefined)?.include_usage);
@@ -491,7 +519,8 @@ export function createOpenCodeFetch({
           cachePartition,
           prefixCacheEnabled: prefixCacheEnabledNow,
           onPrefixCacheHeader,
-          onCachedPromptChars,
+          onCachedPromptUsage,
+          retryDiag,
         });
         const outputBytes = Buffer.byteLength(
           (result.content || '') +
@@ -499,7 +528,7 @@ export function createOpenCodeFetch({
             (result.calls.length ? JSON.stringify(result.calls) : ''),
           'utf8',
         );
-        const usage = estimateUsage({ promptChars, imageCount, outputBytes, cachedPromptChars });
+        const usage = estimateUsage({ promptChars, imageCount, outputBytes, cachedPromptChars, cachedImageCount });
         const finishReason = result.incomplete ? null : result.calls.length ? 'tool_calls' : 'stop';
         const message = {
           role: 'assistant',
@@ -527,10 +556,13 @@ export function createOpenCodeFetch({
         );
       } catch (err) {
         if ((jsonAbort.signal.reason as { code?: unknown } | undefined)?.code === 'REQUEST_DEADLINE') {
-          const msg = err instanceof Error && err.message ? err.message : 'OpenCode request timeout';
-          return jsonErrorResponse(Object.assign(new Error(msg), { code: 'NATIVE_TURN_TIMEOUT', status: 504 }));
+          return jsonErrorResponse(enrichTimeoutError(
+            Object.assign(new Error('OpenCode request timeout'), { code: 'NATIVE_TURN_TIMEOUT', status: 504 }),
+            retryDiag,
+            prefixCacheHeader,
+          ));
         }
-        return jsonErrorResponse(err);
+        return jsonErrorResponse(enrichTimeoutError(err, retryDiag, prefixCacheHeader));
       } finally {
         if (jsonDeadlineTimer) clearTimeout(jsonDeadlineTimer);
         callerSignal?.removeEventListener('abort', onCallerAbort);
@@ -775,6 +807,7 @@ export function createOpenCodeFetch({
         imageCount,
         outputBytes: publishedBytes + publishedThoughtBytes,
         cachedPromptChars,
+        cachedImageCount,
       });
       return pushSse(`data: ${JSON.stringify({
         id: completionId,
@@ -811,7 +844,8 @@ export function createOpenCodeFetch({
           cachePartition,
           prefixCacheEnabled: prefixCacheEnabledNow,
           onPrefixCacheHeader,
-          onCachedPromptChars,
+          onCachedPromptUsage,
+          retryDiag,
           onDelta: async (ev) => {
             if (ev.reset) {
               if (!emittedAny && !sentRole) return;
@@ -904,7 +938,7 @@ export function createOpenCodeFetch({
     try {
       await startGate;
     } catch (err) {
-      return jsonErrorResponse(err);
+      return jsonErrorResponse(enrichTimeoutError(err, retryDiag, prefixCacheHeader));
     }
 
     const sseStream = new ReadableStream<Uint8Array>(

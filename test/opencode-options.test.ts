@@ -37,10 +37,11 @@ void test('package options parse defaults, env fallback, tools and validation', 
   assert.equal(resolvePrefixCacheEnabled({ GATEWAY_PREFIX_CACHE: '1' }), true);
   assert.equal(resolvePrefixCacheEnabled({ GATEWAY_PREFIX_CACHE: '0' }), false);
   assert.equal(resolvePrefixCacheEnabled({ GATEWAY_PREFIX_CACHE: 'false' }), false);
-  assert.equal(resolveOpenCodeStreamThoughts({}), false);
+  assert.equal(resolveOpenCodeStreamThoughts({}), true);
   assert.equal(resolveOpenCodeStreamThoughts({ GEMINI_OPENCODE_STREAM_THOUGHTS: '1' }), true);
   assert.equal(resolveOpenCodeStreamThoughts({ GEMINI_OPENCODE_STREAM_THOUGHTS: 'true' }), true);
   assert.equal(resolveOpenCodeStreamThoughts({ GEMINI_OPENCODE_STREAM_THOUGHTS: '0' }), false);
+  assert.equal(resolveOpenCodeStreamThoughts({ GEMINI_OPENCODE_STREAM_THOUGHTS: 'false' }), false);
   assert.equal(parseOpenCodeTimeoutMs(10_000), 10_000);
   assert.equal(parseOpenCodeTimeoutMs('600000'), 600_000);
   assert.equal(parseOpenCodeTimeoutMs(' 45000 '), 45_000);
@@ -83,7 +84,7 @@ void test('package options parse defaults, env fallback, tools and validation', 
     autoDeleteIdleEnabled: false,
     autoDeleteIdleHours: DEFAULT_AUTO_DELETE_IDLE_HOURS,
     pagePort: DEFAULT_PAGE_PORT,
-    streamThoughts: false,
+    streamThoughts: true,
     timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
   });
@@ -91,7 +92,7 @@ void test('package options parse defaults, env fallback, tools and validation', 
     parseMagpiePackageOptions(undefined, {
       GEMINI_OPENCODE_ACCEPT_TERMS: '0',
       GATEWAY_PREFIX_CACHE: '0',
-      GEMINI_OPENCODE_STREAM_THOUGHTS: 'true',
+      GEMINI_OPENCODE_STREAM_THOUGHTS: '0',
       GEMINI_OPENCODE_TIMEOUT_MS: '60000',
     }),
     {
@@ -104,7 +105,7 @@ void test('package options parse defaults, env fallback, tools and validation', 
       autoDeleteIdleEnabled: false,
       autoDeleteIdleHours: DEFAULT_AUTO_DELETE_IDLE_HOURS,
       pagePort: DEFAULT_PAGE_PORT,
-      streamThoughts: true,
+      streamThoughts: false,
       timeoutMs: 60_000,
       tools: ALL_TOOLS_ON,
     },
@@ -119,7 +120,7 @@ void test('package options parse defaults, env fallback, tools and validation', 
     autoDeleteIdleEnabled: false,
     autoDeleteIdleHours: DEFAULT_AUTO_DELETE_IDLE_HOURS,
     pagePort: DEFAULT_PAGE_PORT,
-    streamThoughts: false,
+    streamThoughts: true,
     timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
   });
@@ -133,7 +134,7 @@ void test('package options parse defaults, env fallback, tools and validation', 
     autoDeleteIdleEnabled: false,
     autoDeleteIdleHours: DEFAULT_AUTO_DELETE_IDLE_HOURS,
     pagePort: DEFAULT_PAGE_PORT,
-    streamThoughts: false,
+    streamThoughts: true,
     timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
   });
@@ -147,7 +148,7 @@ void test('package options parse defaults, env fallback, tools and validation', 
     autoDeleteIdleEnabled: false,
     autoDeleteIdleHours: DEFAULT_AUTO_DELETE_IDLE_HOURS,
     pagePort: DEFAULT_PAGE_PORT,
-    streamThoughts: false,
+    streamThoughts: true,
     timeoutMs: DEFAULT_OPENCODE_TIMEOUT_MS,
     tools: ALL_TOOLS_ON,
   });

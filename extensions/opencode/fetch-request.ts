@@ -82,22 +82,42 @@ export function jsonErrorResponse(error: unknown): Response {
   );
 }
 
+function measureMessageChars(rawMessage: unknown): number {
+  const m = rawMessage as { content?: unknown; tool_calls?: unknown } | null;
+  let total = 0;
+  if (typeof m?.content === 'string') total += m.content.length;
+  else if (Array.isArray(m?.content)) {
+    for (const rawPart of m.content as unknown[]) {
+      const p = rawPart as { text?: unknown } | null;
+      if (typeof p?.text === 'string') total += p.text.length;
+    }
+  }
+  if (Array.isArray(m?.tool_calls)) {
+    total += JSON.stringify(m.tool_calls).length;
+  }
+  return total;
+}
+
 // 输入：Chat 请求体；输出：文本与工具调用的字符数估算；预期：非数组字段按 0 计。
 export function measurePromptChars(payload: ChatBodyRecord): number {
   if (!Array.isArray(payload.messages)) return 0;
   let total = 0;
   for (const rawMessage of payload.messages as unknown[]) {
-    const m = rawMessage as { content?: unknown; tool_calls?: unknown } | null;
-    if (typeof m?.content === 'string') total += m.content.length;
-    else if (Array.isArray(m?.content)) {
-      for (const rawPart of m.content as unknown[]) {
-        const p = rawPart as { text?: unknown } | null;
-        if (typeof p?.text === 'string') total += p.text.length;
-      }
-    }
-    if (Array.isArray(m?.tool_calls)) {
-      total += JSON.stringify(m.tool_calls).length;
-    }
+    total += measureMessageChars(rawMessage);
+  }
+  if (Array.isArray(payload.tools) && payload.tools.length) {
+    total += JSON.stringify(payload.tools).length;
+  }
+  return total;
+}
+
+// 输入：Chat 请求体与前缀缓存命中的最后一条助手消息下标；输出：与 measurePromptChars 同口径的已缓存字符数；预期：不超过总 prompt 字符数。
+export function measureCachedPromptChars(payload: ChatBodyRecord, lastAssistantIdx: number): number {
+  if (!Array.isArray(payload.messages) || !Number.isInteger(lastAssistantIdx) || lastAssistantIdx < 0) return 0;
+  const end = Math.min(lastAssistantIdx, payload.messages.length - 1);
+  let total = 0;
+  for (let i = 0; i <= end; i++) {
+    total += measureMessageChars(payload.messages[i]);
   }
   if (Array.isArray(payload.tools) && payload.tools.length) {
     total += JSON.stringify(payload.tools).length;

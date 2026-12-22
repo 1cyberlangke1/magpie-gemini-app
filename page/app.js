@@ -59,6 +59,8 @@
       behaviorHeading: '高级',
       acceptTermsLabel: '自动接受服务条款',
       acceptTermsDesc: '登录完成时自动确认 Gemini 服务条款',
+      streamThoughtsLabel: '流式输出思考过程',
+      streamThoughtsDesc: '默认开启；实时返回推理过程（reasoning_content），降低首字等待时间',
       prefixCacheLabel: '多轮前缀缓存',
       prefixCacheDesc: '复用多轮对话前缀，仅发送新增内容以节省额度',
       prefixCacheMaxLabel: 'LRU 容量上限',
@@ -193,6 +195,8 @@
       behaviorHeading: 'Advanced',
       acceptTermsLabel: 'Accept Terms of Service',
       acceptTermsDesc: 'Automatically accept Gemini terms after sign-in',
+      streamThoughtsLabel: 'Stream thinking process',
+      streamThoughtsDesc: 'Default on; streams reasoning_content as it arrives to reduce time-to-first-token',
       prefixCacheLabel: 'Prefix cache',
       prefixCacheDesc: 'Reuse multi-turn prefixes and send only new content',
       prefixCacheMaxLabel: 'LRU capacity',
@@ -394,9 +398,6 @@
     const portRaw = Number(src.pagePort);
     const pagePort = Number.isInteger(portRaw) && portRaw >= 1024 && portRaw <= 65535 ? portRaw : DEFAULT_PAGE_PORT;
     const extra = {};
-    if (Object.hasOwn(src, 'streamThoughts') && typeof src.streamThoughts === 'boolean') {
-      extra.streamThoughts = src.streamThoughts;
-    }
     if (Object.hasOwn(src, 'timeoutMs')) {
       const timeoutRaw = Number(src.timeoutMs);
       if (Number.isInteger(timeoutRaw) && timeoutRaw >= 10000 && timeoutRaw <= 600000) {
@@ -406,6 +407,7 @@
     return {
       defaultModel: MODELS.includes(src.defaultModel) ? src.defaultModel : 'auto',
       acceptTerms: typeof src.acceptTerms === 'boolean' ? src.acceptTerms : true,
+      streamThoughts: typeof src.streamThoughts === 'boolean' ? src.streamThoughts : true,
       prefixCache: typeof src.prefixCache === 'boolean' ? src.prefixCache : true,
       prefixCacheMaxEntries,
       maxTurnsEnabled: typeof src.maxTurnsEnabled === 'boolean' ? src.maxTurnsEnabled : true,
@@ -467,6 +469,8 @@
   setText('behavior-heading', words.behaviorHeading);
   setText('accept-terms-label', words.acceptTermsLabel);
   setText('accept-terms-desc', words.acceptTermsDesc);
+  setText('stream-thoughts-label', words.streamThoughtsLabel);
+  setText('stream-thoughts-desc', words.streamThoughtsDesc);
   setText('prefix-cache-label', words.prefixCacheLabel);
   setText('prefix-cache-desc', words.prefixCacheDesc);
   setText('prefix-cache-max-label', words.prefixCacheMaxLabel);
@@ -581,6 +585,7 @@
     currentSettings = settings;
     if (modelSelect) modelSelect.value = settings.defaultModel;
     setChecked('accept-terms', settings.acceptTerms);
+    setChecked('stream-thoughts', settings.streamThoughts);
     setChecked('prefix-cache', settings.prefixCache);
     if (cacheMaxInput) cacheMaxInput.value = String(settings.prefixCacheMaxEntries);
     setChecked('max-turns-enabled', settings.maxTurnsEnabled);
@@ -620,6 +625,7 @@
     const out = {
       defaultModel: modelSelect ? modelSelect.value : 'auto',
       acceptTerms: isChecked('accept-terms'),
+      streamThoughts: isChecked('stream-thoughts'),
       prefixCache: isChecked('prefix-cache'),
       prefixCacheMaxEntries,
       maxTurnsEnabled: isChecked('max-turns-enabled'),
@@ -629,9 +635,6 @@
       pagePort,
       tools,
     };
-    if (Object.hasOwn(currentSettings, 'streamThoughts')) {
-      out.streamThoughts = currentSettings.streamThoughts;
-    }
     if (Object.hasOwn(currentSettings, 'timeoutMs')) {
       out.timeoutMs = currentSettings.timeoutMs;
     }

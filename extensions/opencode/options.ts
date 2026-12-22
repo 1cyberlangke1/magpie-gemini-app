@@ -16,7 +16,7 @@ export function resolvePrefixCacheEnabled(env: NodeJS.ProcessEnv | null | undefi
 }
 
 export function resolveOpenCodeStreamThoughts(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
-  return parseEnvBool(env, 'GEMINI_OPENCODE_STREAM_THOUGHTS', false);
+  return parseEnvBool(env, 'GEMINI_OPENCODE_STREAM_THOUGHTS', true);
 }
 
 export function resolveAutoDeleteIdleEnabled(env: NodeJS.ProcessEnv | null | undefined = process.env): boolean {
