@@ -1,5 +1,10 @@
 // MCP tool catalog definitions (input: feature flags + model list; output: frozen tool definitions).
-import { MODEL_SPECS } from '../openai-contract.ts';
+import {
+  MODEL_SPECS,
+  NATIVE_YOUTUBE_THINKING_LEVELS,
+  REASONING_EFFORT_LEVELS,
+  SYNCHRONOUS_THINKING_LEVELS,
+} from '../openai-contract.ts';
 import { IMAGE_GEN_ASPECT_RATIOS, MAX_IMAGE_GEN_REFERENCE_IMAGES } from './native-image-generation.ts';
 import { MUSIC_GEN_FORMATS } from './native-music-generation.ts';
 import { MAX_VIDEO_GEN_REFERENCE_IMAGES, VIDEO_GEN_ASPECT_RATIOS, VIDEO_GEN_FORMATS } from './native-video-generation.ts';
@@ -8,13 +13,22 @@ export const MAX_MCP_TOOL_IMAGES = 16;
 
 export const MCP_THINKING_LEVELS: Readonly<Record<string, number>> = Object.freeze({
   off: 0,
-  none: 0,
-  minimal: 0,
-  low: 1,
-  medium: 2,
-  high: 2,
-  xhigh: 2,
+  ...REASONING_EFFORT_LEVELS,
 });
+
+const ASK_THINKING_STRINGS: readonly string[] = Object.freeze([
+  ...SYNCHRONOUS_THINKING_LEVELS.map(String),
+  ...Object.keys(MCP_THINKING_LEVELS),
+]);
+const YOUTUBE_THINKING_LEVELS: readonly number[] = Object.freeze(
+  [...new Set(Object.values(NATIVE_YOUTUBE_THINKING_LEVELS).flat())].sort((a, b) => a - b),
+);
+const YOUTUBE_THINKING_STRINGS: readonly string[] = Object.freeze([
+  ...YOUTUBE_THINKING_LEVELS.map(String),
+  ...Object.keys(MCP_THINKING_LEVELS).filter((key) =>
+    YOUTUBE_THINKING_LEVELS.includes(MCP_THINKING_LEVELS[key] as number),
+  ),
+]);
 
 export interface McpToolDefinition {
   name: string;
@@ -29,11 +43,15 @@ export interface McpToolDefinitionsOptions {
   includeYoutube?: boolean | undefined;
 }
 
-function thinkingLevelSchema(description: string): Record<string, unknown> {
+function thinkingLevelSchema(
+  description: string,
+  levels: readonly number[] = SYNCHRONOUS_THINKING_LEVELS,
+  strings: readonly string[] = ASK_THINKING_STRINGS,
+): Record<string, unknown> {
   return {
     oneOf: [
-      { type: 'integer', minimum: 0, maximum: 2 },
-      { type: 'string', enum: ['0', '1', '2', ...Object.keys(MCP_THINKING_LEVELS)] },
+      { type: 'integer', enum: [...levels] },
+      { type: 'string', enum: [...strings] },
     ],
     description,
   };
@@ -103,7 +121,7 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
               'Model ID (omit to use default): gemini-neon (256k), gemini-carbon (Pro/Ultra, 256k), gemini-helium (fast, 256k), gemini-auto (128k)' +
               (models.includes('gemini-auto') ? ', gemini-auto (Free/dynamic).' : '.'),
           },
-          thinking_level: thinkingLevelSchema('Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2). Ignored by models without a thinking control (gemini-auto).'),
+          thinking_level: thinkingLevelSchema('Thinking depth: 0/off/minimal, 1/low, 4/medium, 2/high/xhigh (default: 2). Ignored by models without a thinking control (gemini-auto).'),
           images: attachmentArraySchema(
             MAX_MCP_TOOL_IMAGES,
             `Optional PNG/JPEG/WebP/GIF files or data URLs (max ${String(MAX_MCP_TOOL_IMAGES)} combined with documents).`,
@@ -163,7 +181,11 @@ export function buildMcpToolDefinitions({ models = Object.keys(MODEL_SPECS), inc
                   enum: ['gemini-helium', 'gemini-neon'],
                   description: 'gemini-helium (default) or gemini-neon (thinking 2).',
                 },
-                thinking_level: thinkingLevelSchema('0..2 on gemini-helium (default: 1), or 2 on gemini-neon.'),
+                thinking_level: thinkingLevelSchema(
+                  '0..2 or off/none/minimal/low/high/xhigh on gemini-helium (default: 1); 2 or high/xhigh only on gemini-neon.',
+                  YOUTUBE_THINKING_LEVELS,
+                  YOUTUBE_THINKING_STRINGS,
+                ),
               },
             },
           },

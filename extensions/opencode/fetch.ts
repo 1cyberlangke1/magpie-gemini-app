@@ -16,7 +16,7 @@ import { runNativeToolTurn } from '../../src/gateway/native-search-diagnostic.ts
 import { bestEffort } from '../../src/best-effort.ts';
 import { normalizeOpenCodeModelId } from './models.ts';
 import { DEFAULT_OPENCODE_TIMEOUT_MS, resolvePrefixCacheEnabled } from './options.ts';
-import { codedErrorView, getRequestHeader, getRequestSignal, getRequestUrl, jsonErrorResponse, measureCachedPromptChars, measurePromptChars, readRequestJson } from './fetch-request.ts';
+import { applyReasoningEffortInput, codedErrorView, formatOpenCodeErrorMessage, getRequestHeader, getRequestSignal, getRequestUrl, jsonErrorResponse, measureCachedPromptChars, measurePromptChars, readRequestJson } from './fetch-request.ts';
 import type { ChatBodyRecord } from './fetch-request.ts';
 
 interface DirectToolCall {
@@ -55,6 +55,7 @@ export interface ResolvedAccessToken {
   accountEpoch?: number | undefined;
   accountKey?: string | undefined;
   accountLabel?: string | undefined;
+  clientInstanceId?: string | undefined;
 }
 type ResolveAccessTokenFunction = (options: {
   signal?: AbortSignal | undefined;
@@ -224,6 +225,7 @@ export function createOpenCodeFetch({
       let currentEpoch: number | undefined;
       let currentAccountKey: string | undefined;
       let currentAccountLabel: string | undefined;
+      let currentClientInstanceId: string | undefined;
       try {
         const forceRefresh = needForceRefresh;
         needForceRefresh = false;
@@ -237,6 +239,7 @@ export function createOpenCodeFetch({
           currentEpoch = resolved?.accountEpoch;
           currentAccountKey = resolved?.accountKey;
           currentAccountLabel = resolved?.accountLabel;
+          currentClientInstanceId = resolved?.clientInstanceId;
         }
         if (typeof currentToken !== 'string' || !currentToken) {
           throw Object.assign(new Error('OAuth did not return a valid access token'), {
@@ -302,6 +305,7 @@ export function createOpenCodeFetch({
           allowAutoModel: isAuto,
           timeoutMs,
           postCompleteGraceMs,
+          ...(currentClientInstanceId ? { clientInstanceId: currentClientInstanceId } : {}),
         },
       );
       const canonicalBody = normalizeChatRequest(payload, { allowAutoModel: isAuto });
@@ -463,6 +467,12 @@ export function createOpenCodeFetch({
       rawBody = parsed as ChatBodyRecord;
     } catch (err) {
       return jsonErrorResponse(Object.assign(err as object, { code: 'INVALID_JSON', status: 400 }));
+    }
+
+    try {
+      applyReasoningEffortInput(rawBody, getRequestHeader(input, init, 'x-magpie-effort'));
+    } catch (err) {
+      return jsonErrorResponse(err);
     }
 
     const requestedModel = normalizeOpenCodeModelId(rawBody.model);
@@ -918,9 +928,7 @@ export function createOpenCodeFetch({
               `data: ${JSON.stringify({
                 error: {
                   code: errCode,
-                  message: upstreamMessage
-                    ? `${errCode} (upstream: ${upstreamMessage})`
-                    : errView.message || 'Generation failed',
+                  message: formatOpenCodeErrorMessage(errCode, err, upstreamMessage) || 'Generation failed',
                 },
                 incomplete: true,
               })}\n\n`,

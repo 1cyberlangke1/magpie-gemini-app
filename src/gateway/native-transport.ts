@@ -28,6 +28,14 @@ export interface NativeTurnMessage {
   content: string;
   [key: string]: unknown;
 }
+const VALID_CLIENT_INSTANCE_ID_RE = /^[\x21-\x7e]{1,128}$/;
+
+export function normalizeClientInstanceId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed && VALID_CLIENT_INSTANCE_ID_RE.test(trimmed) ? trimmed : null;
+}
+
 export interface OpenDirectTurnOptions {
   messages?: NativeTurnMessage[] | undefined;
   images?: ConsumerToolInitialOptions['images'] | undefined;
@@ -44,6 +52,7 @@ export interface OpenDirectTurnOptions {
   nativeToolMode?: string | null | undefined;
   videoAspectRatio?: string | undefined;
   videoFormat?: string | undefined;
+  clientInstanceId?: string | null | undefined;
   emitHeaders?: boolean | undefined;
   diagnostic?: unknown;
   onHeaders?: (() => void) | undefined;
@@ -93,6 +102,7 @@ export function openDirectTurn(
     nativeToolMode = null,
     videoAspectRatio = "16:9",
     videoFormat = "mp4",
+    clientInstanceId,
     emitHeaders = false,
     diagnostic,
     onHeaders,
@@ -137,7 +147,7 @@ export function openDirectTurn(
       languageCode: "en",
       interfaceLanguageCode: "en",
       clientVersion: NATIVE_COMPATIBILITY_VERSION,
-      clientInstanceId: crypto.randomUUID(),
+      clientInstanceId: normalizeClientInstanceId(clientInstanceId) ?? crypto.randomUUID(),
       triggerType: 1,
       uiSource: 1,
     },

@@ -86,6 +86,7 @@ export async function downloadGeneratedMusic(
 
 export interface RunNativeMusicGenerationOptions {
   signal?: AbortSignal | null | undefined;
+  clientInstanceId?: string | null | undefined;
   deadlineAt?: number | null | undefined;
   timeoutMs?: number | undefined;
   downloadTimeoutMs?: number | undefined;
@@ -121,6 +122,7 @@ export async function runNativeMusicGeneration(
   normalizedRequest: NormalizedMusicGenerationRequest,
   {
     signal,
+    clientInstanceId = null,
     deadlineAt,
     timeoutMs = DEFAULT_MUSIC_GEN_TIMEOUT_MS,
     downloadTimeoutMs = DEFAULT_GENERATED_MUSIC_DOWNLOAD_TIMEOUT_MS,
@@ -154,6 +156,7 @@ export async function runNativeMusicGeneration(
     nativeToolMode: 'music_generation',
     mediaLabel: 'music',
     signal,
+    ...(clientInstanceId ? { clientInstanceId } : {}),
     postCompleteGraceMs,
     postAssetIdleMs,
     openTurn,

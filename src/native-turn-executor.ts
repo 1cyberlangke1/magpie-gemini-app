@@ -142,10 +142,17 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   }
   const effectivePostCompleteGraceMs = resolvePostCompleteGraceMs({
     configuredGraceMs: postCompleteGraceMs,
+    hasExplicitConfig: provider.hasExplicitPostCompleteGraceMs,
     hasContextOverride: context.postCompleteGraceMs !== undefined,
     hasImages: images.length > 0,
     captureContinuation,
   });
+  const postCompleteAutoWidened =
+    postCompleteGraceMs !== null &&
+    effectivePostCompleteGraceMs !== null &&
+    effectivePostCompleteGraceMs > postCompleteGraceMs;
+  const postToolErrorCompleteCapMs = postCompleteAutoWidened ? postCompleteGraceMs : effectivePostCompleteGraceMs;
+  const turnDeadlineAt = Date.now() + timeoutMs;
   const autoSearch = Boolean(body.native_search) && body.model === 'gemini-auto';
   const isAutoModel = body.model === 'gemini-auto';
   const modeCategory: number | undefined | null = isAutoModel ? null : MODEL_MODES[body.model as string];
@@ -423,6 +430,11 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       }
     }
     if (controller.signal.aborted) await deadline;
+    const clientInstanceId =
+      context.clientInstanceId ??
+      provider.clientInstanceId ??
+      bestEffortValue(() => provider.authManager.getClientInstanceId?.(accountId)) ??
+      null;
     // The product injects its independent transport; historical research ledgers are untouched.
     for (let blobAttempt = 0; ; blobAttempt++) {
       let toolStatusCount = 0;
@@ -432,6 +444,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       const markHeaders = typeof opened === 'function' ? (opened as () => void) : null;
       turn = openTurn(token, { messages, images: attachments, temporaryChat: temporaryChatForMode(modeCategory),
         ...(continuationRequest ? { continuation: continuationRequest.bytes } : {}),
+        ...(clientInstanceId ? { clientInstanceId } : {}),
         modeCategory: isAutoModel ? null : modeCategory,
         thinkingLevel: isAutoModel ? null : body.thinking_level,
         ...(isAutoModel ? { smartModelSelection: true } : {}),
@@ -547,6 +560,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       const snap: ProbeSnapshot = (verified && !liveToolError) ? classifyIdleSnapshot() : { kind: 'none' };
       const hasParsedCalls = liveCalls.length > 0 || snap.hasCalls === true;
       const awaitingOptionalTool = policy.enabled && policy.choice === 'auto' && !hasParsedCalls;
+      const requiredToolUnsatisfied = Boolean((policy.choice === 'required' || policy.forced) && !hasParsedCalls);
       const { kind: idleKind, ms: idleMs } = selectIdleDeadline({
         verified,
         hasText: hasNonWhitespaceRawText,
@@ -557,11 +571,16 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         streamingTool: snap.kind === 'streaming_tool',
         cleanOutput: snap.kind === 'clean_output' && !hasParsedCalls,
         awaitingOptionalTool,
+        requiredToolUnsatisfied,
         liveToolErrorDeadline,
         lastTextProgressAt,
         lastGenerationProgressAt,
         modelCompleteAt,
         postCompleteGraceMs: effectivePostCompleteGraceMs,
+        postCompleteAutoWidened,
+        postCompleteBaseGraceMs: postCompleteGraceMs,
+        turnDeadlineAt,
+        postToolErrorCompleteCapMs,
         postToolIdleMs,
         postOutputIdleMs,
         postOutputToolIdleMs,
@@ -977,15 +996,16 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
         break;
       } catch (turnErr) {
         const safeErr = safeFailure(turnErr);
-        const canRetryFreshBlobs =
-          blobAttempt === 0 &&
+        const isStaleBlob =
           usedCachedKeys.length > 0 &&
           frames === 0 &&
           !outputObserved &&
           !controller.signal.aborted &&
           STALE_BLOB_CODES.has(safeErr.code);
-        if (!canRetryFreshBlobs) throw turnErr;
-        for (const key of usedCachedKeys) provider.blobCache?.delete(key);
+        if (isStaleBlob) {
+          for (const key of usedCachedKeys) provider.blobCache?.delete(key);
+        }
+        if (!isStaleBlob || blobAttempt !== 0 || continuationRequest) throw turnErr;
         bestEffort(() => { turn?.cancel?.(); });
         turn = undefined; iterator = undefined; ended = false; grpc = null; httpStatus = null;
         phase = 'upload';

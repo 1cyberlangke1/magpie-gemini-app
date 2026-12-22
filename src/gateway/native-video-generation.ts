@@ -210,6 +210,7 @@ export interface StartNativeVideoGenerationOptions {
   deadlineAt?: number | null | undefined;
   timeoutMs?: number | undefined;
   accountId?: string | null | undefined;
+  clientInstanceId?: string | null | undefined;
   blobCache?: ImageBlobCache | null | undefined;
   uploadImages?: typeof defaultUploadNativeImages | undefined;
   openTurn?: typeof defaultOpenDirectTurn | undefined;
@@ -237,6 +238,7 @@ export async function startNativeVideoGeneration(
     deadlineAt,
     timeoutMs = DEFAULT_VIDEO_GEN_TIMEOUT_MS,
     accountId = null,
+    clientInstanceId = null,
     blobCache = null,
     uploadImages = defaultUploadNativeImages,
     openTurn = defaultOpenDirectTurn,
@@ -272,6 +274,7 @@ export async function startNativeVideoGeneration(
     nativeToolMode: 'video_generation',
     videoAspectRatio: normalizedRequest.aspectRatio,
     videoFormat: targetFormat,
+    ...(clientInstanceId ? { clientInstanceId } : {}),
     timeoutMs: Math.max(1, Math.min(turnRemaining, 600_000)),
     signal,
   });
@@ -497,6 +500,7 @@ export interface RunNativeVideoGenerationOptions {
   thumbnailTimeoutMs?: number | undefined;
   maxBytes?: number | undefined;
   accountId?: string | null | undefined;
+  clientInstanceId?: string | null | undefined;
   blobCache?: ImageBlobCache | null | undefined;
   refreshAccessToken?: (() => Promise<string> | string) | undefined;
   uploadImages?: typeof defaultUploadNativeImages | undefined;
@@ -539,6 +543,7 @@ export async function runNativeVideoGeneration(
     thumbnailTimeoutMs = MAX_SUPPLEMENTAL_THUMBNAIL_TIMEOUT_MS,
     maxBytes,
     accountId = null,
+    clientInstanceId = null,
     blobCache = null,
     refreshAccessToken,
     uploadImages = defaultUploadNativeImages,
@@ -555,6 +560,10 @@ export async function runNativeVideoGeneration(
   const targetFormat = normalizedRequest.format === 'gif' ? 'gif' : 'mp4';
   const effectiveDeadlineAt = resolveMediaDeadlineAt(deadlineAt, timeoutMs, now, DEFAULT_VIDEO_GEN_TIMEOUT_MS);
   const remainingMs = (): number => Math.floor(effectiveDeadlineAt - now());
+  const effectiveClientInstanceId =
+    typeof clientInstanceId === 'string' && clientInstanceId.trim()
+      ? clientInstanceId.trim()
+      : crypto.randomUUID();
   const tokenRefresher = createSameAccountTokenRefresher({
     initialToken: accessToken,
     refreshAccessToken,
@@ -610,6 +619,7 @@ export async function runNativeVideoGeneration(
       deadlineAt: effectiveDeadlineAt,
       timeoutMs,
       accountId,
+      clientInstanceId: effectiveClientInstanceId,
       blobCache,
       uploadImages,
       openTurn,
@@ -644,7 +654,7 @@ export async function runNativeVideoGeneration(
           { generationCommitted: true },
         );
       }
-      const clientInstanceId = crypto.randomUUID();
+      const pollClientInstanceId = effectiveClientInstanceId;
       let consecutiveTransient = 0;
       let pollAttempts = 0;
       let quotaFailoverBlocked = started.hadMalformedFrame || started.sawTerminalVideoEvidence;
@@ -689,7 +699,7 @@ export async function runNativeVideoGeneration(
               conversationId: started.conversationId,
               requestId: started.requestId,
               responseId: started.responseId,
-              clientInstanceId,
+              clientInstanceId: pollClientInstanceId,
             },
             {
               signal,

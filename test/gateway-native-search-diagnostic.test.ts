@@ -558,11 +558,11 @@ void test("native-search diagnostic supports gemini-hydrogen across thinking lev
   for (const [toolMode, badModel, badLevel] of [
     ["youtube_tool", "gemini-flash-lite", 2],
     ["google", "gemini-carbon", 2],
-    ["google", "gemini-hydrogen", 4],
-    ["google", "gemini-neon", 4],
+    ["google", "gemini-hydrogen", 3],
+    ["google", "gemini-neon", 3],
     ["youtube_tool", "gemini-neon", 0],
     ["youtube_tool", "gemini-neon", 1],
-    ["youtube_tool", "gemini-neon", 4],
+    ["youtube_tool", "gemini-neon", 3],
     ["google", "__proto__", 2],
     ["google", "constructor", 2],
   ] as Array<[string, string, number]>) {

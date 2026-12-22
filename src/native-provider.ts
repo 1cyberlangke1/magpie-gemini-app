@@ -40,6 +40,7 @@ export interface NativeDirectProviderOptions {
   continuation?: boolean | undefined;
   allowTextSnapshotReplacement?: boolean | undefined;
   allowAutoModel?: boolean | undefined;
+  clientInstanceId?: string | null | undefined;
 }
 
 export class NativeDirectProvider {
@@ -48,6 +49,7 @@ export class NativeDirectProvider {
   uploadImages: typeof uploadNativeImages;
   timeoutMs: number;
   postCompleteGraceMs: number | null;
+  hasExplicitPostCompleteGraceMs: boolean;
   postToolIdleMs: number | null;
   postOutputIdleMs: number | null;
   postOutputToolIdleMs: number | null | undefined;
@@ -59,8 +61,10 @@ export class NativeDirectProvider {
   allowTextSnapshotReplacement: boolean;
   allowAutoModel: boolean;
   modelAlias: string;
+  clientInstanceId: string | null;
 
-  constructor(authManager: AuthManagerLike, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation, nativeToolRunner, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = DEFAULT_POST_COMPLETE_GRACE_MS, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs, maxPostOutputThoughtHoldMs, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false }: NativeDirectProviderOptions = {} as NativeDirectProviderOptions) {
+  constructor(authManager: AuthManagerLike, options: NativeDirectProviderOptions = {} as NativeDirectProviderOptions) {
+    const { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation, nativeToolRunner, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = DEFAULT_POST_COMPLETE_GRACE_MS, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs, maxPostOutputThoughtHoldMs, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false, clientInstanceId = null } = options;
     if (typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
@@ -74,6 +78,7 @@ export class NativeDirectProvider {
     const resolvedAlias = canonicalModel(modelAlias);
     if (!NATIVE_MODELS.includes(resolvedAlias)) throw protocolError('UNSUPPORTED_MODEL', 400);
     this.authManager = authManager; this.openTurn = openTurn; this.uploadImages = uploadImages; this.timeoutMs = timeoutMs;
+    this.hasExplicitPostCompleteGraceMs = options.postCompleteGraceMs !== undefined;
     this.postCompleteGraceMs = validateIdleMs(postCompleteGraceMs, 'postCompleteGraceMs');
     this.postToolIdleMs = validateIdleMs(postToolIdleMs, 'postToolIdleMs');
     this.postOutputIdleMs = validateIdleMs(postOutputIdleMs, 'postOutputIdleMs');
@@ -86,6 +91,7 @@ export class NativeDirectProvider {
     this.allowTextSnapshotReplacement = allowTextSnapshotReplacement;
     this.allowAutoModel = allowAutoModel;
     this.modelAlias = resolvedAlias;
+    this.clientInstanceId = typeof clientInstanceId === 'string' && clientInstanceId.trim() ? clientInstanceId.trim() : null;
   }
 
   async runNativeTool(accountId: string, body: CanonicalBody, onDelta: NativeDeltaHandler, context: NativeTurnContext): Promise<NativeTurnResult> {

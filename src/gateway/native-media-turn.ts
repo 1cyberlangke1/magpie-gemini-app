@@ -42,7 +42,7 @@ export function checkMediaTools(
     // malformed tool evidence is not a valid asset
   }
   markCommitted();
-  throw fault('UNSUPPORTED_NATIVE_TOOL_REPORT', 502);
+  throw Object.assign(fault('UNSUPPORTED_NATIVE_TOOL_REPORT', 502), { nativeToolTurn: true });
 }
 import { rejectMediaError } from './native-media-errors.ts';
 import { bestEffort } from '../best-effort.ts';

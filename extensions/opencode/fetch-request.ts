@@ -1,4 +1,9 @@
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts';
+import {
+  formatUnsupportedNativeToolGuidance,
+  isUnsupportedNativeToolCode,
+} from '../../src/gateway/native-tool-guidance.ts';
+import { REASONING_EFFORT_LEVELS, isSynchronousThinkingLevel } from '../../src/openai-contract.ts';
 
 // 输入：fetch 桥接请求体；输出：Chat 形态的记录视图；预期：字段按需读取且不改原对象。
 export type ChatBodyRecord = Record<string, unknown>;
@@ -9,6 +14,7 @@ export interface CodedErrorView {
   status?: unknown;
   message?: unknown;
   param?: unknown;
+  nativeToolTurn?: unknown;
   toolProtocolReason?: unknown;
   nativeEvidence?: { toolProtocolReason?: unknown } | null;
 }
@@ -24,29 +30,103 @@ const NON_RETRYABLE_ERROR_CODES = new Set([
   'NATIVE_RESPONSE_REFUSED',
   'NATIVE_ASYNC_RESPONSE_UNSUPPORTED',
   'NATIVE_DEEP_THINK_UNSUPPORTED',
+  'UNSUPPORTED_NATIVE_TOOL_REPORT',
+  'UNSUPPORTED_NATIVE_TOOL_EVENT',
   'OAUTH_LOGGED_OUT',
   'OAUTH_REFRESH_FAILED',
   'OAUTH_ACCOUNT_CHANGED',
 ]);
 
+// 输入：错误码、错误对象与可选上游安全消息；输出：面向 OpenCode/Magpie 的可读错误信息。
+export function formatOpenCodeErrorMessage(
+  code: string,
+  error: unknown,
+  upstreamMessage: string | null = extractSafeUpstreamMessage(error, { singleLine: true }),
+): string {
+  const view = codedErrorView(error);
+  if (code === 'NATIVE_PRECONDITION_REQUIRED') {
+    return `[${code}] Google rejected this request as a precondition failure${upstreamMessage ? ` (upstream: ${upstreamMessage})` : ''}. Try gemini-app/gemini-auto to check whether an explicit model mode is restricted, or if native Gemini Terms of Service have not been accepted, run /connect again (with GEMINI_OPENCODE_ACCEPT_TERMS unset or 1) or accept terms in the official Gemini mobile app.`;
+  }
+  if (code === 'MODEL_DOWNGRADE_REJECTED') {
+    return `[${code}] Google downgraded the requested model to Auto${upstreamMessage ? ` (upstream: ${upstreamMessage})` : ''}. Ensure Gemini History is enabled at https://myactivity.google.com/product/gemini (Google forces Auto when History is off), check account plan eligibility, or switch to gemini-app/gemini-auto.`;
+  }
+  if (isUnsupportedNativeToolCode(code)) {
+    return `[${code}] ${formatUnsupportedNativeToolGuidance('opencode', {
+      nativeToolTurn: view.nativeToolTurn === true,
+    })}`;
+  }
+  if (upstreamMessage) return `${code} (upstream: ${upstreamMessage})`;
+  return typeof view.message === 'string' && view.message ? view.message : code;
+}
+
+const MAGPIE_EFFORT_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  off: 'none',
+  max: 'xhigh',
+});
+
+// 将 Magpie 请求头 x-magpie-effort（含 off/max 别名）与大小写变体规范化到 reasoning_effort。
+export function applyReasoningEffortInput(rawBody: ChatBodyRecord, magpieEffort: string): void {
+  if (typeof rawBody.reasoning_effort === 'string') {
+    const normalized = rawBody.reasoning_effort.trim().toLowerCase();
+    if (Object.hasOwn(MAGPIE_EFFORT_ALIASES, normalized)) {
+      rawBody.reasoning_effort = MAGPIE_EFFORT_ALIASES[normalized];
+    } else if (Object.hasOwn(REASONING_EFFORT_LEVELS, normalized)) {
+      rawBody.reasoning_effort = normalized;
+    }
+  }
+  const reasoningObj = rawBody.reasoning;
+  if (reasoningObj && typeof reasoningObj === 'object' && !Array.isArray(reasoningObj)) {
+    const rec = reasoningObj as Record<string, unknown>;
+    if (typeof rec.effort === 'string') {
+      const normalized = rec.effort.trim().toLowerCase();
+      if (Object.hasOwn(MAGPIE_EFFORT_ALIASES, normalized)) {
+        rec.effort = MAGPIE_EFFORT_ALIASES[normalized];
+      } else if (Object.hasOwn(REASONING_EFFORT_LEVELS, normalized)) {
+        rec.effort = normalized;
+      }
+    }
+  }
+  const rawHeaderEffort = typeof magpieEffort === 'string' ? magpieEffort.trim().toLowerCase() : '';
+  const effort = Object.hasOwn(MAGPIE_EFFORT_ALIASES, rawHeaderEffort)
+    ? (MAGPIE_EFFORT_ALIASES[rawHeaderEffort] as string)
+    : rawHeaderEffort;
+  if (effort) {
+    if (!Object.hasOwn(REASONING_EFFORT_LEVELS, effort)) {
+      throw Object.assign(new Error('Invalid reasoning effort'), {
+        code: 'INVALID_REASONING_EFFORT',
+        status: 400,
+      });
+    }
+    rawBody.reasoning_effort = effort;
+    if (reasoningObj && typeof reasoningObj === 'object' && !Array.isArray(reasoningObj)) {
+      delete (reasoningObj as Record<string, unknown>).effort;
+    }
+    if (isSynchronousThinkingLevel(rawBody.thinking_level)) {
+      delete rawBody.thinking_level;
+    }
+  }
+}
+
 // 输入：任意错误值；输出：OpenAI 风格 JSON 错误响应；预期：状态码按错误码映射且不泄露不安全正文。
 export function jsonErrorResponse(error: unknown): Response {
   const view = codedErrorView(error);
   const code = typeof view.code === 'string' && view.code ? view.code : 'UPSTREAM_ERROR';
-  // Standalone OpenCode bridge maps deterministic precondition failures to 412 so AI SDK does not
-  // waste retries on 5xx; shared gateway /v1/* keeps its documented 502 contract unchanged.
+  // Standalone OpenCode bridge maps deterministic precondition failures to 412 and
+  // unsupported native-tool rejections to 422 so AI SDK does not waste retries on 5xx.
   const status = code === 'NATIVE_PRECONDITION_REQUIRED'
     ? 412
-    : Number.isInteger(view.status) && (view.status as number) >= 400 && (view.status as number) < 600
-      ? (view.status as number)
-      : code === 'NATIVE_PERMISSION_OR_AUTH' ||
-          code === 'OAUTH_REFRESH_FAILED' ||
-          code === 'OAUTH_LOGGED_OUT' ||
-          code === 'OAUTH_ACCOUNT_CHANGED'
-        ? 401
-        : code === 'NATIVE_QUOTA_EXHAUSTED' || code === 'NATIVE_QUOTA_INSUFFICIENT'
-          ? 429
-          : 502;
+    : isUnsupportedNativeToolCode(code)
+      ? 422
+      : Number.isInteger(view.status) && (view.status as number) >= 400 && (view.status as number) < 600
+        ? (view.status as number)
+        : code === 'NATIVE_PERMISSION_OR_AUTH' ||
+            code === 'OAUTH_REFRESH_FAILED' ||
+            code === 'OAUTH_LOGGED_OUT' ||
+            code === 'OAUTH_ACCOUNT_CHANGED'
+          ? 401
+          : code === 'NATIVE_QUOTA_EXHAUSTED' || code === 'NATIVE_QUOTA_INSUFFICIENT'
+            ? 429
+            : 502;
   const type = status === 429
     ? 'rate_limit_error'
     : status === 401 || status === 403
@@ -54,14 +134,7 @@ export function jsonErrorResponse(error: unknown): Response {
       : status >= 500
         ? 'server_error'
         : 'invalid_request_error';
-  const upstreamMessage = extractSafeUpstreamMessage(error, { singleLine: true });
-  const message: unknown = code === 'NATIVE_PRECONDITION_REQUIRED'
-    ? `[${code}] Google rejected this request as a precondition failure${upstreamMessage ? ` (upstream: ${upstreamMessage})` : ''}. Try gemini-app/gemini-auto to check whether an explicit model mode is restricted, or if native Gemini Terms of Service have not been accepted, run /connect again (with GEMINI_OPENCODE_ACCEPT_TERMS unset or 1) or accept terms in the official Gemini mobile app.`
-    : code === 'MODEL_DOWNGRADE_REJECTED'
-      ? `[${code}] Google downgraded the requested model to Auto${upstreamMessage ? ` (upstream: ${upstreamMessage})` : ''}. Ensure Gemini History is enabled at https://myactivity.google.com/product/gemini (Google forces Auto when History is off), check account plan eligibility, or switch to gemini-app/gemini-auto.`
-      : upstreamMessage
-        ? `${code} (upstream: ${upstreamMessage})`
-        : view.message || code;
+  const message = formatOpenCodeErrorMessage(code, error);
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (status === 413 || NON_RETRYABLE_ERROR_CODES.has(code)) {
     headers['x-should-retry'] = 'false';

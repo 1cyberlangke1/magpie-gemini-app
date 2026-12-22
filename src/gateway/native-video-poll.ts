@@ -12,6 +12,7 @@ import { connectHttp2 } from './outbound-proxy.ts';
 import { assertAccessToken, rejectMediaError as reject } from './native-media-errors.ts';
 import { classifyNativeTurnEnd } from './native-media-common.ts';
 import { NATIVE_ORIGIN } from './native-transport-wire.ts';
+import { normalizeClientInstanceId } from './native-transport.ts';
 import { sendUnaryGrpcRaw } from './unary-grpc-transport.ts';
 
 export const MAX_VIDEO_POLL_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -67,7 +68,7 @@ export async function pollNativeVideoTurn(
       languageCode: 'en',
       interfaceLanguageCode: 'en',
       clientVersion: NATIVE_VERSION,
-      clientInstanceId: clientInstanceId || crypto.randomUUID(),
+      clientInstanceId: normalizeClientInstanceId(clientInstanceId) ?? crypto.randomUUID(),
       triggerType: 1,
       uiSource: 1,
       videoGenerationCapabilities: true,

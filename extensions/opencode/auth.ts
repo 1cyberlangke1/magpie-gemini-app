@@ -160,6 +160,7 @@ export interface OpenCodeAuthHookDeps {
 const defaultOAuthProfile: OAuthProfile = { ...DEFAULT_OAUTH_PROFILE, scopes: [...DEFAULT_OAUTH_PROFILE.scopes] };
 
 const FLEXIBLE_API_SCOPE = 'https://www.googleapis.com/auth/flexible-api';
+const TIER_CACHE_TTL_MS = 30 * 60_000;
 const FALLBACK_REFRESH_SCOPES = [
   'https://www.googleapis.com/auth/assistant',
   'https://www.googleapis.com/auth/gemini',
@@ -317,6 +318,14 @@ export function createOpenCodeAuthHook({
   // Advisory display-only tier for provider.models(); each loader maintains its own isolated { identity, tier }.
   let displayTierState: { identity: string | null; tier: string } = { identity: null, tier: 'unknown' };
   const knownAccountLabels = new Map<string, string>();
+  const clientInstanceIds = new Map<string, string>();
+  const getClientInstanceId = (accountKey: string): string => {
+    const existing = clientInstanceIds.get(accountKey);
+    if (existing) return existing;
+    const created = crypto.randomUUID();
+    clientInstanceIds.set(accountKey, created);
+    return created;
+  };
   interface KnownAccountEntry {
     accountKey: string;
     accountLabel: string;
@@ -553,7 +562,7 @@ export function createOpenCodeAuthHook({
     let diskRefresh: string | null = initial.refresh;
     let pendingDiskRefresh: string | null = null;
     let pendingDiskRefreshEpoch: number | null = null;
-    let tierState: { identity: string | null; tier: string } = { identity: null, tier: 'unknown' };
+    let tierState: { identity: string | null; tier: string; checkedAt: number } = { identity: null, tier: 'unknown', checkedAt: 0 };
     let accountEpoch = 0;
     const inflightRefreshSlot: { promise: Promise<ResolvedAccessToken> | null; identity: string | null } = { promise: null, identity: null };
     const inflightTierSlot: { promise: Promise<string> | null; identity: string | null } = { promise: null, identity: null };
@@ -593,7 +602,7 @@ export function createOpenCodeAuthHook({
     const clearLiveSession = (): void => {
       liveCred = null;
       diskRefresh = null;
-      tierState = { identity: null, tier: 'unknown' };
+      tierState = { identity: null, tier: 'unknown', checkedAt: 0 };
       accountEpoch++;
     };
 
@@ -672,14 +681,20 @@ export function createOpenCodeAuthHook({
       startEpoch: number,
       { signal }: { signal?: AbortSignal | undefined } = {},
     ): Promise<string> => {
-      if (tierState.identity === identity && tierState.tier !== 'unknown') return tierState.tier;
+      if (
+        tierState.identity === identity &&
+        tierState.tier !== 'unknown' &&
+        now() - tierState.checkedAt < TIER_CACHE_TTL_MS
+      ) {
+        return tierState.tier;
+      }
       return await runSingleflight(inflightTierSlot, identity, signal, async () => {
         const tier = await detectSubscriptionTier(accessToken);
         assertActiveEpoch(startEpoch, true);
         await verifyIdentityMatches(diskRefresh as string);
         const postVerifyLive = assertActiveEpoch(startEpoch);
         if (tier !== 'unknown') {
-          tierState = { identity: postVerifyLive.refresh, tier };
+          tierState = { identity: postVerifyLive.refresh, tier, checkedAt: now() };
           displayTierState = { identity: postVerifyLive.refresh, tier };
         }
         return tier;
@@ -709,7 +724,7 @@ export function createOpenCodeAuthHook({
           expires: typeof latest.expires === 'number' && Number.isFinite(latest.expires) ? latest.expires : 0,
         };
         diskRefresh = latest.refresh;
-        tierState = { identity: null, tier: 'unknown' };
+        tierState = { identity: null, tier: 'unknown', checkedAt: 0 };
         accountEpoch++;
       } else {
         diskRefresh = latest.refresh;
@@ -733,6 +748,7 @@ export function createOpenCodeAuthHook({
           subscriptionTier,
           accountEpoch: activeEpoch,
           accountKey,
+          clientInstanceId: getClientInstanceId(accountKey),
           ...(accountLabel ? { accountLabel } : {}),
         };
       }
@@ -774,7 +790,7 @@ export function createOpenCodeAuthHook({
           diskRefresh = nextCred.refresh;
         }
         if (tier !== 'unknown') {
-          tierState = { identity: nextCred.refresh, tier };
+          tierState = { identity: nextCred.refresh, tier, checkedAt: now() };
           displayTierState = { identity: nextCred.refresh, tier };
         }
         const updatedRecord = {
@@ -791,6 +807,7 @@ export function createOpenCodeAuthHook({
           subscriptionTier: tier,
           accountEpoch: activeEpoch,
           accountKey,
+          clientInstanceId: getClientInstanceId(accountKey),
           ...(accountLabel ? { accountLabel } : {}),
         };
       });

@@ -35,6 +35,8 @@ void test('MCP thinking_level accepts CLI numeric strings and enum words', () =>
   assert.equal(normalizeMcpThinkingLevel('0'), 0);
   assert.equal(normalizeMcpThinkingLevel(' 1 '), 1);
   assert.equal(normalizeMcpThinkingLevel('2'), 2);
+  assert.equal(normalizeMcpThinkingLevel('4'), 4);
+  assert.equal(normalizeMcpThinkingLevel('medium'), 4);
   assert.equal(normalizeMcpThinkingLevel(1), 1);
   assert.equal(normalizeMcpThinkingLevel('low'), 1);
   assert.equal(normalizeMcpThinkingLevel(undefined), 2);
@@ -44,7 +46,7 @@ void test('MCP thinking_level accepts CLI numeric strings and enum words', () =>
     must(MCP_TOOL_DEFINITIONS.find((tool) => tool.name === 'ask_gemini')).inputSchema,
   );
   assert.deepEqual(askSchema.properties.thinking_level.oneOf[1]?.enum, [
-    '0', '1', '2', 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh',
+    '0', '1', '2', '4', 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh',
   ]);
 });
 

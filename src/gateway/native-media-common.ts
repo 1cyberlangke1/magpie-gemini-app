@@ -384,6 +384,7 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
   mediaLabel: 'image' | 'music';
   images?: ImageBlobCacheEntry[] | undefined;
   signal?: AbortSignal | null | undefined;
+  clientInstanceId?: string | null | undefined;
   postCompleteGraceMs?: number | null | undefined;
   postAssetIdleMs?: number | null | undefined;
   openTurn?: typeof defaultOpenDirectTurn | undefined;
@@ -413,6 +414,7 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
     nativeToolMode: opts.nativeToolMode,
     timeoutMs: Math.max(1, Math.min(opts.turnTimeoutMs, 600_000)),
     signal: opts.signal,
+    ...(opts.clientInstanceId ? { clientInstanceId: opts.clientInstanceId } : {}),
   });
 
   let latestAssets: TAsset[] = [];
@@ -509,7 +511,7 @@ export async function runDirectNativeMediaTurn<TAsset>(opts: {
 
   if (!latestAssets.length) {
     if (hasRequiredImage()) {
-      throw opts.ensureCommittedError(fault('UNSUPPORTED_NATIVE_TOOL_REPORT', 502));
+      throw opts.ensureCommittedError(Object.assign(fault('UNSUPPORTED_NATIVE_TOOL_REPORT', 502), { nativeToolTurn: true }));
     }
     if (hasMalformed()) {
       rejectMediaError(

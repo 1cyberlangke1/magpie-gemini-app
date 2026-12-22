@@ -149,12 +149,13 @@ void test('v1.19.0 implicit read-only Google reports: tolerated on ordinary turn
   );
 });
 
-void test('v1.19.1 post-complete grace: 2s default vs 6s for media-bearing continuation turns', () => {
+void test('v1.20.0 post-complete grace: 2s default vs 15s for continuation turns', () => {
   assert.equal(DEFAULT_POST_COMPLETE_GRACE_MS, 2_000);
-  assert.equal(DEFAULT_MEDIA_CONTINUATION_POST_COMPLETE_GRACE_MS, 6_000);
+  assert.equal(DEFAULT_MEDIA_CONTINUATION_POST_COMPLETE_GRACE_MS, 15_000);
   assert.equal(resolvePostCompleteGraceMs({ captureContinuation: false, hasImages: true }), 2_000);
-  assert.equal(resolvePostCompleteGraceMs({ captureContinuation: true, hasImages: false }), 2_000);
-  assert.equal(resolvePostCompleteGraceMs({ captureContinuation: true, hasImages: true }), 6_000);
+  assert.equal(resolvePostCompleteGraceMs({ captureContinuation: true, hasImages: false }), 15_000);
+  assert.equal(resolvePostCompleteGraceMs({ captureContinuation: true, hasImages: true }), 15_000);
+  assert.equal(resolvePostCompleteGraceMs({ configuredGraceMs: 2_000, hasExplicitConfig: true, captureContinuation: true, hasImages: true }), 2_000);
   assert.equal(resolvePostCompleteGraceMs({ configuredGraceMs: 4_500, captureContinuation: true, hasImages: true }), 4_500);
 });
 

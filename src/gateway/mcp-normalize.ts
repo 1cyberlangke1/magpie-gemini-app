@@ -1,5 +1,5 @@
 // MCP tool argument normalization (input: raw tool args; output: gateway-ready bodies or coded errors).
-import { MODEL_SPECS, canonicalModel, ignoresThinkingInput, isNativeYoutubeModeAllowed, extractPublicYouTubeVideoId } from '../openai-contract.ts';
+import { MODEL_SPECS, canonicalModel, ignoresThinkingInput, isNativeYoutubeModeAllowed, isSynchronousThinkingLevel, extractPublicYouTubeVideoId } from '../openai-contract.ts';
 import { MAX_IMAGE_GEN_REFERENCE_IMAGES, normalizeImageGenerationRequest } from './native-image-generation.ts';
 import { normalizeMusicGenerationRequest } from './native-music-generation.ts';
 import { MAX_VIDEO_GEN_REFERENCE_IMAGES, normalizeVideoGenerationRequest } from './native-video-generation.ts';
@@ -93,15 +93,15 @@ function reconcileSupplementalOutputFlag(
 
 export function normalizeMcpThinkingLevel(raw: unknown): number {
   if (raw === undefined || raw === null) return 2;
-  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 2) return raw;
+  if (typeof raw === 'number' && isSynchronousThinkingLevel(raw)) return raw;
   if (typeof raw === 'string') {
     const key = raw.trim().toLowerCase();
     if (Object.hasOwn(MCP_THINKING_LEVELS, key)) return MCP_THINKING_LEVELS[key] as number;
-    // Magpie CLI 把命令行数字参数作为字符串传入，这里兼容 "0"/"1"/"2"。
-    if (key === '0' || key === '1' || key === '2') return Number(key);
+    // Magpie CLI 把命令行数字参数作为字符串传入，这里兼容 "0"/"1"/"2"/"4"。
+    if (key === '0' || key === '1' || key === '2' || key === '4') return Number(key);
   }
   throw codedError(
-    `Invalid \`thinking_level\`: expected 0..2 or one of ${Object.keys(MCP_THINKING_LEVELS).join(', ')}`,
+    `Invalid \`thinking_level\`: expected 0, 1, 2, 4 or one of ${Object.keys(MCP_THINKING_LEVELS).join(', ')}`,
     'INVALID_THINKING_LEVEL',
   );
 }

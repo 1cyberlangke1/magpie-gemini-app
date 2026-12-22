@@ -20,12 +20,14 @@ export type OpenTurnFunction = (token: string, request: Record<string, unknown>)
 export type WireMessageRenderer = (images: readonly { kind?: unknown; mimeType?: unknown }[]) => Array<{ role: string; content: string }>;
 export interface AuthManagerLike {
   getValidAccessToken(accountId: string, options?: { accountTest?: boolean | undefined }): Promise<string>;
+  getClientInstanceId?(accountId: string): string | null | undefined;
 }
 export interface NativeTurnContext {
   timeoutMs?: number | undefined;
   preNormalized?: boolean | undefined;
   imageCache?: ValidatedImageCache | undefined;
   signal?: AbortSignal | null | undefined;
+  clientInstanceId?: string | null | undefined;
   postCompleteGraceMs?: number | null | undefined;
   postToolIdleMs?: number | null | undefined;
   postOutputIdleMs?: number | null | undefined;

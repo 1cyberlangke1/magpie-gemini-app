@@ -33,6 +33,7 @@ export interface RunNativeImageGenerationOptions {
   downloadTimeoutMs?: number | undefined;
   maxBytes?: number | undefined;
   accountId?: string | null | undefined;
+  clientInstanceId?: string | null | undefined;
   blobCache?: ImageBlobCache | null | undefined;
   postCompleteGraceMs?: number | null | undefined;
   postAssetIdleMs?: number | null | undefined;
@@ -62,6 +63,7 @@ export async function runNativeImageGeneration(
     downloadTimeoutMs = DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS,
     maxBytes = MAX_GENERATED_IMAGE_BYTES,
     accountId = null,
+    clientInstanceId = null,
     blobCache = null,
     postCompleteGraceMs = DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
     postAssetIdleMs = DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
@@ -96,6 +98,7 @@ export async function runNativeImageGeneration(
     mediaLabel: 'image',
     images: uploadedImages,
     signal,
+    ...(clientInstanceId ? { clientInstanceId } : {}),
     postCompleteGraceMs,
     postAssetIdleMs,
     openTurn,
