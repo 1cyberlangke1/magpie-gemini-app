@@ -1,6 +1,6 @@
 {
   "name": "magpie-gemini-app",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Google Gemini App native HTTP/2 provider plugin for Magpie (Direct OAuth, Gemini 4 Neon/Carbon/Hydrogen, native Search, images and tools)",
   "type": "module",
   "main": "./index.ts",
