@@ -153,6 +153,7 @@
       clearModalConfirm: (n) => `确认删除全部 (${n})`,
       clearModalDeleting: '正在永久删除全部会话…',
       clearModalDone: (deleted, failed, skipped) => `已删除 ${deleted} 条会话（失败 ${failed}，跳过活跃 ${skipped}）`,
+      clearModalTosRequired: '该账号尚未接受 Gemini 服务条款，请开启「自动接受服务条款」或在 Gemini App 中同意条款后重试',
     },
     en: {
       title: 'Gemini App',
@@ -286,6 +287,7 @@
       clearModalConfirm: (n) => `Delete all (${n})`,
       clearModalDeleting: 'Deleting all conversations…',
       clearModalDone: (deleted, failed, skipped) => `Deleted ${deleted} conversations (failed ${failed}, skipped active ${skipped})`,
+      clearModalTosRequired: 'This account has not accepted Gemini Terms of Service yet. Enable Accept Terms of Service or accept in Gemini App and retry.',
     },
   };
 
@@ -1658,7 +1660,10 @@
       if (clearModalTarget?.accountId !== acct.accountId) return;
       if (!res.ok || !data || !Array.isArray(data.conversations)) {
         if (clearModalState) {
-          clearModalState.textContent = words.privacyFailed(data?.error || res.status);
+          clearModalState.textContent =
+            data?.error === 'CLEANUP_TOS_REQUIRED'
+              ? words.clearModalTosRequired
+              : words.privacyFailed(data?.error || res.status);
           clearModalState.hidden = false;
         }
         return;
@@ -1746,7 +1751,19 @@
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || typeof data !== 'object') {
-        setPrivacyStatus(words.privacyFailed(data?.error || res.status), 'bad');
+        setPrivacyStatus(
+          data?.error === 'CLEANUP_TOS_REQUIRED'
+            ? words.clearModalTosRequired
+            : words.privacyFailed(data?.error || res.status),
+          'bad',
+        );
+      } else if (!data.ok && data.code && (data.discovered ?? 0) === 0) {
+        setPrivacyStatus(
+          data.code === 'CLEANUP_TOS_REQUIRED'
+            ? words.clearModalTosRequired
+            : words.privacyFailed(data.code),
+          'bad',
+        );
       } else {
         setPrivacyStatus(
           words.clearModalDone(data.deleted ?? 0, data.failed ?? 0, data.skippedActive ?? 0),

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
+import { lengthDelimited as m, parse, varintField as v } from '../native-wire/protobuf.ts';
 import { frameGrpcMessage } from '../native-wire/robin-current.ts';
 import {
   ContinuationCache,
@@ -21,8 +21,8 @@ import type { connectHttp2 } from '../src/gateway/outbound-proxy.ts';
 
 function fakeH2Connect(
   handler: (req: { path: string; body: Buffer; auth: string }) =>
-    | Promise<{ httpStatus?: number; grpcStatus?: number; frame?: Buffer; closeEarly?: boolean }>
-    | { httpStatus?: number; grpcStatus?: number; frame?: Buffer; closeEarly?: boolean },
+    | Promise<{ httpStatus?: number; grpcStatus?: number; grpcMessage?: string; frame?: Buffer; closeEarly?: boolean }>
+    | { httpStatus?: number; grpcStatus?: number; grpcMessage?: string; frame?: Buffer; closeEarly?: boolean },
 ): typeof connectHttp2 {
   return (() => {
     const client = new EventEmitter() as EventEmitter & {
@@ -63,7 +63,10 @@ function fakeH2Connect(
               }
               req.emit('response', { ':status': String(res.httpStatus ?? 200) });
               if (res.frame) req.emit('data', frameGrpcMessage(res.frame));
-              req.emit('trailers', { 'grpc-status': String(res.grpcStatus ?? 0) });
+              req.emit('trailers', {
+                'grpc-status': String(res.grpcStatus ?? 0),
+                ...(res.grpcMessage ? { 'grpc-message': encodeURIComponent(res.grpcMessage) } : {}),
+              });
               req.emit('end');
             } catch {
               req.emit('error', new Error('mock h2 error'));
@@ -383,4 +386,59 @@ void test('ContinuationCache.evictAccount clears idle entries, preserves leased 
   } finally {
     unsub();
   }
+});
+
+void test('listNativeConversationsPage and clearAllNativeConversations handle CLEANUP_TOS_REQUIRED', async () => {
+  const tosMsg = 'com.google.assistant.boq.bard.application.utils.BardStatusException: Before proceeding, please accept our terms of service.';
+  let accepted = false;
+  let termsCalls = 0;
+  let deleteCalls = 0;
+  const connect = fakeH2Connect(({ path }) => {
+    if (path === LIST_CONVERSATIONS_RPC) {
+      if (!accepted) {
+        return { httpStatus: 200, grpcStatus: 9, grpcMessage: tosMsg };
+      }
+      if (deleteCalls > 0) {
+        return { httpStatus: 200, grpcStatus: 0, frame: Buffer.alloc(0) };
+      }
+      return {
+        httpStatus: 200,
+        grpcStatus: 0,
+        frame: encodeListResp([{ id: 'conv-tos-1', title: 'ToS Recovery', ts: 1_700_000_000 }]),
+      };
+    }
+    if (path === DELETE_CONVERSATION_RPC) {
+      deleteCalls += 1;
+      return { httpStatus: 200, grpcStatus: 0, frame: Buffer.alloc(0) };
+    }
+    return { httpStatus: 404, grpcStatus: 12 };
+  });
+
+  const before = await listNativeConversationsPage('tok-tos', {
+    connect: fakeH2Connect(({ path, body }) => {
+      assert.equal(path, LIST_CONVERSATIONS_RPC);
+      // Verify RequestMetadata is sent in field 4 of ListConversationsRequest.
+      const reqFields = parse(body.subarray(5));
+      const metaField = reqFields.find((f) => f.number === 4 && f.wire === 2);
+      assert.ok(metaField && metaField.payload.length > 0, 'ListConversationsRequest must include field 4 RequestMetadata');
+      return { httpStatus: 200, grpcStatus: 9, grpcMessage: tosMsg };
+    }),
+  });
+  assert.equal(before.ok, false);
+  assert.equal(before.code, 'CLEANUP_TOS_REQUIRED');
+
+  const cleared = await clearAllNativeConversations({
+    getAccessToken: () => Promise.resolve('tok-tos'),
+    onTermsRequired: () => {
+      termsCalls += 1;
+      accepted = true;
+      return Promise.resolve(true);
+    },
+    delayMs: 0,
+    connect,
+  });
+  assert.equal(cleared.ok, true);
+  assert.equal(termsCalls, 1);
+  assert.equal(cleared.discovered, 1);
+  assert.equal(cleared.deleted, 1);
 });

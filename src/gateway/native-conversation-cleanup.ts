@@ -1,5 +1,6 @@
 // Bounded best-effort listing and deletion of Robin conversations.
 import { decodeSafeUint, lengthDelimited as m, parse, varintField } from "../../native-wire/protobuf.ts";
+import { buildRequestMetadata } from "../../native-wire/robin-current.ts";
 import { connectHttp2 } from "./outbound-proxy.ts";
 import { hasControlChars } from '../text-guards.ts';
 import { isValidUnaryAccessToken, isValidUnaryTimeoutMs, ROBIN_ORIGIN, sendUnaryGrpcRaw } from './unary-grpc-transport.ts';
@@ -48,6 +49,19 @@ function sanitizeConversationTitle(raw: string): string | null {
 
 function isAuthRejectedStatus(httpStatus: number | null, grpcStatus: number | null): boolean {
   return httpStatus === 401 || httpStatus === 403 || grpcStatus === 7 || grpcStatus === 16;
+}
+
+function isTermsRequiredStatus(
+  httpStatus: number | null,
+  grpcStatus: number | null,
+  grpcMessage: string | null,
+): boolean {
+  return (
+    httpStatus === 200 &&
+    grpcStatus === 9 &&
+    typeof grpcMessage === "string" &&
+    /terms of service/i.test(grpcMessage)
+  );
 }
 
 function mapRawFailureCode(failure: string): string {
@@ -109,6 +123,9 @@ export async function deleteNativeConversation(
   }
   if (isAuthRejectedStatus(outcome.httpStatus, outcome.grpcStatus)) {
     return { ok: false, code: "CLEANUP_AUTH_REJECTED" };
+  }
+  if (isTermsRequiredStatus(outcome.httpStatus, outcome.grpcStatus, outcome.grpcMessage)) {
+    return { ok: false, code: "CLEANUP_TOS_REQUIRED" };
   }
   return { ok: false, code: "CLEANUP_REJECTED" };
 }
@@ -242,6 +259,9 @@ export async function listNativeConversationsPage(
     : 100;
   const reqParts: Buffer[] = [varintField(1, clampedPageSize)];
   if (tokenNorm.buffer) reqParts.push(m(2, tokenNorm.buffer));
+  // Field 4 carries RequestMetadata (clientType=21, uiSource=1) so Robin checks
+  // mobile/native ToS status instead of rejecting accounts without web ToS (grpc 9).
+  reqParts.push(m(4, buildRequestMetadata({ clientType: 21, uiSource: 1, languageCode: "en", interfaceLanguageCode: "en" })));
   const payload = Buffer.concat(reqParts);
 
   const outcome = await sendUnaryGrpcRaw({
@@ -262,6 +282,9 @@ export async function listNativeConversationsPage(
   if (outcome.invalidStatus || outcome.httpStatus !== 200 || outcome.grpcStatus !== 0) {
     if (isAuthRejectedStatus(outcome.httpStatus, outcome.grpcStatus)) {
       return fail("CLEANUP_AUTH_REJECTED");
+    }
+    if (isTermsRequiredStatus(outcome.httpStatus, outcome.grpcStatus, outcome.grpcMessage)) {
+      return fail("CLEANUP_TOS_REQUIRED");
     }
     return fail("CLEANUP_REJECTED");
   }
@@ -358,6 +381,7 @@ export async function listAllNativeConversations(
 
 export interface ClearAllNativeConversationsOptions {
   getAccessToken: (forceRefresh?: boolean) => Promise<string | null | undefined>;
+  onTermsRequired?: ((accessToken: string) => Promise<boolean>) | undefined;
   excludeIds?: Iterable<string> | null | undefined;
   concurrency?: number | undefined;
   delayMs?: number | undefined;
@@ -381,6 +405,7 @@ export interface ClearAllNativeConversationsResult {
 
 export async function clearAllNativeConversations({
   getAccessToken,
+  onTermsRequired,
   excludeIds = null,
   concurrency = 4,
   delayMs = 80,
@@ -423,6 +448,22 @@ export async function clearAllNativeConversations({
     }
   };
 
+  let termsAttempted = false;
+  let termsAccepting: Promise<boolean> | null = null;
+  const acceptTermsOnce = async (activeToken: string): Promise<boolean> => {
+    if (!onTermsRequired) return false;
+    if (termsAccepting) return termsAccepting;
+    if (termsAttempted) return false;
+    termsAttempted = true;
+    termsAccepting = Promise.resolve()
+      .then(() => onTermsRequired(activeToken))
+      .catch(() => false)
+      .finally(() => {
+        termsAccepting = null;
+      });
+    return termsAccepting;
+  };
+
   let token = await fetchToken(false);
   if (!token) return emptyFail("CLEANUP_INVALID_CREDENTIAL");
 
@@ -431,6 +472,17 @@ export async function clearAllNativeConversations({
     const refreshed = await fetchToken(true);
     if (refreshed) {
       token = refreshed;
+      listed = await listAllNativeConversations(token, { timeoutMs, connect, signal });
+    }
+  }
+  if (!listed.ok && listed.code === "CLEANUP_TOS_REQUIRED") {
+    if (await acceptTermsOnce(token)) {
+      listed = await listAllNativeConversations(token, { timeoutMs, connect, signal });
+    }
+  }
+  if (!listed.ok && listed.code && TRANSIENT_CLEANUP_FAILURE_CODES.has(listed.code) && !signal?.aborted) {
+    await sleepWithAbort(Math.max(100, safeDelayMs), signal);
+    if (!signal?.aborted) {
       listed = await listAllNativeConversations(token, { timeoutMs, connect, signal });
     }
   }
@@ -478,6 +530,11 @@ export async function clearAllNativeConversations({
         const refreshed = await refreshSharedToken();
         if (refreshed) {
           res = await deleteNativeConversation(refreshed, convId, { timeoutMs: deleteTimeout, connect, signal });
+        }
+      } else if (!res.ok && res.code === "CLEANUP_TOS_REQUIRED") {
+        const activeToken = token;
+        if (activeToken && await acceptTermsOnce(activeToken)) {
+          res = await deleteNativeConversation(activeToken, convId, { timeoutMs: deleteTimeout, connect, signal });
         }
       } else if (!res.ok && TRANSIENT_CLEANUP_FAILURE_CODES.has(res.code) && !signal?.aborted) {
         await sleepWithAbort(Math.max(100, safeDelayMs), signal);
