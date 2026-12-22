@@ -184,6 +184,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
   const includeThoughts = context.includeThoughts === true && !body.native_search && !body.native_youtube;
   let reasoningContent = '', thoughtSnapshot = '', reasoningBytes = 0, sentReasoningLength = 0, thoughtEmissionDisabled = false, thoughtWrapped12_1_1 = false;
+  const thoughtSummarySeen = new Set<string>();
   let observedFallback: number | bigint | null = null, downgradeReason: number | bigint | null = null, observedAttribution: string | null = null;
   const attributionMatches = (value: string | null | undefined): boolean => requiredAttribution === null || requiredAttribution(value);
   const attributionVerified = (): boolean => attributionMatches(observedAttribution);
@@ -752,6 +753,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
               reasoningContent = '';
               thoughtSnapshot = '';
               reasoningBytes = 0;
+              thoughtSummarySeen.clear();
               thoughtEmissionDisabled = false;
             }
           }
@@ -842,6 +844,24 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
                 thoughtEmissionDisabled = true;
               }
             }
+          }
+        } else if (
+          includeThoughts &&
+          !thoughtEmissionDisabled &&
+          !thoughtSnapshot &&
+          typeof info.thoughtSummary === 'string' &&
+          info.thoughtSummary.length > 0 &&
+          !thoughtSummarySeen.has(info.thoughtSummary)
+        ) {
+          const summary = info.thoughtSummary;
+          thoughtSummarySeen.add(summary);
+          const thoughtDelta = (reasoningContent ? '\n\n' : '') + summary;
+          const deltaBytes = Buffer.byteLength(thoughtDelta, 'utf8');
+          if (reasoningBytes + deltaBytes <= MAX_THOUGHT_STREAM_BYTES) {
+            reasoningContent += thoughtDelta;
+            reasoningBytes += deltaBytes;
+          } else {
+            thoughtEmissionDisabled = true;
           }
         }
         const thoughtVerified =

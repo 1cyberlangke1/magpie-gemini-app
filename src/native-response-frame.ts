@@ -34,6 +34,7 @@ export interface NativeFrameInfo extends DecodedClientGenerateResponse {
   text: string | null;
   responseId: string | null;
   thoughtText?: string | undefined;
+  thoughtSummary?: string | undefined;
   thoughtWrapped?: boolean | undefined;
   outputShape: NativeOutputInspection;
   quotaObservation: PassiveQuotaObservation | null;
@@ -101,6 +102,9 @@ export function frameInfo(
     if (!reports || reports.unexpected > 0) return fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
     toolStatusCount = reports.count;
     implicitGoogleReports = reports.events.length;
+    if (includeThoughts && reports.thoughtSummaries && reports.thoughtSummaries.length > 0) {
+      info.thoughtSummary = reports.thoughtSummaries[0];
+    }
   }
   info.toolStatusCount = toolStatusCount;
   info.implicitGoogleReports = implicitGoogleReports;

@@ -193,3 +193,72 @@ void test('OpenCode fetch streams reasoning_content when streamThoughts is enabl
   const errBody = (await timeoutRes.json()) as { error?: { code?: string } };
   assert.equal(errBody.error?.code, 'NATIVE_TURN_TIMEOUT');
 });
+
+void test('OpenCode fetch streams Gemini 4 Neon field-6 thought summaries once mode is verified and deduplicates field-8 finals', async () => {
+  const thoughtSummary = (fieldNum: number, text: string) =>
+    m(fieldNum, Buffer.concat([m(1, Buffer.from(text, 'utf8')), m(6, m(1, Buffer.from(text, 'utf8')))]));
+  const unresolvedSummaryFrame = (text: string) =>
+    m(1003, m(1, Buffer.concat([thoughtSummary(6, text), m(30, Buffer.from('Used Legacy model'))])));
+  const verifiedFrame = ({ text, complete = false, finals = [] }: { text?: string; complete?: boolean; finals?: string[] }) => {
+    const modelFields = [
+      m(1, Buffer.from('resp-neon-1')),
+      ...(text ? [m(2, m(1, Buffer.from(text, 'utf8')))] : []),
+    ];
+    return m(
+      1003,
+      m(
+        1,
+        Buffer.concat([
+          m(1, Buffer.concat(modelFields)),
+          ...finals.map((t) => thoughtSummary(8, t)),
+          ...(complete ? [v(9, 1)] : []),
+          m(30, Buffer.from('Used Neon High model')),
+          v(41, 3),
+          v(42, 2),
+        ]),
+      ),
+    );
+  };
+
+  const frames = [
+    unresolvedSummaryFrame('Proving irrationality'),
+    verifiedFrame({}),
+    unresolvedSummaryFrame('Proving irrationality'),
+    unresolvedSummaryFrame('Structuring proof steps'),
+    verifiedFrame({ text: 'Answer' }),
+    verifiedFrame({ text: 'Answer', complete: true, finals: ['Proving irrationality', 'Structuring proof steps'] }),
+  ];
+
+  const openTurn = asParam<OpenTurnFunction>(() => ({
+    cancel() {},
+    events: asyncFromSync(
+      (function* () {
+        for (const bytes of frames) yield { type: 'frame', bytes };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+    ),
+  }));
+
+  const fetchWithThoughts = createOpenCodeFetch({
+    resolveAccessToken: () => Promise.resolve({ accessToken: 'tok', subscriptionTier: 'pro', accountEpoch: 1 }),
+    openTurn,
+    streamThoughts: true,
+    prefixCacheEnabled: false,
+  });
+
+  const res = await fetchWithThoughts('https://gemini-app.local/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'gemini-neon',
+      stream: true,
+      messages: [{ role: 'user', content: 'prove sqrt(2)' }],
+    }),
+  });
+  assert.equal(res.status, 200);
+  const sseText = await res.text();
+  const reasonDeltas = [...sseText.matchAll(/"reasoning_content":(".*?")/g)].map((hit) => JSON.parse(hit[1] ?? '""') as string);
+  assert.deepEqual(reasonDeltas, ['Proving irrationality', '\n\nStructuring proof steps']);
+  assert.match(sseText, /"content":"Answer"/);
+  assert.ok(sseText.indexOf('"reasoning_content":"Proving irrationality"') < sseText.indexOf('"content":"Answer"'));
+});

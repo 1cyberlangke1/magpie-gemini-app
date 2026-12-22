@@ -231,8 +231,8 @@ const MAX_THOUGHT_SUMMARY_BYTES = 16384;
 // Gemini 4 Neon emits non-tool thought-summary entries on field 6/8 when answering
 // without invoking a tool: strictly { 1: <utf8 text>, 6: { 1: <identical utf8 text> } }
 // with no field-2 ToolInvocation. Recognize only that exact benign shape where supported.
-function isThoughtSummaryStatus(statusFields: readonly ProtoField[]): boolean {
-  if (statusFields.length !== 2) return false;
+function extractThoughtSummaryText(statusFields: readonly ProtoField[]): string | null {
+  if (statusFields.length !== 2) return null;
   const label = statusFields.find((f) => f.number === 1 && f.wire === 2);
   const wrapper = statusFields.find((f) => f.number === 6 && f.wire === 2);
   if (
@@ -242,7 +242,7 @@ function isThoughtSummaryStatus(statusFields: readonly ProtoField[]): boolean {
     !wrapper ||
     wrapper.payload.length > label.payload.length + 16
   ) {
-    return false;
+    return null;
   }
   try {
     const text = utf8.decode(label.payload);
@@ -252,20 +252,24 @@ function isThoughtSummaryStatus(statusFields: readonly ProtoField[]): boolean {
       hasNonWhitespaceControlChars(text) ||
       !/[^\s\p{Cf}]/u.test(text)
     ) {
-      return false;
+      return null;
     }
     const wrapped = parse(wrapper.payload);
     const wrappedField = wrapped[0];
-    return (
+    const matches =
       wrapped.length === 1 &&
       wrappedField !== undefined &&
       wrappedField.number === 1 &&
       wrappedField.wire === 2 &&
-      wrappedField.payload.equals(label.payload)
-    );
+      wrappedField.payload.equals(label.payload);
+    return matches ? text.trim() : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function isThoughtSummaryStatus(statusFields: readonly ProtoField[]): boolean {
+  return extractThoughtSummaryText(statusFields) !== null;
 }
 
 // ClientGenerateResponse uses 6/8. SavedGenerateResponse (Veo polling) uses repeated 5/6.
@@ -298,6 +302,7 @@ export interface InspectedNativeToolReports {
   count: number;
   unexpected: number;
   events: NativeToolReportEvent[];
+  thoughtSummaries?: string[] | undefined;
 }
 
 export const MAX_NATIVE_TOOL_STATUS_REPORTS = 256;
@@ -311,6 +316,7 @@ export function inspectNativeToolReports(
   const progressField = saved ? 5 : 6;
   const finalField = saved ? 6 : 8;
   const events: NativeToolReportEvent[] = [];
+  const thoughtSummaries: string[] = [];
   let count = 0;
   let unexpected = 0;
   const invalid = (): never => {
@@ -341,6 +347,10 @@ export function inspectNativeToolReports(
         firstPart.wire === 2 &&
         firstPart.payload.length === 0;
       if (final && !imageEnd && (mode === 'youtube_tool' || !isThoughtSummaryStatus(parts))) unexpected++;
+      else if (!final && !saved && mode !== 'youtube_tool') {
+        const summary = extractThoughtSummaryText(parts);
+        if (summary !== null) thoughtSummaries.push(summary);
+      }
       continue;
     }
     const tool = parse(invocation.payload);
@@ -357,7 +367,9 @@ export function inspectNativeToolReports(
     if (state && (stateEnum === null || !Number.isSafeInteger(stateEnum) || stateEnum > 0x7fffffff)) invalid();
     events.push({ channel: final ? 'finalToolInvocations' : 'statusUpdate', stateEnum });
   }
-  return { count, unexpected, events };
+  return thoughtSummaries.length > 0
+    ? { count, unexpected, events, thoughtSummaries }
+    : { count, unexpected, events };
 }
 
 export interface DecodedModelResponse {
