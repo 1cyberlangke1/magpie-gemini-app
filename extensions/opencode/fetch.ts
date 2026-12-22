@@ -68,6 +68,11 @@ type AutomaticRecoveryKindFunction = (error: unknown, model: string, options: { 
 // 输入：fetch 工厂依赖；输出：OpenCode fetch 桥接函数；预期：resolveAccessToken 必填。
 export interface OpenCodeFetchDeps {
   resolveAccessToken: ResolveAccessTokenFunction;
+  resolveQuotaResetAt?: ((options: {
+    accountKey?: string | undefined;
+    accessToken?: string | undefined;
+    signal?: AbortSignal | undefined;
+  }) => Promise<string | null>) | undefined;
   getSubscriptionTier?: (() => string) | undefined;
   openTurn?: OpenTurnFunction | undefined;
   uploadImages?: UploadImagesFunction | undefined;
@@ -122,6 +127,7 @@ function startDeadlineTimer(
 // 输入：fetch 桥接依赖；输出：供 OpenCode 调用的 fetch 函数；预期：非聊天路径回落全局 fetch。
 export function createOpenCodeFetch({
   resolveAccessToken,
+  resolveQuotaResetAt,
   getSubscriptionTier = () => 'unknown',
   openTurn = defaultOpenDirectTurn as unknown as OpenTurnFunction,
   uploadImages,
@@ -434,6 +440,40 @@ export function createOpenCodeFetch({
             if (retryDiag) retryDiag.lastRecoveryCode = recoveryCode;
             recoveryReason = errView.toolProtocolReason ?? errView.nativeEvidence?.toolProtocolReason ?? null;
             continue;
+          }
+        }
+        const isQuota429 =
+          errView.code === 'NATIVE_QUOTA_EXHAUSTED' ||
+          errView.code === 'NATIVE_QUOTA_INSUFFICIENT' ||
+          errView.code === 'NATIVE_RATE_LIMITED' ||
+          errView.status === 429;
+        if (
+          isQuota429 &&
+          resolveQuotaResetAt &&
+          !signal?.aborted &&
+          err &&
+          typeof err === 'object' &&
+          !errView.resetAt &&
+          !errView.retryAfterSeconds
+        ) {
+          try {
+            const resetAt = await resolveQuotaResetAt({
+              accountKey: currentAccountKey,
+              accessToken: currentToken,
+              signal,
+            });
+            if (resetAt) {
+              const resetMs = Date.parse(resetAt);
+              const nowMs = Date.now();
+              if (Number.isFinite(resetMs) && resetMs > nowMs) {
+                Object.assign(err, {
+                  resetAt: new Date(resetMs).toISOString(),
+                  retryAfterSeconds: Math.max(1, Math.ceil((resetMs - nowMs) / 1000)),
+                });
+              }
+            }
+          } catch {
+            // Best-effort quota reset enrichment; never mask the original 429 error.
           }
         }
         throw err;

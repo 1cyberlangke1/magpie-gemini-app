@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/index.ts';
 
 
-import { PROVIDER_ID, VIRTUAL_BASE_URL, OPENCODE_MODELS, mergeOpenCodeConfig, filterOpenCodeModels } from '../extensions/opencode/models.ts';
+import { PROVIDER_ID, VIRTUAL_BASE_URL, OPENCODE_MODELS, OPENCODE_REASONING_EFFORTS, mergeOpenCodeConfig, filterOpenCodeModels } from '../extensions/opencode/models.ts';
 import { readRequestJson } from '../extensions/opencode/fetch-request.ts';
 import { MODEL_SPECS } from '../src/openai-contract.ts';
 import { MODEL_IDS_FOR_PLUS, makeFrame } from './opencode-fixture.ts';
@@ -212,4 +212,135 @@ void test('OpenCode fetch skips usage on stream without include_usage and emits 
   assert.equal(nonStreamJson.usage?.prompt_tokens, finalUsage.prompt_tokens);
   assert.ok((nonStreamJson.usage?.completion_tokens ?? 0) > 0);
 });
+
+void test('OPENCODE_MODELS exposes variants, reasoning_options, and interleaved on reasoning models and omits them on gemini-auto', () => {
+  assert.deepEqual(OPENCODE_REASONING_EFFORTS, ['none', 'low', 'medium', 'high']);
+  const expectedVariants = {
+    none: { reasoningEffort: 'none' },
+    low: { reasoningEffort: 'low' },
+    medium: { reasoningEffort: 'medium' },
+    high: { reasoningEffort: 'high' },
+  };
+  for (const id of ['gemini-neon', 'gemini-carbon', 'gemini-helium']) {
+    const model = must(OPENCODE_MODELS[id]);
+    assert.deepEqual(model.interleaved, { field: 'reasoning_content' }, `${id} exposes interleaved reasoning_content`);
+    assert.deepEqual(model.reasoning_options, [{ type: 'effort', values: ['none', 'low', 'medium', 'high'] }], `${id} exposes reasoning_options`);
+    assert.deepEqual(model.variants, expectedVariants, `${id} exposes OpenCode variants`);
+  }
+  const auto = must(OPENCODE_MODELS['gemini-auto']);
+  assert.equal(auto.reasoning, false);
+  assert.equal(auto.interleaved, undefined);
+  assert.equal(auto.reasoning_options, undefined);
+  assert.equal(auto.variants, undefined);
+});
+
+void test('OpenCode fetch accepts camelCase reasoningEffort from OpenCode variants and forwards matching thinkingLevel', async () => {
+  const seenLevels: Array<number | null> = [];
+  const plugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
+    decodeSubscription: () => ({ tier: 'pro' }),
+    openTurn: (_tok: string, opts: { thinkingLevel?: number | null }) => {
+      seenLevels.push(opts.thinkingLevel ?? null);
+      return {
+        cancel() {},
+        getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 0, ended: true }),
+        events: asyncFromSync((function* () {
+          yield { type: 'frame', bytes: makeFrame('effort ok') };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })()),
+      };
+    },
+  }));
+  const hooks = await plugin({});
+  const loaded = await hooks.auth.loader(() => runAsync(() => ({
+    type: 'oauth',
+    refresh: 'effort-refresh',
+    access: 'effort-access',
+    expires: Date.now() + 600_000,
+  })));
+  const fetchFn = must(loaded.fetch);
+
+  for (const effort of ['none', 'low', 'medium', 'high', 'off', 'max']) {
+    const res = await fetchFn(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gemini-neon',
+        stream: false,
+        reasoningEffort: effort,
+        messages: [{ role: 'user', content: `test ${effort}` }],
+      }),
+    });
+    assert.equal(res.status, 200, `effort ${effort} succeeded`);
+  }
+  assert.deepEqual(seenLevels, [0, 1, 4, 2, 0, 2]);
+});
+
+void test('OpenCode fetch emits Retry-After, x-ratelimit-reset, and reset time in 429 quota errors (probing once and reusing usage cache)', async () => {
+  const resetAtMs = Date.now() + 2 * 3600_000 + 15 * 60_000;
+  const resetAtIso = new Date(resetAtMs).toISOString();
+  let usageInfoCalls = 0;
+
+  const plugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
+    fetchGoogleSubscription: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
+    decodeSubscription: () => ({ tier: 'pro' }),
+    fetchUsageInfo: () => {
+      usageInfoCalls += 1;
+      return runAsync(() => ({ payload: Buffer.alloc(0) }));
+    },
+    decodeUsageInfo: () => ({
+      usageRows: [
+        { label: '5 hours', providerPercent: 100, providerTimestamp: resetAtIso },
+        { label: 'Weekly limit', providerPercent: 12, providerTimestamp: new Date(Date.now() + 40 * 3600_000).toISOString() },
+      ],
+    }),
+    openTurn: () => ({
+      cancel() {},
+      getSafeStatus: () => ({ httpStatus: 429, grpcStatus: 8, ended: true }),
+      events: asyncFromSync((function* () {
+        yield {
+          type: 'end',
+          httpStatus: 429,
+          grpcStatus: 8,
+          grpcMessage: 'Quota exhausted',
+        };
+      })()),
+    }),
+  }));
+
+  const hooks = await plugin({});
+  const authRecord = {
+    type: 'oauth',
+    refresh: 'quota-reset-refresh',
+    access: 'quota-reset-access',
+    expires: Date.now() + 600_000,
+  };
+  const loaded = await hooks.auth.loader(() => runAsync(() => authRecord));
+  const fetchFn = must(loaded.fetch);
+
+  // 1. Cold cache: 429 probes fetchGoogleUsageInfo once and emits headers + human-readable reset time.
+  const firstRes = await fetchFn(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-neon', stream: false, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(firstRes.status, 429);
+  assert.equal(usageInfoCalls, 1);
+  const retryAfter = Number(firstRes.headers.get('retry-after'));
+  assert.ok(Number.isFinite(retryAfter) && retryAfter > 7000 && retryAfter <= 9000, `expected retry-after ~2h15m, got ${String(retryAfter)}`);
+  assert.equal(firstRes.headers.get('x-ratelimit-reset'), String(Math.ceil(resetAtMs / 1000)));
+  const firstBody = await firstRes.json() as { error?: { message?: string } };
+  assert.match(firstBody.error?.message ?? '', new RegExp(`Quota resets at ${resetAtIso.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\(in ~2h 1[45]m\\)\\.`));
+
+  // 2. Warm cache: second 429 reuses cached resetAt without calling fetchGoogleUsageInfo again.
+  const secondRes = await fetchFn(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-neon', stream: false, messages: [{ role: 'user', content: 'hi again' }] }),
+  });
+  assert.equal(secondRes.status, 429);
+  assert.equal(usageInfoCalls, 1, 'cached quota resetAt avoids redundant usage probe');
+  assert.equal(secondRes.headers.get('x-ratelimit-reset'), String(Math.ceil(resetAtMs / 1000)));
+});
+
 

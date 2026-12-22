@@ -15,6 +15,8 @@ export interface CodedErrorView {
   message?: unknown;
   param?: unknown;
   nativeToolTurn?: unknown;
+  retryAfterSeconds?: unknown;
+  resetAt?: unknown;
   toolProtocolReason?: unknown;
   nativeEvidence?: { toolProtocolReason?: unknown } | null;
 }
@@ -37,6 +39,51 @@ const NON_RETRYABLE_ERROR_CODES = new Set([
   'OAUTH_ACCOUNT_CHANGED',
 ]);
 
+const QUOTA_RATE_LIMIT_CODES = new Set([
+  'NATIVE_QUOTA_EXHAUSTED',
+  'NATIVE_QUOTA_INSUFFICIENT',
+  'NATIVE_RATE_LIMITED',
+]);
+
+function formatDurationShort(seconds: number): string {
+  const clamped = Math.max(1, Math.ceil(seconds));
+  const hours = Math.floor(clamped / 3600);
+  const minutes = Math.floor((clamped % 3600) / 60);
+  const secs = clamped % 60;
+  if (hours > 0 && minutes > 0) return `${String(hours)}h ${String(minutes)}m`;
+  if (hours > 0) return `${String(hours)}h`;
+  if (minutes > 0) return `${String(minutes)}m`;
+  return `${String(secs)}s`;
+}
+
+function resolveRetryAfterInfo(
+  error: unknown,
+  nowMs: number = Date.now(),
+): { retryAfterSeconds: number; resetAt: string; resetEpochSeconds: number } | null {
+  const view = codedErrorView(error);
+  if (typeof view.resetAt === 'string' && view.resetAt.trim()) {
+    const parsedMs = Date.parse(view.resetAt);
+    if (Number.isFinite(parsedMs) && parsedMs > nowMs) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((parsedMs - nowMs) / 1000));
+      return {
+        retryAfterSeconds,
+        resetAt: new Date(parsedMs).toISOString(),
+        resetEpochSeconds: Math.ceil(parsedMs / 1000),
+      };
+    }
+  }
+  if (typeof view.retryAfterSeconds === 'number' && Number.isFinite(view.retryAfterSeconds) && view.retryAfterSeconds > 0) {
+    const retryAfterSeconds = Math.max(1, Math.ceil(view.retryAfterSeconds));
+    const resetMs = nowMs + retryAfterSeconds * 1000;
+    return {
+      retryAfterSeconds,
+      resetAt: new Date(resetMs).toISOString(),
+      resetEpochSeconds: Math.ceil(resetMs / 1000),
+    };
+  }
+  return null;
+}
+
 // 输入：错误码、错误对象与可选上游安全消息；输出：面向 OpenCode/Magpie 的可读错误信息。
 export function formatOpenCodeErrorMessage(
   code: string,
@@ -55,8 +102,18 @@ export function formatOpenCodeErrorMessage(
       nativeToolTurn: view.nativeToolTurn === true,
     })}`;
   }
-  if (upstreamMessage) return `${code} (upstream: ${upstreamMessage})`;
-  return typeof view.message === 'string' && view.message ? view.message : code;
+  const baseMessage = upstreamMessage
+    ? `${code} (upstream: ${upstreamMessage})`
+    : typeof view.message === 'string' && view.message
+      ? view.message
+      : code;
+  if (QUOTA_RATE_LIMIT_CODES.has(code)) {
+    const retryInfo = resolveRetryAfterInfo(error);
+    if (retryInfo) {
+      return `${baseMessage} Quota resets at ${retryInfo.resetAt} (in ~${formatDurationShort(retryInfo.retryAfterSeconds)}).`;
+    }
+  }
+  return baseMessage;
 }
 
 const MAGPIE_EFFORT_ALIASES: Readonly<Record<string, string>> = Object.freeze({
@@ -73,6 +130,16 @@ export function applyReasoningEffortInput(rawBody: ChatBodyRecord, magpieEffort:
     } else if (Object.hasOwn(REASONING_EFFORT_LEVELS, normalized)) {
       rawBody.reasoning_effort = normalized;
     }
+  }
+  if (typeof rawBody.reasoningEffort === 'string') {
+    const normalized = rawBody.reasoningEffort.trim().toLowerCase();
+    const mapped = Object.hasOwn(MAGPIE_EFFORT_ALIASES, normalized)
+      ? (MAGPIE_EFFORT_ALIASES[normalized] as string)
+      : normalized;
+    if (typeof rawBody.reasoning_effort !== 'string' || !rawBody.reasoning_effort.trim()) {
+      rawBody.reasoning_effort = mapped;
+    }
+    delete rawBody.reasoningEffort;
   }
   const reasoningObj = rawBody.reasoning;
   if (reasoningObj && typeof reasoningObj === 'object' && !Array.isArray(reasoningObj)) {
@@ -138,6 +205,13 @@ export function jsonErrorResponse(error: unknown): Response {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (status === 413 || NON_RETRYABLE_ERROR_CODES.has(code)) {
     headers['x-should-retry'] = 'false';
+  }
+  if (status === 429) {
+    const retryInfo = resolveRetryAfterInfo(error);
+    if (retryInfo) {
+      headers['retry-after'] = String(retryInfo.retryAfterSeconds);
+      headers['x-ratelimit-reset'] = String(retryInfo.resetEpochSeconds);
+    }
   }
   return new Response(
     JSON.stringify({

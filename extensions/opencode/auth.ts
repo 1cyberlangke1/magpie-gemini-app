@@ -161,6 +161,8 @@ const defaultOAuthProfile: OAuthProfile = { ...DEFAULT_OAUTH_PROFILE, scopes: [.
 
 const FLEXIBLE_API_SCOPE = 'https://www.googleapis.com/auth/flexible-api';
 const TIER_CACHE_TTL_MS = 30 * 60_000;
+const QUOTA_RESET_CACHE_TTL_MS = 60_000;
+const QUOTA_RESET_PROBE_TIMEOUT_MS = 3_000;
 const FALLBACK_REFRESH_SCOPES = [
   'https://www.googleapis.com/auth/assistant',
   'https://www.googleapis.com/auth/gemini',
@@ -325,6 +327,71 @@ export function createOpenCodeAuthHook({
     const created = crypto.randomUUID();
     clientInstanceIds.set(accountKey, created);
     return created;
+  };
+  const quotaResetCache = new Map<string, { resetAt: string | null; checkedAt: number }>();
+  const pickQuotaResetAt = (
+    rows: Array<{ label?: string | null | undefined; providerPercent?: number | null | undefined; providerTimestamp?: string | null | undefined }> | null | undefined,
+  ): string | null => {
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+    const nowMs = now();
+    let preferredShortWindow: { ts: string; ms: number } | null = null;
+    let earliestFuture: { ts: string; ms: number } | null = null;
+    for (const row of rows) {
+      if (typeof row.providerTimestamp !== 'string' || !row.providerTimestamp.trim()) continue;
+      const ms = Date.parse(row.providerTimestamp);
+      if (!Number.isFinite(ms) || ms <= nowMs) continue;
+      const iso = new Date(ms).toISOString();
+      if (!earliestFuture || ms < earliestFuture.ms) {
+        earliestFuture = { ts: iso, ms };
+      }
+      const winName = localizeUsageWindowName(row.label);
+      if (winName === '5 hours' && (!preferredShortWindow || ms < preferredShortWindow.ms)) {
+        preferredShortWindow = { ts: iso, ms };
+      }
+    }
+    return preferredShortWindow?.ts ?? earliestFuture?.ts ?? null;
+  };
+  const resolveQuotaResetAt = async ({
+    accountKey,
+    accessToken,
+    signal,
+  }: {
+    accountKey?: string | undefined;
+    accessToken?: string | undefined;
+    signal?: AbortSignal | undefined;
+  }): Promise<string | null> => {
+    const nowMs = now();
+    if (accountKey) {
+      const cached = quotaResetCache.get(accountKey);
+      if (cached) {
+        if (cached.resetAt) {
+          const cachedMs = Date.parse(cached.resetAt);
+          if (Number.isFinite(cachedMs) && cachedMs > nowMs && nowMs - cached.checkedAt < 5 * 60_000) {
+            return cached.resetAt;
+          }
+        } else if (nowMs - cached.checkedAt < QUOTA_RESET_CACHE_TTL_MS) {
+          return null;
+        }
+      }
+    }
+    if (!accessToken || signal?.aborted) return null;
+    try {
+      const response = await fetchUsageInfo(accessToken, {
+        ...(signal ? { signal } : {}),
+        timeoutMs: QUOTA_RESET_PROBE_TIMEOUT_MS,
+      });
+      const decoded = decodeUsageInfo(response.payload);
+      const resetAt = pickQuotaResetAt(decoded.usageRows);
+      if (accountKey) {
+        quotaResetCache.set(accountKey, { resetAt, checkedAt: now() });
+      }
+      return resetAt;
+    } catch {
+      if (accountKey) {
+        quotaResetCache.set(accountKey, { resetAt: null, checkedAt: now() });
+      }
+      return null;
+    }
   };
   interface KnownAccountEntry {
     accountKey: string;
@@ -832,6 +899,7 @@ export function createOpenCodeAuthHook({
       baseURL: VIRTUAL_BASE_URL,
       fetch: createOpenCodeFetch({
         resolveAccessToken,
+        resolveQuotaResetAt,
         getSubscriptionTier: () => tierState.tier,
         prefixCacheEnabled: effectivePrefixCache,
         streamThoughts: effectiveStreamThoughts,
@@ -930,6 +998,11 @@ export function createOpenCodeAuthHook({
         }
       }
       const decoded = decodeUsageInfo(response.payload);
+      const usageResetAt = pickQuotaResetAt(decoded.usageRows);
+      const usageLabel = typeof auth.accountId === 'string' && auth.accountId.trim() ? auth.accountId.trim() : undefined;
+      const usageIdentityKey = usageLabel ? `acct:${usageLabel.toLowerCase()}` : `ref:${auth.refresh}`;
+      const usageAccountKey = crypto.createHash('sha256').update(usageIdentityKey).digest('hex').slice(0, 24);
+      quotaResetCache.set(usageAccountKey, { resetAt: usageResetAt, checkedAt: now() });
       const windows = (decoded.usageRows || []).map((row) => ({
         name: localizeUsageWindowName(row.label),
         ...(Number.isFinite(row.providerPercent) ? { used: row.providerPercent } : {}),

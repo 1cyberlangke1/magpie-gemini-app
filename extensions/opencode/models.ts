@@ -1,6 +1,8 @@
 import { FREE_TIER_MODELS, MODEL_SPECS, canonicalModel } from '../../src/openai-contract.ts';
 import { isModelExcludedForTier } from '../../src/gateway/subscription.ts';
 
+export const OPENCODE_REASONING_EFFORTS: readonly string[] = Object.freeze(['none', 'low', 'medium', 'high']);
+
 // 输入：OpenCode 模型目录条目；输出：provider 配置中的模型定义形状；预期：字段与原运行时对象一致。
 export interface OpenCodeModelDefinition {
   id: string;
@@ -9,6 +11,9 @@ export interface OpenCodeModelDefinition {
   reasoning: boolean;
   tool_call: boolean;
   temperature: boolean;
+  interleaved?: { field: string } | undefined;
+  reasoning_options?: ReadonlyArray<{ type: 'effort'; values: readonly string[] }> | undefined;
+  variants?: Readonly<Record<string, { reasoningEffort: string }>> | undefined;
   modalities: { input: readonly string[]; output: readonly string[] };
   cost: { input: number; output: number; cache_read: number; cache_write: number };
   limit: { context: number; output: number };
@@ -46,6 +51,19 @@ export const OPENCODE_MODELS = Object.freeze(
         reasoning: spec.reasoning,
         tool_call: true,
         temperature: false,
+        ...(spec.reasoning
+          ? {
+              interleaved: Object.freeze({ field: 'reasoning_content' }),
+              reasoning_options: Object.freeze([
+                Object.freeze({ type: 'effort' as const, values: OPENCODE_REASONING_EFFORTS }),
+              ]),
+              variants: Object.freeze(
+                Object.fromEntries(
+                  OPENCODE_REASONING_EFFORTS.map((effort) => [effort, Object.freeze({ reasoningEffort: effort })]),
+                ),
+              ),
+            }
+          : {}),
         modalities: Object.freeze({
           input: Object.freeze(['text', 'image', 'audio', 'video', 'pdf']),
           output: Object.freeze(['text']),
