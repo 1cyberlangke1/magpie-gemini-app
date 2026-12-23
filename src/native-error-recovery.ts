@@ -15,7 +15,12 @@ const TRANSPORT_ERRORS = new Set(['NATIVE_CONNECTION_FAILED', 'NATIVE_STREAM_FAI
 export function safeFailure(error: unknown): ProtocolError {
   if (error instanceof ProtocolError) return error;
   const code = errorCode(error);
-  if (code === 'NATIVE_QUOTA_EXHAUSTED') return protocolError('NATIVE_QUOTA_EXHAUSTED', 429);
+  if (code === 'NATIVE_QUOTA_EXHAUSTED' || code === 'NATIVE_QUOTA_INSUFFICIENT') {
+    const out = protocolError(code, 429);
+    const quotaInfo = errorField(error, 'quotaInfo');
+    if (quotaInfo && typeof quotaInfo === 'object') Object.assign(out, { quotaInfo });
+    return out;
+  }
   if (code === 'NATIVE_PERMISSION_OR_AUTH') return protocolError('NATIVE_PERMISSION_OR_AUTH', 403);
   if (code === 'NATIVE_CREDENTIAL_REQUIRED') return protocolError('NATIVE_CREDENTIAL_REQUIRED', 503);
   if (code === 'NATIVE_UPSTREAM_UNAVAILABLE') return protocolError('NATIVE_UPSTREAM_UNAVAILABLE', 503);

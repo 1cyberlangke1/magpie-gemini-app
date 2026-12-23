@@ -12,6 +12,39 @@ export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 256;
 export const DEFAULT_CONTINUATION_IDLE_TTL_MS = Number.POSITIVE_INFINITY;
 export const DEFAULT_CONTINUATION_MAX_AGE_MS = Number.POSITIVE_INFINITY;
 export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 72;
+const PREFIX_CACHE_IDLE_TTL_MINUTES_ENV = "GEMINI_PREFIX_CACHE_IDLE_TTL_MINUTES";
+const PREFIX_CACHE_MAX_AGE_MINUTES_ENV = "GEMINI_PREFIX_CACHE_MAX_AGE_MINUTES";
+const MIN_CONTINUATION_TTL_MINUTES = 1;
+const MAX_CONTINUATION_TTL_MINUTES = 1440;
+
+function parseBoundedTtlMinutesEnv(raw: unknown, code: string): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string" || !/^\d{1,5}$/.test(raw.trim())) {
+    throw Object.assign(new Error(code), { code, status: 400 });
+  }
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value < MIN_CONTINUATION_TTL_MINUTES || value > MAX_CONTINUATION_TTL_MINUTES) {
+    throw Object.assign(new Error(code), { code, status: 400 });
+  }
+  return value;
+}
+
+export function resolvePrefixCacheTtlEnv(
+  env: Record<string, string | undefined> | null | undefined = {},
+): { idleTtlMs?: number; maxAgeMs?: number } {
+  const idleMinutes = parseBoundedTtlMinutesEnv(env?.[PREFIX_CACHE_IDLE_TTL_MINUTES_ENV], "INVALID_PREFIX_CACHE_IDLE_TTL_MINUTES");
+  const maxAgeMinutes = parseBoundedTtlMinutesEnv(env?.[PREFIX_CACHE_MAX_AGE_MINUTES_ENV], "INVALID_PREFIX_CACHE_MAX_AGE_MINUTES");
+  if (idleMinutes !== undefined && maxAgeMinutes !== undefined && idleMinutes > maxAgeMinutes) {
+    throw Object.assign(new Error("INVALID_PREFIX_CACHE_TTL_RANGE"), {
+      code: "INVALID_PREFIX_CACHE_TTL_RANGE",
+      status: 400,
+    });
+  }
+  return {
+    ...(idleMinutes !== undefined ? { idleTtlMs: idleMinutes * 60 * 1000 } : {}),
+    ...(maxAgeMinutes !== undefined ? { maxAgeMs: maxAgeMinutes * 60 * 1000 } : {}),
+  };
+}
 export type PrefixCacheBypassReason =
   | "invalid_request"
   | "native_search"
@@ -507,6 +540,7 @@ export interface ContinuationSnapshot extends PersistedContinuationStats {
   maxAgeMs: number;
   maxTurnsPerConversation: number;
   leased: number;
+  retirements: { idle: number; maxAge: number; maxTurns: number };
   accounts?: ContinuationAccountSnapshot[] | undefined;
 }
 
@@ -548,6 +582,7 @@ export class ContinuationCache {
   #fallbacks = 0;
   #bypasses = 0;
   #evictions = 0;
+  #retirements = { idle: 0, maxAge: 0, maxTurns: 0 };
   #savedWireBytes = 0;
   #leasedCount = 0;
   #listeners = new Set<() => void>();
@@ -726,12 +761,20 @@ export class ContinuationCache {
     return out;
   }
 
+  #expiryReason(entry: ContinuationEntry, now: number = this.now()): "idle" | "maxAge" | "maxTurns" | null {
+    if (entry.turns >= this.maxTurnsPerConversation) return "maxTurns";
+    const idleAt = entry.lastUsedAt + this.idleTtlMs;
+    const maxAgeAt = entry.createdAt + this.maxAgeMs;
+    const idleExpired = now > idleAt;
+    const maxAgeExpired = now > maxAgeAt;
+    if (idleExpired && maxAgeExpired) return idleAt <= maxAgeAt ? "idle" : "maxAge";
+    if (idleExpired) return "idle";
+    if (maxAgeExpired) return "maxAge";
+    return null;
+  }
+
   #isExpired(entry: ContinuationEntry, now: number = this.now()): boolean {
-    return (
-      now - entry.lastUsedAt > this.idleTtlMs ||
-      now - entry.createdAt > this.maxAgeMs ||
-      entry.turns >= this.maxTurnsPerConversation
-    );
+    return this.#expiryReason(entry, now) !== null;
   }
 
   #addOwnerEntry(entry: ContinuationEntry): void {
@@ -811,7 +854,10 @@ export class ContinuationCache {
     let purged = 0;
     if (this.#byKeyOrderDirty || this.#byCreatedAtOrderDirty) {
       for (const entry of [...this.#byKey.values()]) {
-        if (!entry.leased && this.#isExpired(entry, now)) {
+        if (entry.leased) continue;
+        const reason = this.#expiryReason(entry, now);
+        if (reason) {
+          this.#retirements[reason]++;
           this.#deleteEntry(entry, true, "expired");
           purged++;
         }
@@ -822,6 +868,8 @@ export class ContinuationCache {
       for (const entry of [...this.#byKey.values()]) {
         if (now - entry.lastUsedAt <= this.idleTtlMs) break;
         if (!entry.leased) {
+          const reason = this.#expiryReason(entry, now) ?? "idle";
+          this.#retirements[reason]++;
           this.#deleteEntry(entry, true, "expired");
           purged++;
         }
@@ -831,6 +879,8 @@ export class ContinuationCache {
       for (const entry of [...this.#byCreatedAt.values()]) {
         if (now - entry.createdAt <= this.maxAgeMs) break;
         if (!entry.leased) {
+          const reason = this.#expiryReason(entry, now) ?? "maxAge";
+          this.#retirements[reason]++;
           this.#deleteEntry(entry, true, "expired");
           purged++;
         }
@@ -915,7 +965,9 @@ export class ContinuationCache {
     const entry = this.#byKey.get(key);
     if (!entry) return miss();
     if (entry.leased) return miss();
-    if (this.#isExpired(entry, now)) {
+    const expiryReason = this.#expiryReason(entry, now);
+    if (expiryReason) {
+      this.#retirements[expiryReason]++;
       this.#deleteEntry(entry, true, "expired");
       return miss();
     }
@@ -960,7 +1012,13 @@ export class ContinuationCache {
         if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
           this.#savedWireBytes += Math.floor(savedWireBytes);
         }
-        if (commitNow - entry.createdAt > this.maxAgeMs || nextTurns >= this.maxTurnsPerConversation) {
+        const commitExpiry = commitNow - entry.createdAt > this.maxAgeMs
+          ? "maxAge"
+          : nextTurns >= this.maxTurnsPerConversation
+            ? "maxTurns"
+            : null;
+        if (commitExpiry) {
+          this.#retirements[commitExpiry]++;
           this.#deleteEntry(entry, true, "expired");
           this.#schedulePersist();
           return false;
@@ -1170,6 +1228,7 @@ export class ContinuationCache {
       maxAgeMs: this.maxAgeMs,
       maxTurnsPerConversation: this.maxTurnsPerConversation,
       leased,
+      retirements: { ...this.#retirements },
       ...this.#statsSnapshot(),
       ...(byAccount
         ? {

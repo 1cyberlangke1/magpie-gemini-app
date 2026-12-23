@@ -3,6 +3,7 @@ import {
   formatUnsupportedNativeToolGuidance,
   isUnsupportedNativeToolCode,
 } from '../../src/gateway/native-tool-guidance.ts';
+import { formatQuotaAuthRejectedGuidance, formatQuotaResetDisplay } from '../../src/gateway/quota.ts';
 import { REASONING_EFFORT_LEVELS, isSynchronousThinkingLevel } from '../../src/openai-contract.ts';
 
 // 输入：fetch 桥接请求体；输出：Chat 形态的记录视图；预期：字段按需读取且不改原对象。
@@ -102,6 +103,9 @@ export function formatOpenCodeErrorMessage(
       nativeToolTurn: view.nativeToolTurn === true,
     })}`;
   }
+  if (code === 'QUOTA_AUTH_REJECTED') {
+    return `[${code}] ${formatQuotaAuthRejectedGuidance('/connect')}`;
+  }
   const baseMessage = upstreamMessage
     ? `${code} (upstream: ${upstreamMessage})`
     : typeof view.message === 'string' && view.message
@@ -110,7 +114,8 @@ export function formatOpenCodeErrorMessage(
   if (QUOTA_RATE_LIMIT_CODES.has(code)) {
     const retryInfo = resolveRetryAfterInfo(error);
     if (retryInfo) {
-      return `${baseMessage} Quota resets at ${retryInfo.resetAt} (in ~${formatDurationShort(retryInfo.retryAfterSeconds)}).`;
+      const localHint = formatQuotaResetDisplay(retryInfo.resetAt).trim();
+      return `${baseMessage} Quota resets at ${retryInfo.resetAt} (in ~${formatDurationShort(retryInfo.retryAfterSeconds)}).${localHint ? ` ${localHint}.` : ''}`;
     }
   }
   return baseMessage;

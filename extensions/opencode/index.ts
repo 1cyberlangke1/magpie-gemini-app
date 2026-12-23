@@ -17,7 +17,7 @@ import {
 import { parseMagpiePackageOptions } from './options.ts';
 import { createMagpieToolAuth, type MagpieToolAuthClient } from './tool-auth.ts';
 import { createMagpiePluginToolHook, type MagpieToolHandlerDeps } from './tool-hook.ts';
-import { ContinuationCache, DEFAULT_CONTINUATION_IDLE_TTL_MS } from '../../src/gateway/continuation-cache.ts';
+import { ContinuationCache, DEFAULT_CONTINUATION_IDLE_TTL_MS, resolvePrefixCacheTtlEnv } from '../../src/gateway/continuation-cache.ts';
 import { createConversationAutoCleanup, type AutoCleanupTokenProvider, type ConversationAutoCleanup } from '../../src/gateway/conversation-auto-cleanup.ts';
 import { clearAllNativeConversations, listAllNativeConversations } from '../../src/gateway/native-conversation-cleanup.ts';
 import { isInTestRunner, resolveContinuationStore } from '../../src/gateway/continuation-store.ts';
@@ -388,9 +388,12 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
       : Number.POSITIVE_INFINITY;
     const effectiveAutoDeleteIdle = authDeps.autoDeleteIdleEnabled ?? parsedOptions.autoDeleteIdleEnabled;
     const effectiveAutoDeleteIdleHours = authDeps.autoDeleteIdleHours ?? parsedOptions.autoDeleteIdleHours;
-    const effectiveIdleTtlMs = effectiveAutoDeleteIdle
-      ? effectiveAutoDeleteIdleHours * 60 * 60 * 1000
-      : DEFAULT_CONTINUATION_IDLE_TTL_MS;
+    const envPrefixTtl = resolvePrefixCacheTtlEnv(authDeps.env ?? process.env);
+    const effectiveIdleTtlMs = envPrefixTtl.idleTtlMs ?? (
+      effectiveAutoDeleteIdle
+        ? effectiveAutoDeleteIdleHours * 60 * 60 * 1000
+        : DEFAULT_CONTINUATION_IDLE_TTL_MS
+    );
     const sharedStore = resolveContinuationStore({
       continuationCache: authDeps.continuationCache,
       prefixCacheStore: authDeps.prefixCacheStore,
@@ -406,6 +409,7 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
       maxEntries: effectiveMaxEntries,
       maxEntriesPerOwner: effectiveMaxEntries,
       idleTtlMs: effectiveIdleTtlMs,
+      ...(envPrefixTtl.maxAgeMs !== undefined ? { maxAgeMs: envPrefixTtl.maxAgeMs } : {}),
       maxTurnsPerConversation: effectiveMaxTurnsPerConversation,
       ...(sharedStore ? { store: sharedStore } : {}),
       onRetire: ({ accountId, conversationId }) => {

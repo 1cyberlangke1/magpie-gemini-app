@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { NativeDirectProvider, type NativeTurnResult } from '../../src/native-provider.ts';
+import { extractEarliestQuotaReset, type QuotaResetInfoLike } from '../../src/gateway/quota.ts';
 import { openDirectTurn as defaultOpenDirectTurn } from '../../src/gateway/native-transport.ts';
 import { createImageBlobCache } from '../../src/gateway/image-upload.ts';
 import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.ts';
@@ -449,31 +450,47 @@ export function createOpenCodeFetch({
           errView.status === 429;
         if (
           isQuota429 &&
-          resolveQuotaResetAt &&
           !signal?.aborted &&
           err &&
           typeof err === 'object' &&
           !errView.resetAt &&
           !errView.retryAfterSeconds
         ) {
-          try {
-            const resetAt = await resolveQuotaResetAt({
-              accountKey: currentAccountKey,
-              accessToken: currentToken,
-              signal,
+          // Prefer passive same-frame quota observation when present (zero extra RPC).
+          const errObj = err as { quotaInfo?: QuotaResetInfoLike | null; nativeEvidence?: { quota?: QuotaResetInfoLike | null } | null };
+          const passiveReset = extractEarliestQuotaReset(errObj.quotaInfo ?? errObj.nativeEvidence?.quota);
+          if (passiveReset) {
+            const nowMs = Date.now();
+            Object.assign(err, {
+              resetAt: passiveReset.resetAtIso,
+              retryAfterSeconds: Math.max(1, Math.ceil((passiveReset.resetAtMs - nowMs) / 1000)),
             });
-            if (resetAt) {
-              const resetMs = Date.parse(resetAt);
-              const nowMs = Date.now();
-              if (Number.isFinite(resetMs) && resetMs > nowMs) {
-                Object.assign(err, {
-                  resetAt: new Date(resetMs).toISOString(),
-                  retryAfterSeconds: Math.max(1, Math.ceil((resetMs - nowMs) / 1000)),
-                });
+          } else if (resolveQuotaResetAt) {
+            try {
+              const resetAt = await resolveQuotaResetAt({
+                accountKey: currentAccountKey,
+                accessToken: currentToken,
+                signal,
+              });
+              if (resetAt) {
+                const resetMs = Date.parse(resetAt);
+                const nowMs = Date.now();
+                if (Number.isFinite(resetMs) && resetMs > nowMs) {
+                  Object.assign(err, {
+                    resetAt: new Date(resetMs).toISOString(),
+                    retryAfterSeconds: Math.max(1, Math.ceil((resetMs - nowMs) / 1000)),
+                  });
+                }
               }
+            } catch {
+              // Best-effort quota reset enrichment; never mask the original 429 error.
             }
-          } catch {
-            // Best-effort quota reset enrichment; never mask the original 429 error.
+          }
+          if (
+            errView.code === 'NATIVE_QUOTA_INSUFFICIENT' &&
+            !(err as { retryAfterSeconds?: unknown }).retryAfterSeconds
+          ) {
+            Object.assign(err, { retryAfterSeconds: 5 });
           }
         }
         throw err;

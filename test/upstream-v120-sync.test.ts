@@ -23,6 +23,12 @@ import { NativeDirectProvider, type NativeTurnEvent } from '../src/native-provid
 import { createOpenCodeFetch } from '../extensions/opencode/fetch.ts';
 import { applyReasoningEffortInput, jsonErrorResponse } from '../extensions/opencode/fetch-request.ts';
 import { createOpenCodeAuthHook } from '../extensions/opencode/auth.ts';
+import { ContinuationCache, resolvePrefixCacheTtlEnv } from '../src/gateway/continuation-cache.ts';
+import {
+  extractEarliestQuotaReset,
+  formatQuotaAuthRejectedGuidance,
+  formatQuotaResetDisplay,
+} from '../src/gateway/quota.ts';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.ts';
 
 function makeNeonSuccessFrame(text: string, { completed = true }: { completed?: boolean } = {}): Buffer {
@@ -270,3 +276,146 @@ void test('v1.20.0 post-complete grace widening & turnDeadlineAt clamping in sel
   assert.equal(capped.kind, 'post_complete');
   assert.equal(capped.ms, 2_000);
 });
+
+void test('v1.20.1 #66: resolvePrefixCacheTtlEnv validation and ContinuationCache retirements counters', () => {
+  assert.deepEqual(resolvePrefixCacheTtlEnv({}), {});
+  assert.deepEqual(
+    resolvePrefixCacheTtlEnv({
+      GEMINI_PREFIX_CACHE_IDLE_TTL_MINUTES: '30',
+      GEMINI_PREFIX_CACHE_MAX_AGE_MINUTES: '120',
+    }),
+    { idleTtlMs: 30 * 60_000, maxAgeMs: 120 * 60_000 },
+  );
+  assert.throws(
+    () => resolvePrefixCacheTtlEnv({ GEMINI_PREFIX_CACHE_IDLE_TTL_MINUTES: '0' }),
+    (err: unknown) => (err as { code?: string }).code === 'INVALID_PREFIX_CACHE_IDLE_TTL_MINUTES',
+  );
+  assert.throws(
+    () => resolvePrefixCacheTtlEnv({ GEMINI_PREFIX_CACHE_MAX_AGE_MINUTES: '2000' }),
+    (err: unknown) => (err as { code?: string }).code === 'INVALID_PREFIX_CACHE_MAX_AGE_MINUTES',
+  );
+  assert.throws(
+    () => resolvePrefixCacheTtlEnv({
+      GEMINI_PREFIX_CACHE_IDLE_TTL_MINUTES: '120',
+      GEMINI_PREFIX_CACHE_MAX_AGE_MINUTES: '60',
+    }),
+    (err: unknown) => (err as { code?: string }).code === 'INVALID_PREFIX_CACHE_TTL_RANGE',
+  );
+
+  let nowMs = 1_000_000;
+  const cache = new ContinuationCache({
+    idleTtlMs: 60_000,
+    maxAgeMs: 180_000,
+    maxTurnsPerConversation: 2,
+    now: () => nowMs,
+  });
+  const seedOk = cache.commitSeed({
+    owner: 'o1',
+    partition: 'p1',
+    accountId: 'a1',
+    nextPrefixHash: 'h1',
+    contBytes: Buffer.from('cont-1'),
+    convId: 'c_1234567890abcdef',
+    guard: cache.captureGuard(),
+  });
+  assert.equal(seedOk, true);
+  nowMs += 61_000;
+  assert.equal(cache.purgeExpired(nowMs), 1);
+  assert.deepEqual(cache.snapshot({ enabled: true }).retirements, { idle: 1, maxAge: 0, maxTurns: 0 });
+});
+
+void test('v1.20.1 #64/#65: formatQuotaResetDisplay and extractEarliestQuotaReset prioritize exhausted rows and refills', () => {
+  const nowMs = Date.parse('2026-12-23T12:00:00.000Z');
+  assert.match(formatQuotaResetDisplay('2026-12-23T11:55:00.000Z', nowMs), /reset time passed/);
+  assert.match(formatQuotaResetDisplay('2026-12-23T12:00:30.000Z', nowMs), /resetting soon/);
+  assert.match(formatQuotaResetDisplay('2026-12-23T14:15:00.000Z', nowMs), /resets in 2h 15m/);
+
+  const exhaustedPreferred = extractEarliestQuotaReset({
+    usageRows: [
+      { label: 'Weekly limit', providerPercent: 100, providerTimestamp: '2026-12-24T12:00:00.000Z' },
+      { label: 'Current usage', providerPercent: 40, providerTimestamp: '2026-12-23T14:00:00.000Z' },
+    ],
+  }, nowMs);
+  assert.equal(exhaustedPreferred?.resetAtIso, '2026-12-24T12:00:00.000Z');
+
+  const refillFallback = extractEarliestQuotaReset({
+    refills: [{ refillAt: '2026-12-23T13:30:00.000Z' }],
+  }, nowMs);
+  assert.equal(refillFallback?.resetAtIso, '2026-12-23T13:30:00.000Z');
+});
+
+void test('v1.20.1 #63: QUOTA_AUTH_REJECTED guidance and 403/gRPC-7 refresh guard in auth.usage()', async () => {
+  assert.match(formatQuotaAuthRejectedGuidance('/connect'), /Google Workspace or managed accounts/);
+  const errRes = jsonErrorResponse(Object.assign(new Error('raw'), { code: 'QUOTA_AUTH_REJECTED', status: 403 }));
+  const errJson = await errRes.json() as { error?: { message?: string } };
+  assert.match(errJson.error?.message ?? '', /Google Workspace or managed accounts/);
+
+  let refreshCalls = 0;
+  const hook403 = createOpenCodeAuthHook({
+    fetchUsageInfo: () => Promise.reject(Object.assign(new Error('forbidden'), {
+      code: 'QUOTA_AUTH_REJECTED',
+      status: 403,
+      quotaEvidence: { httpStatus: 403, grpcStatus: 7 },
+    })),
+    refreshNativeCredential: () => {
+      refreshCalls += 1;
+      return Promise.resolve({ accessToken: 'new-tok', refreshToken: 'r1', expiresInSeconds: 3600 });
+    },
+  });
+  const usage403 = await hook403.auth.usage(() => Promise.resolve({
+    type: 'oauth',
+    refresh: 'r1',
+    access: 'valid-tok',
+    expires: Date.now() + 600_000,
+  }));
+  assert.equal(usage403.error, 'QUOTA_AUTH_REJECTED');
+  assert.equal(refreshCalls, 0, 'HTTP 403 / gRPC 7 quota denial must not trigger futile OAuth refresh');
+});
+
+void test('v1.20.1 #65: passive quotaInfo avoids extra RPC and NATIVE_QUOTA_INSUFFICIENT falls back to Retry-After: 5', async () => {
+  let probeCalls = 0;
+  const futureIso = new Date(Date.now() + 90 * 60_000).toISOString();
+  const bridgeFetchPassive = createOpenCodeFetch({
+    resolveAccessToken: () => Promise.resolve({ accessToken: 'tok-1', subscriptionTier: 'pro', accountKey: 'acct-1' }),
+    resolveQuotaResetAt: () => {
+      probeCalls += 1;
+      return Promise.resolve(futureIso);
+    },
+    openTurn: () => {
+      throw Object.assign(new Error('exhausted'), {
+        code: 'NATIVE_QUOTA_EXHAUSTED',
+        status: 429,
+        quotaInfo: { refills: [{ refillAt: futureIso }] },
+      });
+    },
+    prefixCacheEnabled: false,
+  });
+  const resPassive = await bridgeFetchPassive('https://gemini-app.local/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-neon', messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(resPassive.status, 429);
+  assert.equal(probeCalls, 0, 'passive quotaInfo avoids GetUsageInfo RPC');
+  assert.ok(Number(resPassive.headers.get('retry-after')) > 5000);
+
+  const bridgeFetchInsufficient = createOpenCodeFetch({
+    resolveAccessToken: () => Promise.resolve({ accessToken: 'tok-2', subscriptionTier: 'pro', accountKey: 'acct-2' }),
+    resolveQuotaResetAt: () => Promise.resolve(null),
+    openTurn: () => {
+      throw Object.assign(new Error('transient'), {
+        code: 'NATIVE_QUOTA_INSUFFICIENT',
+        status: 429,
+      });
+    },
+    prefixCacheEnabled: false,
+  });
+  const resInsuff = await bridgeFetchInsufficient('https://gemini-app.local/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-neon', messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(resInsuff.status, 429);
+  assert.equal(resInsuff.headers.get('retry-after'), '5');
+});
+

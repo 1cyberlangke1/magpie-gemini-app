@@ -13,6 +13,7 @@ import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.t
 import {
   fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo,
   decodeUsageInfo as defaultDecodeUsageInfo,
+  extractEarliestQuotaReset,
 } from '../../src/gateway/quota.ts';
 import { GEMINI_APP_ICON, PROVIDER_ID, VIRTUAL_BASE_URL } from './models.ts';
 import { bestEffort } from '../../src/best-effort.ts';
@@ -335,21 +336,18 @@ export function createOpenCodeAuthHook({
     if (!Array.isArray(rows) || rows.length === 0) return null;
     const nowMs = now();
     let preferredShortWindow: { ts: string; ms: number } | null = null;
-    let earliestFuture: { ts: string; ms: number } | null = null;
     for (const row of rows) {
       if (typeof row.providerTimestamp !== 'string' || !row.providerTimestamp.trim()) continue;
       const ms = Date.parse(row.providerTimestamp);
       if (!Number.isFinite(ms) || ms <= nowMs) continue;
       const iso = new Date(ms).toISOString();
-      if (!earliestFuture || ms < earliestFuture.ms) {
-        earliestFuture = { ts: iso, ms };
-      }
       const winName = localizeUsageWindowName(row.label);
       if (winName === '5 hours' && (!preferredShortWindow || ms < preferredShortWindow.ms)) {
         preferredShortWindow = { ts: iso, ms };
       }
     }
-    return preferredShortWindow?.ts ?? earliestFuture?.ts ?? null;
+    if (preferredShortWindow) return preferredShortWindow.ts;
+    return extractEarliestQuotaReset({ usageRows: rows }, nowMs)?.resetAtIso ?? null;
   };
   const resolveQuotaResetAt = async ({
     accountKey,
@@ -982,13 +980,22 @@ export function createOpenCodeAuthHook({
       accessToken = refreshed.token;
       refreshedInCall = true;
     }
+    const isRetryableQuotaAuthError = (err: unknown): boolean => {
+      if (!err || typeof err !== 'object') return false;
+      const e = err as { code?: unknown; status?: unknown; quotaEvidence?: { httpStatus?: unknown; grpcStatus?: unknown } | null };
+      if (e.code !== 'QUOTA_AUTH_REJECTED') return false;
+      const ev = e.quotaEvidence;
+      if (ev && (ev.httpStatus != null || ev.grpcStatus != null)) {
+        return ev.httpStatus === 401 || ev.grpcStatus === 16;
+      }
+      return e.status !== 403;
+    };
     try {
       let response: { payload: Uint8Array };
       try {
         response = await fetchUsageInfo(accessToken, { timeoutMs: 10_000 });
       } catch (err) {
-        const rawCode = (err as { code?: unknown } | null)?.code;
-        if (rawCode === 'QUOTA_AUTH_REJECTED' && !refreshedInCall) {
+        if (isRetryableQuotaAuthError(err) && !refreshedInCall) {
           const refreshed = await tryRefreshUsageToken();
           if (!refreshed.ok) return refreshed.failure;
           accessToken = refreshed.token;

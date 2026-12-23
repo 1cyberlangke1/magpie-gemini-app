@@ -245,6 +245,89 @@ export interface QuotaFailure extends UnaryGrpcError {
 export type QuotaUsageResult = UnaryGrpcResult;
 export type FetchGoogleUsageInfoOptions = UnaryGrpcCallOptions;
 
+export function formatQuotaAuthRejectedGuidance(loginCommand: string = '/connect'): string {
+  return `Google rejected the quota lookup (QUOTA_AUTH_REJECTED). Google Workspace or managed accounts may not expose consumer quota windows, so chat may still work; if sign-in expired or chat also fails, run \`${loginCommand}\` to sign in again.`;
+}
+
+export function formatQuotaResetDisplay(rawTimestamp: unknown, nowMs: number = Date.now()): string {
+  if (typeof rawTimestamp !== 'string' || !rawTimestamp.trim()) return '';
+  const raw = rawTimestamp.trim();
+  const ms = /^\d{4}-\d{2}-\d{2}T/.test(raw) ? Date.parse(raw) : Number.NaN;
+  if (!Number.isFinite(ms)) return ` (resets: ${raw})`;
+  let localText: string;
+  try {
+    localText = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(ms));
+  } catch {
+    localText = raw;
+  }
+  const diffMs = ms - nowMs;
+  if (diffMs <= 0) return ` (reset time passed, ${localText})`;
+  if (diffMs < 60_000) return ` (resetting soon, ${localText})`;
+  const totalMins = Math.ceil(diffMs / 60_000);
+  const d = Math.floor(totalMins / 1440);
+  const h = Math.floor((totalMins % 1440) / 60);
+  const m = totalMins % 60;
+  const countdown = d >= 1
+    ? (h > 0 ? `in ${String(d)}d ${String(h)}h` : `in ${String(d)}d`)
+    : h >= 1
+      ? (m > 0 ? `in ${String(h)}h ${String(m)}m` : `in ${String(h)}h`)
+      : `in ${String(m)}m`;
+  return ` (resets ${countdown}, ${localText})`;
+}
+
+export interface QuotaResetRowLike {
+  label?: string | null | undefined;
+  providerPercent?: number | null | undefined;
+  providerTimestamp?: string | null | undefined;
+}
+
+export interface QuotaRefillLike {
+  refillAt?: string | null | undefined;
+}
+
+export interface QuotaResetInfoLike {
+  usageRows?: readonly QuotaResetRowLike[] | null | undefined;
+  budgets?: readonly QuotaRefillLike[] | null | undefined;
+  refills?: readonly QuotaRefillLike[] | null | undefined;
+}
+
+export function extractEarliestQuotaReset(
+  quotaInfo: QuotaResetInfoLike | null | undefined,
+  nowMs: number = Date.now(),
+): { resetAtMs: number; resetAtIso: string } | null {
+  if (!quotaInfo || typeof quotaInfo !== 'object') return null;
+  const parseFuture = (raw: unknown): { resetAtMs: number; resetAtIso: string } | null => {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const ms = Date.parse(raw.trim());
+    return Number.isFinite(ms) && ms > nowMs ? { resetAtMs: ms, resetAtIso: new Date(ms).toISOString() } : null;
+  };
+  const inputRows: readonly QuotaResetRowLike[] = quotaInfo.usageRows ?? [];
+  const rows = sortQuotaUsageRows(inputRows);
+  const exhausted = rows.filter(
+    (r) => typeof r.providerPercent === 'number' && Number.isFinite(r.providerPercent) && r.providerPercent >= 100,
+  );
+  for (const list of [exhausted, rows]) {
+    let earliest: { resetAtMs: number; resetAtIso: string } | null = null;
+    for (const r of list) {
+      const parsed = parseFuture(r.providerTimestamp);
+      if (parsed && (!earliest || parsed.resetAtMs < earliest.resetAtMs)) earliest = parsed;
+    }
+    if (earliest) return earliest;
+  }
+  let earliest: { resetAtMs: number; resetAtIso: string } | null = null;
+  const budgets: readonly QuotaRefillLike[] = quotaInfo.budgets ?? [];
+  for (const b of budgets) {
+    const parsed = parseFuture(b.refillAt);
+    if (parsed && (!earliest || parsed.resetAtMs < earliest.resetAtMs)) earliest = parsed;
+  }
+  const refills: readonly QuotaRefillLike[] = quotaInfo.refills ?? [];
+  for (const r of refills) {
+    const parsed = parseFuture(r.refillAt);
+    if (parsed && (!earliest || parsed.resetAtMs < earliest.resetAtMs)) earliest = parsed;
+  }
+  return earliest;
+}
+
 export function fetchGoogleUsageInfo(
   accessToken: string,
   { signal, timeoutMs = 10000, connect }: FetchGoogleUsageInfoOptions = {},
