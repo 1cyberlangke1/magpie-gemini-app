@@ -3,6 +3,112 @@ import { isModelExcludedForTier } from '../../src/gateway/subscription.ts';
 
 export const OPENCODE_REASONING_EFFORTS: readonly string[] = Object.freeze(['none', 'low', 'medium', 'high']);
 
+const MIN_OPENCODE_OUTPUT_LIMIT = 1;
+const MAX_OPENCODE_OUTPUT_LIMIT = 131_072;
+const OPENCODE_OUTPUT_LIMIT_ENV = 'GEMINI_OPENCODE_OUTPUT_LIMIT';
+const OPENCODE_MODEL_OUTPUT_LIMITS_ENV = 'GEMINI_OPENCODE_MODEL_OUTPUT_LIMITS';
+
+export interface OpenCodeOutputLimitLayer {
+  outputLimit?: unknown;
+  modelOutputLimits?: unknown;
+}
+
+export interface OpenCodeOutputLimitOptions {
+  env?: NodeJS.ProcessEnv | undefined;
+  depsOptions?: OpenCodeOutputLimitLayer | null | undefined;
+  pluginOptions?: OpenCodeOutputLimitLayer | null | undefined;
+  providerOptions?: Record<string, unknown> | null | undefined;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseOpenCodeOutputLimit(raw: unknown): number | undefined {
+  let value: number;
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw)) return undefined;
+    value = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d{1,6}$/.test(trimmed)) return undefined;
+    value = Number(trimmed);
+  } else {
+    return undefined;
+  }
+  if (!Number.isSafeInteger(value) || value < MIN_OPENCODE_OUTPUT_LIMIT || value > MAX_OPENCODE_OUTPUT_LIMIT) {
+    return undefined;
+  }
+  return value;
+}
+
+function resolveKnownOverrideModelId(rawKey: unknown): string | null {
+  if (typeof rawKey !== 'string') return null;
+  let trimmed = rawKey.trim();
+  if (!trimmed || trimmed === '__proto__' || trimmed === 'constructor' || trimmed === 'prototype') return null;
+  if (trimmed.startsWith(`${PROVIDER_ID}/`)) trimmed = trimmed.slice(PROVIDER_ID.length + 1);
+  const resolved = canonicalModel(trimmed);
+  return typeof resolved === 'string' && Object.hasOwn(MODEL_SPECS, resolved) ? resolved : null;
+}
+
+function parseOpenCodeModelOutputLimits(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (isPlainRecord(raw)) {
+    for (const [key, val] of Object.entries(raw)) {
+      const id = resolveKnownOverrideModelId(key);
+      const parsed = parseOpenCodeOutputLimit(val);
+      if (id && parsed !== undefined) out[id] = parsed;
+    }
+    return out;
+  }
+  if (typeof raw !== 'string') return out;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 4096) return out;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsedJson = JSON.parse(trimmed) as unknown;
+      if (isPlainRecord(parsedJson)) return parseOpenCodeModelOutputLimits(parsedJson);
+    } catch {
+      return out;
+    }
+    return out;
+  }
+  for (const entry of trimmed.split(',')) {
+    const eq = entry.indexOf('=');
+    if (eq <= 0) continue;
+    const id = resolveKnownOverrideModelId(entry.slice(0, eq));
+    const parsed = parseOpenCodeOutputLimit(entry.slice(eq + 1));
+    if (id && parsed !== undefined) out[id] = parsed;
+  }
+  return out;
+}
+
+function resolveOpenCodeModelOutputLimits({
+  env = process.env,
+  depsOptions = null,
+  pluginOptions = null,
+  providerOptions = null,
+}: OpenCodeOutputLimitOptions = {}): Record<string, number> {
+  const resolved: Record<string, number> = Object.fromEntries(
+    Object.entries(MODEL_SPECS).map(([id, spec]) => [id, spec.maxTokens]),
+  );
+  const applyLayer = (globalRaw: unknown, perModelRaw: unknown): void => {
+    const globalLimit = parseOpenCodeOutputLimit(globalRaw);
+    if (globalLimit !== undefined) {
+      for (const id of Object.keys(resolved)) resolved[id] = globalLimit;
+    }
+    const perModel = parseOpenCodeModelOutputLimits(perModelRaw);
+    for (const [id, limit] of Object.entries(perModel)) {
+      resolved[id] = limit;
+    }
+  };
+  applyLayer(env[OPENCODE_OUTPUT_LIMIT_ENV], env[OPENCODE_MODEL_OUTPUT_LIMITS_ENV]);
+  if (isPlainRecord(depsOptions)) applyLayer(depsOptions.outputLimit, depsOptions.modelOutputLimits);
+  if (isPlainRecord(pluginOptions)) applyLayer(pluginOptions.outputLimit, pluginOptions.modelOutputLimits);
+  if (isPlainRecord(providerOptions)) applyLayer(providerOptions.outputLimit, providerOptions.modelOutputLimits);
+  return resolved;
+}
+
 // 输入：OpenCode 模型目录条目；输出：provider 配置中的模型定义形状；预期：字段与原运行时对象一致。
 export interface OpenCodeModelDefinition {
   id: string;
@@ -83,8 +189,14 @@ export const OPENCODE_MODELS = Object.freeze(
   ),
 );
 
-// 输入：无；输出：可被 JSON 序列化的 provider 配置副本；预期：models 为深拷贝而非冻结原对象。
-export function buildOpenCodeProviderConfig(): OpenCodeProviderConfig {
+// 输入：可选输出上限覆写选项；输出：可被 JSON 序列化的 provider 配置副本；预期：models 为深拷贝而非冻结原对象。
+export function buildOpenCodeProviderConfig(limitOptions: OpenCodeOutputLimitOptions = {}): OpenCodeProviderConfig {
+  const outputLimits = resolveOpenCodeModelOutputLimits(limitOptions);
+  const models = JSON.parse(JSON.stringify(OPENCODE_MODELS)) as Record<string, OpenCodeModelDefinition>;
+  for (const [id, output] of Object.entries(outputLimits)) {
+    const model = models[id];
+    if (model?.limit) model.limit.output = output;
+  }
   return {
     npm: '@ai-sdk/openai-compatible',
     name: PROVIDER_NAME,
@@ -92,31 +204,61 @@ export function buildOpenCodeProviderConfig(): OpenCodeProviderConfig {
     options: {
       baseURL: VIRTUAL_BASE_URL,
     },
-    models: JSON.parse(JSON.stringify(OPENCODE_MODELS)) as Record<string, OpenCodeModelDefinition>,
+    models,
   };
 }
 
 // 输入：配置对象或空值；输出：合并默认 provider 后的同一对象（空值原样返回）；预期：已有 options/models 优先于默认值。
 export function mergeOpenCodeConfig<T extends OpenCodeConfig>(
   cfg: T | null | undefined,
+  limitOptions: OpenCodeOutputLimitOptions = {},
 ): T | null | undefined {
   if (!cfg || typeof cfg !== 'object') return cfg;
   const asRecord = (value: unknown): Record<string, unknown> =>
     value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
   cfg.provider = cfg.provider && typeof cfg.provider === 'object' ? cfg.provider : {};
   const existing: Record<string, unknown> = asRecord(cfg.provider[PROVIDER_ID]);
-  const defaults = buildOpenCodeProviderConfig();
+  const existingOptions = isPlainRecord(existing.options) ? existing.options : {};
+  const defaults = buildOpenCodeProviderConfig({
+    ...limitOptions,
+    providerOptions: existingOptions,
+  });
+  const mergedModels: Record<string, unknown> = { ...defaults.models };
+  if (isPlainRecord(existing.models)) {
+    for (const [id, userModel] of Object.entries(existing.models)) {
+      if (id === '__proto__' || id === 'constructor' || id === 'prototype') continue;
+      const baseModel = Object.hasOwn(mergedModels, id) ? mergedModels[id] : null;
+      if (isPlainRecord(baseModel) && isPlainRecord(userModel)) {
+        const baseLimit = isPlainRecord(baseModel.limit) ? baseModel.limit : null;
+        const userLimit = isPlainRecord(userModel.limit) ? userModel.limit : null;
+        mergedModels[id] = {
+          ...baseModel,
+          ...userModel,
+          ...(baseLimit || userLimit
+            ? {
+                limit: {
+                  ...(baseLimit ?? {}),
+                  ...(userLimit ?? {}),
+                  ...(userLimit && Object.hasOwn(userLimit, 'output')
+                    ? { output: parseOpenCodeOutputLimit(userLimit.output) ?? baseLimit?.output }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+      } else {
+        mergedModels[id] = userModel;
+      }
+    }
+  }
   cfg.provider[PROVIDER_ID] = {
     ...defaults,
     ...existing,
     options: {
       ...defaults.options,
-      ...asRecord(existing.options),
+      ...existingOptions,
     },
-    models: {
-      ...defaults.models,
-      ...asRecord(existing.models),
-    },
+    models: mergedModels,
   };
   return cfg;
 }

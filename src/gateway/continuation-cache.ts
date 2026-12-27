@@ -333,7 +333,9 @@ export function buildContinuationPlan(
     .update(serializedTools)
     .digest("hex");
 
-  const fullPromptChars = built?.messages?.[0]?.content?.length ?? 0;
+  const fullPromptChars = typeof built?.messages?.[0]?.content === 'string'
+    ? Buffer.byteLength(built.messages[0].content, 'utf8')
+    : 0;
 
   const deltaImageCount = Math.max(0, totalMediaParts - deltaImageOffset);
 
@@ -428,7 +430,7 @@ export function buildContinuationPlan(
     deltaMessages,
     deltaPrompt,
     fullPromptChars,
-    deltaPromptChars: deltaPrompt ? deltaPrompt.length : 0,
+    deltaPromptChars: deltaPrompt ? Buffer.byteLength(deltaPrompt, 'utf8') : 0,
     deltaImageOffset,
     deltaImageCount,
     renderDeltaMessages,

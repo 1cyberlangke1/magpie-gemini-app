@@ -50,6 +50,8 @@ export interface GeminiAppOpenCodePluginDeps extends OpenCodeAuthHookDeps {
   pageDir?: string | undefined;
   pagePort?: number | undefined;
   onPageServerReady?: ((server: RunningPageServer) => void) | undefined;
+  outputLimit?: number | string | undefined;
+  modelOutputLimits?: Record<string, number | string> | string | undefined;
 }
 
 function isAuthRetryableError(err: unknown): boolean {
@@ -495,7 +497,13 @@ export function createGeminiAppOpenCodePlugin(deps: GeminiAppOpenCodePluginDeps 
 
       return {
       config(cfg: OpenCodeConfig) {
-        mergeOpenCodeConfig(cfg);
+        mergeOpenCodeConfig(cfg, {
+          env: authDeps.env,
+          depsOptions: {
+            outputLimit: deps.outputLimit,
+            modelOutputLimits: deps.modelOutputLimits,
+          },
+        });
         return Promise.resolve();
       },
       auth,

@@ -10,7 +10,7 @@ import type { SafeQuota } from './gateway/quota.ts';
 import { quotaDowngradeCode } from './gateway/quota-failover.ts';
 import { TOOL_ERRORS, toolRecoveryInstruction } from './gateway/automatic-recovery.ts';
 import { validateStructuredOutputText } from './gateway/structured-output.ts';
-import { softErrorReason } from './gateway/soft-error.ts';
+import { couldBeSoftErrorPrefix, softErrorReason } from './gateway/soft-error.ts';
 import { bestEffort, bestEffortValue, observeNative } from './best-effort.ts';
 import type { CollectedImage, CollectInputMessage } from './image-input.ts';
 import type { ImageBlobCacheEntry } from './gateway/image-upload.ts';
@@ -267,6 +267,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   // bodies. With deferToolCalls, calls (and any text after the first call) are held
   // until the turn is final so callers never receive draft calls that upstream rewrites.
   const deferCalls = incremental && context.deferToolCalls === true;
+  const holdSoftErrorPrefix = incremental && context.holdSoftErrorPrefix === true;
+  const rejectParallelCallSalvage = context.rejectParallelCallSalvage === true;
   const visibleText = (hasCalls: boolean, preCallContent: string, content: string, splitter: ToolCallSplitter, final: boolean): string => {
     if (!deferCalls || final) return content + splitter.preview();
     if (hasCalls) return preCallContent;
@@ -336,7 +338,10 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     liveToolErrorDeadline = rebaseToolError && postToolIdleMs !== null ? Date.now() + postToolIdleMs : null;
     return true;
   };
-  const publish = async (items: SplitterEvent[], { final = false }: { final?: boolean } = {}): Promise<void> => {
+  const publish = async (
+    items: SplitterEvent[],
+    { final = false, releaseSoftErrorHold = false }: { final?: boolean; releaseSoftErrorHold?: boolean | 'if_not_soft_error' } = {},
+  ): Promise<void> => {
     for (const item of items) {
       liveItems.push(item);
       if (item.type === 'content') {
@@ -381,14 +386,27 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       await deliver({ reset: true, sameResponseIdentity: true, response: identity });
       publishedContent = ''; publishedCalls = 0; publishedBaseLen = 0; publishedPreview = ''; publishedMode = '';
     }
-    if (textLen > publishedContent.length) {
-      const text = preview.length ? base + preview : base;
-      const content = text.slice(publishedContent.length);
+    const callsCommittedOrFinal = publishedCalls > 0 || (liveCalls.length > 0 && (!deferCalls || final));
+    const candidateText = textLen > publishedContent.length ? (preview.length ? base + preview : base) : '';
+    const holdForSoftErrorCheck =
+      holdSoftErrorPrefix &&
+      publishedContent.length === 0 &&
+      !callsCommittedOrFinal &&
+      (releaseSoftErrorHold === false
+        ? couldBeSoftErrorPrefix(candidateText)
+        : releaseSoftErrorHold === 'if_not_soft_error'
+          ? !outputShape.nativeStructuredOutputPresent && Boolean(softErrorReason(candidateText, body, liveCalls.length))
+          : false);
+    if (!holdForSoftErrorCheck && textLen > publishedContent.length) {
+      const content = candidateText.slice(publishedContent.length);
       await deliver({ content, response: getResponseMeta() });
-      publishedContent = text;
+      publishedContent = candidateText;
       publishedBaseLen = base.length;
       publishedPreview = preview;
       publishedMode = nextMode;
+    }
+    if (rejectParallelCallSalvage && (!deferCalls || final) && body.parallel_tool_calls === false && liveCalls.length > 1) {
+      fail('PARALLEL_TOOL_CALLS_DISABLED');
     }
     while ((!deferCalls || final) && publishedCalls < liveCalls.length) {
       if (body.parallel_tool_calls === false && publishedCalls >= 1) fail('PARALLEL_TOOL_CALLS_DISABLED');
@@ -1105,6 +1123,9 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
       ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}),
       nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
     phase = 'output';
+    if (incremental) {
+      await publish([], { final: true, releaseSoftErrorHold: true });
+    }
     if (!incremental && includeThoughts && reasoningContent && context.incrementalOutput === true) {
       await deliver({ reasoning_content: reasoningContent, response: getResponseMeta() });
     }
@@ -1119,13 +1140,15 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     // Only an accepted snapshot may authorize releasing held tool calls; a rejected
     // frame (wrong identity or failed rebase) must never promote old draft calls.
     const snapshotAccepted = !REJECTED_SNAPSHOT_CODES.has(errorCode(error) ?? '');
+    const isSoftError = errCode === 'NATIVE_SOFT_ERROR_RESPONSE';
     const releaseHeld = snapshotAccepted && (errorField(error, 'postToolIdleStall') === true || modelComplete || errorCode(error) === 'NATIVE_TURN_TIMEOUT');
-    if (incremental && !liveToolError && modeVerified && !isSinkFailed()) {
-      try { await publish(requireSplitter().flush({ interrupted: true }), { final: releaseHeld }); }
+    const releaseSoftErrorMode: boolean | 'if_not_soft_error' = releaseHeld && !isSoftError ? 'if_not_soft_error' : false;
+    if (incremental && !isSoftError && !liveToolError && modeVerified && !isSinkFailed()) {
+      try { await publish(requireSplitter().flush({ interrupted: true }), { final: releaseHeld, releaseSoftErrorHold: releaseSoftErrorMode }); }
       catch (flushError) {
-        if (isSinkFailed()) error = flushError;
+        if (isSinkFailed() || errorCode(flushError) === 'PARALLEL_TOOL_CALLS_DISABLED') error = flushError;
         else if (releaseHeld && deferCalls) {
-          try { await publish([], { final: true }); } catch (releaseError) { if (isSinkFailed()) error = releaseError; }
+          try { await publish([], { final: true, releaseSoftErrorHold: releaseSoftErrorMode }); } catch (releaseError) { if (isSinkFailed() || errorCode(releaseError) === 'PARALLEL_TOOL_CALLS_DISABLED') error = releaseError; }
         }
       }
     }
@@ -1133,7 +1156,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     // earlier validated calls from the same accepted snapshot eligible for salvage.
     if (deferCalls && modeVerified && !isSinkFailed() && snapshotAccepted && publishedCalls < liveCalls.length &&
         (TOOL_ERRORS.has(errorCode(error) ?? '') || releaseHeld)) {
-      try { await publish([], { final: true }); } catch (releaseError) { if (isSinkFailed()) error = releaseError; }
+      try { await publish([], { final: true }); } catch (releaseError) { if (isSinkFailed() || errorCode(releaseError) === 'PARALLEL_TOOL_CALLS_DISABLED') error = releaseError; }
     }
     if (incremental && errorField(error, 'postToolIdleStall') === true && publishedCalls === 0) clearErrorField(error, 'postToolIdleStall');
     if (incremental && errorField(error, 'postOutputIdleStall') === true && !publishedContent.trim().length) clearErrorField(error, 'postOutputIdleStall');

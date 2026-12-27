@@ -25,7 +25,7 @@ interface ChatCompletionBody { choices: Array<{ message: { tool_calls?: Array<{ 
 interface ErrorJsonBody { error: { code?: string; message?: string } }
 type TurnOpts = { messages?: Array<{ content?: string }>; [key: string]: unknown };
 
-void test('OpenCode fetch: post_tool stall delivers validated tool_calls cleanly, salvages valid Call #1 on Call #2 INVALID_TOOL_JSON, and caps uncommitted tool_protocol recovery at 2 retries', async () => {
+void test('OpenCode fetch: post_tool stall delivers validated tool_calls cleanly, rejects Call #2 INVALID_TOOL_JSON without partial salvage (#81), and caps uncommitted tool_protocol recovery at 2 retries', async () => {
   const toolDef = [{
     type: 'function',
     function: {
@@ -69,8 +69,8 @@ void test('OpenCode fetch: post_tool stall delivers validated tool_calls cleanly
   assert.match(stallWire, /"finish_reason":"tool_calls"/);
   assert.doesNotMatch(stallWire, /NATIVE_TURN_TIMEOUT/);
 
-  // 2. Multi-call tail salvage: Frame 1 commits valid Call #1, Frame 2 appends broken Call #2 (INVALID_TOOL_JSON);
-  //    must finish cleanly with Call #1 delivered rather than crashing the turn.
+  // 2. Multi-call tail error (#81): Frame 1 buffers valid Call #1, Frame 2 appends broken Call #2 (INVALID_TOOL_JSON);
+  //    must NOT salvage partial tool calls as 200 — must fail cleanly with 502 INVALID_TOOL_JSON.
   const salvagePlugin = createGeminiAppOpenCodePlugin(asParam<Parameters<typeof createGeminiAppOpenCodePlugin>[0]>({
     refreshNativeCredential: () => runAsync(() => ({ accessToken: 'a-tool', expiresInSeconds: 3600 })),
     fetchGoogleUsageInfo: () => runAsync(() => ({ payload: Buffer.alloc(0) })),
@@ -90,11 +90,10 @@ void test('OpenCode fetch: post_tool stall delivers validated tool_calls cleanly
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'gemini-neon', stream: true, tools: toolDef, messages: [{ role: 'user', content: 'Run two lookups' }] }),
   });
-  assert.equal(salvageRes.status, 200);
-  const salvageWire = await salvageRes.text();
-  assert.match(salvageWire, /"name":"lookup"/);
-  assert.match(salvageWire, /"finish_reason":"tool_calls"/);
-  assert.doesNotMatch(salvageWire, /INVALID_TOOL_JSON/);
+  assert.equal(salvageRes.status, 502);
+  assert.equal(salvageRes.headers.get('x-should-retry'), 'false');
+  const salvageBody = (await salvageRes.json()) as ErrorJsonBody;
+  assert.equal(salvageBody.error.code, 'INVALID_TOOL_JSON');
 
   // 3. Uncommitted INVALID_TOOL_JSON retries up to 2 times (3 attempts total) and injects targeted reason hint at prompt tail.
   let attempts = 0;

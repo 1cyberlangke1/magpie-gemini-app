@@ -301,6 +301,7 @@ export interface NativeToolReportEvent {
 export interface InspectedNativeToolReports {
   count: number;
   unexpected: number;
+  unexpectedToolInvocations: number;
   events: NativeToolReportEvent[];
   thoughtSummaries?: string[] | undefined;
 }
@@ -319,6 +320,7 @@ export function inspectNativeToolReports(
   const thoughtSummaries: string[] = [];
   let count = 0;
   let unexpected = 0;
+  let unexpectedToolInvocations = 0;
   const invalid = (): never => {
     throw Object.assign(new Error(), { code: 'INVALID_NATIVE_RESPONSE' });
   };
@@ -332,7 +334,10 @@ export function inspectNativeToolReports(
     const final = status.number === finalField;
     const parts = parse(status.payload);
     const mutation = unique(parts, 4, 0); // LAMDAStatusUpdateResponse.mutatingOpStarted
-    if (mutation && (mutation.payload.length !== 1 || mutation.payload[0] !== 0)) unexpected++;
+    if (mutation && (mutation.payload.length !== 1 || mutation.payload[0] !== 0)) {
+      unexpected++;
+      if (mutation.payload.length === 1 && mutation.payload[0] === 1) unexpectedToolInvocations++;
+    }
     const invocation = unique(parts, 2);
     if (!invocation) {
       // Nano Banana 3 ends its asset frame with an empty text marker (8.1).
@@ -358,8 +363,10 @@ export function inspectNativeToolReports(
     const state = unique(tool, 3, 0);
     if (id && id.payload.length > 128) invalid();
     const toolId = id ? utf8.decode(id.payload) : null;
-    if (!toolId || !id || !Buffer.from(toolId, 'utf8').equals(id.payload) || !expectedInvocation(mode, toolId, final)) {
+    const validToolId = Boolean(toolId && id && Buffer.from(toolId, 'utf8').equals(id.payload));
+    if (!validToolId || !toolId || !expectedInvocation(mode, toolId, final)) {
       unexpected++;
+      if (validToolId) unexpectedToolInvocations++;
       continue;
     }
     const rawState = state ? decodeVarint(state.payload) : null;
@@ -368,8 +375,8 @@ export function inspectNativeToolReports(
     events.push({ channel: final ? 'finalToolInvocations' : 'statusUpdate', stateEnum });
   }
   return thoughtSummaries.length > 0
-    ? { count, unexpected, events, thoughtSummaries }
-    : { count, unexpected, events };
+    ? { count, unexpected, unexpectedToolInvocations, events, thoughtSummaries }
+    : { count, unexpected, unexpectedToolInvocations, events };
 }
 
 export interface DecodedModelResponse {

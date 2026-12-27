@@ -100,10 +100,19 @@ export function frameInfo(
   let toolStatusCount = 0;
   let implicitGoogleReports = 0;
   if (!nativeToolTurn && fields.some(f => f.number === 6 || f.number === 8)) {
-    let reports: ReturnType<typeof inspectNativeToolReports> | null = null;
+    let reports: ReturnType<typeof inspectNativeToolReports>;
     try { reports = inspectNativeToolReports(fields, 'google', toolStatusRemaining); }
-    catch { fail('UNSUPPORTED_NATIVE_TOOL_REPORT'); }
-    if (!reports || reports.unexpected > 0) return fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
+    catch (reportErr) {
+      const err = protocolError('UNSUPPORTED_NATIVE_TOOL_REPORT', 502) as Error & { nativeToolReportReason?: string };
+      const errCode = reportErr && typeof reportErr === 'object' ? (reportErr as { code?: unknown }).code : undefined;
+      err.nativeToolReportReason = errCode === 'NATIVE_TOOL_STATUS_LIMIT' ? 'report_limit' : 'invalid_report';
+      throw err;
+    }
+    if (reports.unexpected > 0) {
+      const err = protocolError('UNSUPPORTED_NATIVE_TOOL_REPORT', 502) as Error & { nativeToolReportReason?: string };
+      err.nativeToolReportReason = reports.unexpectedToolInvocations > 0 ? 'unexpected_tool' : 'unverified_report';
+      throw err;
+    }
     toolStatusCount = reports.count;
     implicitGoogleReports = reports.events.length;
     if (includeThoughts && reports.thoughtSummaries && reports.thoughtSummaries.length > 0) {

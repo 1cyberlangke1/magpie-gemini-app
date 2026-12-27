@@ -32,7 +32,7 @@ export function measurePromptImagePayload(body: unknown): { imageCount: number; 
         const imageUrl = part.image_url as Record<string, unknown> | undefined;
         if (part.type === 'image_url' && imageUrl && typeof imageUrl === 'object' && typeof imageUrl.url === 'string') {
           imageCount++;
-          imageUrlChars += imageUrl.url.length;
+          imageUrlChars += Buffer.byteLength(imageUrl.url, 'utf8');
         }
       }
     }

@@ -3,7 +3,7 @@ import { NativeDirectProvider, type NativeTurnResult } from '../../src/native-pr
 import { extractEarliestQuotaReset, type QuotaResetInfoLike } from '../../src/gateway/quota.ts';
 import { openDirectTurn as defaultOpenDirectTurn } from '../../src/gateway/native-transport.ts';
 import { createImageBlobCache } from '../../src/gateway/image-upload.ts';
-import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.ts';
+import { automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.ts';
 import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.ts';
 import { measurePromptImagePayload, estimateUsage } from '../../src/openai-usage.ts';
 import { CANONICAL_BUILT, freeTierEffectiveModel, ignoresThinkingInput, normalizeChatRequest, toChatAnnotations } from '../../src/openai-contract.ts';
@@ -84,6 +84,8 @@ export interface OpenCodeFetchDeps {
   keepaliveMs?: number | undefined;
   sseHighWaterBytes?: number | undefined;
   sseMaxBufferedBytes?: number | undefined;
+  ssePrefixBufferBytes?: number | undefined;
+  env?: NodeJS.ProcessEnv | undefined;
   streamThoughts?: boolean | undefined;
   prefixCacheEnabled?: boolean | (() => boolean) | undefined;
   prefixCacheMaxEntries?: number | undefined;
@@ -100,6 +102,7 @@ const SSE_KEEPALIVE_BYTES = SSE_TEXT_ENCODER.encode(': keepalive\n\n');
 const KEEPALIVE_INTERVAL_MS = 15_000;
 const DEFAULT_SSE_HIGH_WATER_BYTES = 256 * 1024;
 const DEFAULT_SSE_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
+const DEFAULT_SSE_PREFIX_BUFFER_BYTES = 2048;
 const PREFIX_CACHE_OWNER = 'gemini-app';
 const PREFIX_CACHE_ACCOUNT_ID = 'opencode-session';
 const PRE_OUTPUT_CONTINUATION_FALLBACK_CODES = new Set([
@@ -139,6 +142,8 @@ export function createOpenCodeFetch({
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
   sseHighWaterBytes = DEFAULT_SSE_HIGH_WATER_BYTES,
   sseMaxBufferedBytes = DEFAULT_SSE_MAX_BUFFERED_BYTES,
+  ssePrefixBufferBytes = DEFAULT_SSE_PREFIX_BUFFER_BYTES,
+  env,
   streamThoughts = true,
   prefixCacheEnabled: prefixCacheEnabledOption,
   prefixCacheMaxEntries,
@@ -152,6 +157,10 @@ export function createOpenCodeFetch({
     throw new TypeError('resolveAccessToken is required');
   }
   const blobCache = createImageBlobCache();
+  const effectiveOpenTurn: OpenTurnFunction =
+    openTurn === (defaultOpenDirectTurn as unknown as OpenTurnFunction)
+      ? (token, turnOpts) => (defaultOpenDirectTurn as unknown as OpenTurnFunction)(token, turnOpts, { env })
+      : openTurn;
   const resolvedPrefixCacheStore = resolveContinuationStore({
     continuationCache: sharedContinuationCache,
     prefixCacheStore,
@@ -192,16 +201,24 @@ export function createOpenCodeFetch({
     if (cacheHeader) details.push(`cache: ${cacheHeader}`);
     return Object.assign(
       new Error(`[NATIVE_TURN_TIMEOUT] Request timed out after ${elapsedSec}s (${details.join(', ')}).`),
-      { code: 'NATIVE_TURN_TIMEOUT', status: 504 },
+      {
+        code: 'NATIVE_TURN_TIMEOUT',
+        status: 504,
+        ...(typeof view.providerAttempts === 'number' && Number.isSafeInteger(view.providerAttempts) && view.providerAttempts > 0
+          ? { providerAttempts: view.providerAttempts }
+          : {}),
+      },
     );
   };
 
   // 输入：原始请求体与增量回调；输出：直接轮次结果；预期：账号 epoch 固定后才允许重试，prefix cache 在首字输出前可回退完整重播。
-  async function runWithRetry({ rawBody, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved, cachePartition, prefixCacheEnabled, onPrefixCacheHeader, onCachedPromptUsage, retryDiag }: {
+  async function runWithRetry({ rawBody, requestedModel, signal, onDelta, onAttemptReset, onProviderAttempt, getOutputCommitState, onModelResolved, cachePartition, prefixCacheEnabled, onPrefixCacheHeader, onCachedPromptUsage, retryDiag }: {
     rawBody: ChatBodyRecord;
     requestedModel: string;
     signal?: AbortSignal | undefined;
     onDelta: (ev: DirectDelta) => void | Promise<void>;
+    onAttemptReset?: (() => void) | undefined;
+    onProviderAttempt?: ((count: number) => void) | undefined;
     getOutputCommitState: () => OutputCommitState;
     onModelResolved?: ((model: string) => void) | undefined;
     cachePartition: string;
@@ -211,6 +228,7 @@ export function createOpenCodeFetch({
     retryDiag?: RetryDiag | undefined;
   }): Promise<NativeTurnResult> {
     let attempts = 0;
+    let providerAttempts = 0;
     let recoveryCode: string | undefined;
     let recoveryReason: unknown;
     let authRefreshed = false;
@@ -304,7 +322,7 @@ export function createOpenCodeFetch({
       const provider = new NativeDirectProvider(
         { getValidAccessToken: () => Promise.resolve(currentToken) },
         {
-          openTurn: openTurn as never,
+          openTurn: effectiveOpenTurn as never,
           nativeToolRunner: runNativeToolTurn as never,
           ...(uploadImages ? { uploadImages: uploadImages as never } : {}),
           blobCache,
@@ -357,8 +375,10 @@ export function createOpenCodeFetch({
       const attemptSeedGuard = attempt.seedGuardFor();
       const baseContext = {
         incrementalOutput: Boolean(payload.stream),
+        holdSoftErrorPrefix: Boolean(payload.stream),
         includeThoughts: streamThoughts,
         deferToolCalls: true,
+        rejectParallelCallSalvage: true,
         signal,
         recoveryCode,
         recoveryReason: typeof recoveryReason === 'string' ? recoveryReason : null,
@@ -384,6 +404,8 @@ export function createOpenCodeFetch({
             images: Math.max(0, prefixPlan.deltaImageOffset),
           });
           try {
+            providerAttempts++;
+            onProviderAttempt?.(providerAttempts);
             const deltaResult = await provider.runTurn(accountCacheId, canonicalBody, onDelta, {
               ...baseContext,
               wireMessages: prefixPlan.deltaMessages,
@@ -409,6 +431,7 @@ export function createOpenCodeFetch({
             }
             onCachedPromptUsage?.({ chars: 0, images: 0 });
             if (!canFallbackInPlace) throw deltaError;
+            onAttemptReset?.();
             attempt.markFallback();
             publishPrefixHeader();
           }
@@ -416,6 +439,8 @@ export function createOpenCodeFetch({
 
         attempt.markFullReplay(attemptSeedGuard, shouldCaptureSeed);
         onCachedPromptUsage?.({ chars: 0, images: 0 });
+        providerAttempts++;
+        onProviderAttempt?.(providerAttempts);
         const turnResult = await provider.runTurn(accountCacheId, canonicalBody, onDelta, {
           ...baseContext,
           captureContinuation: shouldCaptureSeed,
@@ -431,6 +456,7 @@ export function createOpenCodeFetch({
           if ((errView.code === 'NATIVE_PERMISSION_OR_AUTH' || errView.code === 'NATIVE_AUTH_REJECTED') && !authRefreshed) {
             authRefreshed = true;
             needForceRefresh = true;
+            onAttemptReset?.();
             continue;
           }
           const kind = automaticRecoveryKind(err, payload.model as string, { allowAutoModel: isAuto });
@@ -440,7 +466,11 @@ export function createOpenCodeFetch({
             recoveryCode = errView.code as string;
             if (retryDiag) retryDiag.lastRecoveryCode = recoveryCode;
             recoveryReason = errView.toolProtocolReason ?? errView.nativeEvidence?.toolProtocolReason ?? null;
+            onAttemptReset?.();
             continue;
+          }
+          if (kind && kind !== 'quota' && kind !== 'transport' && attempts >= maxRetries && err && typeof err === 'object') {
+            Object.assign(err, { recoveryExhausted: true });
           }
         }
         const isQuota429 =
@@ -492,6 +522,9 @@ export function createOpenCodeFetch({
           ) {
             Object.assign(err, { retryAfterSeconds: 5 });
           }
+        }
+        if (err && typeof err === 'object' && providerAttempts > 0) {
+          Object.assign(err, { providerAttempts });
         }
         throw err;
       }
@@ -565,7 +598,20 @@ export function createOpenCodeFetch({
     const created = Math.floor(Date.now() / 1000);
     const completionId = `chatcmpl-${crypto.randomBytes(12).toString('hex')}`;
 
+    const ignoredTokenParameters = ['max_tokens', 'max_completion_tokens'].filter(
+      (key) => rawBody[key] !== undefined,
+    );
+    const buildAdvisoryTokenHeaders = (params: readonly string[] = ignoredTokenParameters): Record<string, string> => (
+      params.length > 0
+        ? {
+            'x-gemini-token-limit': 'not-enforced',
+            'x-gemini-ignored-parameters': params.join(', '),
+          }
+        : {}
+    );
+
     if (!stream) {
+      let jsonProviderAttempts = 0;
       const jsonAbort = new AbortController();
       const onCallerAbort = (): void => {
         jsonAbort.abort(callerSignal?.reason ?? new Error('Request aborted'));
@@ -581,6 +627,7 @@ export function createOpenCodeFetch({
           requestedModel,
           signal: jsonAbort.signal,
           onDelta: () => {},
+          onProviderAttempt: (count) => { jsonProviderAttempts = count; },
           getOutputCommitState: () => ({ publishedBytes: 0, toolCallCount: 0, streamCommitted: false }),
           onModelResolved: (m) => { effectiveModel = m; },
           cachePartition,
@@ -589,12 +636,10 @@ export function createOpenCodeFetch({
           onCachedPromptUsage,
           retryDiag,
         });
-        const outputBytes = Buffer.byteLength(
-          (result.content || '') +
-            (result.reasoning_content || '') +
-            (result.calls.length ? JSON.stringify(result.calls) : ''),
-          'utf8',
-        );
+        const outputBytes =
+          Buffer.byteLength(result.content || '', 'utf8') +
+          Buffer.byteLength(result.reasoning_content || '', 'utf8') +
+          result.calls.reduce((total, call) => total + Buffer.byteLength(JSON.stringify(call), 'utf8'), 0);
         const usage = estimateUsage({ promptChars, imageCount, outputBytes, cachedPromptChars, cachedImageCount });
         const finishReason = result.incomplete ? null : result.calls.length ? 'tool_calls' : 'stop';
         const message = {
@@ -605,6 +650,12 @@ export function createOpenCodeFetch({
             : {}),
           ...(result.calls.length ? { tool_calls: result.calls } : {}),
           ...(result.annotations?.length ? { annotations: toChatAnnotations(result.annotations) } : {}),
+        };
+        const headers: Record<string, string> = {
+          'content-type': 'application/json',
+          ...buildPrefixCacheHeaders(),
+          ...(jsonProviderAttempts > 0 ? { 'x-gemini-provider-attempts': String(jsonProviderAttempts) } : {}),
+          ...buildAdvisoryTokenHeaders(result.ignoredTokenParameters ?? ignoredTokenParameters),
         };
         return new Response(
           JSON.stringify({
@@ -618,13 +669,17 @@ export function createOpenCodeFetch({
           }),
           {
             status: 200,
-            headers: { 'content-type': 'application/json', ...buildPrefixCacheHeaders() },
+            headers,
           },
         );
       } catch (err) {
         if ((jsonAbort.signal.reason as { code?: unknown } | undefined)?.code === 'REQUEST_DEADLINE') {
           return jsonErrorResponse(enrichTimeoutError(
-            Object.assign(new Error('OpenCode request timeout'), { code: 'NATIVE_TURN_TIMEOUT', status: 504 }),
+            Object.assign(new Error('OpenCode request timeout'), {
+              code: 'NATIVE_TURN_TIMEOUT',
+              status: 504,
+              ...(jsonProviderAttempts > 0 ? { providerAttempts: jsonProviderAttempts } : {}),
+            }),
             retryDiag,
             prefixCacheHeader,
           ));
@@ -700,7 +755,6 @@ export function createOpenCodeFetch({
     let publishedThoughtBytes = 0;
     let toolCallCount = 0;
     let sentRole = false;
-    let emittedAny = false;
     let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
     const resetPendingQueue = () => {
@@ -886,6 +940,22 @@ export function createOpenCodeFetch({
       })}\n\n`);
     };
 
+    const prefixBufferBytes = Number.isSafeInteger(ssePrefixBufferBytes) && ssePrefixBufferBytes >= 0
+      ? ssePrefixBufferBytes
+      : DEFAULT_SSE_PREFIX_BUFFER_BYTES;
+    const pendingTextChunks: string[] = [];
+    let pendingTextBytes = 0;
+    const pendingToolCalls: DirectToolCall[] = [];
+    let streamProviderAttempts = 0;
+
+    const resetUncommittedBuffer = (): void => {
+      if (!sentRole) {
+        pendingTextChunks.length = 0;
+        pendingTextBytes = 0;
+        pendingToolCalls.length = 0;
+      }
+    };
+
     const ensureRoleSent = () => {
       if (!sentRole) {
         void sendDeltaChunk({ role: 'assistant' }, null);
@@ -900,12 +970,37 @@ export function createOpenCodeFetch({
       }
     };
 
+    const commitAndFlushPrefix = async (): Promise<void> => {
+      if (isStreamClosed()) return;
+      ensureRoleSent();
+      if (pendingTextChunks.length > 0) {
+        const chunks = pendingTextChunks.splice(0, pendingTextChunks.length);
+        pendingTextBytes = 0;
+        for (const text of chunks) {
+          if (isStreamClosed()) return;
+          publishedBytes += Buffer.byteLength(text, 'utf8');
+          await pushSse(`${getSsePrefix()}{"content":${JSON.stringify(text)}}${sseNullSuffix}`);
+        }
+      }
+    };
+
+    const flushToolCalls = async (calls: readonly DirectToolCall[]): Promise<void> => {
+      for (const call of calls) {
+        if (isStreamClosed()) return;
+        const index = toolCallCount++;
+        publishedBytes += Buffer.byteLength(JSON.stringify(call), 'utf8');
+        await sendDeltaChunk({ tool_calls: [{ index, ...call }] }, null);
+      }
+    };
+
     void (async () => {
       try {
         const result = await runWithRetry({
           rawBody,
           requestedModel,
           signal: streamAbort.signal,
+          onAttemptReset: resetUncommittedBuffer,
+          onProviderAttempt: (count) => { streamProviderAttempts = count; },
           getOutputCommitState: () => ({ publishedBytes, toolCallCount, streamCommitted: sentRole }),
           onModelResolved: (m) => { effectiveModel = m; },
           cachePartition,
@@ -914,41 +1009,115 @@ export function createOpenCodeFetch({
           onCachedPromptUsage,
           retryDiag,
           onDelta: async (ev) => {
+            if (isStreamClosed()) return;
             if (ev.reset) {
-              if (!emittedAny && !sentRole) return;
+              if (!sentRole) {
+                resetUncommittedBuffer();
+                return;
+              }
               throw Object.assign(new Error('Upstream stream reset after output already started'), {
                 code: 'NON_MONOTONIC_NATIVE_RESPONSE',
               });
             }
             if (streamThoughts && typeof ev.reasoning_content === 'string' && ev.reasoning_content.length > 0) {
-              ensureRoleSent();
-              emittedAny = true;
+              await commitAndFlushPrefix();
+              if (isStreamClosed()) return;
               publishedThoughtBytes += Buffer.byteLength(ev.reasoning_content, 'utf8');
               await pushSse(`${getSsePrefix()}{"reasoning_content":${JSON.stringify(ev.reasoning_content)}}${sseNullSuffix}`);
             }
             if (typeof ev.content === 'string' && ev.content.length > 0) {
-              ensureRoleSent();
-              emittedAny = true;
-              publishedBytes += Buffer.byteLength(ev.content, 'utf8');
-              await pushSse(`${getSsePrefix()}{"content":${JSON.stringify(ev.content)}}${sseNullSuffix}`);
+              if (sentRole || prefixBufferBytes === 0) {
+                await commitAndFlushPrefix();
+                if (isStreamClosed()) return;
+                publishedBytes += Buffer.byteLength(ev.content, 'utf8');
+                await pushSse(`${getSsePrefix()}{"content":${JSON.stringify(ev.content)}}${sseNullSuffix}`);
+              } else {
+                pendingTextChunks.push(ev.content);
+                pendingTextBytes += Buffer.byteLength(ev.content, 'utf8');
+                if (pendingTextBytes > prefixBufferBytes) {
+                  await commitAndFlushPrefix();
+                }
+              }
             }
             if (ev.call) {
-              ensureRoleSent();
-              emittedAny = true;
-              const index = toolCallCount++;
-              publishedBytes += Buffer.byteLength(JSON.stringify(ev.call), 'utf8');
-              await sendDeltaChunk({ tool_calls: [{ index, ...ev.call }] }, null);
+              pendingToolCalls.push(ev.call);
             }
           },
         });
 
-        ensureRoleSent();
-        const finishReason = toolCallCount > 0 || result.calls.length ? 'tool_calls' : 'stop';
+        if (isStreamClosed()) return;
+        await commitAndFlushPrefix();
+        pendingToolCalls.length = 0;
+        if (isStreamClosed()) return;
+        if (Array.isArray(result.calls) && result.calls.length > 0) {
+          await flushToolCalls(result.calls as DirectToolCall[]);
+        }
+        if (isStreamClosed()) return;
+        const finishReason = toolCallCount > 0 ? 'tool_calls' : 'stop';
         const annotations = result.annotations?.length ? toChatAnnotations(result.annotations) : null;
         await sendDeltaChunk(annotations ? { annotations } : {}, finishReason);
+        if (isStreamClosed()) return;
         await maybeSendUsageChunk();
+        if (isStreamClosed()) return;
         await pushSse(SSE_DONE_BYTES);
       } catch (err) {
+        if (
+          codedErrorView(err).code === 'SLOW_CONSUMER_BUFFER_LIMIT' ||
+          codedErrorView(streamError).code === 'SLOW_CONSUMER_BUFFER_LIMIT'
+        ) {
+          if (!isStartSettled()) {
+            rejectStart(streamError || err);
+            cleanup();
+            streamEnded = true;
+            streamClosed = true;
+            wakeDrainWaiters();
+          }
+          return;
+        }
+        if (isStreamClosed()) {
+          return;
+        }
+        const partialCalls = (err as { partialResult?: { calls?: unknown } } | null)?.partialResult?.calls;
+        const salvagedCalls: DirectToolCall[] =
+          pendingToolCalls.length > 0
+            ? pendingToolCalls.splice(0, pendingToolCalls.length)
+            : !toolCallCount && Array.isArray(partialCalls)
+              ? (partialCalls as DirectToolCall[])
+              : [];
+        const canSalvage = canCompleteInterruptedOutput({
+          error: err as never,
+          publishedBytes: publishedBytes + pendingTextBytes,
+          callCount: toolCallCount + salvagedCalls.length,
+          hasVisibleText: publishedBytes > 0 || pendingTextChunks.some((c) => c.trim().length > 0),
+          prefixBytes: prefixBufferBytes,
+          aborted: callerAborted,
+          allowPrefixPartialOnTransport: false,
+          salvageToolErrors: false,
+        });
+        if (canSalvage) {
+          try {
+            await commitAndFlushPrefix();
+            if (salvagedCalls.length > 0) {
+              await flushToolCalls(salvagedCalls);
+            }
+            if (isStreamClosed()) return;
+            await sendDeltaChunk({}, toolCallCount > 0 ? 'tool_calls' : 'stop', { incomplete: true });
+            if (isStreamClosed()) return;
+            await maybeSendUsageChunk();
+            if (isStreamClosed()) return;
+            await pushSse(SSE_DONE_BYTES);
+          } catch {
+            if (!isStartSettled() && streamError) {
+              rejectStart(streamError);
+              cleanup();
+              streamEnded = true;
+              streamClosed = true;
+              wakeDrainWaiters();
+            }
+          }
+          return;
+        }
+        resetUncommittedBuffer();
         if (!isStartSettled()) {
           rejectStart(streamError || err);
           cleanup();
@@ -957,41 +1126,21 @@ export function createOpenCodeFetch({
           wakeDrainWaiters();
           return;
         }
-        if (isStreamClosed() || codedErrorView(err).code === 'SLOW_CONSUMER_BUFFER_LIMIT') {
-          return;
-        }
         try {
-          if (
-            canCompleteInterruptedOutput({
-              error: err as never,
-              publishedBytes,
-              callCount: toolCallCount,
-              hasVisibleText: publishedBytes > 0,
-              aborted: callerAborted,
-              allowPrefixPartialOnTransport: false,
-              salvageToolErrors: true,
-              toolErrors: TOOL_ERRORS,
-            })
-          ) {
-            await sendDeltaChunk({}, toolCallCount > 0 ? 'tool_calls' : 'stop', { incomplete: true });
-            await maybeSendUsageChunk();
-            await pushSse(SSE_DONE_BYTES);
-          } else {
-            const upstreamMessage = extractSafeUpstreamMessage(err, { singleLine: true });
-            const errView = codedErrorView(err);
-            const rawErrCode = errView.code;
-            const errCode = typeof rawErrCode === 'string' && rawErrCode ? rawErrCode : 'UPSTREAM_ERROR';
-            await pushSse(
-              `data: ${JSON.stringify({
-                error: {
-                  code: errCode,
-                  message: formatOpenCodeErrorMessage(errCode, err, upstreamMessage) || 'Generation failed',
-                },
-                incomplete: true,
-              })}\n\n`,
-            );
-            await pushSse(SSE_DONE_BYTES);
-          }
+          const upstreamMessage = extractSafeUpstreamMessage(err, { singleLine: true });
+          const errView = codedErrorView(err);
+          const rawErrCode = errView.code;
+          const errCode = typeof rawErrCode === 'string' && rawErrCode ? rawErrCode : 'UPSTREAM_ERROR';
+          await pushSse(
+            `data: ${JSON.stringify({
+              error: {
+                code: errCode,
+                message: formatOpenCodeErrorMessage(errCode, err, upstreamMessage) || 'Generation failed',
+              },
+              incomplete: true,
+            })}\n\n`,
+          );
+          await pushSse(SSE_DONE_BYTES);
         } catch {
           // Slow consumer overflow or closed stream already transitioned streamController/streamAbort.
         }
@@ -1003,6 +1152,9 @@ export function createOpenCodeFetch({
     try {
       await startGate;
     } catch (err) {
+      if (err && typeof err === 'object' && !codedErrorView(err).providerAttempts && streamProviderAttempts > 0) {
+        Object.assign(err, { providerAttempts: streamProviderAttempts });
+      }
       return jsonErrorResponse(enrichTimeoutError(err, retryDiag, prefixCacheHeader));
     }
 
@@ -1034,6 +1186,8 @@ export function createOpenCodeFetch({
         'content-type': 'text/event-stream',
         'cache-control': 'no-cache',
         ...buildPrefixCacheHeaders(),
+        ...(streamProviderAttempts > 0 ? { 'x-gemini-provider-attempts': String(streamProviderAttempts) } : {}),
+        ...buildAdvisoryTokenHeaders(),
       },
     });
   };

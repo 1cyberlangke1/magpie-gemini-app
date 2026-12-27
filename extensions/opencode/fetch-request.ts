@@ -4,6 +4,7 @@ import {
   isUnsupportedNativeToolCode,
 } from '../../src/gateway/native-tool-guidance.ts';
 import { formatQuotaAuthRejectedGuidance, formatQuotaResetDisplay } from '../../src/gateway/quota.ts';
+import { QUOTA_DOWNGRADE_REASONS, quotaDowngradeCode } from '../../src/gateway/quota-failover.ts';
 import { REASONING_EFFORT_LEVELS, isSynchronousThinkingLevel } from '../../src/openai-contract.ts';
 
 // 输入：fetch 桥接请求体；输出：Chat 形态的记录视图；预期：字段按需读取且不改原对象。
@@ -16,10 +17,13 @@ export interface CodedErrorView {
   message?: unknown;
   param?: unknown;
   nativeToolTurn?: unknown;
+  nativeToolReportReason?: unknown;
+  recoveryExhausted?: unknown;
+  providerAttempts?: unknown;
   retryAfterSeconds?: unknown;
   resetAt?: unknown;
   toolProtocolReason?: unknown;
-  nativeEvidence?: { toolProtocolReason?: unknown } | null;
+  nativeEvidence?: { toolProtocolReason?: unknown; downgradeReason?: unknown } | null;
 }
 
 // 输入：任意错误值；输出：CodedErrorView；预期：不抛错、非对象返回空对象。
@@ -101,6 +105,7 @@ export function formatOpenCodeErrorMessage(
   if (isUnsupportedNativeToolCode(code)) {
     return `[${code}] ${formatUnsupportedNativeToolGuidance('opencode', {
       nativeToolTurn: view.nativeToolTurn === true,
+      reportReason: view.nativeToolReportReason,
     })}`;
   }
   if (code === 'QUOTA_AUTH_REJECTED') {
@@ -206,9 +211,17 @@ export function jsonErrorResponse(error: unknown): Response {
       : status >= 500
         ? 'server_error'
         : 'invalid_request_error';
+  const reason = view.nativeEvidence?.downgradeReason;
+  const quotaReason =
+    status === 429 &&
+    (code === 'NATIVE_QUOTA_EXHAUSTED' || code === 'NATIVE_QUOTA_INSUFFICIENT') &&
+    quotaDowngradeCode(reason) === code &&
+    typeof reason === 'number'
+      ? (QUOTA_DOWNGRADE_REASONS as Record<number, string>)[reason] ?? null
+      : null;
   const message = formatOpenCodeErrorMessage(code, error);
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (status === 413 || NON_RETRYABLE_ERROR_CODES.has(code)) {
+  if (status === 413 || NON_RETRYABLE_ERROR_CODES.has(code) || view.recoveryExhausted === true) {
     headers['x-should-retry'] = 'false';
   }
   if (status === 429) {
@@ -218,6 +231,9 @@ export function jsonErrorResponse(error: unknown): Response {
       headers['x-ratelimit-reset'] = String(retryInfo.resetEpochSeconds);
     }
   }
+  if (typeof view.providerAttempts === 'number' && Number.isSafeInteger(view.providerAttempts) && view.providerAttempts > 0) {
+    headers['x-gemini-provider-attempts'] = String(view.providerAttempts);
+  }
   return new Response(
     JSON.stringify({
       error: {
@@ -225,6 +241,7 @@ export function jsonErrorResponse(error: unknown): Response {
         type,
         code,
         param: view.param ?? null,
+        ...(quotaReason ? { quota_reason: quotaReason } : {}),
       },
     }),
     {
@@ -237,20 +254,20 @@ export function jsonErrorResponse(error: unknown): Response {
 function measureMessageChars(rawMessage: unknown): number {
   const m = rawMessage as { content?: unknown; tool_calls?: unknown } | null;
   let total = 0;
-  if (typeof m?.content === 'string') total += m.content.length;
+  if (typeof m?.content === 'string') total += Buffer.byteLength(m.content, 'utf8');
   else if (Array.isArray(m?.content)) {
     for (const rawPart of m.content as unknown[]) {
       const p = rawPart as { text?: unknown } | null;
-      if (typeof p?.text === 'string') total += p.text.length;
+      if (typeof p?.text === 'string') total += Buffer.byteLength(p.text, 'utf8');
     }
   }
   if (Array.isArray(m?.tool_calls)) {
-    total += JSON.stringify(m.tool_calls).length;
+    total += Buffer.byteLength(JSON.stringify(m.tool_calls), 'utf8');
   }
   return total;
 }
 
-// 输入：Chat 请求体；输出：文本与工具调用的字符数估算；预期：非数组字段按 0 计。
+// 输入：Chat 请求体；输出：文本与工具调用的 UTF-8 字节数估算；预期：非数组字段按 0 计。
 export function measurePromptChars(payload: ChatBodyRecord): number {
   if (!Array.isArray(payload.messages)) return 0;
   let total = 0;
@@ -258,12 +275,12 @@ export function measurePromptChars(payload: ChatBodyRecord): number {
     total += measureMessageChars(rawMessage);
   }
   if (Array.isArray(payload.tools) && payload.tools.length) {
-    total += JSON.stringify(payload.tools).length;
+    total += Buffer.byteLength(JSON.stringify(payload.tools), 'utf8');
   }
   return total;
 }
 
-// 输入：Chat 请求体与前缀缓存命中的最后一条助手消息下标；输出：与 measurePromptChars 同口径的已缓存字符数；预期：不超过总 prompt 字符数。
+// 输入：Chat 请求体与前缀缓存命中的最后一条助手消息下标；输出：与 measurePromptChars 同口径的已缓存字节数；预期：不超过总 prompt 字节数。
 export function measureCachedPromptChars(payload: ChatBodyRecord, lastAssistantIdx: number): number {
   if (!Array.isArray(payload.messages) || !Number.isInteger(lastAssistantIdx) || lastAssistantIdx < 0) return 0;
   const end = Math.min(lastAssistantIdx, payload.messages.length - 1);
@@ -272,7 +289,7 @@ export function measureCachedPromptChars(payload: ChatBodyRecord, lastAssistantI
     total += measureMessageChars(payload.messages[i]);
   }
   if (Array.isArray(payload.tools) && payload.tools.length) {
-    total += JSON.stringify(payload.tools).length;
+    total += Buffer.byteLength(JSON.stringify(payload.tools), 'utf8');
   }
   return total;
 }

@@ -5,6 +5,8 @@
  * the live HTTP/2 stream lifecycle.
  */
 import net from "node:net";
+import zlib from "node:zlib";
+import { promisify } from "node:util";
 import {
   lengthDelimited as m,
   varintField as v,
@@ -16,6 +18,56 @@ import {
   NATIVE_VERSION,
 } from "../../native-wire/robin-current.ts";
 import { fault } from "./oauth-client-defaults.ts";
+
+const gzipAsync = promisify(zlib.gzip);
+const MAX_TURN_WIRE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_HTTP2_CONNECT_TIMEOUT_MS = 10_000;
+const CONNECT_TIMEOUT_ENV = "GEMINI_CONNECT_TIMEOUT_MS";
+const OPENCODE_CONNECT_TIMEOUT_ENV = "OPENCODE_GEMINI_CONNECT_TIMEOUT_MS";
+const GZIP_MIN_FRAME_BYTES = 1024;
+const REQUEST_GZIP_ENV = "GEMINI_REQUEST_GZIP";
+const OPENCODE_REQUEST_GZIP_ENV = "OPENCODE_GEMINI_REQUEST_GZIP";
+
+export function resolveConnectTimeoutMs(
+  connectTimeoutMs: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (connectTimeoutMs !== undefined && connectTimeoutMs !== null) {
+    if (typeof connectTimeoutMs !== "number" || !Number.isSafeInteger(connectTimeoutMs) || connectTimeoutMs < 0) {
+      throw fault("INVALID_CONNECT_TIMEOUT");
+    }
+    return connectTimeoutMs;
+  }
+  for (const key of [CONNECT_TIMEOUT_ENV, OPENCODE_CONNECT_TIMEOUT_ENV]) {
+    const raw = env[key];
+    if (raw === undefined) continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (!/^\d{1,9}$/.test(trimmed)) throw fault("INVALID_CONNECT_TIMEOUT");
+    const value = Number(trimmed);
+    if (!Number.isSafeInteger(value)) throw fault("INVALID_CONNECT_TIMEOUT");
+    return value;
+  }
+  return DEFAULT_HTTP2_CONNECT_TIMEOUT_MS;
+}
+
+export function resolveRequestGzip(
+  requestGzip: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (typeof requestGzip === "boolean") return requestGzip;
+  if (requestGzip !== undefined && requestGzip !== null) {
+    throw fault("INVALID_REQUEST_GZIP");
+  }
+  for (const key of [REQUEST_GZIP_ENV, OPENCODE_REQUEST_GZIP_ENV]) {
+    const raw = env[key];
+    if (typeof raw !== "string") continue;
+    const normalized = raw.trim().toLowerCase();
+    if (!normalized) continue;
+    return normalized === "1" || normalized === "true";
+  }
+  return false;
+}
 
 export const DEFAULT_HTTP2_PING_INTERVAL_MS = 15_000;
 export const DEFAULT_HTTP2_PING_TIMEOUT_MS = 30_000;
@@ -61,11 +113,17 @@ export const NATIVE_RPC =
 export const NATIVE_COMPATIBILITY_VERSION = NATIVE_VERSION;
 const FRAME2_LEAD = Buffer.concat([v(1, 1), varint(1007n * 8n + 2n)]);
 const FRAME2_INNER_TAG = varint(1n * 8n + 2n);
-const FRAME3_WIRE = frameGrpcMessage(
-  Buffer.concat([v(1, 1), m(1007, m(2, Buffer.alloc(0)))]),
-);
-/** 输入：初始帧与提示文本字节；输出：完整三帧 wire；行为：超限抛错不截断。 */
-export function buildTurnWire(initial: Buffer, textBytes: Buffer): Buffer {
+const FRAME3_PAYLOAD = Buffer.concat([v(1, 1), m(1007, m(2, Buffer.alloc(0)))]);
+const FRAME3_WIRE = frameGrpcMessage(FRAME3_PAYLOAD);
+
+interface TurnFrameMetrics {
+  textLenVarint: Buffer;
+  outerLenVarint: Buffer;
+  frame2Len: number;
+  totalBytes: number;
+}
+
+function computeTurnFrameMetrics(initial: Buffer, textBytes: Buffer): TurnFrameMetrics {
   if (!Buffer.isBuffer(initial) || initial.length > MAX_MESSAGE_BYTES) {
     throw new RangeError("Message exceeds budget");
   }
@@ -77,7 +135,28 @@ export function buildTurnWire(initial: Buffer, textBytes: Buffer): Buffer {
     throw new RangeError("Message exceeds budget");
   }
   const totalBytes = 5 + initial.length + 5 + frame2Len + FRAME3_WIRE.length;
-  if (totalBytes > 16 * 1024 * 1024) throw fault("PROMPT_TOO_LARGE", 413);
+  if (totalBytes > MAX_TURN_WIRE_BYTES) throw fault("PROMPT_TOO_LARGE", 413);
+  return { textLenVarint, outerLenVarint, frame2Len, totalBytes };
+}
+
+function writeFrame2Payload(
+  target: Buffer,
+  offset: number,
+  outerLenVarint: Buffer,
+  textLenVarint: Buffer,
+  textBytes: Buffer,
+): number {
+  offset += FRAME2_LEAD.copy(target, offset);
+  offset += outerLenVarint.copy(target, offset);
+  offset += FRAME2_INNER_TAG.copy(target, offset);
+  offset += textLenVarint.copy(target, offset);
+  offset += textBytes.copy(target, offset);
+  return offset;
+}
+
+/** 输入：初始帧与提示文本字节；输出：完整三帧 wire；行为：超限抛错不截断。 */
+export function buildTurnWire(initial: Buffer, textBytes: Buffer): Buffer {
+  const { textLenVarint, outerLenVarint, frame2Len, totalBytes } = computeTurnFrameMetrics(initial, textBytes);
   const wire = Buffer.allocUnsafe(totalBytes);
   let offset = 0;
   wire[offset] = 0;
@@ -87,11 +166,40 @@ export function buildTurnWire(initial: Buffer, textBytes: Buffer): Buffer {
   wire[offset] = 0;
   wire.writeUInt32BE(frame2Len, offset + 1);
   offset += 5;
-  offset += FRAME2_LEAD.copy(wire, offset);
-  offset += outerLenVarint.copy(wire, offset);
-  offset += FRAME2_INNER_TAG.copy(wire, offset);
-  offset += textLenVarint.copy(wire, offset);
-  offset += textBytes.copy(wire, offset);
+  offset = writeFrame2Payload(wire, offset, outerLenVarint, textLenVarint, textBytes);
   FRAME3_WIRE.copy(wire, offset);
   return wire;
+}
+
+/** 输入：初始帧与提示文本字节；输出：按帧 gzip 压缩后的 wire 与压缩标记；行为：仅在压缩后更小时启用 gzip。 */
+export async function buildGzipTurnWire(
+  initial: Buffer,
+  textBytes: Buffer,
+): Promise<{ wire: Buffer; compressed: boolean }> {
+  const { textLenVarint, outerLenVarint, frame2Len } = computeTurnFrameMetrics(initial, textBytes);
+  const frame2Payload = Buffer.allocUnsafe(frame2Len);
+  writeFrame2Payload(frame2Payload, 0, outerLenVarint, textLenVarint, textBytes);
+  const rawPayloads = [initial, frame2Payload, FRAME3_PAYLOAD];
+  let anyCompressed = false;
+  const encodedFrames = await Promise.all(
+    rawPayloads.map(async (raw) => {
+      if (raw.length < GZIP_MIN_FRAME_BYTES) return { flag: 0, payload: raw };
+      const gz = await gzipAsync(raw);
+      if (gz.length < raw.length) {
+        anyCompressed = true;
+        return { flag: 1, payload: gz };
+      }
+      return { flag: 0, payload: raw };
+    }),
+  );
+  const totalBytes = encodedFrames.reduce((sum, frame) => sum + 5 + frame.payload.length, 0);
+  const wire = Buffer.allocUnsafe(totalBytes);
+  let offset = 0;
+  for (const frame of encodedFrames) {
+    wire[offset] = frame.flag;
+    wire.writeUInt32BE(frame.payload.length, offset + 1);
+    offset += 5;
+    offset += frame.payload.copy(wire, offset);
+  }
+  return { wire, compressed: anyCompressed };
 }

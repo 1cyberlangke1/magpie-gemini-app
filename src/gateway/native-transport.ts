@@ -9,7 +9,17 @@ import { buildConsumerToolInitial } from "../../native-wire/consumer-tool-codec.
 import {
   GrpcMessageReader,
 } from "../../native-wire/robin-current.ts";
-import { buildTurnWire, DEFAULT_HTTP2_PING_TIMEOUT_MS, NATIVE_ORIGIN, NATIVE_RPC, NATIVE_COMPATIBILITY_VERSION, resolveHttp2PingIntervalMs } from './native-transport-wire.ts';
+import {
+  buildGzipTurnWire,
+  buildTurnWire,
+  DEFAULT_HTTP2_PING_TIMEOUT_MS,
+  NATIVE_ORIGIN,
+  NATIVE_RPC,
+  NATIVE_COMPATIBILITY_VERSION,
+  resolveConnectTimeoutMs,
+  resolveHttp2PingIntervalMs,
+  resolveRequestGzip,
+} from './native-transport-wire.ts';
 export { DEFAULT_HTTP2_PING_INTERVAL_MS, DEFAULT_HTTP2_PING_TIMEOUT_MS, MAX_HTTP2_PING_INTERVAL_MS, MIN_HTTP2_PING_INTERVAL_MS, HTTP2_PING_INTERVAL_ENV, parseHttp2PingIntervalEnv, resolveHttp2PingIntervalMs, MIN_CONNECT_ATTEMPT_TIMEOUT_MS, NATIVE_ORIGIN, NATIVE_RPC, NATIVE_COMPATIBILITY_VERSION, ensureConnectAttemptTimeout } from './native-transport-wire.ts';
 import { fault } from "./oauth-client-defaults.ts";
 import type { ConsumerToolInitialOptions } from "../../native-wire/consumer-tool-codec.ts";
@@ -45,6 +55,8 @@ export interface OpenDirectTurnOptions {
   temporaryChat?: boolean | undefined;
   continuation?: Buffer | undefined;
   timeoutMs?: number | undefined;
+  connectTimeoutMs?: number | null | undefined;
+  requestGzip?: boolean | null | undefined;
   pingIntervalMs?: number | undefined;
   pingTimeoutMs?: number | undefined;
   signal?: AbortSignal | null | undefined;
@@ -59,6 +71,7 @@ export interface OpenDirectTurnOptions {
 }
 export interface OpenDirectTurnDeps {
   connect?: typeof connectHttp2 | undefined;
+  env?: NodeJS.ProcessEnv | undefined;
 }
 export type { NativeTransportEvent, NativeTransportEventIterator } from './native-transport-queue.ts';
 export interface NativeTransportSafeStatus {
@@ -95,6 +108,8 @@ export function openDirectTurn(
     temporaryChat = temporaryChatForMode(modeCategory),
     continuation,
     timeoutMs = 180000,
+    connectTimeoutMs,
+    requestGzip,
     pingIntervalMs,
     pingTimeoutMs = DEFAULT_HTTP2_PING_TIMEOUT_MS,
     signal,
@@ -107,7 +122,7 @@ export function openDirectTurn(
     diagnostic,
     onHeaders,
   }: OpenDirectTurnOptions = {},
-  { connect = connectHttp2 }: OpenDirectTurnDeps = {},
+  { connect = connectHttp2, env = process.env }: OpenDirectTurnDeps = {},
 ): NativeTransportTurn {
   if (!isValidUnaryAccessToken(token)) throw fault("NATIVE_CREDENTIAL_REQUIRED", 503);
   const firstMessage = Array.isArray(messages) ? messages[0] : undefined;
@@ -122,9 +137,11 @@ export function openDirectTurn(
     throw fault("INVALID_NATIVE_INPUT");
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000)
     throw fault("INVALID_TIMEOUT");
+  const resolvedConnectTimeoutMs = resolveConnectTimeoutMs(connectTimeoutMs, env);
+  const resolvedRequestGzip = resolveRequestGzip(requestGzip, env);
   // Resolved lazily so the transport keeps a single keepalive policy source while
   // callers (and tests) may still pass an explicit cadence.
-  const resolvedPingIntervalMs = pingIntervalMs === undefined ? resolveHttp2PingIntervalMs() : pingIntervalMs;
+  const resolvedPingIntervalMs = pingIntervalMs === undefined ? resolveHttp2PingIntervalMs(env) : pingIntervalMs;
   if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
   const text = firstMessage.content;
   if (Buffer.byteLength(text, "utf8") > PROMPT_MAX_BYTES) throw fault("PROMPT_TOO_LARGE", 413);
@@ -152,10 +169,10 @@ export function openDirectTurn(
       uiSource: 1,
     },
   }, { maxInputBytes: PROMPT_MAX_BYTES });
-  const wire = buildTurnWire(initial, textBytes);
-  const requestBytes = wire.length;
+  const uncompressedWire = resolvedRequestGzip ? null : buildTurnWire(initial, textBytes);
+  let requestBytes = uncompressedWire ? uncompressedWire.length : initial.length + textBytes.length;
   const note = (name: string, values?: Record<string, unknown>): void => { observeNative(diagnostic, 'event', name, values); };
-  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: requestBytes });
+  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, connectTimeoutMs: resolvedConnectTimeoutMs, requestGzip: resolvedRequestGzip, bytes: requestBytes });
   let client: http2.ClientHttp2Session | undefined,
     socket: net.Socket | tls.TLSSocket | null | undefined,
     connectionEnd: { rstCode: number } | null = null,
@@ -198,8 +215,16 @@ export function openDirectTurn(
     sessionClosed = true;
     closeHttp2SessionGracefully(client, () => { note('local_session_destroy'); });
   };
+  let connectTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearConnectTimer = (): void => {
+    if (connectTimer !== null) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+  };
   const releaseTimersAndListeners = (): void => {
     clearTimeout(timer);
+    clearConnectTimer();
     pingWatchdog?.stop();
     signal?.removeEventListener("abort", abort);
     detachSocketListeners();
@@ -277,50 +302,33 @@ export function openDirectTurn(
   };
   const timer = setTimeout(() => { note('transport_deadline'); fail("NATIVE_TRANSPORT_TIMEOUT"); }, timeoutMs);
   timer.unref();
+  if (resolvedConnectTimeoutMs > 0 && resolvedConnectTimeoutMs < timeoutMs) {
+    connectTimer = setTimeout(() => {
+      connectTimer = null;
+      note('transport_connect_timeout', { connectTimeoutMs: resolvedConnectTimeoutMs });
+      fail("NATIVE_CONNECTION_FAILED");
+    }, resolvedConnectTimeoutMs);
+    connectTimer.unref();
+  }
   signal?.addEventListener("abort", abort, { once: true });
-  try {
-    client = connect(NATIVE_ORIGIN);
-    try {
-      socket = client.socket;
-      socket.setKeepAlive(true, 15_000);
-      socket.prependOnceListener('end', socketEnd);
-      socket.prependOnceListener('close', socketClose);
-    } catch {
-      detachSocketListeners();
+  const dispatchRequest = (wireToSend: Buffer, compressed: boolean): void => {
+    if (queue.closed || ended || !client) return;
+    requestBytes = wireToSend.length;
+    const headers = buildGrpcRequestHeaders({ rpcPath: NATIVE_RPC, accessToken: token, timeoutMs });
+    if (compressed) {
+      headers["grpc-encoding"] = "gzip";
     }
-    client.on("error", () => { fail("NATIVE_CONNECTION_FAILED"); });
-    // Record GOAWAY unconditionally: Node forwards a non-zero session error code
-    // into request.rstCode, so without this a session GOAWAY is indistinguishable
-    // from a peer RST_STREAM on the admin surface.
-    client.on("goaway", (code, lastStreamID, opaqueData) => {
-      note('peer_goaway', { goawayCode: code });
-      // A GOAWAY observed after this turn already settled is teardown noise, not
-      // peer evidence for the recorded failure.
-      if (queue.closed || ended) return;
-      if (typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 0xffffffff) goawayCode = code;
-      if (Number.isInteger(lastStreamID) && Number.isInteger(request?.id) && (request?.id as number) > lastStreamID) goawayUnprocessed = true;
-      if (Buffer.isBuffer(opaqueData) && opaqueData.length > 0 && opaqueData.length <= 64) {
-        const reason = opaqueData.toString("utf8");
-        if (KNOWN_GOAWAY_REASONS.has(reason)) goawayReason = reason;
-      }
-    });
-    pingWatchdog = new NativePingWatchdog(client, {
-      intervalMs: resolvedPingIntervalMs,
-      timeoutMs: pingTimeoutMs,
-      isStopped: () => queue.closed || ended,
-      onFailure: () => { note('transport_ping_timeout'); fail('NATIVE_CONNECTION_FAILED'); },
-    });
-    pingWatchdog.start();
-    request = client.request(buildGrpcRequestHeaders({ rpcPath: NATIVE_RPC, accessToken: token, timeoutMs }));
-    request.on("response", headers => {
+    request = client.request(headers);
+    request.on("response", headersRes => {
+      clearConnectTimer();
       if (!queue.closed) pingWatchdog?.noteApplicationInbound();
       else pingWatchdog?.noteInbound();
-      note('peer_headers', { httpStatus: Number(headers[':status']), grpcStatus: Number(headers['grpc-status']) });
+      note('peer_headers', { httpStatus: Number(headersRes[':status']), grpcStatus: Number(headersRes['grpc-status']) });
       if (typeof onHeaders === 'function') bestEffort(() => { onHeaders(); });
-      status(headers);
+      status(headersRes);
       if (emitHeaders && !queue.closed && httpStatus === 200) push({ type: 'headers', httpStatus });
     });
-    request.on("trailers", headers => { pingWatchdog?.noteInbound(); note('peer_trailers', { grpcStatus: Number(headers['grpc-status']) }); status(headers); });
+    request.on("trailers", headersRes => { pingWatchdog?.noteInbound(); note('peer_trailers', { grpcStatus: Number(headersRes['grpc-status']) }); status(headersRes); });
     request.on("error", () => {
       note('stream_error', { rstCode: request?.rstCode });
       if (!rejectPeerReset()) fail("NATIVE_STREAM_FAILED");
@@ -362,8 +370,59 @@ export function openDirectTurn(
         fail("NATIVE_FRAME_REJECTED");
       }
     });
-    note('local_half_close', { bytes: requestBytes });
-    request.end(wire);
+    note('local_half_close', { bytes: requestBytes, compressed });
+    request.end(wireToSend);
+  };
+  try {
+    client = connect(NATIVE_ORIGIN);
+    client.once("connect", () => { clearConnectTimer(); });
+    try {
+      socket = client.socket;
+      socket.setKeepAlive(true, 15_000);
+      socket.prependOnceListener('end', socketEnd);
+      socket.prependOnceListener('close', socketClose);
+    } catch {
+      detachSocketListeners();
+    }
+    client.on("error", () => { fail("NATIVE_CONNECTION_FAILED"); });
+    // Record GOAWAY unconditionally: Node forwards a non-zero session error code
+    // into request.rstCode, so without this a session GOAWAY is indistinguishable
+    // from a peer RST_STREAM on the admin surface.
+    client.on("goaway", (code, lastStreamID, opaqueData) => {
+      note('peer_goaway', { goawayCode: code });
+      // A GOAWAY observed after this turn already settled is teardown noise, not
+      // peer evidence for the recorded failure.
+      if (queue.closed || ended) return;
+      if (typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 0xffffffff) goawayCode = code;
+      if (Number.isInteger(lastStreamID) && Number.isInteger(request?.id) && (request?.id as number) > lastStreamID) goawayUnprocessed = true;
+      if (Buffer.isBuffer(opaqueData) && opaqueData.length > 0 && opaqueData.length <= 64) {
+        const reason = opaqueData.toString("utf8");
+        if (KNOWN_GOAWAY_REASONS.has(reason)) goawayReason = reason;
+      }
+    });
+    pingWatchdog = new NativePingWatchdog(client, {
+      intervalMs: resolvedPingIntervalMs,
+      timeoutMs: pingTimeoutMs,
+      isStopped: () => queue.closed || ended,
+      onFailure: () => { note('transport_ping_timeout'); fail('NATIVE_CONNECTION_FAILED'); },
+    });
+    pingWatchdog.start();
+    if (uncompressedWire) {
+      dispatchRequest(uncompressedWire, false);
+    } else {
+      void buildGzipTurnWire(initial, textBytes).then(
+        ({ wire: gzWire, compressed }) => {
+          try {
+            dispatchRequest(gzWire, compressed);
+          } catch {
+            fail("NATIVE_CONNECTION_FAILED");
+          }
+        },
+        () => {
+          fail("NATIVE_CONNECTION_FAILED");
+        },
+      );
+    }
   } catch {
     fail("NATIVE_CONNECTION_FAILED");
   }

@@ -29,20 +29,28 @@ export function checkMediaTools(
   markCommitted: () => void,
   hasImage: boolean = false,
 ): boolean {
+  let reportReason: string;
   try {
     const reports = inspectNativeToolReports(fields, mode, 256, { hasImage });
-    if (!fields.some((f) => f.number === 7) && !reports.unexpected) {
+    const hasField7 = fields.some((f) => f.number === 7);
+    if (!hasField7 && !reports.unexpected) {
       // The only permitted typed image status is provisional analysis progress.
       // It commits this attempt but never authorizes returning analysis text.
       const requiresImage = mode === 'image_generation' && reports.events.length > 0;
       if (requiresImage) markCommitted();
       return requiresImage;
     }
-  } catch {
-    // malformed tool evidence is not a valid asset
+    reportReason = hasField7 || reports.unexpectedToolInvocations > 0 ? 'unexpected_tool' : 'unverified_report';
+  } catch (err) {
+    // malformed or over-limit tool evidence is not a valid asset
+    const errCode = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+    reportReason = errCode === 'NATIVE_TOOL_STATUS_LIMIT' ? 'report_limit' : 'invalid_report';
   }
   markCommitted();
-  throw Object.assign(fault('UNSUPPORTED_NATIVE_TOOL_REPORT', 502), { nativeToolTurn: true });
+  throw Object.assign(fault('UNSUPPORTED_NATIVE_TOOL_REPORT', 502), {
+    nativeToolTurn: true,
+    nativeToolReportReason: reportReason,
+  });
 }
 import { rejectMediaError } from './native-media-errors.ts';
 import { bestEffort } from '../best-effort.ts';

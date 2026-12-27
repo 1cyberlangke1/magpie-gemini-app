@@ -902,6 +902,7 @@ export function createOpenCodeAuthHook({
         prefixCacheEnabled: effectivePrefixCache,
         streamThoughts: effectiveStreamThoughts,
         timeoutMs: effectiveTimeoutMs,
+        env,
         ...(prefixCacheMaxEntries !== undefined ? { prefixCacheMaxEntries } : {}),
         ...(continuationCache ? { continuationCache } : {}),
         ...(conversationAutoCleanup ? { conversationAutoCleanup } : {}),
@@ -925,7 +926,12 @@ export function createOpenCodeAuthHook({
     return refreshed;
   }
 
-  async function usage(getAuth: GetAuthFunction) {
+  const USAGE_QUOTA_CACHE_TTL_MS = 30_000;
+  type UsageWindowEntry = { name: string; used?: number; resetsAt?: string };
+  const inflightUsageQuota = new Map<string, Promise<UsageWindowEntry[]>>();
+  const cachedUsageQuota = new Map<string, { windows: UsageWindowEntry[]; checkedAt: number }>();
+
+  async function usage(getAuth: GetAuthFunction, options?: { asked?: boolean | undefined }) {
     let auth: StoredAuthRecord | null | undefined;
     try {
       auth = await getAuth();
@@ -938,9 +944,14 @@ export function createOpenCodeAuthHook({
     }
     registerKnownAccount(auth, getAuth);
     const expectedRefresh = auth.refresh;
+    const usageLabel = typeof auth.accountId === 'string' && auth.accountId.trim() ? auth.accountId.trim() : undefined;
+    const usageIdentityKey = usageLabel ? `acct:${usageLabel.toLowerCase()}` : `ref:${auth.refresh}`;
+    const usageAccountKey = crypto.createHash('sha256').update(usageIdentityKey).digest('hex').slice(0, 24);
     let refreshedInCall = false;
+    const refreshState: { rotatedRefresh: string | null } = { rotatedRefresh: null };
     const refreshUsageToken = async (): Promise<string> => {
       const nextCred = await refreshTokens(expectedRefresh);
+      refreshState.rotatedRefresh = nextCred.refresh;
       registerKnownAccount({ ...auth, ...nextCred }, getAuth);
       try {
         const current = await getAuth();
@@ -990,35 +1001,75 @@ export function createOpenCodeAuthHook({
       }
       return e.status !== 403;
     };
-    try {
-      let response: { payload: Uint8Array };
+    const fetchWindowsSingleflight = async (token: string, forceFresh: boolean): Promise<UsageWindowEntry[]> => {
+      if (!forceFresh) {
+        const cached = cachedUsageQuota.get(usageAccountKey);
+        if (cached && now() - cached.checkedAt < USAGE_QUOTA_CACHE_TTL_MS) {
+          return cached.windows;
+        }
+      }
+      const existing = inflightUsageQuota.get(usageAccountKey);
+      if (existing) return await existing;
+      const pending = (async (): Promise<UsageWindowEntry[]> => {
+        const response = await fetchUsageInfo(token, { timeoutMs: 10_000 });
+        const decoded = decodeUsageInfo(response.payload);
+        const usageResetAt = pickQuotaResetAt(decoded.usageRows);
+        quotaResetCache.set(usageAccountKey, { resetAt: usageResetAt, checkedAt: now() });
+        const windows: UsageWindowEntry[] = (decoded.usageRows || []).map((row) => ({
+          name: localizeUsageWindowName(row.label),
+          ...(typeof row.providerPercent === 'number' && Number.isFinite(row.providerPercent)
+            ? { used: row.providerPercent }
+            : {}),
+          ...(row.providerTimestamp ? { resetsAt: row.providerTimestamp } : {}),
+        }));
+        cachedUsageQuota.set(usageAccountKey, { windows, checkedAt: now() });
+        return windows;
+      })();
+      inflightUsageQuota.set(usageAccountKey, pending);
       try {
-        response = await fetchUsageInfo(accessToken, { timeoutMs: 10_000 });
+        return await pending;
+      } finally {
+        if (inflightUsageQuota.get(usageAccountKey) === pending) {
+          inflightUsageQuota.delete(usageAccountKey);
+        }
+      }
+    };
+    try {
+      let windows: UsageWindowEntry[];
+      try {
+        windows = await fetchWindowsSingleflight(accessToken, options?.asked === true);
       } catch (err) {
         if (isRetryableQuotaAuthError(err) && !refreshedInCall) {
           const refreshed = await tryRefreshUsageToken();
           if (!refreshed.ok) return refreshed.failure;
           accessToken = refreshed.token;
-          response = await fetchUsageInfo(accessToken, { timeoutMs: 10_000 });
+          windows = await fetchWindowsSingleflight(accessToken, true);
         } else {
           throw err;
         }
       }
-      const decoded = decodeUsageInfo(response.payload);
-      const usageResetAt = pickQuotaResetAt(decoded.usageRows);
-      const usageLabel = typeof auth.accountId === 'string' && auth.accountId.trim() ? auth.accountId.trim() : undefined;
-      const usageIdentityKey = usageLabel ? `acct:${usageLabel.toLowerCase()}` : `ref:${auth.refresh}`;
-      const usageAccountKey = crypto.createHash('sha256').update(usageIdentityKey).digest('hex').slice(0, 24);
-      quotaResetCache.set(usageAccountKey, { resetAt: usageResetAt, checkedAt: now() });
-      const windows = (decoded.usageRows || []).map((row) => ({
-        name: localizeUsageWindowName(row.label),
-        ...(Number.isFinite(row.providerPercent) ? { used: row.providerPercent } : {}),
-        ...(row.providerTimestamp ? { resetsAt: row.providerTimestamp } : {}),
-      }));
-      const plan = formatSubscriptionPlan(auth.subscriptionTier);
+      let postAuth: StoredAuthRecord | null | undefined;
+      try {
+        postAuth = await getAuth();
+      } catch {
+        postAuth = auth;
+      }
+      if (!postAuth || postAuth.type !== 'oauth' || typeof postAuth.refresh !== 'string' || !postAuth.refresh) {
+        return { error: 'OAUTH_LOGGED_OUT', windows: [], signIn: 'expired' as const };
+      }
+      if (postAuth.refresh !== expectedRefresh && postAuth.refresh !== refreshState.rotatedRefresh) {
+        return { error: 'OAUTH_ACCOUNT_CHANGED', windows: [], signIn: 'kept' as const };
+      }
+      const effectiveTier =
+        (typeof postAuth.subscriptionTier === 'string' && postAuth.subscriptionTier) ||
+        auth.subscriptionTier;
+      const plan = formatSubscriptionPlan(effectiveTier);
+      const user =
+        (typeof postAuth.accountId === 'string' && postAuth.accountId) ||
+        (typeof auth.accountId === 'string' && auth.accountId ? auth.accountId : undefined);
       return {
         ...(plan ? { plan } : {}),
-        ...(typeof auth.accountId === 'string' && auth.accountId ? { user: auth.accountId } : {}),
+        ...(user ? { user } : {}),
         windows,
         signIn: 'kept',
       };

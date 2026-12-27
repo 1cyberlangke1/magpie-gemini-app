@@ -47,6 +47,8 @@ export interface NativeTurnContext {
   nativeSearchMaxPromptBytes?: number | undefined;
   toolLimits?: PromptToolLimitsInput | PromptToolLimits | null | undefined;
   deferToolCalls?: boolean | undefined;
+  holdSoftErrorPrefix?: boolean | undefined;
+  rejectParallelCallSalvage?: boolean | undefined;
   getOutputCommitState?: (() => { publishedBytes: number; toolCallCount: number; streamCommitted?: boolean | undefined }) | undefined;
   outputMode?: string | undefined;
   accountTest?: boolean | undefined;
