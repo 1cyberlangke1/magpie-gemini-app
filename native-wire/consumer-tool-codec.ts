@@ -70,7 +70,14 @@ export function buildConsumerToolInitial({ userText, userTextBytes, images = [],
               : 'NATIVE_SEARCH_IMAGES_UNSUPPORTED',
         );
       }
-      if (imageList.some(img => !object(img) || attachmentKindForMime(img.mimeType) !== 'image')) {
+      const invalidMedia = nativeToolMode === 'video_generation'
+        ? imageList.some(img => {
+            if (!object(img)) return true;
+            const kind = attachmentKindForMime(img.mimeType);
+            return kind !== 'image' && kind !== 'video';
+          })
+        : imageList.some(img => !object(img) || attachmentKindForMime(img.mimeType) !== 'image');
+      if (invalidMedia) {
         rejectTool(
           nativeToolMode === 'image_generation'
             ? 'NATIVE_IMAGE_GENERATION_MEDIA_UNSUPPORTED'

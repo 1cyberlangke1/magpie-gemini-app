@@ -21,7 +21,6 @@ import type { MediaGenerationError } from './native-media-errors.ts';
 import { bestEffort } from '../best-effort.ts';
 import { resolveNativeImageAttachments } from './image-upload.ts';
 import type { ImageBlobCache, uploadNativeImages } from './image-upload.ts';
-import type { NormalizedReferenceImage } from './native-image-reference.ts';
 
 type ProtoFieldList = ReturnType<typeof parse>;
 type MediaLabel = 'image' | 'music' | 'video';
@@ -552,7 +551,7 @@ const STALE_BLOB_REJECTION_CODES = new Set([
 /** Upload reference images (if any) and return a pre-commit stale-blob eviction helper. */
 export async function prepareMediaReferenceImages(
   budget: MediaGenerationBudget,
-  images: readonly NormalizedReferenceImage[] | null | undefined,
+  images: readonly { data: Buffer; mimeType: string; [key: string]: unknown }[] | null | undefined,
   {
     accountId = null,
     blobCache = null,

@@ -136,6 +136,8 @@ export interface OpenCodeAuthHookDeps {
   autoDeleteIdleEnabled?: boolean | undefined;
   autoDeleteIdleHours?: number | undefined;
   streamThoughts?: boolean | undefined;
+  defaultReasoningEffort?: string | number | undefined;
+  maxRecoveryRetries?: string | number | undefined;
   timeoutMs?: number | string | undefined;
   prefixCacheStore?: ContinuationStore | null | undefined;
   prefixCachePersist?: boolean | string | null | undefined;
@@ -293,6 +295,8 @@ export function createOpenCodeAuthHook({
   prefixCache,
   prefixCacheMaxEntries,
   streamThoughts,
+  defaultReasoningEffort,
+  maxRecoveryRetries,
   timeoutMs,
   prefixCacheStore,
   prefixCachePersist,
@@ -887,6 +891,14 @@ export function createOpenCodeAuthHook({
       typeof providerOptions?.prefixCache === 'boolean'
         ? () => providerOptions.prefixCache as boolean
         : () => prefixCache ?? resolvePrefixCacheEnabled(env);
+    const effectiveDefaultReasoningEffort =
+      providerOptions?.defaultReasoningEffort !== undefined
+        ? (providerOptions.defaultReasoningEffort as string | number)
+        : defaultReasoningEffort;
+    const effectiveMaxRecoveryRetries =
+      providerOptions?.maxRecoveryRetries !== undefined
+        ? (providerOptions.maxRecoveryRetries as string | number)
+        : maxRecoveryRetries;
     const effectiveTimeoutMs =
       parseOpenCodeTimeoutMs(providerOptions?.timeoutMs) ??
       parseOpenCodeTimeoutMs(timeoutMs) ??
@@ -901,6 +913,8 @@ export function createOpenCodeAuthHook({
         getSubscriptionTier: () => tierState.tier,
         prefixCacheEnabled: effectivePrefixCache,
         streamThoughts: effectiveStreamThoughts,
+        ...(effectiveDefaultReasoningEffort !== undefined ? { defaultReasoningEffort: effectiveDefaultReasoningEffort } : {}),
+        ...(effectiveMaxRecoveryRetries !== undefined ? { maxRecoveryRetries: effectiveMaxRecoveryRetries } : {}),
         timeoutMs: effectiveTimeoutMs,
         env,
         ...(prefixCacheMaxEntries !== undefined ? { prefixCacheMaxEntries } : {}),

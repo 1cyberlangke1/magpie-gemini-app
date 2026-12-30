@@ -124,6 +124,7 @@ export class NativeDirectProvider {
             allowAutoModel: this.allowAutoModel,
             ...(context.nativeSearchMaxPromptBytes !== undefined ? { nativeSearchMaxPromptBytes: context.nativeSearchMaxPromptBytes } : {}),
             ...(effectiveToolLimits !== undefined ? { toolLimits: effectiveToolLimits } : {}),
+            ...(context.defaultThinkingLevel !== undefined ? { defaultThinkingLevel: context.defaultThinkingLevel } : {}),
             ...(context.imageCache ? { _imageCache: context.imageCache } : {}),
           });
     if (body.native_search || body.native_youtube) return this.runNativeTool(accountId, body, onDelta, { ...context, timeoutMs });

@@ -2,6 +2,7 @@ import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts
 import {
   formatUnsupportedNativeToolGuidance,
   isUnsupportedNativeToolCode,
+  normalizeNativeToolReportReason,
 } from '../../src/gateway/native-tool-guidance.ts';
 import { formatQuotaAuthRejectedGuidance, formatQuotaResetDisplay } from '../../src/gateway/quota.ts';
 import { QUOTA_DOWNGRADE_REASONS, quotaDowngradeCode } from '../../src/gateway/quota-failover.ts';
@@ -234,6 +235,10 @@ export function jsonErrorResponse(error: unknown): Response {
   if (typeof view.providerAttempts === 'number' && Number.isSafeInteger(view.providerAttempts) && view.providerAttempts > 0) {
     headers['x-gemini-provider-attempts'] = String(view.providerAttempts);
   }
+  const nativeToolReportReason =
+    code === 'UNSUPPORTED_NATIVE_TOOL_REPORT'
+      ? normalizeNativeToolReportReason(view.nativeToolReportReason)
+      : null;
   return new Response(
     JSON.stringify({
       error: {
@@ -242,6 +247,7 @@ export function jsonErrorResponse(error: unknown): Response {
         code,
         param: view.param ?? null,
         ...(quotaReason ? { quota_reason: quotaReason } : {}),
+        ...(nativeToolReportReason ? { native_tool_report_reason: nativeToolReportReason } : {}),
       },
     }),
     {

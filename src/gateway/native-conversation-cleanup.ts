@@ -1,6 +1,6 @@
 // Bounded best-effort listing and deletion of Robin conversations.
 import { decodeSafeUint, lengthDelimited as m, parse, varintField } from "../../native-wire/protobuf.ts";
-import { buildRequestMetadata } from "../../native-wire/robin-current.ts";
+import { buildRequestMetadata, NATIVE_VERSION } from "../../native-wire/robin-current.ts";
 import { connectHttp2 } from "./outbound-proxy.ts";
 import { hasControlChars } from '../text-guards.ts';
 import { isValidUnaryAccessToken, isValidUnaryTimeoutMs, ROBIN_ORIGIN, sendUnaryGrpcRaw } from './unary-grpc-transport.ts';
@@ -261,7 +261,7 @@ export async function listNativeConversationsPage(
   if (tokenNorm.buffer) reqParts.push(m(2, tokenNorm.buffer));
   // Field 4 carries RequestMetadata (clientType=21, uiSource=1) so Robin checks
   // mobile/native ToS status instead of rejecting accounts without web ToS (grpc 9).
-  reqParts.push(m(4, buildRequestMetadata({ clientType: 21, uiSource: 1, languageCode: "en", interfaceLanguageCode: "en" })));
+  reqParts.push(m(4, buildRequestMetadata({ clientType: 21, clientVersion: NATIVE_VERSION, uiSource: 1, languageCode: "en", interfaceLanguageCode: "en" })));
   const payload = Buffer.concat(reqParts);
 
   const outcome = await sendUnaryGrpcRaw({

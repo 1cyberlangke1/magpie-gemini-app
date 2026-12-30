@@ -142,4 +142,30 @@ export function freeTierEffectiveModel(model: unknown): string {
 // 4=medium (verified across Helium/Neon/Carbon), 2=high (normal-turn default).
 // Robin does not currently expose a synchronous xhigh level (tested values 5-7
 // silently downgrade to 1/low upstream), so xhigh stays on the highest synchronous level (2).
+export const DEFAULT_THINKING_LEVEL = 2;
 export const REASONING_EFFORT_LEVELS: Readonly<Record<string, number>> = Object.freeze({ none: 0, minimal: 0, low: 1, medium: 4, high: 2, xhigh: 2 });
+export function resolveDefaultThinkingLevel(
+  value: unknown = process.env.GEMINI_DEFAULT_REASONING_EFFORT,
+  { fallback = DEFAULT_THINKING_LEVEL }: { fallback?: number } = {},
+): number {
+  const safeFallback = isSynchronousThinkingLevel(fallback) ? fallback : DEFAULT_THINKING_LEVEL;
+  if (value === undefined || value === null) return safeFallback;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (!normalized) return safeFallback;
+    if (normalized === 'off') return 0;
+    if (Object.hasOwn(REASONING_EFFORT_LEVELS, normalized)) return REASONING_EFFORT_LEVELS[normalized] as number;
+  }
+  return safeFallback;
+}
+export function resolveDefaultThinkingLevelEnv(
+  env: NodeJS.ProcessEnv | null | undefined = process.env,
+  explicit?: unknown,
+): number {
+  if (isSynchronousThinkingLevel(explicit)) return explicit;
+  if (typeof explicit === 'string' && explicit.trim()) {
+    const parsedExplicit = resolveDefaultThinkingLevel(explicit, { fallback: -1 });
+    if (isSynchronousThinkingLevel(parsedExplicit)) return parsedExplicit;
+  }
+  return resolveDefaultThinkingLevel(env?.GEMINI_DEFAULT_REASONING_EFFORT);
+}

@@ -256,9 +256,13 @@ export async function startNativeVideoGeneration(
   });
   const targetFormat = normalizedRequest.format === 'gif' ? 'gif' : 'mp4';
 
+  const referenceAttachments = [
+    ...(Array.isArray(normalizedRequest.images) ? normalizedRequest.images : []),
+    ...(Array.isArray(normalizedRequest.videos) ? normalizedRequest.videos : []),
+  ];
   const { uploadedImages, turnRemaining, evictStaleCachedBlobs: evictStaleBlobs } = await prepareMediaReferenceImages(
     budget,
-    normalizedRequest.images,
+    referenceAttachments,
     { accountId, blobCache, uploadImages, signal, now, mediaTitle: 'Video' },
   );
 

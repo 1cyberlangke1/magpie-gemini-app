@@ -2,7 +2,7 @@ import { codePointLength } from './prompt-tool-schema.ts';
 import { plainObject, protocolError } from './tool-protocol.ts';
 import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, normalizeImageUrl, normalizeAudioInput, normalizeVideoUrl, normalizeDocumentFile, resolveMaxImages } from './image-input.ts';
 import type { ValidatedImageCache } from './image-input.ts';
-import { NATIVE_MODELS, canonicalModel, fixedThinkingLevelFor, ignoresThinkingInput, REASONING_EFFORT_LEVELS } from './openai-models.ts';
+import { DEFAULT_THINKING_LEVEL, NATIVE_MODELS, canonicalModel, fixedThinkingLevelFor, ignoresThinkingInput, isSynchronousThinkingLevel, REASONING_EFFORT_LEVELS, resolveDefaultThinkingLevel } from './openai-models.ts';
 import type { CanonicalContentPart, RequestRecord } from './openai-canonical-types.ts';
 import { isSafeWebUrl } from './image-url.ts';
 
@@ -45,7 +45,7 @@ export function resolveMaxPromptChars(env: NodeJS.ProcessEnv | null | undefined 
   const configured = Number(env?.GEMINI_PROMPT_MAX_CHARS);
   return Number.isSafeInteger(configured) && configured > 0 ? Math.min(configured, PROMPT_MAX_BYTES) : PROMPT_MAX_BYTES;
 }
-function thinkingSettings(body: RequestRecord): number {
+function thinkingSettings(body: RequestRecord, { defaultThinkingLevel }: { defaultThinkingLevel?: number | undefined } = {}): number {
   const controls: number[] = [];
   for (const effort of [body.reasoning_effort, (body.reasoning as Record<string, unknown> | undefined)?.effort]) {
     if (effort === undefined) continue;
@@ -57,7 +57,10 @@ function thinkingSettings(body: RequestRecord): number {
     controls.push(body.thinking_level as number);
   }
   if (controls.some(level => level !== controls[0])) fail('CONFLICTING_THINKING_SETTINGS');
-  const level = controls[0] ?? 2;
+  const fallbackLevel = isSynchronousThinkingLevel(defaultThinkingLevel)
+    ? defaultThinkingLevel
+    : resolveDefaultThinkingLevel();
+  const level = controls[0] ?? fallbackLevel;
   if (level === 3) fail('NATIVE_DEEP_THINK_UNSUPPORTED', 422);
   return level;
 }
@@ -276,16 +279,21 @@ export function requestedModel(body: RequestRecord): { search: boolean; nativeTo
     alias: typeof model === 'string' ? canonicalModel(model) : model,
   };
 }
-export function settings(body: RequestRecord, { allowAutoModel = true }: { allowAutoModel?: boolean } = {}): CanonicalSettings {
+export function settings(body: RequestRecord, { allowAutoModel = true, defaultThinkingLevel }: { allowAutoModel?: boolean; defaultThinkingLevel?: number | undefined } = {}): CanonicalSettings {
   const allowedModels: readonly string[] = allowAutoModel ? NATIVE_MODELS : NATIVE_MODELS;
   const { nativeTool, model, alias } = requestedModel(body);
   if (typeof model !== 'string') fail('UNSUPPORTED_MODEL', 400, 'model');
   const aliasStr = alias as string;
   if (!allowedModels.includes(aliasStr)) fail('UNSUPPORTED_MODEL', 400, 'model');
   // A fixed-level model (or Auto smart selection) carries a fixed/absent wire level, so caller
-  // thinking hints are ignored rather than rejected. Native tool modes keep strict validation.
+  // thinking hints are ignored rather than rejected. Native tool modes keep strict validation,
+  // and native_youtube keeps its safe default (high/2) unless the caller specifies a level.
   const fixedLevel = fixedThinkingLevelFor(aliasStr);
-  const thinking = fixedLevel ?? (ignoresThinkingInput(aliasStr, { nativeTool }) ? null : thinkingSettings(body));
+  const thinking = fixedLevel ?? (ignoresThinkingInput(aliasStr, { nativeTool })
+    ? null
+    : thinkingSettings(body, {
+        defaultThinkingLevel: body.native_youtube === true ? DEFAULT_THINKING_LEVEL : defaultThinkingLevel,
+      }));
   if (body.stream !== undefined && typeof body.stream !== 'boolean') fail('INVALID_STREAM', 400, 'stream');
   if (body.native_search !== undefined && typeof body.native_search !== 'boolean' && body.native_search !== 'auto') fail('INVALID_NATIVE_SEARCH', 400, 'native_search');
   if (body.native_youtube !== undefined && typeof body.native_youtube !== 'boolean') fail('INVALID_NATIVE_YOUTUBE', 400, 'native_youtube');

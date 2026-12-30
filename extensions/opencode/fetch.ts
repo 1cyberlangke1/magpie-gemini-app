@@ -3,10 +3,15 @@ import { NativeDirectProvider, type NativeTurnResult } from '../../src/native-pr
 import { extractEarliestQuotaReset, type QuotaResetInfoLike } from '../../src/gateway/quota.ts';
 import { openDirectTurn as defaultOpenDirectTurn } from '../../src/gateway/native-transport.ts';
 import { createImageBlobCache } from '../../src/gateway/image-upload.ts';
-import { automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.ts';
+import {
+  automaticRecoveryKind as defaultAutomaticRecoveryKind,
+  maxAutomaticRecoveryRetries,
+  resolveMaxRecoveryRetriesEnv,
+} from '../../src/gateway/automatic-recovery.ts';
 import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.ts';
 import { measurePromptImagePayload, estimateUsage } from '../../src/openai-usage.ts';
-import { CANONICAL_BUILT, freeTierEffectiveModel, ignoresThinkingInput, normalizeChatRequest, toChatAnnotations } from '../../src/openai-contract.ts';
+import { CANONICAL_BUILT, freeTierEffectiveModel, ignoresThinkingInput, normalizeChatRequest, resolveDefaultThinkingLevelEnv, toChatAnnotations } from '../../src/openai-contract.ts';
+import { normalizeNativeToolReportReason } from '../../src/gateway/native-tool-guidance.ts';
 import { ContinuationCache, buildContinuationPlan } from '../../src/gateway/continuation-cache.ts';
 import type { AutoCleanupTokenProvider, ConversationAutoCleanup } from '../../src/gateway/conversation-auto-cleanup.ts';
 import type { ContinuationBodyView, ContinuationGuard, ContinuationPlan } from '../../src/gateway/continuation-cache.ts';
@@ -87,6 +92,8 @@ export interface OpenCodeFetchDeps {
   ssePrefixBufferBytes?: number | undefined;
   env?: NodeJS.ProcessEnv | undefined;
   streamThoughts?: boolean | undefined;
+  defaultReasoningEffort?: string | number | undefined;
+  maxRecoveryRetries?: string | number | undefined;
   prefixCacheEnabled?: boolean | (() => boolean) | undefined;
   prefixCacheMaxEntries?: number | undefined;
   prefixCacheStore?: ContinuationStore | null | undefined;
@@ -145,6 +152,8 @@ export function createOpenCodeFetch({
   ssePrefixBufferBytes = DEFAULT_SSE_PREFIX_BUFFER_BYTES,
   env,
   streamThoughts = true,
+  defaultReasoningEffort,
+  maxRecoveryRetries,
   prefixCacheEnabled: prefixCacheEnabledOption,
   prefixCacheMaxEntries,
   prefixCacheStore,
@@ -161,6 +170,8 @@ export function createOpenCodeFetch({
     openTurn === (defaultOpenDirectTurn as unknown as OpenTurnFunction)
       ? (token, turnOpts) => (defaultOpenDirectTurn as unknown as OpenTurnFunction)(token, turnOpts, { env })
       : openTurn;
+  const effectiveDefaultThinkingLevel = resolveDefaultThinkingLevelEnv(env, defaultReasoningEffort);
+  const effectiveMaxRecoveryRetries = resolveMaxRecoveryRetriesEnv(env, maxRecoveryRetries);
   const resolvedPrefixCacheStore = resolveContinuationStore({
     continuationCache: sharedContinuationCache,
     prefixCacheStore,
@@ -333,7 +344,10 @@ export function createOpenCodeFetch({
           ...(currentClientInstanceId ? { clientInstanceId: currentClientInstanceId } : {}),
         },
       );
-      const canonicalBody = normalizeChatRequest(payload, { allowAutoModel: isAuto });
+      const canonicalBody = normalizeChatRequest(payload, {
+        allowAutoModel: isAuto,
+        defaultThinkingLevel: effectiveDefaultThinkingLevel,
+      });
 
       const accountCacheId = currentAccountKey || (currentEpoch !== undefined ? `epoch-${String(currentEpoch)}` : PREFIX_CACHE_ACCOUNT_ID);
       const accountPartition = `${accountCacheId}\0${cachePartition}`;
@@ -379,6 +393,7 @@ export function createOpenCodeFetch({
         includeThoughts: streamThoughts,
         deferToolCalls: true,
         rejectParallelCallSalvage: true,
+        defaultThinkingLevel: effectiveDefaultThinkingLevel,
         signal,
         recoveryCode,
         recoveryReason: typeof recoveryReason === 'string' ? recoveryReason : null,
@@ -460,7 +475,7 @@ export function createOpenCodeFetch({
             continue;
           }
           const kind = automaticRecoveryKind(err, payload.model as string, { allowAutoModel: isAuto });
-          const maxRetries = kind === 'tool_protocol' || kind === 'structured_output' ? 2 : 1;
+          const maxRetries = maxAutomaticRecoveryRetries(kind, effectiveMaxRecoveryRetries);
           if (kind && kind !== 'quota' && attempts < maxRetries) {
             attempts++;
             recoveryCode = errView.code as string;
@@ -1131,11 +1146,16 @@ export function createOpenCodeFetch({
           const errView = codedErrorView(err);
           const rawErrCode = errView.code;
           const errCode = typeof rawErrCode === 'string' && rawErrCode ? rawErrCode : 'UPSTREAM_ERROR';
+          const nativeToolReportReason =
+            errCode === 'UNSUPPORTED_NATIVE_TOOL_REPORT'
+              ? normalizeNativeToolReportReason(errView.nativeToolReportReason)
+              : null;
           await pushSse(
             `data: ${JSON.stringify({
               error: {
                 code: errCode,
                 message: formatOpenCodeErrorMessage(errCode, err, upstreamMessage) || 'Generation failed',
+                ...(nativeToolReportReason ? { native_tool_report_reason: nativeToolReportReason } : {}),
               },
               incomplete: true,
             })}\n\n`,

@@ -20,13 +20,13 @@ import type { CanonicalBody, CanonicalMessage, CanonicalToolCall, ChatRequestPay
 
 export { CANONICAL_BUILT } from './openai-canonical-types.ts';
 export type { RequestRecord, ChatRequestPayload, UrlCitationAnnotation, CanonicalContentPart, CanonicalToolCall, CanonicalMessage, CanonicalBuilt, CanonicalBody, ProviderResult, ResponseWriterLike } from './openai-canonical-types.ts';
-export { NATIVE_MODELS, MODEL_ALIASES, MODEL_MODES, hasFastAttribution, temporaryChatForMode, SYNCHRONOUS_THINKING_LEVELS, isSynchronousThinkingLevel, MODEL_ATTRIBUTION, ATTRIBUTION_TESTS, requiresAttribution, hasExpectedAttribution, fixedThinkingLevelFor, ignoresThinkingInput, FREE_TIER_MODELS, FREE_TIER_DEFAULT_MODEL, freeTierEffectiveModel, NATIVE_SEARCH_THINKING_LEVELS, NATIVE_YOUTUBE_THINKING_LEVELS, isNativeSearchModeAllowed, isNativeYoutubeModeAllowed, isNativeToolThinkingPromotionAllowed, extractPublicYouTubeVideoId, hasPublicYouTubeUrl, MODEL_SPECS, canonicalModel, REASONING_EFFORT_LEVELS } from './openai-models.ts';
+export { DEFAULT_THINKING_LEVEL, NATIVE_MODELS, MODEL_ALIASES, MODEL_MODES, hasFastAttribution, temporaryChatForMode, SYNCHRONOUS_THINKING_LEVELS, isSynchronousThinkingLevel, MODEL_ATTRIBUTION, ATTRIBUTION_TESTS, requiresAttribution, hasExpectedAttribution, fixedThinkingLevelFor, ignoresThinkingInput, FREE_TIER_MODELS, FREE_TIER_DEFAULT_MODEL, freeTierEffectiveModel, NATIVE_SEARCH_THINKING_LEVELS, NATIVE_YOUTUBE_THINKING_LEVELS, isNativeSearchModeAllowed, isNativeYoutubeModeAllowed, isNativeToolThinkingPromotionAllowed, extractPublicYouTubeVideoId, hasPublicYouTubeUrl, MODEL_SPECS, canonicalModel, REASONING_EFFORT_LEVELS, resolveDefaultThinkingLevel, resolveDefaultThinkingLevelEnv } from './openai-models.ts';
 export type { ModelSpec } from './openai-models.ts';
 export { PROMPT_MAX_BYTES, DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES, NATIVE_YOUTUBE_PROMPT_MAX_BYTES, resolveNativeSearchMaxPromptBytes, MAX_STRIPPED_REASONING_BYTES, MAX_MESSAGES } from './openai-request-validation.ts';
 export { buildToolTailReminder, buildCanonicalPrompt } from './openai-canonical-prompt.ts';
 export { toChatAnnotations, writeChatResponse } from './openai-response-writers.ts';
 
-export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoModel = false, maxImages = MAX_IMAGES, nativeSearchMaxPromptBytes, toolLimits, _imageCache, _responseFormat }: { allowAutoModel?: boolean; maxImages?: number | null; nativeSearchMaxPromptBytes?: unknown; toolLimits?: PromptToolLimitsInput | PromptToolLimits | null | undefined; _imageCache?: ValidatedImageCache; _responseFormat?: NormalizedResponseFormat | undefined } = {}): CanonicalBody {
+export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoModel = false, maxImages = MAX_IMAGES, nativeSearchMaxPromptBytes, toolLimits, defaultThinkingLevel, _imageCache, _responseFormat }: { allowAutoModel?: boolean; maxImages?: number | null; nativeSearchMaxPromptBytes?: unknown; toolLimits?: PromptToolLimitsInput | PromptToolLimits | null | undefined; defaultThinkingLevel?: number | undefined; _imageCache?: ValidatedImageCache; _responseFormat?: NormalizedResponseFormat | undefined } = {}): CanonicalBody {
   const imageLimit = resolveMaxImages(maxImages);
   const resolvedToolLimits = toolLimits === undefined ? undefined : resolvePromptToolLimits(toolLimits);
   const imageCache = _imageCache ?? createValidatedImageCache();
@@ -36,7 +36,7 @@ export function normalizeChatRequest(payload: ChatRequestPayload, { allowAutoMod
   const requested = requestedModel(payload);
   const ignoreEffort = typeof requested.alias === 'string' && ignoresThinkingInput(requested.alias, { nativeTool: requested.nativeTool });
   const compat = compatibility(payload, { ignoreEffort });
-  const resolved = settings(payload, { allowAutoModel });
+  const resolved = settings(payload, { allowAutoModel, defaultThinkingLevel });
   const response_format = _responseFormat !== undefined ? _responseFormat : normalizeChatResponseFormat(payload.response_format);
   if (resolved.native_search && resolved.native_youtube) fail('NATIVE_TOOL_CONFLICT');
   if (resolved.native_search || resolved.native_youtube) {

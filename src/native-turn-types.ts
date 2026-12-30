@@ -46,6 +46,7 @@ export interface NativeTurnContext {
   includeThoughts?: boolean | undefined;
   nativeSearchMaxPromptBytes?: number | undefined;
   toolLimits?: PromptToolLimitsInput | PromptToolLimits | null | undefined;
+  defaultThinkingLevel?: number | undefined;
   deferToolCalls?: boolean | undefined;
   holdSoftErrorPrefix?: boolean | undefined;
   rejectParallelCallSalvage?: boolean | undefined;

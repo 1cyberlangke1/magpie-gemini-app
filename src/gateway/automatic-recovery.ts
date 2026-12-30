@@ -20,6 +20,33 @@ const codeIn = (set: ReadonlySet<string>, code: unknown): boolean => typeof code
 export const TOOL_ERRORS = new Set(['MALFORMED_TOOL_CALL', 'INVALID_TOOL_JSON', 'TRUNCATED_TOOL_CALL', 'INVALID_TOOL_CALL',
   'INVALID_TOOL_ARGUMENTS', 'UNDECLARED_TOOL', 'TOOL_ARGUMENT_SCHEMA_MISMATCH', 'TOOL_CHOICE_NOT_SATISFIED',
   'TOOL_CHOICE_MISMATCH', 'TOOL_CALL_NOT_ALLOWED', 'PARALLEL_TOOL_CALLS_DISABLED']);
+const DEFAULT_MAX_TOOL_RECOVERY_RETRIES = 2;
+const DEFAULT_MAX_GENERAL_RECOVERY_RETRIES = 1;
+function parseMaxRecoveryRetries(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const num = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && /^\s*[0-2]\s*$/.test(value)
+      ? Number(value.trim())
+      : Number.NaN;
+  return Number.isSafeInteger(num) && num >= 0 && num <= DEFAULT_MAX_TOOL_RECOVERY_RETRIES ? num : null;
+}
+export function resolveMaxRecoveryRetriesEnv(
+  env: NodeJS.ProcessEnv | null | undefined = process.env,
+  explicit?: unknown,
+): number | null {
+  const fromExplicit = parseMaxRecoveryRetries(explicit);
+  if (fromExplicit !== null) return fromExplicit;
+  return parseMaxRecoveryRetries(env?.GEMINI_MAX_RECOVERY_RETRIES);
+}
+export function maxAutomaticRecoveryRetries(kind: string | null | undefined, cap: number | null | undefined = null): number {
+  if (!kind || kind === 'quota') return 0;
+  if (kind === 'transport') return DEFAULT_MAX_GENERAL_RECOVERY_RETRIES;
+  const base = kind === 'tool_protocol' || kind === 'structured_output'
+    ? DEFAULT_MAX_TOOL_RECOVERY_RETRIES
+    : DEFAULT_MAX_GENERAL_RECOVERY_RETRIES;
+  return cap === null ? base : Math.min(base, cap);
+}
 const STRUCTURED_OUTPUT_ERRORS = new Set(['INVALID_STRUCTURED_OUTPUT_JSON', 'STRUCTURED_OUTPUT_SCHEMA_MISMATCH']);
 const TRANSPORT_ERRORS = new Set(['NATIVE_STREAM_RESET', 'NATIVE_CONNECTION_FAILED', 'NATIVE_STREAM_FAILED', 'NATIVE_STREAM_CLOSED_EARLY']);
 const JSON_REASON_HINTS: Readonly<Record<string, string>> = Object.freeze({
