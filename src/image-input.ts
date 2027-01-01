@@ -15,6 +15,9 @@ export const SUPPORTED_IMAGE_MIMES = Object.freeze(
   Object.keys(NATIVE_ATTACHMENT_EXTENSIONS).filter(mime => attachmentKindForMime(mime) === 'image'),
 );
 const SUPPORTED_IMAGE_MIME_SET = new Set(SUPPORTED_IMAGE_MIMES);
+const SUPPORTED_DOCUMENT_MIME_SET = new Set(
+  Object.keys(NATIVE_ATTACHMENT_EXTENSIONS).filter(mime => attachmentKindForMime(mime) === 'document'),
+);
 export const AUDIO_FORMAT_MIMES: Readonly<Record<string, string>> = Object.freeze({
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
@@ -298,7 +301,7 @@ export function decodeDocumentDataUrl(urlInput: unknown, decodedCache?: unknown)
     unsupportedUrlCode: 'UNSUPPORTED_DOCUMENT_URL',
     invalidDataUrlCode: 'INVALID_DOCUMENT_DATA_URL',
     unsupportedFormatCode: 'UNSUPPORTED_DOCUMENT_FORMAT',
-    resolveMime: (rawMime: string): string => (rawMime === 'application/pdf' ? 'application/pdf' : ''),
+    resolveMime: (rawMime: string): string => (SUPPORTED_DOCUMENT_MIME_SET.has(rawMime) ? rawMime : ''),
   });
 }
 export function normalizeDocumentFile(file: unknown, decodedCache?: unknown): { file_data: string; filename?: string } {

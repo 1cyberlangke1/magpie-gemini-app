@@ -24,8 +24,10 @@ import { isInTestRunner, resolveContinuationStore } from '../../src/gateway/cont
 import {
   fetchGoogleHistory,
   fetchGoogleMemory,
+  fetchGoogleWatermark,
   updateGoogleHistory,
   updateGoogleMemory,
+  updateGoogleWatermark,
 } from '../../src/gateway/subscription.ts';
 import { acceptGoogleMainTerms } from '../../src/gateway/terms.ts';
 import {
@@ -239,9 +241,10 @@ function createDefaultPageAccountPrivacyAdapter(
         return { value: null, error: extractSafePrivacyErrorCode(err) };
       }
     };
-    const [historyRes, memoryRes] = await Promise.all([
+    const [historyRes, memoryRes, watermarkRes] = await Promise.all([
       readOne((token) => fetchGoogleHistory(token)),
       readOne((token) => fetchGoogleMemory(token)),
+      readOne((token) => fetchGoogleWatermark(token)),
     ]);
     return {
       accountId: target.accountId,
@@ -249,8 +252,10 @@ function createDefaultPageAccountPrivacyAdapter(
       ...(target.plan ? { plan: target.plan } : {}),
       history: historyRes.value,
       memory: memoryRes.value,
+      watermark: watermarkRes.value,
       ...(historyRes.error ? { historyError: historyRes.error } : {}),
       ...(memoryRes.error ? { memoryError: memoryRes.error } : {}),
+      ...(watermarkRes.error ? { watermarkError: watermarkRes.error } : {}),
     };
   };
 
@@ -316,6 +321,11 @@ function createDefaultPageAccountPrivacyAdapter(
     async setMemory(enabled: boolean, accountId?: string): Promise<PageAccountPrivacyStatus> {
       const target = await resolveWriteTarget(accountId);
       await withTargetToken(target, (token) => updateGoogleMemory(token, enabled));
+      return getStatus();
+    },
+    async setWatermark(enabled: boolean, accountId?: string): Promise<PageAccountPrivacyStatus> {
+      const target = await resolveWriteTarget(accountId);
+      await withTargetToken(target, (token) => updateGoogleWatermark(token, enabled));
       return getStatus();
     },
     async listConversations(accountId?: string): Promise<PageAccountConversationsResult> {

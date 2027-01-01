@@ -108,13 +108,15 @@ const UPDATE_PREFERENCES_RPC = '/assistant.mobile.robin.RobinService/UpdateUserP
 // Robin UserPreferences:
 // - field 5 (bard_activity_enabled): Gemini Apps Activity / History (read + explicit confirmed write).
 // - field 78 (enable_personal_context_gemini): Gemini App Settings -> Personal Intelligence -> Memory (read + explicit confirmed write).
+// - field 185 (enable_visible_watermark): Gemini App Settings -> Media Watermark (visible corner logo; read + explicit confirmed write).
 interface RobinPreferenceSpec {
   readonly field: number;
   readonly path: string;
-  readonly code: 'HISTORY' | 'MEMORY';
+  readonly code: 'HISTORY' | 'MEMORY' | 'WATERMARK';
 }
 const HISTORY_PREF: RobinPreferenceSpec = { field: 5, path: 'bard_activity_enabled', code: 'HISTORY' };
 const MEMORY_PREF: RobinPreferenceSpec = { field: 78, path: 'enable_personal_context_gemini', code: 'MEMORY' };
+const WATERMARK_PREF: RobinPreferenceSpec = { field: 185, path: 'enable_visible_watermark', code: 'WATERMARK' };
 
 const preferenceMask = (pref: RobinPreferenceSpec): Buffer => lengthDelimited(1, Buffer.from(pref.path));
 const preferenceMetadata = (): Buffer =>
@@ -222,4 +224,19 @@ export function updateGoogleMemory(
   options?: FetchGoogleSubscriptionOptions,
 ): Promise<void> {
   return writeUserPreference(accessToken, MEMORY_PREF, enabled, options);
+}
+
+export function fetchGoogleWatermark(
+  accessToken: string,
+  options?: FetchGoogleSubscriptionOptions,
+): Promise<boolean | null> {
+  return readUserPreference(accessToken, WATERMARK_PREF, options);
+}
+
+export function updateGoogleWatermark(
+  accessToken: string,
+  enabled: boolean,
+  options?: FetchGoogleSubscriptionOptions,
+): Promise<void> {
+  return writeUserPreference(accessToken, WATERMARK_PREF, enabled, options);
 }

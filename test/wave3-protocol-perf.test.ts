@@ -301,7 +301,7 @@ void test('decodeDocumentDataUrl and decodeVideoDataUrl share header parsing and
   expectErrorCode(() => decodeDocumentDataUrl('data:application/pdf;base64'), 'INVALID_DOCUMENT_DATA_URL', 400);
   expectErrorCode(() => decodeDocumentDataUrl('data:application/pdf;base64,'), 'INVALID_DOCUMENT_DATA_URL', 400);
   expectErrorCode(() => decodeDocumentDataUrl('data:application/pdf;base64,!!!'), 'INVALID_DOCUMENT_DATA_URL', 400);
-  expectErrorCode(() => decodeDocumentDataUrl('data:text/plain;base64,AAAA'), 'UNSUPPORTED_DOCUMENT_FORMAT', 400);
+  expectErrorCode(() => decodeDocumentDataUrl('data:application/octet-stream;base64,AAAA'), 'UNSUPPORTED_DOCUMENT_FORMAT', 400);
 
   expectErrorCode(() => decodeVideoDataUrl(null), 'INVALID_VIDEO_URL', 400);
   expectErrorCode(() => decodeVideoDataUrl('https://example.com/a.mp4'), 'UNSUPPORTED_VIDEO_URL', 400);

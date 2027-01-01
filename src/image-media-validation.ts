@@ -7,6 +7,16 @@ function fail(code: string, status: number = 400): never {
 export const MAX_GIF_BLOCKS = 16384;
 export const MAX_GIF_SUBBLOCKS = 262144;
 const pngMagic = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const OOXML_DOCUMENT_MIME_SET = new Set([
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
+const TEXT_DOCUMENT_MIME_SET = new Set([
+  'text/plain', 'text/markdown', 'text/csv', 'application/json', 'text/html', 'application/xml', 'text/xml',
+]);
+const ZIP_EOCD_SIG = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
 let crcTable: Uint32Array | null = null;
 export function jsCrc32(bytes: Uint8Array): number {
   if (!crcTable) {
@@ -320,6 +330,19 @@ export function validateMediaContainer(bytes: Buffer, mimeType: string): void {
     const tail = bytes.toString('latin1', tailStart);
     const eofIdx = tail.lastIndexOf('%%EOF');
     if (eofIdx < 0 || tailStart + eofIdx <= headMatch.index + headMatch[0].length) fail('INVALID_MEDIA_BYTES');
+    return;
+  }
+  if (OOXML_DOCUMENT_MIME_SET.has(mimeType)) {
+    // Require ZIP local file header at offset 0 and a >=22-byte EOCD within trailing 65557 bytes (reject bare empty ZIP).
+    if (bytes.length < 30 || bytes.readUInt32LE(0) !== 0x04034b50) fail('INVALID_MEDIA_BYTES');
+    const tailStart = Math.max(4, bytes.length - 65557);
+    const eocdRel = bytes.subarray(tailStart).lastIndexOf(ZIP_EOCD_SIG);
+    if (eocdRel < 0 || bytes.length - (tailStart + eocdRel) < 22) fail('INVALID_MEDIA_BYTES');
+    return;
+  }
+  if (TEXT_DOCUMENT_MIME_SET.has(mimeType)) {
+    if (bytes.includes(0)) fail('INVALID_MEDIA_BYTES');
+    try { strictUtf8Decoder.decode(bytes); } catch { fail('INVALID_MEDIA_BYTES'); }
     return;
   }
   fail('UNSUPPORTED_MEDIA_FORMAT');

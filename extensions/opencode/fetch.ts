@@ -89,7 +89,7 @@ export interface OpenCodeFetchDeps {
   keepaliveMs?: number | undefined;
   sseHighWaterBytes?: number | undefined;
   sseMaxBufferedBytes?: number | undefined;
-  ssePrefixBufferBytes?: number | undefined;
+  ssePrefixBufferBytes?: number | string | undefined;
   env?: NodeJS.ProcessEnv | undefined;
   streamThoughts?: boolean | undefined;
   defaultReasoningEffort?: string | number | undefined;
@@ -110,6 +110,32 @@ const KEEPALIVE_INTERVAL_MS = 15_000;
 const DEFAULT_SSE_HIGH_WATER_BYTES = 256 * 1024;
 const DEFAULT_SSE_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 const DEFAULT_SSE_PREFIX_BUFFER_BYTES = 2048;
+const MAX_SSE_PREFIX_BUFFER_BYTES = 65536;
+const OPENCODE_SSE_PREFIX_BUFFER_BYTES_ENV = 'GEMINI_OPENCODE_SSE_PREFIX_BUFFER_BYTES';
+
+export function parseOpenCodeSsePrefixBufferBytes(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw >= 0 && raw <= MAX_SSE_PREFIX_BUFFER_BYTES ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= MAX_SSE_PREFIX_BUFFER_BYTES ? parsed : null;
+  }
+  return null;
+}
+
+export function resolveOpenCodeSsePrefixBufferBytes(
+  env: NodeJS.ProcessEnv = process.env,
+  explicit?: number | string,
+): number {
+  const explicitParsed = parseOpenCodeSsePrefixBufferBytes(explicit);
+  if (explicitParsed !== null) return explicitParsed;
+  const envParsed = parseOpenCodeSsePrefixBufferBytes(env[OPENCODE_SSE_PREFIX_BUFFER_BYTES_ENV]);
+  if (envParsed !== null) return envParsed;
+  return DEFAULT_SSE_PREFIX_BUFFER_BYTES;
+}
 const PREFIX_CACHE_OWNER = 'gemini-app';
 const PREFIX_CACHE_ACCOUNT_ID = 'opencode-session';
 const PRE_OUTPUT_CONTINUATION_FALLBACK_CODES = new Set([
@@ -149,7 +175,7 @@ export function createOpenCodeFetch({
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
   sseHighWaterBytes = DEFAULT_SSE_HIGH_WATER_BYTES,
   sseMaxBufferedBytes = DEFAULT_SSE_MAX_BUFFERED_BYTES,
-  ssePrefixBufferBytes = DEFAULT_SSE_PREFIX_BUFFER_BYTES,
+  ssePrefixBufferBytes,
   env,
   streamThoughts = true,
   defaultReasoningEffort,
@@ -172,6 +198,7 @@ export function createOpenCodeFetch({
       : openTurn;
   const effectiveDefaultThinkingLevel = resolveDefaultThinkingLevelEnv(env, defaultReasoningEffort);
   const effectiveMaxRecoveryRetries = resolveMaxRecoveryRetriesEnv(env, maxRecoveryRetries);
+  const effectiveSsePrefixBufferBytes = resolveOpenCodeSsePrefixBufferBytes(env, ssePrefixBufferBytes);
   const resolvedPrefixCacheStore = resolveContinuationStore({
     continuationCache: sharedContinuationCache,
     prefixCacheStore,
@@ -955,9 +982,7 @@ export function createOpenCodeFetch({
       })}\n\n`);
     };
 
-    const prefixBufferBytes = Number.isSafeInteger(ssePrefixBufferBytes) && ssePrefixBufferBytes >= 0
-      ? ssePrefixBufferBytes
-      : DEFAULT_SSE_PREFIX_BUFFER_BYTES;
+    const prefixBufferBytes = effectiveSsePrefixBufferBytes;
     const pendingTextChunks: string[] = [];
     let pendingTextBytes = 0;
     const pendingToolCalls: DirectToolCall[] = [];

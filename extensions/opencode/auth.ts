@@ -17,7 +17,14 @@ import {
 } from '../../src/gateway/quota.ts';
 import { GEMINI_APP_ICON, PROVIDER_ID, VIRTUAL_BASE_URL } from './models.ts';
 import { bestEffort } from '../../src/best-effort.ts';
-import { createOpenCodeFetch, type OpenTurnFunction, type UploadImagesFunction, type ResolvedAccessToken } from './fetch.ts';
+import {
+  createOpenCodeFetch,
+  parseOpenCodeSsePrefixBufferBytes,
+  resolveOpenCodeSsePrefixBufferBytes,
+  type OpenTurnFunction,
+  type UploadImagesFunction,
+  type ResolvedAccessToken,
+} from './fetch.ts';
 import type { ContinuationStore } from '../../src/gateway/continuation-store.ts';
 import type { ContinuationCache } from '../../src/gateway/continuation-cache.ts';
 import type { AutoCleanupTokenProvider, ConversationAutoCleanup } from '../../src/gateway/conversation-auto-cleanup.ts';
@@ -139,6 +146,7 @@ export interface OpenCodeAuthHookDeps {
   defaultReasoningEffort?: string | number | undefined;
   maxRecoveryRetries?: string | number | undefined;
   timeoutMs?: number | string | undefined;
+  ssePrefixBufferBytes?: number | string | undefined;
   prefixCacheStore?: ContinuationStore | null | undefined;
   prefixCachePersist?: boolean | string | null | undefined;
   continuationCache?: ContinuationCache | undefined;
@@ -298,6 +306,7 @@ export function createOpenCodeAuthHook({
   defaultReasoningEffort,
   maxRecoveryRetries,
   timeoutMs,
+  ssePrefixBufferBytes,
   prefixCacheStore,
   prefixCachePersist,
   continuationCache,
@@ -903,6 +912,10 @@ export function createOpenCodeAuthHook({
       parseOpenCodeTimeoutMs(providerOptions?.timeoutMs) ??
       parseOpenCodeTimeoutMs(timeoutMs) ??
       resolveOpenCodeTimeoutMs(env);
+    const effectiveSsePrefixBufferBytes =
+      parseOpenCodeSsePrefixBufferBytes(providerOptions?.ssePrefixBufferBytes) ??
+      parseOpenCodeSsePrefixBufferBytes(ssePrefixBufferBytes) ??
+      resolveOpenCodeSsePrefixBufferBytes(env);
 
     return {
       apiKey: 'gemini-app-oauth',
@@ -916,6 +929,7 @@ export function createOpenCodeAuthHook({
         ...(effectiveDefaultReasoningEffort !== undefined ? { defaultReasoningEffort: effectiveDefaultReasoningEffort } : {}),
         ...(effectiveMaxRecoveryRetries !== undefined ? { maxRecoveryRetries: effectiveMaxRecoveryRetries } : {}),
         timeoutMs: effectiveTimeoutMs,
+        ssePrefixBufferBytes: effectiveSsePrefixBufferBytes,
         env,
         ...(prefixCacheMaxEntries !== undefined ? { prefixCacheMaxEntries } : {}),
         ...(continuationCache ? { continuationCache } : {}),

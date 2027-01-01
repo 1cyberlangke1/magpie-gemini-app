@@ -169,9 +169,118 @@ export interface CreateToolCallSplitterOptions {
   policy?: ToolPolicy;
   onStripSpan?: ((start: number, end: number) => void) | null;
   stripGroundingSpans?: boolean;
+  preserveSelfLinks?: ReadonlySet<string> | null;
 }
 
-export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBytes(12).toString('hex'), policy = compileToolPolicy([]), onStripSpan = null, stripGroundingSpans = true }: CreateToolCallSplitterOptions = {}): ToolCallSplitter {
+const MAX_PRESERVED_SELF_LINKS = 512;
+
+function matchAsciiPrefixLower(str: string, offset: number, prefix: string): boolean {
+  if (offset + prefix.length > str.length) return false;
+  for (let k = 0; k < prefix.length; k++) {
+    let c = str.charCodeAt(offset + k);
+    if (c >= 65 && c <= 90) c += 32;
+    if (c !== prefix.charCodeAt(k)) return false;
+  }
+  return true;
+}
+
+/** O(N) scanner for Gemini App's Markdown URL auto-linker (`[url](url)`).
+ * Skips escaped `\\[`, enforces balanced parens, allows `http(s)://` on target
+ * only when label starts with `www.`, and never backtracks quadratically. */
+function scanSelfLinkedUrls(
+  str: string,
+  { onMatch = null, rewrite = false, preserveSelfLinks = null }: {
+    onMatch?: ((full: string, label: string) => void) | null;
+    rewrite?: boolean;
+    preserveSelfLinks?: ReadonlySet<string> | null;
+  } = {},
+): string {
+  if (!str.includes('](')) return str;
+  let out: string | null = null;
+  let copyFrom = 0;
+  for (let i = 0; i < str.length;) {
+    if (str.charCodeAt(i) !== 91) { i++; continue; }
+    let bs = 0;
+    for (let k = i - 1; k >= 0 && str.charCodeAt(k) === 92; k--) bs++;
+    if (bs & 1) { i++; continue; }
+    const isHttps = matchAsciiPrefixLower(str, i + 1, 'https://');
+    const isHttp = !isHttps && matchAsciiPrefixLower(str, i + 1, 'http://');
+    const isWww = !isHttps && !isHttp && matchAsciiPrefixLower(str, i + 1, 'www.');
+    if (!isHttps && !isHttp && !isWww) { i++; continue; }
+    let depth = 0;
+    let closeIdx = -1;
+    let j = i + 1;
+    for (; j < str.length; j++) {
+      const code = str.charCodeAt(j);
+      if (code === 93) {
+        if (depth === 0 && j > i + 1 && j + 1 < str.length && str.charCodeAt(j + 1) === 40) closeIdx = j;
+        break;
+      }
+      if (code <= 32 || code === 91) break;
+      if (code === 40) depth++;
+      else if (code === 41) { if (depth === 0) break; depth--; }
+    }
+    if (closeIdx === -1) { i = j > i ? (j < str.length && str.charCodeAt(j) === 91 ? j : j + 1) : i + 1; continue; }
+    const label = str.slice(i + 1, closeIdx);
+    const tStart = closeIdx + 2;
+    let tEnd = -1;
+    if (str.startsWith(label, tStart) && str.charCodeAt(tStart + label.length) === 41) {
+      tEnd = tStart + label.length + 1;
+    } else if (isWww) {
+      const sLen = matchAsciiPrefixLower(str, tStart, 'https://') ? 8 : matchAsciiPrefixLower(str, tStart, 'http://') ? 7 : 0;
+      if (sLen > 0 && str.startsWith(label, tStart + sLen) && str.charCodeAt(tStart + sLen + label.length) === 41) {
+        tEnd = tStart + sLen + label.length + 1;
+      }
+    }
+    if (tEnd === -1) { i = closeIdx + 1; continue; }
+    const full = str.slice(i, tEnd);
+    if (onMatch) onMatch(full, label);
+    if (rewrite && !(preserveSelfLinks && preserveSelfLinks.has(full))) {
+      out = (out ?? '') + str.slice(copyFrom, i) + label;
+      copyFrom = tEnd;
+    }
+    i = tEnd;
+  }
+  return !rewrite || out === null ? str : out + str.slice(copyFrom);
+}
+
+/** Collect literal `[url](url)` sequences from caller messages so Markdown edits stay exact. */
+export function extractLiteralSelfLinks(body: { messages?: unknown } | null | undefined): Set<string> | null {
+  const messages = Array.isArray(body?.messages) ? (body.messages as unknown[]) : [];
+  if (!messages.length) return null;
+  const preserved = new Set<string>();
+  const collect = (text: unknown): void => {
+    if (preserved.size >= MAX_PRESERVED_SELF_LINKS || typeof text !== 'string' || !text.includes('](')) return;
+    scanSelfLinkedUrls(text, { onMatch: (full) => { if (preserved.size < MAX_PRESERVED_SELF_LINKS) preserved.add(full); } });
+  };
+  for (const rawMsg of messages) {
+    if (!rawMsg || typeof rawMsg !== 'object') continue;
+    const msg = rawMsg as { role?: unknown; content?: unknown };
+    if (msg.role === 'assistant') continue;
+    if (typeof msg.content === 'string') collect(msg.content);
+    else if (Array.isArray(msg.content)) {
+      for (const p of msg.content as unknown[]) {
+        if (p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string') {
+          collect((p as { text: string }).text);
+        }
+      }
+    }
+    if (preserved.size >= MAX_PRESERVED_SELF_LINKS) break;
+  }
+  return preserved.size > 0 ? preserved : null;
+}
+
+/** Recursively unwrap self-linked URLs inside parsed `tool_call` arguments. */
+export function unlinkToolArgUrls(value: unknown, preserveSelfLinks: ReadonlySet<string> | null = null): unknown {
+  if (typeof value === 'string') return scanSelfLinkedUrls(value, { rewrite: true, preserveSelfLinks });
+  if (Array.isArray(value)) return value.map((item) => unlinkToolArgUrls(item, preserveSelfLinks));
+  if (!plainObject(value)) return value;
+  const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(value)) result[key] = unlinkToolArgUrls(value[key], preserveSelfLinks);
+  return result;
+}
+
+export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBytes(12).toString('hex'), policy = compileToolPolicy([]), onStripSpan = null, stripGroundingSpans = true, preserveSelfLinks = null }: CreateToolCallSplitterOptions = {}): ToolCallSplitter {
   let pending = '', pendingBytes = 0, pendingEndsHighSurrogate = false, pendingHasNonWs = false, scanned = 0, seen = 0, closed = false, suppressed = false, bytes = 0, consumedChars = 0;
   let mode: 'text' | 'tool' | 'ordinary' = 'text', marker = '`', fenceLength = 3, toolBody = '', toolBytes = 0, headerBytes = 0, inlineTicks = 0;
   let hasVisibleContent = false, leadingWhitespace = '', heldMarkerLine: string | null = null, heldMarkerOffset = 0;
@@ -211,8 +320,9 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
     const parsed = parseBoundedJson(toolBody.trim(), { status: 502 });
     if (!plainObject(parsed) || Object.keys(parsed).some((k: string) => k !== 'name' && k !== 'arguments') || typeof parsed.name !== 'string' || !TOOL_NAME_RE.test(parsed.name) || !plainObject(parsed.arguments)) fail('INVALID_TOOL_CALL', 502);
     const parsedRecord = parsed as Record<string, unknown>;
+    parsedRecord.arguments = unlinkToolArgUrls(parsedRecord.arguments, preserveSelfLinks);
     validateToolCall(parsedRecord.name, parsedRecord.arguments, policy);
-    if (++seen > TOOL_LIMITS.calls) fail('TOOL_SIZE_LIMIT', 502);
+    if (++seen > TOOL_LIMITS.calls) fail('TOOL_CALL_LIMIT', 502);
     const id = newId();
     if (typeof id !== 'string' || !/^call_[A-Za-z0-9_-]{1,200}$/.test(id) || ids.has(id)) fail('INVALID_TOOL_CALL_ID', 502);
     ids.add(id);

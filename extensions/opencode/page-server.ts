@@ -14,8 +14,10 @@ export interface PageAccountPrivacyEntry {
   plan?: string | null | undefined;
   history: boolean | null;
   memory: boolean | null;
+  watermark?: boolean | null | undefined;
   historyError?: string | null | undefined;
   memoryError?: string | null | undefined;
+  watermarkError?: string | null | undefined;
 }
 
 export interface PageAccountPrivacyStatus {
@@ -54,6 +56,7 @@ export interface PageAccountPrivacyAdapter {
   getStatus: () => Promise<PageAccountPrivacyStatus>;
   setHistory: (enabled: boolean, accountId?: string) => Promise<PageAccountPrivacyStatus>;
   setMemory: (enabled: boolean, accountId?: string) => Promise<PageAccountPrivacyStatus>;
+  setWatermark?: ((enabled: boolean, accountId?: string) => Promise<PageAccountPrivacyStatus>) | undefined;
   listConversations?: ((accountId?: string) => Promise<PageAccountConversationsResult>) | undefined;
   clearAllConversations?: ((accountId?: string) => Promise<PageClearConversationsResult>) | undefined;
 }
@@ -526,7 +529,7 @@ export async function startPageServer({
           body: JSON.stringify({ error: 'EXPLICIT_CONFIRMATION_REQUIRED' }),
         };
       }
-      if ((target !== 'memory' && target !== 'history') || typeof enabled !== 'boolean') {
+      if ((target !== 'memory' && target !== 'history' && target !== 'watermark') || typeof enabled !== 'boolean') {
         return {
           kind: 'response',
           status: 400,
@@ -544,9 +547,23 @@ export async function startPageServer({
       }
       const normalizedAccountId = typeof accountId === 'string' ? accountId.trim() : undefined;
       try {
-        const status = target === 'memory'
-          ? await accountPrivacy.setMemory(enabled, normalizedAccountId)
-          : await accountPrivacy.setHistory(enabled, normalizedAccountId);
+        let status: PageAccountPrivacyStatus;
+        if (target === 'memory') {
+          status = await accountPrivacy.setMemory(enabled, normalizedAccountId);
+        } else if (target === 'watermark') {
+          const setWatermark = accountPrivacy.setWatermark;
+          if (!setWatermark) {
+            return {
+              kind: 'response',
+              status: 503,
+              headers: jsonHeaders,
+              body: JSON.stringify({ error: 'WATERMARK_PRIVACY_UNAVAILABLE' }),
+            };
+          }
+          status = await setWatermark(enabled, normalizedAccountId);
+        } else {
+          status = await accountPrivacy.setHistory(enabled, normalizedAccountId);
+        }
         return { kind: 'response', status: 200, headers: jsonHeaders, body: JSON.stringify(status) };
       } catch (err) {
         return {

@@ -10,7 +10,7 @@ import {
 import type { DecodedImageBytes } from '../image-input.ts';
 import { isPlainObject, rejectMediaError as reject } from './native-media-errors.ts';
 
-export const MAX_IMAGE_GEN_REFERENCE_IMAGES = 4;
+export const MAX_IMAGE_GEN_REFERENCE_IMAGES = 10;
 export interface NormalizedReferenceImage {
   data: Buffer;
   mimeType: string;

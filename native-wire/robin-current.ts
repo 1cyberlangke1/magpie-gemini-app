@@ -115,14 +115,23 @@ export const NATIVE_ATTACHMENT_EXTENSIONS: Readonly<Record<string, string>> = Ob
   'video/quicktime': 'mov',
   'video/mpeg': 'mpeg',
   'application/pdf': 'pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+  'text/csv': 'csv',
+  'application/json': 'json',
+  'text/html': 'html',
+  'application/xml': 'xml',
+  'text/xml': 'xml',
 });
 export function attachmentKindForMime(mimeType: unknown): NativeAttachmentKind | null {
   if (typeof mimeType !== 'string' || !Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType)) return null;
   if (mimeType.startsWith('image/')) return 'image';
   if (mimeType.startsWith('audio/')) return 'audio';
   if (mimeType.startsWith('video/')) return 'video';
-  if (mimeType === 'application/pdf') return 'document';
-  return null;
+  return 'document';
 }
 function imageAttachments(images: readonly unknown[]): Buffer[] {
   if (!Array.isArray(images) || images.length > MAX_NATIVE_IMAGE_ATTACHMENTS) throw new TypeError('Invalid native images');
@@ -133,8 +142,14 @@ function imageAttachments(images: readonly unknown[]): Buffer[] {
     const extension = kind && typeof mimeType === 'string' ? NATIVE_ATTACHMENT_EXTENSIONS[mimeType] : null;
     const id = record.blobId;
     if (!extension || !kind || Object.hasOwn(record, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s/.test(id) || hasControlChars(id) || !id.isWellFormed()) throw new TypeError('Invalid native image');
-    // Verified UserQueryAttachment.Blob.FileType: image=1, video=2, audio=4, PDF=11.
-    const fileType = kind === 'image' ? 1 : kind === 'video' ? 2 : kind === 'audio' ? 4 : 11;
+    // Verified UserQueryAttachment.Blob.FileType: image=1, video=2, audio=4, PDF/XLSX=11, other documents=1.
+    const fileType = kind === 'image'
+      ? 1
+      : kind === 'video'
+        ? 2
+        : kind === 'audio'
+          ? 4
+          : (mimeType === 'application/pdf' || mimeType === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ? 11 : 1);
     const blob = Buffer.concat([string(1, id), varintField(2, fileType), string(3, mimeType), varintField(4, 1)]);
     return message(3, Buffer.concat([message(1, blob), string(2, `${kind}-${String(index + 1)}.${extension}`)]));
   });
@@ -275,9 +290,15 @@ function isThoughtSummaryStatus(statusFields: readonly ProtoField[]): boolean {
 // ClientGenerateResponse uses 6/8. SavedGenerateResponse (Veo polling) uses repeated 5/6.
 // No permission is inferred from the requested model, mode or a human-readable label.
 const VIDEO_TOOL_IDS = new Set(['video_generation', 'veo', 'veo_tool', 'generate_video']);
-function expectedInvocation(mode: string | null, toolId: string, final: boolean): boolean {
+function expectedInvocation(
+  mode: string | null,
+  toolId: string,
+  final: boolean,
+  { allowDataAnalysis = false }: { allowDataAnalysis?: boolean } = {},
+): boolean {
   switch (mode) {
     case 'google':
+      return toolId === 'google' || (allowDataAnalysis && toolId === 'data_analysis_tool');
     case 'youtube_tool':
       return toolId === mode;
     case 'video_generation':
@@ -295,6 +316,7 @@ function expectedInvocation(mode: string | null, toolId: string, final: boolean)
 
 export interface NativeToolReportEvent {
   channel: 'statusUpdate' | 'finalToolInvocations';
+  toolId?: string | undefined;
   stateEnum: number | null;
 }
 
@@ -312,7 +334,7 @@ export function inspectNativeToolReports(
   fields: readonly ProtoField[],
   mode: string | null = null,
   remaining = MAX_NATIVE_TOOL_STATUS_REPORTS,
-  { saved = false, hasImage = false }: { saved?: boolean; hasImage?: boolean } = {},
+  { saved = false, hasImage = false, allowDataAnalysis = false }: { saved?: boolean; hasImage?: boolean; allowDataAnalysis?: boolean } = {},
 ): InspectedNativeToolReports {
   const progressField = saved ? 5 : 6;
   const finalField = saved ? 6 : 8;
@@ -364,7 +386,7 @@ export function inspectNativeToolReports(
     if (id && id.payload.length > 128) invalid();
     const toolId = id ? utf8.decode(id.payload) : null;
     const validToolId = Boolean(toolId && id && Buffer.from(toolId, 'utf8').equals(id.payload));
-    if (!validToolId || !toolId || !expectedInvocation(mode, toolId, final)) {
+    if (!validToolId || !toolId || !expectedInvocation(mode, toolId, final, { allowDataAnalysis })) {
       unexpected++;
       if (validToolId) unexpectedToolInvocations++;
       continue;
@@ -372,7 +394,7 @@ export function inspectNativeToolReports(
     const rawState = state ? decodeVarint(state.payload) : null;
     const stateEnum = rawState === null ? null : typeof rawState === 'bigint' ? Number(rawState) : rawState;
     if (state && (stateEnum === null || !Number.isSafeInteger(stateEnum) || stateEnum > 0x7fffffff)) invalid();
-    events.push({ channel: final ? 'finalToolInvocations' : 'statusUpdate', stateEnum });
+    events.push({ channel: final ? 'finalToolInvocations' : 'statusUpdate', toolId, stateEnum });
   }
   return thoughtSummaries.length > 0
     ? { count, unexpected, unexpectedToolInvocations, events, thoughtSummaries }

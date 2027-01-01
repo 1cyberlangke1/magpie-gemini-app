@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion, errorCode, plainObject } from './tool-protocol.ts';
+import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, extractLiteralSelfLinks, validateToolCompletion, errorCode, plainObject } from './tool-protocol.ts';
 import type { SplitterEvent, SplitterToolCall, ToolCallSplitter } from './tool-protocol.ts';
 import { MODEL_ATTRIBUTION, MODEL_MODES, ATTRIBUTION_TESTS, PROMPT_MAX_BYTES, CANONICAL_BUILT, requiresAttribution, temporaryChatForMode, buildCanonicalPrompt } from './openai-contract.ts';
 import type { CanonicalBody } from './openai-contract.ts';
@@ -18,7 +18,7 @@ import type { NativeOutputInspection } from './gateway/output-recovery.ts';
 import { frameInfo, extractContinuationHandle } from './native-response-frame.ts';
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './gateway/native-response-limits.ts';
 import { resolvePostCompleteGraceMs, selectIdleDeadline, validateIdleMs } from './native-idle-deadline.ts';
-import { MAX_NATIVE_TOOL_STATUS_REPORTS } from '../native-wire/robin-current.ts';
+import { MAX_NATIVE_TOOL_STATUS_REPORTS, attachmentKindForMime } from '../native-wire/robin-current.ts';
 import { safeFailure, failWithEvidence, commonPrefixBytes } from './native-error-recovery.ts';
 import { errorField } from './gateway/native-media-errors.ts';
 import { resolveNativeImageAttachments } from './gateway/image-upload.ts';
@@ -119,6 +119,10 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
   const effectiveToolLimits = context.toolLimits ?? built?.toolLimits;
   const policy = isCompiledToolPolicy(built?.policy) ? built.policy : compileToolPolicy(body.tools, body.tool_choice, effectiveToolLimits);
   let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy, undefined, effectiveSearchMaxBytes, effectiveToolLimits);
+  // Compute from full canonical conversation attachments before delta-wire narrowing so
+  // Turn 2+ follow-ups on a cached .xlsx conversation keep read-only data_analysis_tool allowed.
+  const allowDataAnalysis = !body.native_search && !body.native_youtube &&
+    images.some((img) => (img.kind || attachmentKindForMime(img.mimeType)) === 'document');
   const continuationRequest = context.continuation && Buffer.isBuffer(context.continuation.bytes) && typeof context.continuation.expectedConvId === 'string' && context.continuation.expectedConvId.length > 0
     ? context.continuation
     : null;
@@ -226,7 +230,8 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     }
     return cachedResponseMeta;
   };
-  const makeSplitter = (): ToolCallSplitter => createToolCallSplitter({ policy, stripGroundingSpans: !body.response_format });
+  const preserveSelfLinks = policy.enabled ? extractLiteralSelfLinks(body) : null;
+  const makeSplitter = (): ToolCallSplitter => createToolCallSplitter({ policy, stripGroundingSpans: !body.response_format, preserveSelfLinks });
   let liveSplitter: ToolCallSplitter | null = incremental ? makeSplitter() : null;
   const requireSplitter = (): ToolCallSplitter => liveSplitter as ToolCallSplitter;
   let liveItems: SplitterEvent[] = [], liveContent = '', hasNonWhitespaceLiveContent = false, livePreCallContent = '', liveCalls: SplitterToolCall[] = [], publishedContent = '', publishedCalls = 0, liveSyncedLength = 0, publishedBaseLen = 0, publishedPreview = '', publishedMode: 'content' | 'pre' | 'pre_only' | '' = '';
@@ -698,6 +703,7 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
           includeThoughts,
           preferWrappedThought: thoughtWrapped12_1_1,
           nativeToolTurn: turn[INSPECTED_TOOL_REPORTS] === true,
+          allowDataAnalysis,
           toolStatusRemaining: MAX_NATIVE_TOOL_STATUS_REPORTS - toolStatusCount,
         });
         if (info?.toolStatusCount) toolStatusCount += info.toolStatusCount;
@@ -1143,20 +1149,23 @@ export async function executeNativeTurn(provider: NativeDirectProvider, accountI
     const isSoftError = errCode === 'NATIVE_SOFT_ERROR_RESPONSE';
     const releaseHeld = snapshotAccepted && (errorField(error, 'postToolIdleStall') === true || modelComplete || errorCode(error) === 'NATIVE_TURN_TIMEOUT');
     const releaseSoftErrorMode: boolean | 'if_not_soft_error' = releaseHeld && !isSoftError ? 'if_not_soft_error' : false;
+    const isBatchViolation = (c: string | undefined): boolean => c === 'TOOL_CALL_LIMIT' || c === 'PARALLEL_TOOL_CALLS_DISABLED';
     if (incremental && !isSoftError && !liveToolError && modeVerified && !isSinkFailed()) {
       try { await publish(requireSplitter().flush({ interrupted: true }), { final: releaseHeld, releaseSoftErrorHold: releaseSoftErrorMode }); }
       catch (flushError) {
-        if (isSinkFailed() || errorCode(flushError) === 'PARALLEL_TOOL_CALLS_DISABLED') error = flushError;
+        if (isSinkFailed() || isBatchViolation(errorCode(flushError))) error = flushError;
         else if (releaseHeld && deferCalls) {
-          try { await publish([], { final: true, releaseSoftErrorHold: releaseSoftErrorMode }); } catch (releaseError) { if (isSinkFailed() || errorCode(releaseError) === 'PARALLEL_TOOL_CALLS_DISABLED') error = releaseError; }
+          try { await publish([], { final: true, releaseSoftErrorHold: releaseSoftErrorMode }); } catch (releaseError) { if (isSinkFailed() || isBatchViolation(errorCode(releaseError))) error = releaseError; }
         }
       }
     }
     // Deferred tool-protocol errors (or transport reset/timeout after a bad tail) leave
-    // earlier validated calls from the same accepted snapshot eligible for salvage.
+    // earlier validated calls from the same accepted snapshot eligible for salvage,
+    // except turn-level batch cardinality violations (TOOL_CALL_LIMIT / PARALLEL_TOOL_CALLS_DISABLED).
+    const noBatchSalvage = isBatchViolation(errorCode(error)) || isBatchViolation(errorCode(liveToolError));
     if (deferCalls && modeVerified && !isSinkFailed() && snapshotAccepted && publishedCalls < liveCalls.length &&
-        (TOOL_ERRORS.has(errorCode(error) ?? '') || releaseHeld)) {
-      try { await publish([], { final: true }); } catch (releaseError) { if (isSinkFailed() || errorCode(releaseError) === 'PARALLEL_TOOL_CALLS_DISABLED') error = releaseError; }
+        !noBatchSalvage && (TOOL_ERRORS.has(errorCode(error) ?? '') || releaseHeld)) {
+      try { await publish([], { final: true }); } catch (releaseError) { if (isSinkFailed() || isBatchViolation(errorCode(releaseError))) error = releaseError; }
     }
     if (incremental && errorField(error, 'postToolIdleStall') === true && publishedCalls === 0) clearErrorField(error, 'postToolIdleStall');
     if (incremental && errorField(error, 'postOutputIdleStall') === true && !publishedContent.trim().length) clearErrorField(error, 'postOutputIdleStall');

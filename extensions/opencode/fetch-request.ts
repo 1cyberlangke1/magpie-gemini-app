@@ -1,3 +1,4 @@
+import { TOOL_ERRORS } from '../../src/gateway/automatic-recovery.ts';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.ts';
 import {
   formatUnsupportedNativeToolGuidance,
@@ -90,6 +91,55 @@ function resolveRetryAfterInfo(
   return null;
 }
 
+const TOOL_JSON_REASONS = new Set([
+  'multiple_root_values',
+  'raw_newline_in_string',
+  'control_char_in_string',
+  'invalid_escape',
+  'unexpected_token_after_string',
+  'trailing_comma',
+  'unterminated_json',
+  'duplicate_key',
+  'limit_exceeded',
+  'invalid_syntax',
+  'hallucinated_caller_result',
+]);
+
+function explainOpenCodeError(code: string, view: CodedErrorView): string | null {
+  switch (code) {
+    case 'NATIVE_QUOTA_INSUFFICIENT':
+      return 'Google rejected this request because the account does not have enough quota for the requested model or tier.';
+    case 'NATIVE_QUOTA_EXHAUSTED':
+      return 'Google quota for this account is exhausted; wait for reset or switch accounts.';
+    case 'NATIVE_RATE_LIMITED':
+    case 'RATE_LIMITED':
+      return 'Google temporarily rate-limited this account; wait a moment before retrying.';
+    case 'NATIVE_RESPONSE_REFUSED':
+      return 'Google refused to answer this request.';
+    case 'NATIVE_TURN_TIMEOUT':
+    case 'REQUEST_DEADLINE':
+      return 'Google did not finish the response before the request deadline.';
+    case 'EMPTY_NATIVE_RESPONSE':
+      return 'Google returned an empty response with no text or tool calls.';
+    case 'INCOMPLETE_NATIVE_RESPONSE':
+      return 'Google ended the stream before completing the response.';
+    case 'NATIVE_SOFT_ERROR_RESPONSE':
+      return 'Google returned a soft error response instead of model output.';
+    case 'NATIVE_UPSTREAM_UNAVAILABLE':
+      return 'Google Gemini upstream is temporarily unavailable.';
+    default:
+      break;
+  }
+  if (TOOL_ERRORS.has(code)) {
+    const rawReason = view.toolProtocolReason ?? view.nativeEvidence?.toolProtocolReason;
+    if (typeof rawReason === 'string' && TOOL_JSON_REASONS.has(rawReason)) {
+      return `Model emitted a malformed or disallowed tool call (${rawReason}) and automatic recovery could not repair it.`;
+    }
+    return 'Model violated the tool-call protocol and automatic recovery could not repair it.';
+  }
+  return null;
+}
+
 // 输入：错误码、错误对象与可选上游安全消息；输出：面向 OpenCode/Magpie 的可读错误信息。
 export function formatOpenCodeErrorMessage(
   code: string,
@@ -112,11 +162,18 @@ export function formatOpenCodeErrorMessage(
   if (code === 'QUOTA_AUTH_REJECTED') {
     return `[${code}] ${formatQuotaAuthRejectedGuidance('/connect')}`;
   }
-  const baseMessage = upstreamMessage
-    ? `${code} (upstream: ${upstreamMessage})`
-    : typeof view.message === 'string' && view.message
-      ? view.message
-      : code;
+  const explained = explainOpenCodeError(code, view);
+  const fallback = typeof view.message === 'string' && view.message.trim() ? view.message.trim() : '';
+  const detail = explained || (fallback && fallback !== code ? fallback : '');
+  let baseMessage: string;
+  if (detail) {
+    const withCode = detail.startsWith(`[${code}]`) ? detail : `[${code}] ${detail}`;
+    baseMessage = upstreamMessage && !withCode.includes(upstreamMessage)
+      ? `${withCode} (upstream: ${upstreamMessage})`
+      : withCode;
+  } else {
+    baseMessage = upstreamMessage ? `[${code}] (upstream: ${upstreamMessage})` : `[${code}]`;
+  }
   if (QUOTA_RATE_LIMIT_CODES.has(code)) {
     const retryInfo = resolveRetryAfterInfo(error);
     if (retryInfo) {

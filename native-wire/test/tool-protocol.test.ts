@@ -87,7 +87,7 @@ void test('valid prompt schemas and strict hints are accepted; malformed declara
 });
 
 void test('call count and unique ids are bounded', () => {
-  rejects(() => run(Array(33).fill(fence({ cmd: 'ls' })).join('\n')), 'TOOL_SIZE_LIMIT');
+  rejects(() => run(Array(33).fill(fence({ cmd: 'ls' })).join('\n')), 'TOOL_CALL_LIMIT');
   rejects(() => run(fence({ cmd: 'ls' }) + '\n' + fence({ cmd: 'pwd' }), { newId: () => 'call_same' }), 'INVALID_TOOL_CALL_ID');
 });
 

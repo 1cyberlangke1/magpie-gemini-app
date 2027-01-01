@@ -8,5 +8,5 @@ export { parseBoundedJson } from './tool-protocol-json.ts';
 export { compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, validateToolCall, validateToolCompletion, buildToolInstruction } from './tool-protocol-policy.ts';
 export type { ToolPolicy } from './tool-protocol-policy.ts';
 export { formatCallerToolResult, flattenMessages } from './tool-protocol-messages.ts';
-export { matchGroundingSpanMarker, createToolCallSplitter, stripGroundingSpanMarkers } from './tool-protocol-splitter.ts';
+export { matchGroundingSpanMarker, createToolCallSplitter, extractLiteralSelfLinks, stripGroundingSpanMarkers } from './tool-protocol-splitter.ts';
 export type { SplitterToolCall, SplitterEvent, ToolCallSplitter, CreateToolCallSplitterOptions } from './tool-protocol-splitter.ts';

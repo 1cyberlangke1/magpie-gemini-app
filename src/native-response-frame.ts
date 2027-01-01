@@ -47,11 +47,13 @@ export function frameInfo(
     includeThoughts = false,
     preferWrappedThought = false,
     nativeToolTurn = false,
+    allowDataAnalysis = false,
     toolStatusRemaining = MAX_NATIVE_TOOL_STATUS_REPORTS,
   }: {
     includeThoughts?: boolean | undefined;
     preferWrappedThought?: boolean | undefined;
     nativeToolTurn?: boolean | undefined;
+    allowDataAnalysis?: boolean | undefined;
     toolStatusRemaining?: number | undefined;
   } = {},
 ): NativeFrameInfo | null {
@@ -101,7 +103,7 @@ export function frameInfo(
   let implicitGoogleReports = 0;
   if (!nativeToolTurn && fields.some(f => f.number === 6 || f.number === 8)) {
     let reports: ReturnType<typeof inspectNativeToolReports>;
-    try { reports = inspectNativeToolReports(fields, 'google', toolStatusRemaining); }
+    try { reports = inspectNativeToolReports(fields, 'google', toolStatusRemaining, { allowDataAnalysis }); }
     catch (reportErr) {
       const err = protocolError('UNSUPPORTED_NATIVE_TOOL_REPORT', 502) as Error & { nativeToolReportReason?: string };
       const errCode = reportErr && typeof reportErr === 'object' ? (reportErr as { code?: unknown }).code : undefined;
@@ -114,7 +116,7 @@ export function frameInfo(
       throw err;
     }
     toolStatusCount = reports.count;
-    implicitGoogleReports = reports.events.length;
+    implicitGoogleReports = reports.events.filter((e) => e.toolId === 'google').length;
     if (includeThoughts && reports.thoughtSummaries && reports.thoughtSummaries.length > 0) {
       info.thoughtSummary = reports.thoughtSummaries[0];
     }

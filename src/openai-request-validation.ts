@@ -1,4 +1,4 @@
-import { codePointLength } from './prompt-tool-schema.ts';
+import { codePointLength, normalizeToolCallId } from './prompt-tool-schema.ts';
 import { plainObject, protocolError } from './tool-protocol.ts';
 import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, normalizeImageUrl, normalizeAudioInput, normalizeVideoUrl, normalizeDocumentFile, resolveMaxImages } from './image-input.ts';
 import type { ValidatedImageCache } from './image-input.ts';
@@ -210,9 +210,8 @@ export function strippedText(value: unknown, param: string | null = null): strin
   if (!(value as string).isWellFormed()) fail('INVALID_TEXT', 400, param);
   return value as string;
 }
-export function id(value: unknown): string {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(value)) fail('INVALID_TOOL_CALL_ID');
-  return value as string;
+export function id(value: unknown, param: string | null = null): string {
+  return normalizeToolCallId(value, param);
 }
 function validateUrlCitation(citation: unknown): void {
   if (!plainObject(citation)) fail('UNSUPPORTED_ANNOTATIONS');

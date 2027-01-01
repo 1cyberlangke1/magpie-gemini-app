@@ -122,7 +122,7 @@ void test('normalizeImageGenerationRequest, classifyNativeTurnEnd, and validateG
     () =>
       normalizeImageGenerationRequest({
         prompt: 'hi',
-        images: [TINY_PNG_DATA_URL, TINY_PNG_DATA_URL, TINY_PNG_DATA_URL, TINY_PNG_DATA_URL, TINY_PNG_DATA_URL],
+        images: Array(11).fill(TINY_PNG_DATA_URL),
       }),
     (err) => faultInfo(err).code === 'IMAGE_COUNT_EXCEEDED' && faultInfo(err).status === 413,
   );
